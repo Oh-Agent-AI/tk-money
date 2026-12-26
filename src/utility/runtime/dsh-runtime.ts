@@ -8,6 +8,7 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { RuntimeSource } from '../../shared/contracts'
 import { DSH_PROVISIONED_CREDENTIAL_KEYS } from '../../shared/dsh-credentials'
@@ -99,6 +100,26 @@ export interface BundledDshInspection {
   entry: string | null
   nodeExecutable: string | null
   error: string | null
+}
+
+/**
+ * 内置 DSH 的内容哈希（V1.5 引擎身份 §5.2）：只哈希 manifest 与入口文件内容，
+ * 不含应用包绝对路径，因此重打包不改变身份；内容或版本变化才改变身份。
+ */
+export function bundledDshContentHash(input: {
+  manifestPath: string | null
+  entryPath: string | null
+}): string | null {
+  if (!input.manifestPath || !input.entryPath) return null
+  try {
+    const hash = createHash('sha256')
+    hash.update(readFileSync(input.manifestPath))
+    hash.update('\0')
+    hash.update(readFileSync(input.entryPath))
+    return hash.digest('hex')
+  } catch {
+    return null
+  }
 }
 
 export interface DshRuntimeResolution {

@@ -28,6 +28,11 @@ import { executeManagerReadCall } from '../bot/manager-read-tools'
 import { AdeStore } from '../db/store'
 import { SCHEMA_VERSION } from '../db/schema'
 import {
+  listRuntimeCapabilityProfiles
+} from '../runtime/runtime-capability-profile'
+import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
+import { computeEngineIdentityKey } from '../runtime/runtime-engine-identity'
+import {
   listRuntimeLiveTestObservations,
   saveRuntimeLiveTestObservation,
   saveRuntimeProtocolObservation
@@ -39,8 +44,7 @@ import {
 } from '../runtime/cli-detector'
 import { RuntimeSetupService } from '../runtime/runtime-setup-service'
 import {
-  buildRuntimeCapabilityProfile,
-  listRuntimeCapabilityProfiles
+  buildRuntimeCapabilityProfile
 } from '../runtime/runtime-capability-profile'
 
 // 探测缓存替身：档案只能 peek 这份快照；谁真去探测（detectInstalledRuntimes）就计数。
@@ -129,6 +133,56 @@ function cacheInfo(overrides: Partial<RuntimeInfo> & { id: RuntimeInfo['id'] }):
   }
 }
 
+/** 缓存条目对应的当前引擎身份（与档案 / 服务同一函数）。 */
+function identityKeyFor(info: RuntimeInfo): string {
+  return computeEngineIdentityKey({
+    runtimeId: info.id,
+    source: info.source ?? null,
+    resolvedPath: info.resolvedPath,
+    version: info.version,
+    contentHash: info.engineContentHash ?? null
+  })
+}
+
+/** 种一条与缓存当前身份 / 当前契约版本一致的实测记录。 */
+function seedLiveTestFor(
+  store: AdeStore,
+  info: RuntimeInfo,
+  overrides: { status?: 'passed' | 'failed'; at?: string; detail?: string | null; contractVersion?: number; engineIdentityKey?: string } = {}
+): void {
+  saveRuntimeLiveTestObservation(store, info.id as 'cli_codex', {
+    status: overrides.status ?? 'passed',
+    at: overrides.at ?? '2026-12-25T07:00:00.000Z',
+    detail: overrides.detail ?? null,
+    binaryPath: info.resolvedPath,
+    version: info.version,
+    engineIdentityKey: overrides.engineIdentityKey ?? identityKeyFor(info),
+    contractVersion: overrides.contractVersion ?? MEMBER_DELIVERY_CONTRACT_VERSION
+  })
+}
+
+/** 种一条与缓存当前身份一致的协议握手记录。 */
+function seedProtocolFor(
+  store: AdeStore,
+  info: RuntimeInfo,
+  overrides: { status?: 'verified' | 'unverified' | 'failed'; verifiedAt?: string | null; detail?: string | null; engineIdentityKey?: string } = {}
+): void {
+  saveRuntimeProtocolObservation(store, info.id as 'cli_codex', {
+    status: overrides.status ?? 'verified',
+    detail:
+      overrides.detail ??
+      (overrides.status === 'unverified'
+        ? '尚未执行零提示词协议握手。'
+        : overrides.status === 'failed'
+          ? '握手失败'
+          : '零提示词协议握手通过。'),
+    verifiedAt: overrides.verifiedAt ?? (overrides.status === 'unverified' ? null : '2026-12-24T00:00:00.000Z'),
+    binaryPath: info.resolvedPath,
+    version: info.version,
+    engineIdentityKey: overrides.engineIdentityKey ?? identityKeyFor(info)
+  })
+}
+
 // ==================== D. 真实实测落库（§2.4） ====================
 
 describe('D 真实实测落库', () => {
@@ -204,15 +258,17 @@ describe('D 真实实测落库', () => {
     expect(view.binary.version).toBe('claude 9.9.9')
     expect(view.liveTest.status).toBe('not_run')
 
-    // 档案同样按当前缓存身份作废旧记录：不因旧实测失败/通过而降级
+    // 档案同样按当前缓存身份作废旧记录：旧实测作废为 not_run（不是 failed）；
+    // 曾有通过记录、只是引擎身份变化 → 记录过期（stale，不是故障，可自愈）
     cacheStub.snapshot = {
       probedAt: '2026-12-25T08:00:00.000Z',
       runtimes: [cacheInfo({ id: 'cli_claude', version: '9.9.9', resolvedPath: fakeCli })]
     }
     const profile = buildRuntimeCapabilityProfile(store, 'cli_claude')
     expect(profile.liveTest.status).toBe('not_run')
-    expect(profile.verdict.manager).toBe('ready')
-    expect(profile.verdict.member).toBe('ready')
+    expect(profile.verdict.manager).toBe('stale')
+    expect(profile.verdict.member).toBe('stale')
+    expect(profile.verdict.reasons).toEqual(['记录过期'])
   })
 
   it('D4 没有记录 → not_run；未获批准或未知 Runtime 不写记录', async () => {
@@ -271,8 +327,10 @@ describe('B get_runtime_capabilities', () => {
       detail: '零提示词协议握手通过。',
       verifiedAt: '2026-12-24T00:00:00.000Z',
       binaryPath: info.resolvedPath,
-      version: info.version
+      version: info.version,
+      engineIdentityKey: identityKeyFor(info)
     })
+    seedLiveTestFor(store, info, { status: 'passed' })
     const result = executeManagementTool('get_runtime_capabilities', {}, toolContext(store, projectId))
     expect(result.ok).toBe(true)
     if (!result.ok) return
@@ -281,7 +339,7 @@ describe('B get_runtime_capabilities', () => {
     expect(data.note).toContain('not_run')
     expect(data.runtimes.map((item) => item.runtimeId)).toEqual([...RUNTIME_PROVIDER_IDS])
     for (const profile of data.runtimes) {
-      expect(['ready', 'degraded', 'unavailable']).toContain(profile.verdict.manager)
+      expect(['ready', 'stale', 'degraded', 'unavailable']).toContain(profile.verdict.manager)
       expect(['passed', 'failed', 'not_run']).toContain(profile.liveTest.status)
     }
     const builtin = data.runtimes.find((item) => item.runtimeId === 'local_builtin')
@@ -467,6 +525,7 @@ describe('E 不变量', () => {
       reason: null,
       notes: ['本进程尚未探测这个引擎', '协议握手未验证或已失效']
     })
+    // 注：引擎未被探测时（install unknown）不叠加「交付实测未通过」原因
     expect(evaluateTeamMemberRuntimeAvailability(store, 'local_builtin', projectId).available).toBe(false)
 
     // 执行缺口判定不变：generic_agent 绑 local_builtin 依旧给同一条原因
@@ -535,8 +594,10 @@ describe('C 项目状态的绑定行', () => {
       detail: '零提示词协议握手通过。',
       verifiedAt: '2026-12-24T00:00:00.000Z',
       binaryPath: info.resolvedPath,
-      version: info.version
+      version: info.version,
+      engineIdentityKey: identityKeyFor(info)
     })
+    seedLiveTestFor(store, info, { status: 'passed' })
     const projectId = setupProjectWithBindings(store, [{ role: 'coordinator', runtimeId: 'cli_codex' }])
     const text = renderManagementContextAsText(buildManagementContext(store, projectId))
     const line = bindingLines(text).find((item) => item.includes('→ cli_codex'))
@@ -560,8 +621,10 @@ describe('C 项目状态的绑定行', () => {
       detail: '尚未执行零提示词协议握手。',
       verifiedAt: null,
       binaryPath: codexInfo.resolvedPath,
-      version: codexInfo.version
+      version: codexInfo.version,
+      engineIdentityKey: identityKeyFor(codexInfo)
     })
+    seedLiveTestFor(store, codexInfo, { status: 'passed' })
     const projectId = setupProjectWithBindings(store, [
       { role: 'coordinator', runtimeId: 'cli_codex' },
       { role: 'research', runtimeId: 'cli_claude' }
@@ -609,8 +672,10 @@ describe('C 项目状态的绑定行', () => {
       detail: '零提示词协议握手通过。',
       verifiedAt: '2026-12-24T00:00:00.000Z',
       binaryPath: info.resolvedPath,
-      version: info.version
+      version: info.version,
+      engineIdentityKey: identityKeyFor(info)
     })
+    seedLiveTestFor(store, info, { status: 'passed' })
     const projectId = setupProjectWithBindings(store, [
       { role: 'coordinator', runtimeId: 'cli_codex' },
       { role: 'research', runtimeId: 'cli_codex' }
@@ -635,13 +700,7 @@ describe('A 能力档案', () => {
   }
 
   function seedVerifiedProtocol(store: AdeStore, info: RuntimeInfo): void {
-    saveRuntimeProtocolObservation(store, info.id as 'cli_codex', {
-      status: 'verified',
-      detail: '零提示词协议握手通过。',
-      verifiedAt: '2026-12-24T00:00:00.000Z',
-      binaryPath: info.resolvedPath,
-      version: info.version
-    })
+    seedProtocolFor(store, info, { status: 'verified' })
   }
 
   function seedRuns(
@@ -670,10 +729,11 @@ describe('A 能力档案', () => {
     }
   }
 
-  it('A1 已安装、登录正常、握手已验证、没有失败运行 → 管家与成员都可用，reasons 为空', () => {
+  it('A1 已安装、登录正常、握手已验证、交付实测通过、没有失败运行 → 管家与成员都可用，reasons 为空', () => {
     const store = newStore()
     const info = seedReadyCache()
     seedVerifiedProtocol(store, info)
+    seedLiveTestFor(store, info, { status: 'passed' })
     const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
     expect(profile.verdict.manager).toBe('ready')
     expect(profile.verdict.member).toBe('ready')
@@ -682,7 +742,7 @@ describe('A 能力档案', () => {
     expect(profile.install.status).toBe('installed')
     expect(profile.auth.status).toBe('ready')
     expect(profile.protocol.status).toBe('verified')
-    expect(profile.liveTest.status).toBe('not_run')
+    expect(profile.liveTest.status).toBe('passed')
     expect(profile.displayName).toBe('Codex CLI (codex)')
     expect(profile.toolChannel).toBe('thread_config')
   })
@@ -710,13 +770,16 @@ describe('A 能力档案', () => {
     expect(profile.verdict.reasons.some((reason) => reason.includes('未登录 Codex CLI'))).toBe(true)
   })
 
-  it('A4 协议 unverified → 都降级；观测里的路径与缓存不同也按未验证降级', () => {
+  it('A4 协议 unverified → 都降级；引擎身份变了 → 记录过期（stale）', () => {
     const store = newStore()
     const info = seedReadyCache()
     saveRuntimeProtocolObservation(store, 'cli_codex', {
       status: 'unverified',
       detail: '尚未执行零提示词协议握手。',
-      verifiedAt: null
+      verifiedAt: null,
+      binaryPath: info.resolvedPath,
+      version: info.version,
+      engineIdentityKey: identityKeyFor(info)
     })
     let profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
     expect(profile.protocol.status).toBe('unverified')
@@ -724,24 +787,28 @@ describe('A 能力档案', () => {
     expect(profile.verdict.member).toBe('degraded')
     expect(profile.verdict.reasons).toContain('协议握手未验证或已失效')
 
-    // 路径或版本变了按未验证处理：观测存的是另一条路径
+    // 曾有有效握手，但引擎身份（不再用应用包路径）变了 → 记录过期，不是故障
+    seedLiveTestFor(store, info, { status: 'passed' })
     saveRuntimeProtocolObservation(store, 'cli_codex', {
       status: 'verified',
       detail: '零提示词协议握手通过。',
       verifiedAt: '2026-12-24T00:00:00.000Z',
       binaryPath: '/somewhere/else/codex',
-      version: info.version
+      version: info.version,
+      engineIdentityKey: 'external:cli_codex:/somewhere/else/codex@1.0.0'
     })
     profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
     expect(profile.protocol.status).toBe('unverified')
-    expect(profile.protocol.detail).toContain('路径或版本已变化')
-    expect(profile.verdict.manager).toBe('degraded')
-    expect(profile.verdict.reasons).toContain('协议握手未验证或已失效')
+    expect(profile.protocol.detail).toContain('记录过期')
+    expect(profile.verdict.manager).toBe('stale')
+    expect(profile.verdict.member).toBe('stale')
+    expect(profile.verdict.reasons).toEqual(['记录过期'])
   })
 
   it('A5 不需要握手的引擎（structured_cli）不因协议降级，protocol.status 是 not_applicable', () => {
     const store = newStore()
-    seedReadyCache({ id: 'cli_claude' })
+    const info = seedReadyCache({ id: 'cli_claude' })
+    seedLiveTestFor(store, info, { status: 'passed' })
     const profile = buildRuntimeCapabilityProfile(store, 'cli_claude')
     expect(profile.protocol.status).toBe('not_applicable')
     expect(profile.verdict.manager).toBe('ready')
@@ -752,13 +819,7 @@ describe('A 能力档案', () => {
   it('A6 真实实测记录是 failed → 都降级，原因含「最近一次真实实测失败」', () => {
     const store = newStore()
     const info = seedReadyCache()
-    saveRuntimeLiveTestObservation(store, 'cli_codex', {
-      status: 'failed',
-      at: '2026-12-25T07:00:00.000Z',
-      detail: '模型返回了不合法的 JSON',
-      binaryPath: info.resolvedPath,
-      version: info.version
-    })
+    seedLiveTestFor(store, info, { status: 'failed', detail: '模型返回了不合法的 JSON' })
     const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
     expect(profile.liveTest.status).toBe('failed')
     expect(profile.liveTest.detail).toBe('模型返回了不合法的 JSON')
@@ -800,6 +861,7 @@ describe('A 能力档案', () => {
     const store2 = newStore()
     const readyInfo = seedReadyCache()
     seedVerifiedProtocol(store2, readyInfo)
+    seedLiveTestFor(store2, readyInfo, { status: 'passed' })
     seedRuns(store2, 'cli_codex', [
       { status: 'failed', startedAt: '2026-12-25T01:00:00.000Z' },
       { status: 'failed', startedAt: '2026-12-25T02:00:00.000Z' },
@@ -832,8 +894,10 @@ describe('A 能力档案', () => {
       detail: null,
       verifiedAt: null,
       binaryPath: info.resolvedPath,
-      version: info.version
+      version: info.version,
+      engineIdentityKey: identityKeyFor(info)
     })
+    seedLiveTestFor(store, info, { status: 'passed' })
     const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
     expect(profile.verdict.manager).toBe('unavailable')
     expect(profile.verdict.member).toBe('unavailable')
@@ -873,7 +937,9 @@ describe('A 能力档案', () => {
       at: '2026-12-25T07:30:00.000Z',
       detail: null,
       binaryPath: cacheStub.snapshot!.runtimes[0]!.resolvedPath,
-      version: cacheStub.snapshot!.runtimes[0]!.version
+      version: cacheStub.snapshot!.runtimes[0]!.version,
+      engineIdentityKey: identityKeyFor(cacheStub.snapshot!.runtimes[0]!),
+      contractVersion: MEMBER_DELIVERY_CONTRACT_VERSION
     })
 
     const tablesBefore = store.db

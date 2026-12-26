@@ -529,15 +529,15 @@ export function buildTeamMemberManualRoutes(input: {
 }
 
 /**
- * 可用性判定读能力档案（§2.2）。放行口径不变：不可用才挡，降级只把原因放进 notes 说明；
- * 探测缓存里没有这一项，档案判为降级（不是不可用），仍然放行——与改动前一致。
+ * 可用性判定读能力档案（§2.2 / 自主运营 §5.2）。放行口径不变：不可用才挡，降级与记录过期
+ * 只把原因放进 notes 说明；探测缓存里没有这一项，档案判为降级（不是不可用），仍然放行。
  */
 function defaultRuntimeAvailability(store: AdeStore, runtimeId: string): TeamMemberRuntimeAvailability {
   const verdict = buildRuntimeCapabilityProfile(store, runtimeId).verdict
   if (verdict.member === 'unavailable') {
     return { available: false, reason: verdict.reasons.join('；'), notes: [] }
   }
-  if (verdict.member === 'degraded') {
+  if (verdict.member === 'degraded' || verdict.member === 'stale') {
     return { available: true, reason: null, notes: verdict.reasons }
   }
   return { available: true, reason: null, notes: [] }

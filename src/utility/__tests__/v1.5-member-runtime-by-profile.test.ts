@@ -33,6 +33,8 @@ import {
 } from '../db/team-member-lifecycle'
 import { SCHEMA_VERSION } from '../db/schema'
 import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-verification'
+import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
+import { computeEngineIdentityKey } from '../runtime/runtime-engine-identity'
 
 // 探测缓存替身：档案只 peek 这份快照；谁真去探测（detectInstalledRuntimes）就计数。
 const cacheStub: { snapshot: { probedAt: string; runtimes: RuntimeInfo[] } | null } = {
@@ -112,7 +114,17 @@ function seedCache(...infos: RuntimeInfo[]): void {
   cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: infos }
 }
 
-/** 种一条协议握手观测：默认 verified，身份与缓存条目一致（不按失效处理）。 */
+function identityKeyFor(info: RuntimeInfo): string {
+  return computeEngineIdentityKey({
+    runtimeId: info.id,
+    source: info.source ?? null,
+    resolvedPath: info.resolvedPath,
+    version: info.version,
+    contentHash: info.engineContentHash ?? null
+  })
+}
+
+/** 种一条协议握手观测：默认 verified，引擎身份与缓存条目一致（不按过期处理）。 */
 function seedProtocol(
   store: AdeStore,
   info: RuntimeInfo,
@@ -123,11 +135,12 @@ function seedProtocol(
     detail: overrides.status === 'unverified' ? '尚未执行零提示词协议握手。' : '零提示词协议握手通过。',
     verifiedAt: overrides.verifiedAt ?? (overrides.status === 'unverified' ? null : '2026-12-24T00:00:00.000Z'),
     binaryPath: info.resolvedPath,
-    version: info.version
+    version: info.version,
+    engineIdentityKey: identityKeyFor(info)
   })
 }
 
-/** 种一条真实实测记录：身份与缓存条目一致（不按作废处理）。 */
+/** 种一条交付实测记录：引擎身份与契约版本都与当前一致（不按过期处理）。 */
 function seedLiveTest(
   store: AdeStore,
   info: RuntimeInfo,
@@ -138,7 +151,9 @@ function seedLiveTest(
     at: overrides.at ?? '2026-12-25T07:00:00.000Z',
     detail: overrides.detail ?? null,
     binaryPath: info.resolvedPath,
-    version: info.version
+    version: info.version,
+    engineIdentityKey: identityKeyFor(info),
+    contractVersion: MEMBER_DELIVERY_CONTRACT_VERSION
   })
 }
 
@@ -195,6 +210,7 @@ describe('A 选引擎', () => {
     const info = cacheInfo({ id: 'cli_codex' })
     seedCache(info)
     seedProtocol(store, info)
+    seedLiveTest(store, info, { status: 'passed' })
     const pick = pickTeamMemberRuntime(store, projectId, 'coordinator', null)
     expect(pick.source).toBe('role_binding')
     expect(pick.runtimeId).toBe('cli_codex')
@@ -210,6 +226,7 @@ describe('A 选引擎', () => {
     seedCache(codex, claude)
     seedProtocol(store, codex)
     seedLiveTest(store, codex, { status: 'failed', detail: '模型返回了不合法的 JSON' })
+    seedLiveTest(store, claude, { status: 'passed' })
     const pick = pickTeamMemberRuntime(store, projectId, 'coordinator', null)
     expect(pick.source).toBe('profile_pick')
     expect(pick.runtimeId).toBe('cli_claude')
@@ -231,6 +248,7 @@ describe('A 选引擎', () => {
     seedProtocol(storeA, agy, { verifiedAt: '2026-12-25T00:00:00.000Z' })
     seedProtocol(storeA, codex, { verifiedAt: '2026-12-24T00:00:00.000Z' })
     seedLiveTest(storeA, codex, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
+    seedLiveTest(storeA, agy, { status: 'passed', at: '2026-12-24T06:00:00.000Z' })
     const pickA = pickTeamMemberRuntime(storeA, projectIdA, 'coordinator', null)
     expect(pickA.source).toBe('profile_pick')
     expect(pickA.runtimeId).toBe('cli_codex')
@@ -256,14 +274,18 @@ describe('A 选引擎', () => {
     seedCache(agyC, codexC)
     seedProtocol(storeC, agyC, { verifiedAt: '2026-12-23T00:00:00.000Z' })
     seedProtocol(storeC, codexC, { verifiedAt: '2026-12-24T00:00:00.000Z' })
+    seedLiveTest(storeC, agyC, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
+    seedLiveTest(storeC, codexC, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
     expect(pickTeamMemberRuntime(storeC, projectIdC, 'coordinator', null).runtimeId).toBe('cli_codex')
 
-    // 4d 都没实测、都没验证过握手（structured_cli 不需要握手）→ 最近一次成功运行从新到旧
+    // 4d 实测与握手证据相同（structured_cli 不需要握手）→ 最近一次成功运行从新到旧
     const storeD = newStore()
     const projectIdD = setupProject(storeD, [{ role: 'coordinator', runtimeId: 'local_builtin' }])
     const claudeD = cacheInfo({ id: 'cli_claude' })
     const geminiD = cacheInfo({ id: 'cli_gemini' })
     seedCache(claudeD, geminiD)
+    seedLiveTest(storeD, claudeD, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
+    seedLiveTest(storeD, geminiD, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
     seedRuns(storeD, projectIdD, 'cli_claude', [
       { status: 'succeeded', startedAt: '2026-12-24T00:00:00.000Z' }
     ])
@@ -278,6 +300,8 @@ describe('A 选引擎', () => {
     const claudeE = cacheInfo({ id: 'cli_claude' })
     const geminiE = cacheInfo({ id: 'cli_gemini' })
     seedCache(geminiE, claudeE)
+    seedLiveTest(storeE, claudeE, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
+    seedLiveTest(storeE, geminiE, { status: 'passed', at: '2026-12-25T06:00:00.000Z' })
     const pickE = pickTeamMemberRuntime(storeE, projectIdE, 'coordinator', null)
     expect(pickE.runtimeId).toBe('cli_claude')
     expect((RUNTIME_PROVIDER_IDS as readonly string[]).indexOf('cli_claude'))
@@ -322,6 +346,7 @@ describe('A 选引擎', () => {
     seedCache(codex, claude, gemini)
     seedProtocol(store, codex)
     seedLiveTest(store, codex, { status: 'failed', detail: '实测失败' })
+    seedLiveTest(store, claude, { status: 'passed' })
     const first = JSON.stringify(pickTeamMemberRuntime(store, projectId, 'coordinator', null))
     const second = JSON.stringify(pickTeamMemberRuntime(store, projectId, 'coordinator', null))
     expect(second).toBe(first)
@@ -362,6 +387,7 @@ describe('B 可用性判定', () => {
     const info = cacheInfo({ id: 'cli_codex' })
     seedCache(info)
     seedProtocol(store, info, { status: 'unverified' })
+    seedLiveTest(store, info, { status: 'passed' })
     const availability = evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId)
     expect(availability.available).toBe(true)
     expect(availability.reason).toBeNull()
@@ -373,6 +399,7 @@ describe('B 可用性判定', () => {
     const projectId = setupProject(store)
     const info = cacheInfo({ id: 'cli_claude' })
     seedCache(info)
+    seedLiveTest(store, info, { status: 'passed' })
     const availability = evaluateTeamMemberRuntimeAvailability(store, 'cli_claude', projectId)
     expect(availability).toEqual({ available: true, reason: null, notes: [] })
   })
@@ -425,6 +452,7 @@ function seedDegradedBindingWithReadyAlternative(store: AdeStore, projectId: str
   seedCache(codex, claude)
   seedProtocol(store, codex)
   seedLiveTest(store, codex, { status: 'failed', detail: '模型返回了不合法的 JSON' })
+  seedLiveTest(store, claude, { status: 'passed' })
 }
 
 function setupFlow(bindings: Array<{ role: 'coordinator' | 'research'; runtimeId: RuntimeInfo['id'] }> = []) {
@@ -573,6 +601,7 @@ describe('C 邀请流程', () => {
     const info = cacheInfo({ id: 'cli_codex' })
     seedCache(info)
     seedProtocol(store, info)
+    seedLiveTest(store, info, { status: 'passed' })
 
     const manual = inviteTeamMember(store, {
       projectId,
@@ -613,6 +642,7 @@ describe('C 邀请流程', () => {
     const info = cacheInfo({ id: 'cli_codex' })
     seedCache(info)
     seedProtocol(explicit.store, info)
+    seedLiveTest(explicit.store, info, { status: 'passed' })
     const explicitReceipt = await explicit.tool.execute(envelopeOf(explicit.projectId, inviteProposal(explicit.projectId, 'act-pick-c6b', {
       displayName: '摘要显式成员',
       role: 'coordinator',

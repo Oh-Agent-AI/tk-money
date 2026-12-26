@@ -29,13 +29,15 @@ import {
 } from '../db/runtime-setup'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { buildLocalBuiltinRuntimeInfo, getCachedRuntimeDetection } from './cli-detector'
+import { computeEngineIdentityKey } from './runtime-engine-identity'
 import {
   protocolRequired,
   resolveRuntimeProtocolState,
-  runtimeBinaryIdentityChanged
+  runtimeEngineIdentityChanged
 } from './runtime-protocol-state'
+import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
 
-export type RuntimeCapabilityVerdict = 'ready' | 'degraded' | 'unavailable'
+export type RuntimeCapabilityVerdict = 'ready' | 'stale' | 'degraded' | 'unavailable'
 
 export interface RuntimeCapabilityProfile {
   runtimeId: string
@@ -75,16 +77,25 @@ export interface RuntimeCapabilityVerdictRuleInput {
   protocolStatus: RuntimeCapabilityProfile['protocol']['status']
   liveTestStatus: RuntimeCapabilityProfile['liveTest']['status']
   consecutiveFailures: number
+  /** 曾有有效协议握手记录，只是引擎身份变化而失效（不等于故障） */
+  protocolRecordExpired: boolean
+  /** 曾有通过的交付实测记录，只是引擎身份或交付契约版本变化而失效（不等于故障） */
+  liveTestRecordExpired: boolean
 }
 
-/** 结论规则（规格 §2.1 的表），写成纯函数单独测；宿主确定性计算，不交给模型推断。 */
+/** 结论规则（规格 §2.1 的表 + 自主运营 §5.2 四档），写成纯函数单独测；宿主确定性计算，不交给模型推断。 */
 export function evaluateRuntimeCapabilityVerdict(
   input: RuntimeCapabilityVerdictRuleInput
 ): Pick<RuntimeCapabilityProfile, 'verdict'>['verdict'] {
   const reasons: string[] = []
   let unavailable = false
   let degraded = false
+  let stale = false
   const noteSuffix = input.cacheNote ? `（${input.cacheNote}）` : ''
+  const pushExpiredOnce = (): void => {
+    if (!reasons.includes('记录过期')) reasons.push('记录过期')
+    stale = true
+  }
 
   // V1 不在名单里，或是 local_builtin、cli_mmx：不是推理引擎
   if (!input.listedReasoningRuntime) {
@@ -106,15 +117,32 @@ export function evaluateRuntimeCapabilityVerdict(
     reasons.push('本进程尚未探测这个引擎')
     degraded = true
   }
-  // V5 驱动需要握手，而协议状态不是 verified
+  // V5 驱动需要握手，而协议状态不是 verified：曾有有效记录只是身份变化 → 记录过期（stale）
   if (input.driverNeedsProtocol && input.protocolStatus !== 'verified') {
-    reasons.push('协议握手未验证或已失效')
-    degraded = true
+    if (input.protocolRecordExpired) {
+      pushExpiredOnce()
+    } else {
+      reasons.push('协议握手未验证或已失效')
+      degraded = true
+    }
   }
-  // V6 真实实测的记录是失败（实测随版本作废后是 not_run，不命中）
+  // V6 交付实测（真实实测）：失败或未通过是降级；曾有通过记录只是身份 / 契约版本变化 → 记录过期。
+  // 「未跑过实测」只在引擎本身可用（已探测、已安装、已登录）时才作为降级原因，避免给不可用引擎加噪声。
+  const liveTestRequiredForVerdict =
+    input.listedReasoningRuntime &&
+    input.cacheEntryPresent &&
+    input.installStatus !== 'missing' &&
+    input.authStatus !== 'missing_auth'
   if (input.liveTestStatus === 'failed') {
     reasons.push('最近一次真实实测失败')
     degraded = true
+  } else if (input.liveTestStatus === 'not_run') {
+    if (input.liveTestRecordExpired) {
+      pushExpiredOnce()
+    } else if (liveTestRequiredForVerdict) {
+      reasons.push('交付实测未通过或尚未完成')
+      degraded = true
+    }
   }
   // V7 最近连续 3 次运行失败
   if (input.consecutiveFailures >= 3) {
@@ -122,7 +150,13 @@ export function evaluateRuntimeCapabilityVerdict(
     degraded = true
   }
 
-  const verdict: RuntimeCapabilityVerdict = unavailable ? 'unavailable' : degraded ? 'degraded' : 'ready'
+  const verdict: RuntimeCapabilityVerdict = unavailable
+    ? 'unavailable'
+    : degraded
+      ? 'degraded'
+      : stale
+        ? 'stale'
+        : 'ready'
   return { manager: verdict, member: verdict, reasons }
 }
 
@@ -211,12 +245,19 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
     knownProviderId && knownProviderId !== 'local_builtin'
       ? listRuntimeProtocolObservations(store)[knownProviderId as RuntimeCliId]
       : undefined
-  // 与当前二进制（探测缓存里的路径与版本）比对；档案不重新解析文件系统
+  // 与当前引擎身份（探测缓存里的来源 / 路径 / 版本 / 内置内容哈希）比对；档案不重新解析文件系统
   const currentBinary = { resolvedPath: install.path, version: install.version }
+  const currentIdentityKey = computeEngineIdentityKey({
+    runtimeId,
+    source: cacheInfo?.source ?? null,
+    resolvedPath: install.path,
+    version: install.version,
+    contentHash: cacheInfo?.engineContentHash ?? null
+  })
   const protocol = knownProviderId
     ? resolveRuntimeProtocolState({
         driverKind: RUNTIME_DESCRIPTORS[knownProviderId].driverKind,
-        binary: currentBinary,
+        binary: { ...currentBinary, engineIdentityKey: currentIdentityKey },
         stored: storedProtocol
       })
     : { status: 'unknown' as const, verifiedAt: null, detail: null }
@@ -225,10 +266,20 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
     knownProviderId && knownProviderId !== 'local_builtin'
       ? listRuntimeLiveTestObservations(store)[knownProviderId as RuntimeCliId]
       : undefined
+  const liveTestRecordExpired =
+    storedLiveTest !== undefined &&
+    (runtimeEngineIdentityChanged(storedLiveTest, currentIdentityKey) ||
+      storedLiveTest.contractVersion !== MEMBER_DELIVERY_CONTRACT_VERSION)
   const liveTest =
-    storedLiveTest && !runtimeBinaryIdentityChanged(storedLiveTest, currentBinary)
+    storedLiveTest && !liveTestRecordExpired
       ? { status: storedLiveTest.status, at: storedLiveTest.at, detail: storedLiveTest.detail }
       : ({ status: 'not_run' as const, at: null, detail: null } as const)
+  const protocolRecordExpired =
+    storedProtocol !== undefined &&
+    storedProtocol.status === 'verified' &&
+    runtimeEngineIdentityChanged(storedProtocol, currentIdentityKey)
+  const liveTestPassedRecordExpired =
+    storedLiveTest !== undefined && storedLiveTest.status === 'passed' && liveTestRecordExpired
 
   const capabilityOptions = hostRuntimeAdapterCapabilityOptions(store, runtimeId)
   const nativeSessionCapability = nativeSessionRuntimeCapability(runtimeId, capabilityOptions)
@@ -253,7 +304,9 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
       knownProviderId !== null && protocolRequired(RUNTIME_DESCRIPTORS[knownProviderId].driverKind),
     protocolStatus: protocol.status,
     liveTestStatus: liveTest.status,
-    consecutiveFailures: recent.consecutiveFailures
+    consecutiveFailures: recent.consecutiveFailures,
+    protocolRecordExpired,
+    liveTestRecordExpired: liveTestPassedRecordExpired
   })
 
   return {
@@ -281,6 +334,7 @@ export function formatRuntimeCapabilityVerdictSuffix(
 ): string {
   const label: Record<RuntimeCapabilityVerdict, string> = {
     ready: '可用',
+    stale: '记录过期',
     degraded: '降级',
     unavailable: '不可用'
   }

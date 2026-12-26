@@ -424,7 +424,7 @@ export interface GetRuntimeCapabilitiesResult {
 
 /** 工具出参固定附带的说明：结论是宿主算的信息，不是授权。 */
 const GET_RUNTIME_CAPABILITIES_NOTE =
-  '结论由宿主按规则算出；降级与不可用的原因见 reasons。真实实测未做时 liveTest 为 not_run。'
+  '结论由宿主按规则算出；记录过期、降级与不可用的原因见 reasons。真实实测未做时 liveTest 为 not_run。'
 
 function readTextRange(
   filePath: string,

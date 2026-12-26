@@ -12,6 +12,7 @@ import { getRuntimeRealRuns, runStructuredCli } from './cli-runner'
 import {
   BUNDLED_DSH_VERSION,
   buildBundledDshEnv,
+  bundledDshContentHash,
   resolveDshRuntime,
   type DshRuntimeResolution,
   type DshRuntimeSource,
@@ -1104,7 +1105,16 @@ export async function probeDshRuntime(meta: RuntimeStaticMeta): Promise<RuntimeI
     supportsCancel: meta.supportsCancel,
     authStatus: 'unknown' as const,
     lastRealRun: lastRealRunFor(meta.id),
-    ...(resolution.source ? { source: resolution.source } : {})
+    ...(resolution.source ? { source: resolution.source } : {}),
+    ...(resolution.source === 'bundled'
+      ? (() => {
+          const contentHash = bundledDshContentHash({
+            manifestPath: resolution.manifestPath,
+            entryPath: resolution.command?.resolvedPath ?? null
+          })
+          return contentHash ? { engineContentHash: contentHash } : {}
+        })()
+      : {})
   }
 
   if (!resolution.command) {
