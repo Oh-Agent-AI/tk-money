@@ -455,12 +455,15 @@ describe('E 不变量', () => {
     const { evaluateTeamMemberRuntimeAvailability } = await import('../db/team-member-lifecycle')
     const { executionRuntimeGapReason, genericDocumentExecution } = await import('../../shared/execution')
 
-    // 成员可用性判定依旧只看二进制与登录态（缓存为空 → 视为可用；不在名单 → 不可用）
-    expect(evaluateTeamMemberRuntimeAvailability('cli_codex', projectId)).toEqual({
+    // 成员可用性判定读能力档案（V1.5 按档案给成员选引擎 §2.2）：缓存为空 → 档案判降级
+    //（V4 尚未探测 + V5 握手未验证），仍放行且 reason 为 null，原因进 notes（放行口径与改动前一致）；
+    // 不在名单 → 不可用
+    expect(evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId)).toEqual({
       available: true,
-      reason: null
+      reason: null,
+      notes: ['本进程尚未探测这个引擎', '协议握手未验证或已失效']
     })
-    expect(evaluateTeamMemberRuntimeAvailability('local_builtin', projectId).available).toBe(false)
+    expect(evaluateTeamMemberRuntimeAvailability(store, 'local_builtin', projectId).available).toBe(false)
 
     // 执行缺口判定不变：generic_agent 绑 local_builtin 依旧给同一条原因
     const gapFor = (runtimeId: string): string | null =>
