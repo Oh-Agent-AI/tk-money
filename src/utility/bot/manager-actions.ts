@@ -366,6 +366,21 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
     .strict(),
   z
     .object({
+      kind: z.literal('delegate_member_work'),
+      payload: z
+        .object({
+          memberId: z.string().min(1),
+          sourceMessageId: z.string().min(1).optional(),
+          taskId: z.string().min(1).optional(),
+          instruction: z.string().min(1).max(4000),
+          expectedResult: z.string().min(1).max(4000),
+          replyToConversation: z.boolean().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('pause_member_work'),
       payload: z
         .object({

@@ -1723,6 +1723,105 @@ export function countTaskDiscussions(store: AdeStore, projectId: string, taskId:
   return Number(row?.n ?? 0)
 }
 
+export interface RecordManagerDelegationInput {
+  projectId: string
+  managerMemberId: string
+  targetMemberId: string
+  sourceId: string
+  instruction: string
+  expectedResult: string
+  replyToId: string | null
+  taskId: string | null
+  at?: string
+}
+
+/**
+ * V1.5 管家自主运营（规格 §5.4）：委派动作生效时由宿主渲染的 @ 成员群消息。
+ * 只由真实生效的 delegate_member_work 调用；正文模板固定，模型不写群聊文本。
+ * 不写 request_reply、不建 team_deliveries（唤醒走成员回合 / 任务调度）。
+ */
+export function recordManagerDelegationMessage(
+  store: AdeStore,
+  input: RecordManagerDelegationInput
+): TeamMessageView {
+  const projectId = cleanString(input.projectId, 'projectId')
+  requireProject(store, projectId)
+  const managerMemberId = cleanString(input.managerMemberId, 'managerMemberId')
+  const targetMemberId = cleanString(input.targetMemberId, 'targetMemberId')
+  const sourceId = cleanString(input.sourceId, 'sourceId', 256)
+  const instruction = cleanString(input.instruction, 'instruction', TEAM_TEXT_MAX_CHARS)
+  const expectedResult = cleanString(input.expectedResult, 'expectedResult', TEAM_TEXT_MAX_CHARS)
+  const replyToId = input.replyToId ? cleanString(input.replyToId, 'replyToId') : null
+  const taskId = input.taskId ? cleanString(input.taskId, 'taskId') : null
+
+  const manager = store.db
+    .prepare("SELECT id, kind, project_id, status FROM team_members WHERE id = ? AND project_id = ?")
+    .get(managerMemberId, projectId) as { id?: string; kind?: string; status?: string } | undefined
+  if (!manager || String(manager.kind) !== 'manager') {
+    fail('TEAM_AUTHOR_INVALID', '委派消息的作者必须是本项目的管家成员')
+  }
+  const target = store.db
+    .prepare("SELECT id, kind, display_name, status FROM team_members WHERE id = ? AND project_id = ?")
+    .get(targetMemberId, projectId) as { id?: string; kind?: string; display_name?: string; status?: string } | undefined
+  if (!target || String(target.kind) !== 'agent') {
+    fail('TEAM_AUTHOR_INVALID', '委派目标必须是本项目的 Agent 成员')
+  }
+  if (replyToId) {
+    const parent = store.db
+      .prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(replyToId, projectId) as { id?: string } | undefined
+    if (!parent?.id) fail('TEAM_REPLY_INVALID', `回复目标消息不存在或不属于当前项目：${replyToId}`)
+  }
+  if (taskId) {
+    const task = store.getTask(taskId)
+    if (!task || task.projectId !== projectId) fail('TEAM_TASK_INVALID', `任务不存在或不属于当前项目：${taskId}`)
+  }
+
+  const displayName = String(target.display_name ?? '').trim() || '成员'
+  const body = `@${displayName} ${instruction}\n预期结果：${expectedResult}`
+  if (body.length > TEAM_TEXT_MAX_CHARS) {
+    fail('TEAM_TEXT_TOO_LONG', `正文超过上限 ${TEAM_TEXT_MAX_CHARS} 字符`)
+  }
+
+  return withTransaction(store, () => {
+    const existing = store.db
+      .prepare(
+        `SELECT * FROM team_messages
+          WHERE project_id = ? AND source_kind = 'manager_delegation' AND source_id = ? AND revision = 1`
+      )
+      .get(projectId, sourceId) as SqlRow | undefined
+    if (existing) return rowToMessageView(store, existing)
+    const now = input.at ?? nowIso()
+    const id = newId('tmsg')
+    const inserted = insertTeamMessage(store, {
+      id,
+      projectId,
+      authorMemberId: managerMemberId,
+      principalId: managerMemberId,
+      originSurface: 'project',
+      sourceKind: 'manager_delegation',
+      sourceId,
+      revision: 1,
+      mode: 'discuss',
+      visibility: 'project',
+      body,
+      replyToId,
+      mentionIds: [targetMemberId],
+      taskId,
+      runId: null,
+      artifactRefs: [],
+      publishedToProjectAt: now,
+      clientRequestId: null,
+      operationKind: 'message',
+      payloadHash: null,
+      requestReply: false,
+      now
+    })
+    appendTeamChange(store, { projectId, messageId: id, revision: 1, op: 'upsert', taskId })
+    return rowToMessageView(store, inserted)
+  })
+}
+
 export function listTaskMessageRows(store: AdeStore, projectId: string, taskId: string): SqlRow[] {
   return store.db.prepare(`
     SELECT * FROM team_messages

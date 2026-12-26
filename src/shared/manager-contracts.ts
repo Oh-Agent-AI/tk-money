@@ -119,6 +119,7 @@ export type ManagerAction =
   | { kind: 'propose_work_order'; payload: ProposeWorkOrderPayload }
   | { kind: 'record_metrics'; payload: RecordMetricsPayload }
   | { kind: 'assign_member_work'; payload: AssignMemberWorkPayload }
+  | { kind: 'delegate_member_work'; payload: DelegateMemberWorkPayload }
   | { kind: 'pause_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'start_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'continue_member_work'; payload: MemberWorkControlPayload }
@@ -146,6 +147,22 @@ export interface AssignMemberWorkPayload {
   instruction: string
   kind: 'task' | 'inquiry'
   taskId?: string | null
+}
+
+/**
+ * V1.5 管家自主运营（规格 §5.4）：真实委派。宿主在同一事务校验成员与引擎、绑任务执行人、
+ * 建成员回合、发布由宿主模板渲染的 @ 成员群消息，并挂到 CEO 请求义务上。
+ */
+export interface DelegateMemberWorkPayload {
+  memberId: string
+  /** CEO 原消息 id；缺省取本回合 ceo_request 事件的 ref（有义务时）；两者都没有就拒绝 */
+  sourceMessageId?: string
+  /** 有：任务型委派（同 assign_member_work 任务口径）；无：问询型委派 */
+  taskId?: string
+  instruction: string
+  expectedResult: string
+  /** 缺省 true：成员回合收口后由宿主把成员回复写回群聊 */
+  replyToConversation?: boolean
 }
 
 export interface MemberWorkControlPayload {
@@ -489,6 +506,7 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   propose_work_order: 'auto',
   record_metrics: 'auto',
   assign_member_work: 'pre_authorized',
+  delegate_member_work: 'pre_authorized',
   pause_member_work: 'pre_authorized',
   start_member_work: 'pre_authorized',
   continue_member_work: 'pre_authorized',

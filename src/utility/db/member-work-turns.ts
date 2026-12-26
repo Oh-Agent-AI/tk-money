@@ -47,6 +47,16 @@ export interface MemberWorkTurn {
   runId: string | null
   /** 收口时落下的结构化工作简报（JSON）；未收口或迁移前的旧回合为 null */
   briefJson: string | null
+  /** V1.5 §5.6：来源 CEO 消息 id（委派触发时）；旧回合为 null */
+  sourceMessageId: string | null
+  /** V1.5 §5.4：委派的预期结果（进入成员提示词）；旧回合为 null */
+  expectedResult: string | null
+  /** V1.5 §5.4：收口后是否由宿主把成员回复写回群聊（旧回合缺省 0 / false） */
+  replyToConversation: boolean
+  /** V1.5 §5.6：关联的 CEO 请求义务 id；旧回合为 null */
+  obligationId: string | null
+  /** V1.5 §5.4：委派消息 id（成员回复 / 失败消息的 reply_to_id）；旧回合为 null */
+  delegationMessageId: string | null
   createdAt: string
   updatedAt: string
   finishedAt: string | null
@@ -60,6 +70,11 @@ export interface AssignMemberWorkInput {
   taskId?: string | null
   title: string
   instructionText: string
+  sourceMessageId?: string | null
+  expectedResult?: string | null
+  replyToConversation?: boolean
+  obligationId?: string | null
+  delegationMessageId?: string | null
 }
 
 const TERMINAL = new Set<MemberWorkTurnStatus>(['succeeded', 'failed', 'cancelled', 'uncertain'])
@@ -79,12 +94,14 @@ export function buildMemberWorkPrompt(input: {
   kind: MemberWorkTurnKind
   title: string
   instructionText: string
+  expectedResult?: string | null
   task?: Pick<Task, 'deliverable' | 'description' | 'acceptanceCriteria' | 'reviewFeedback'> | null
 }): string {
   const lines = [
     `项目：${input.projectName}`,
     input.kind === 'inquiry' ? `问询：${input.title}` : `任务：${input.title}`,
     `目标与范围：${input.instructionText}`,
+    input.expectedResult ? `预期结果：${input.expectedResult}` : '',
     input.task?.deliverable ? `交付物：${input.task.deliverable}` : '',
     input.task?.description ? `说明：${input.task.description}` : '',
     input.task?.acceptanceCriteria?.length
@@ -122,6 +139,11 @@ function rowToTurn(row: SqlRow): MemberWorkTurn {
     sessionId: row.session_id == null ? null : String(row.session_id),
     runId: row.run_id == null ? null : String(row.run_id),
     briefJson: row.brief_json == null ? null : String(row.brief_json),
+    sourceMessageId: row.source_message_id == null ? null : String(row.source_message_id),
+    expectedResult: row.expected_result == null ? null : String(row.expected_result),
+    replyToConversation: Number(row.reply_to_conversation ?? 0) === 1,
+    obligationId: row.obligation_id == null ? null : String(row.obligation_id),
+    delegationMessageId: row.delegation_message_id == null ? null : String(row.delegation_message_id),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     finishedAt: row.finished_at == null ? null : String(row.finished_at)
@@ -252,6 +274,7 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
     kind: input.kind,
     title: input.title,
     instructionText: input.instructionText,
+    expectedResult: input.expectedResult ?? null,
     task
   })
   const now = nowIso()
@@ -261,8 +284,10 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
       `INSERT INTO member_work_turns (
          id, project_id, member_id, kind, task_id, manager_action_id, title, instruction_text,
          prompt_digest, status, result_summary, artifact_refs_json, blocker_text, confirmation_status,
-         session_id, run_id, created_at, updated_at, finished_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, '[]', NULL, 'pending_manager', NULL, NULL, ?, ?, NULL)`
+         session_id, run_id, source_message_id, expected_result, reply_to_conversation,
+         obligation_id, delegation_message_id, created_at, updated_at, finished_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, '[]', NULL, 'pending_manager', NULL, NULL,
+         ?, ?, ?, ?, ?, ?, ?, NULL)`
     )
     .run(
       id,
@@ -274,10 +299,26 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
       input.title,
       input.instructionText,
       promptDigest(prompt),
+      input.sourceMessageId ?? null,
+      input.expectedResult ?? null,
+      input.replyToConversation === true ? 1 : 0,
+      input.obligationId ?? null,
+      input.delegationMessageId ?? null,
       now,
       now
     )
   return getMemberWorkTurn(store, id)!
+}
+
+/** 委派消息与回合互指：消息已写完（source_id 用回合 id）后回填回合上的委派消息 id。 */
+export function setMemberWorkTurnDelegationMessage(
+  store: AdeStore,
+  turnId: string,
+  delegationMessageId: string
+): void {
+  store.db
+    .prepare('UPDATE member_work_turns SET delegation_message_id = ?, updated_at = ? WHERE id = ?')
+    .run(delegationMessageId, nowIso(), turnId)
 }
 
 /**
@@ -581,6 +622,7 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
       kind: 'inquiry',
       title: turn.title,
       instructionText: turn.instructionText,
+      expectedResult: turn.expectedResult,
       task
     })
     store.db
@@ -757,6 +799,7 @@ export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): strin
     kind: 'task',
     title: turn.title,
     instructionText: turn.instructionText,
+    expectedResult: turn.expectedResult,
     task: store.getTask(taskId)
   })
   // 派工指令之后追加「这个任务最近的工作简报」；没有简报时提示词与改动前逐字一致（规格 §2.5）

@@ -186,6 +186,13 @@ function preAuthorizedDenial(
           : { reason: '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）', outcome: 'denied' }
       }
       return null
+    case 'delegate_member_work':
+      if (action.payload.taskId) {
+        return policy.autoDispatchApprovedTasks
+          ? null
+          : { reason: '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）', outcome: 'denied' }
+      }
+      return null
     case 'pause_member_work':
       return null
     case 'start_member_work':
