@@ -144,7 +144,9 @@
 | `pnpm test v15-05d-d5-e03-team-lifecycle`（补去重用例后复跑） | 11 tests passed |
 | `pnpm test v15-d5e-b4a-u15-member-revision v1.5-cost-default v15-05d-d5-e-review-fixes v15-05d-d5-e01-project-team v15-05d-d5-e04-deliveries v15-d5e-b4b-conversation-ipc` | 6 files / 73 tests passed |
 | `pnpm test v15-d-session-integration` | 4 tests passed |
-| `pnpm run build` | 通过（main / preload / renderer 构建成功；仅既有动态导入提示） |
+| 最终受影响回归批次：`pnpm test v1.5-manager-defaults v1.5-manager-receipt-facts v1.5-team-lifecycle-claim-guard v1.5-team-lifecycle-policy-switch v1.5-team-lifecycle-prompt v15-d5e-b2-member-profile v15-d5e-b2-runtime-and-routing v15-d5e-b5-authority-and-runtime v15-d5e-final-review-fixes v15-session-stages-bcd v15-a1-audience-readers v15-d5e-group-context-window v15-a1-orchestrator-session-config v15-05d-d5-e03-team-lifecycle v15-d-session-integration v15-d5e-b4a-u15-member-revision` | 16 files / 155 tests passed |
+| 最终复跑：`pnpm run typecheck` 与 8 个必交定向文件 | typecheck 通过；8 files / 145 tests passed |
+| `pnpm run build`（最终树复跑） | 通过（main / preload / renderer 构建成功；仅既有动态导入提示） |
 | `git diff --check` | 通过（无输出） |
 | 变异前确认 | 工作树 `git status --short` 仅 `?? resources`（软链，未 add）；上述用例全绿 |
 
