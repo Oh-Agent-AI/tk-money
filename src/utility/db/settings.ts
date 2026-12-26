@@ -4,9 +4,11 @@ import type { AdeStore } from './store'
 
 // ==================== 应用设置（app_settings 表） ====================
 //
-// 存应用级开关（Agent 自动起名、换会话前整理对话摘要），缺省值均为 true。
+// 存应用级开关（Agent 自动起名），缺省值为 true。
+// 旧的 botSummarize（换会话前整理摘要）随模型摘要一起退役（会话上下文注入规格 §6.7）：
+// 库里已有的 app_settings.botSummarize 行不动、不迁移，只是不再有代码读它。
 
-const SETTING_KEYS: ReadonlyArray<keyof AppSettings> = ['agentAutoName', 'botSummarize']
+const SETTING_KEYS: ReadonlyArray<keyof AppSettings> = ['agentAutoName']
 
 function parseBooleanSetting(raw: unknown, fallback: boolean): boolean {
   if (typeof raw !== 'string') return fallback
@@ -26,10 +28,6 @@ export function getAppSettings(store: AdeStore): AppSettings {
     agentAutoName: parseBooleanSetting(
       map.get('agentAutoName'),
       DEFAULT_APP_SETTINGS.agentAutoName
-    ),
-    botSummarize: parseBooleanSetting(
-      map.get('botSummarize'),
-      DEFAULT_APP_SETTINGS.botSummarize
     )
   }
 }

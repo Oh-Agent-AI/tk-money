@@ -2029,13 +2029,10 @@ export interface UpdateBotProfileInput {
 export interface AppSettings {
   /** 是否让 Agent 自动为新会话起标题 */
   agentAutoName: boolean
-  /** 是否在换会话前让 Agent 整理这段对话的摘要 */
-  botSummarize: boolean
 }
 
 export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = {
-  agentAutoName: true,
-  botSummarize: true
+  agentAutoName: true
 }
 
 // ==================== 计划预览持久化与确认回执（INT-14 / UX-01） ====================

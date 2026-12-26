@@ -135,24 +135,27 @@ describe('第一回合的原文摘录（spec 5.3）', () => {
     expect(texts[19]).toBe('第70条消息')
   })
 
-  it('摘要查找跨页：失败摘要不算，更深处的成功摘要才算（2026-12-14 审查 P0）', () => {
+  it('跨页摘录无重复无遗漏；深处的旧摘要行不进摘录也不再注入（2026-12-14 审查 P0 → L9）', () => {
     for (let i = 1; i <= 40; i++) seedMessage(`早期对话${i}`)
     seedSummary('旧的摘要：定了预算与投放地区', 'DSH · deepseek')
     for (let i = 41; i <= 95; i++) seedMessage(`中期对话${i}`)
     seedSummary('这一段没有生成摘要（超时 30 秒）', null)
     for (let i = 96; i <= 110; i++) seedMessage(`近期对话${i}`)
     const ctx = buildConversationContext(store, projectId, { recent: 'excerpt' })
-    // 成功摘要在从最新数的第 72 位，超出第一页（50 条）
-    expect(ctx.previousSummary).toBe('旧的摘要：定了预算与投放地区')
     // 摘要行不进摘录：两条 summary 之外的全部对话都装得下预算，一条不少
     expect(ctx.recentMessages).toHaveLength(110)
     expect(new Set(ctx.recentMessages.map((m) => m.text)).size).toBe(110)
     expect(ctx.recentOmittedEarlier).toBe(false)
     expect(ctx.recentMessages[0].text).toBe('早期对话1')
     expect(ctx.recentMessages.some((m) => m.text.includes('摘要'))).toBe(false)
+    // 旧摘要行不再注入（L9）：首回合带的是开场简报
+    const text = renderContextAsText(ctx)
+    expect(text).not.toContain('旧的摘要：定了预算与投放地区')
+    expect(text).not.toContain('没有生成摘要')
+    expect(text).toContain('【开场简报】')
   })
 
-  it('summary 行不算在摘录里；最近一条成功的摘要单独带，前缀写明仅供参考', () => {
+  it('L9 首回合带开场简报取代旧摘要：成功与失败的 summary 行既不进摘录也不注入', () => {
     seedMessage('更早的一条')
     seedSummary('这一段没有生成摘要（超时 30 秒）', null)
     seedMessage('中间的一条')
@@ -166,27 +169,27 @@ describe('第一回合的原文摘录（spec 5.3）', () => {
       '中间的一条',
       '最新的一条'
     ])
-    // 最近一条「成功的」摘要（generatedBy 非空）才算
-    expect(ctx.previousSummary).toBe('上一段摘要：定了预算，还在等素材。')
 
     const text = renderContextAsText(ctx)
-    expect(text).toContain('【上一段对话的摘要】')
-    expect(text).toContain('以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准')
-    expect(text).toContain('上一段摘要：定了预算，还在等素材。')
-    // 失败的摘要行既不进摘录也不当摘要带
+    // 旧摘要行不再注入；首回合改带开场简报
+    expect(text).not.toContain('【上一段对话的摘要】')
+    expect(text).not.toContain('上一段摘要：定了预算，还在等素材。')
     expect(text).not.toContain('没有生成摘要')
+    expect(text).toContain('【开场简报】')
+    // 简报节在最近对话节之前（原来摘要的位置）
+    expect(text.indexOf('【开场简报】')).toBeLessThan(text.indexOf('【最近对话】'))
   })
 
-  it('window 模式照旧固定 20 条，不带摘要；none 模式整节不带', () => {
+  it('window 模式照旧固定 20 条、不带简报；none 模式整节不带', () => {
     for (let i = 1; i <= 25; i++) {
       seedMessage(`第${i}条消息`)
     }
     seedSummary('上一段摘要', 'Codex · gpt-5.5')
 
-    // 一次性调用的取法不变：固定最近 20 条对话，摘要不单独带
+    // 一次性调用的取法不变：固定最近 20 条对话，不带开场简报
     const windowCtx = buildConversationContext(store, projectId)
     expect(windowCtx.recentMessages).toHaveLength(20)
-    expect(windowCtx.previousSummary).toBeNull()
+    expect(windowCtx.openingBrief).toBeNull()
     expect(windowCtx.recentIsExcerpt).toBe(false)
     // 「你现在在一个新的会话里」只出现在第一回合的摘录里
     expect(renderContextAsText(windowCtx)).not.toContain('你现在在一个新的会话里')
@@ -201,7 +204,7 @@ describe('第一回合的原文摘录（spec 5.3）', () => {
     expect(noneCtx.recentMessages).toHaveLength(0)
     const noneText = renderContextAsText(noneCtx)
     expect(noneText).not.toContain('【最近对话】')
-    expect(noneText).not.toContain('【上一段对话的摘要】')
+    expect(noneText).not.toContain('【开场简报】')
   })
 })
 

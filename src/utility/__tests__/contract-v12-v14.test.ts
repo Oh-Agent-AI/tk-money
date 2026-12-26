@@ -320,27 +320,19 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
     }
   })
 
-  it('应用设置默认均为 true，支持部分改写与持久化', () => {
+  it('应用设置默认均为 true，支持部分改写与持久化；botSummarize 已退役不再读写', () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'ade.sqlite')
 
     const first = new AdeStore(dbPath, dir)
     try {
       expect(first.getAppSettings()).toEqual({
-        agentAutoName: true,
-        botSummarize: true
+        agentAutoName: true
       })
 
       const partial = first.updateAppSettings({ agentAutoName: false })
       expect(partial).toEqual({
-        agentAutoName: false,
-        botSummarize: true
-      })
-
-      const updated = first.updateAppSettings({ botSummarize: false })
-      expect(updated).toEqual({
-        agentAutoName: false,
-        botSummarize: false
+        agentAutoName: false
       })
     } finally {
       first.close()
@@ -349,11 +341,32 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
     const reopened = new AdeStore(dbPath, dir)
     try {
       expect(reopened.getAppSettings()).toEqual({
-        agentAutoName: false,
-        botSummarize: false
+        agentAutoName: false
       })
     } finally {
       reopened.close()
+    }
+  })
+
+  it('L11 设置半边：库里的旧 botSummarize 行不动、不迁移，读回的对象里没有它', () => {
+    const dir = makeTempDir()
+    const store = new AdeStore(join(dir, 'ade.sqlite'), dir)
+    try {
+      // 旧版本写下的设置行：读设置时被忽略，写设置时不清理（不迁移）
+      store.db
+        .prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)')
+        .run('botSummarize', 'false', '2026-12-01T00:00:00.000Z')
+      expect(store.getAppSettings()).toEqual({ agentAutoName: true })
+
+      const after = store.updateAppSettings({ agentAutoName: false })
+      expect(after).toEqual({ agentAutoName: false })
+      const rows = store.db
+        .prepare("SELECT value FROM app_settings WHERE key = 'botSummarize'")
+        .all() as Array<{ value?: unknown }>
+      expect(rows).toHaveLength(1)
+      expect(String(rows[0]!.value)).toBe('false')
+    } finally {
+      store.close()
     }
   })
 
@@ -415,17 +428,18 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
       expect(removed.ok).toBe(true)
       expect((removed.result as ProjectMemoryOverview).entries).toHaveLength(0)
 
-      // SETTINGS_GET / SETTINGS_UPDATE
+      // SETTINGS_GET / SETTINGS_UPDATE：botSummarize 已退役（会话上下文注入规格 §6.7 → L11），
+      // 传它不再起作用，读回的对象里也没有它
       const settingsRes = await runtime.handleRequest({
         id: '6',
         method: IPC_CHANNELS.SETTINGS_UPDATE,
-        params: { agentAutoName: false }
+        params: { agentAutoName: false, botSummarize: true }
       })
       expect(settingsRes.ok).toBe(true)
       expect(settingsRes.result as AppSettings).toEqual({
-        agentAutoName: false,
-        botSummarize: true
+        agentAutoName: false
       })
+      expect('botSummarize' in (settingsRes.result as AppSettings)).toBe(false)
 
       // 目录被删之后写不进去：不重建目录，原因记在 memoryFileError 里（spec §9.3）
       const lostWrite = await writeMemoryFile(runtime.store, created.id)

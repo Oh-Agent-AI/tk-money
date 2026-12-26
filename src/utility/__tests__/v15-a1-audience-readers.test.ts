@@ -7,7 +7,6 @@ import { appendBotMessage } from '../bot/messages'
 import {
   buildConversationContext,
   collectRecentWindow,
-  findLatestSuccessfulSummary,
   renderContextAsText
 } from '../bot/context'
 import { createBotRuntime } from '../bot/runtime'
@@ -111,8 +110,11 @@ describe('V1.5 A1 提示词窗口与受众过滤', () => {
 
     const excerpt = buildConversationContext(store, projectId, { recent: 'excerpt' })
     expect(excerpt.recentMessages.map((item) => item.text).join('\n')).not.toContain('LEGACY_DM_MARKER')
-    expect(excerpt.previousSummary).toBe('当前会话摘要')
-    expect(findLatestSuccessfulSummary(store, projectId)).toBe('当前会话摘要')
+    // 旧摘要行不再注入（会话上下文注入规格 §6.7 → L9）：首回合带开场简报，摘要行仍不进摘录
+    expect(excerpt.recentMessages.some((item) => item.text.includes('当前会话摘要'))).toBe(false)
+    expect(excerpt.openingBrief).toContain('【开场简报】')
+    expect(excerpt.openingBrief).not.toContain('当前会话摘要')
+    expect(excerpt.openingBrief).not.toContain('旧摘要不得进入')
 
     const controlWindow = collectRecentWindow(store, projectId, 'control').map((item) => item.text).join('\n')
     expect(controlWindow).toContain('CONTROL_WINDOW_MARKER')

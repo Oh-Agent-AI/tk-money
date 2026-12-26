@@ -11,7 +11,9 @@
  * - 只读工具仍由宿主确定性预取（get_project_state / query_metrics / search_resources）；
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
-import { collectRecentConversationSlice, findLatestSuccessfulSummary, renderPreviousSummarySection } from './context'
+import { collectRecentConversationSlice } from './context'
+import { renderRelatedContextSection } from './opening-brief'
+import { collectRelatedContext } from '../search/context-query'
 import { currentTurnAudience } from './turn-audience'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -737,9 +739,20 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
       const callModel: ManagerCallModel = async (call) => {
         const historyText = renderHistory(call.history)
         const markerText = `【本回合第 ${call.iteration} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`
-        // 一次性车道照旧整包（§11 F 组：与基线逐字相同）
-        const prompt = [bundle.prompt, historyText, markerText]
-          .filter((section) => section !== '')
+        // 一次性车道照旧整包（§11 F 组：与基线逐字相同）；宿主代查有命中时整包之后
+        // 多一段【相关记录】（§6.4 / §11 L10：只增不改，没有命中时与原来逐字相同）。
+        // 会话车道不发这份文本，也就不查：它的代查在下面的尾段里，只在兜底模式（没有
+        // 工具通道）带了简报时才做（§6.7）。
+        const relatedSection = sessionPort
+          ? null
+          : renderRelatedContextSection(
+              collectRelatedContext(options.store, {
+                projectId: input.projectId,
+                query: input.text,
+                audience: currentTurnAudience(input.projectId) ?? 'team'
+              })
+            )
+        const prompt = [...[bundle.prompt, historyText, markerText].filter((section) => section !== ''), ...(relatedSection ? [relatedSection] : [])]
           .join('\n\n')
 
         // 会话车道的段落装配（§5.1/§5.3）：第 1 次调用（或回合内换了会话，isFirstTurn 为真）
@@ -747,7 +760,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         // 对话段按台账的增量起点重取（§5.8），起点为空沿用装配时的完整窗口。
         const turnAudience = currentTurnAudience(input.projectId) ?? 'team'
         const conversationAudience = currentTurnAudience(input.projectId) ?? 'control'
-        const fullAssemblySegments = ({ isFirstTurn, conversationCursor }: BotTurnSegmentsInfo): BotPromptSegment[] => {
+        const fullAssemblySegments = ({ isFirstTurn, conversationCursor, openingBrief }: BotTurnSegmentsInfo): BotPromptSegment[] => {
           if (call.iteration > 1 && !isFirstTurn) {
             return [
               { text: PLATFORM_RULES },
@@ -772,12 +785,25 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
               ...(slice.lastMessageId ? { lastMessageId: slice.lastMessageId } : {})
             }
           }).filter((segment) => segment !== null)
-          // 首回合的上一段摘要接在调用序号之后，与既有 buildPrompt 的拼法逐字一致（§5.2：期一不动交接摘要）
-          const summary = isFirstTurn
-            ? findLatestSuccessfulSummary(options.store, input.projectId, turnAudience)
-            : null
-          const tailText =
-            isFirstTurn && summary ? [markerText, ...renderPreviousSummarySection(summary)].join('\n') : markerText
+          // 开场简报接在调用序号之后（§6.7：原来摘要段的位置）。回合层按台账判定给出
+          // openingBrief（新原生会话、换会话、换引擎、清账才有）；同一原生会话的后续回合为
+          // null。没有工具通道的兜底车道，简报之后附宿主代查的【相关记录】（§6.4/§7.3），
+          // 查询是本次触发文字、受众是本回合受众；没有命中时不多一个空标题（L7）。
+          const tailLines: string[] = [markerText]
+          if (openingBrief) {
+            tailLines.push(openingBrief.text)
+            if (!openingBrief.hasToolChannel) {
+              const fallbackRelated = renderRelatedContextSection(
+                collectRelatedContext(options.store, {
+                  projectId: input.projectId,
+                  query: input.text,
+                  audience: turnAudience
+                })
+              )
+              if (fallbackRelated) tailLines.push(fallbackRelated)
+            }
+          }
+          const tailText = tailLines.join('\n\n')
           return [...segments, ...(historyText ? [{ text: historyText }] : []), { text: tailText }]
         }
         // 修复只发两段：回声加修复说明（§5.4），不带原提示词全文。例外是修复之前回合内换了会话

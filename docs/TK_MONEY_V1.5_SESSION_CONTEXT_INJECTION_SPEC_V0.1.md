@@ -1,8 +1,8 @@
-# 管家会话上下文：少发、能查、不预发 规格 V0.3
+# 管家会话上下文：少发、能查、不预发 规格 V0.4
 
-状态：草案，已按审阅意见修订。期一与期二的检索层先立包；§14 里标「请确认」的数值先按本文建议值实现，并写进证据文档的「解读与待确认」，真机对照后要调就改常量。实现时新建证据文档 `docs/TK_MONEY_V1.5_SESSION_CONTEXT_INJECTION_EVIDENCE.md`，本文的实测数字是改前基线。
+状态：期一（少发）与期二的检索层已合入 `dev`（2026-12-26）；期二的后半（开场简报、两处模型摘要退役、宿主代查接线）按 V0.4 立包。§14 里标「请确认」的数值先按本文建议值实现，并写进各包证据文档的「解读与待确认」，真机对照后要调就改常量。各包新建自己的证据文档，本文的实测数字是改前基线。
 
-基线：`dev` 444e429（能力补全第一批合入之后），`SCHEMA_VERSION` 59。本文 §2 的实测数字与单包构成是在 `b113a98` 上量的；第一批让单包更大（只读工具从五个变成八个、输出约定加长、经营上下文多了团队层、引擎结论与任务评论摘要），实现时在新基线上重测改前基线。参照仓库为本地只读快照：Orca `stablyai/orca@99f17c31`、T3 Code `pingdotgg/t3code@963647f2`（均在 `~/tools/refs/`，2026-12-18 快照）、alma `yetone/alma@0c3bfeb`（`~/tools/refs/alma`，2026-12-26 浅克隆）。
+基线：`origin/dev` `ab83a82`（期一与检索层合入之后），`SCHEMA_VERSION` 60。本文 §2 的实测数字与单包构成是在 `b113a98` 上量的；第一批与期一让单包变了（只读工具从五个变成八个、输出约定加长、经营上下文多了团队层、引擎结论与任务评论摘要；期一之后同一原生会话的第 2 回合起不再重发五个说明块），实现时在新基线上重测改前基线。参照仓库为本地只读快照：Orca `stablyai/orca@99f17c31`、T3 Code `pingdotgg/t3code@963647f2`（均在 `~/tools/refs/`，2026-12-18 快照）、alma `yetone/alma@0c3e4b0`（`~/tools/refs/alma`，2026-12-26 浅克隆）。
 
 修订记录：
 
@@ -12,6 +12,7 @@
 | V0.2 | 2026-12-26 | 主线改为「少发、能查、不预发」：新增期二（检索层与开场简报）；MCP 发现模式成为终态（期三），信封加台账退为兜底；引擎通道顺延为期四；一次性路线只留探针；参照加入 alma；期一增加对话增量 |
 | V0.2 修订 | 2026-12-26 | 成员侧定界：会话一任务一条、引擎由契约钉住、缺上下文问管家，不为成员做交接与检索；更正「成员定向消息会唤醒管家」的事实，撤回分级唤醒；不做会话记录取回 |
 | V0.3 | 2026-12-26 | 按审阅修订：台账改存 `app_settings`，不再写审计行；首回合基线钉改为结构断言，不冻结整份提示词；省不省只看台账不看 `isFirstTurn`，补重后续接、游标、受众三组用例；期一真机验收加质量对照；期三前提补上第一批的读工具与预取内容；技能发送记录的口径；更正四处事实（v59 钉子数、占用起点、对话消息计数、逐字不变的比例与量法）；`MEMORY.md` 一项移出本规格；基线更新到第一批合入之后 |
+| V0.4 | 2026-12-26 | 期二后半立包前的修订：基线更新到 `ab83a82`（期一与检索层已合入，schema 60）；§5.4 补上「修复之前回合内换了会话」的例外（期一复核时发现的回归）；§6.6 写明管家经营上下文里的超窗记忆怎么代查；§6.7 补实现要点（简报按台账判定、信封车道属于兜底模式、代查用什么当查询、受众规则、对话理解路径不再注入旧摘要、设置项退役的范围、保留不动的东西）；§10、§11、§12.1 按两包拆分更新 |
 
 ## 0. 一页看懂
 
@@ -290,6 +291,8 @@ Manager 会话路径第 1 次模型调用传全部九段。台账裁掉已有的
 
 会话路径的修复只发两段：回声、修复说明（不合格项加上次原始输出，上限沿用 `STRUCTURED_CLI_RAW_OUTPUT_LIMIT`）。`structured-repair.ts` 新增 `buildSessionRepairPrompt(issues, previousOutput)`；既有的 `buildRepairPrompt` 不动，一次性调用路径照旧用它。
 
+**修复之前回合内换了会话的例外。** 修复那次调用同样先打开会话，而换会话的检查在每次打开时都做：第 1 次发送把占用顶过阈值时，这次打开会先换会话。新会话什么都没收到过，两段发过去模型不知道在修什么。所以修复的装配也看 `isFirstTurn`：为真时按 §5.3 的例外先发九段、历史与调用序号（以及 §6.7 的开场简报），再接修复说明；为假时才是两段。（V0.4 补：期一复核时发现的回归，用例 C3。）
+
 ### 5.5 换会话
 
 - **真正换新。** `openBotTurnSession` 换会话时，`close` 之后的 `open` 带 `fresh: true`（`OpenAgentSessionInput.fresh` 已存在，`shared/contracts.ts` 1042 行）。新会话按第一回合装配：说明块全量、对话全窗、带上一段摘要。
@@ -477,6 +480,7 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 期二不缩减任何现有注入，只做两处补充。
 
 - **超窗可达。** 记忆超出上限、没进提示词的条数大于 0 时，在记忆段末加一行：「另有 N 条记忆未列出，用 `ade_context_search` 查。」没有工具通道的会话由宿主代查，把最相关的 3 条附在这一行后面。
+  - （V0.4 写实）有两处渲染，各管各的。① 对话上下文那一节（`renderMemoryPromptSection`，检索层已加提示行）：只有在 MCP 工具通道开着时这个名字才对得上；没有工具通道的对话理解与规划器车道这一行照旧、这一包不代查，留给期三（§7.5）统一处理。② **管家经营上下文**（`buildManagementContext` 的「已批准经验」，上限 20 条）才是现在要代查的地方：管家事件回合走信封车道，没有 MCP 工具通道，被上限挡在外面时现在只有一句截断说明。做法：本回合的触发文字（CEO 消息或事件说明）作为查询，在挡在外面的已批准记忆里按查询词的命中数排序（词用查询端同一个切词 `contextQueryTerms`），取前 3 条（各不超过 200 字、合计不超过 800 字符）附在列表之后，并写明「另有 N 条更早的没有带，与这条消息最相关的几条如下」；没有触发文字或一条都不命中时只有原有的截断说明。模型经 `reads` 再查 `get_project_state` 时不带代查。
 - **更早的聊天。** 群聊上下文（6 条、1,800 字符）不动。管家要看更早的聊天，用 `ade_context_search`（`kind = 'team_message'`）；`ade_team_read_messages` 的游标翻页保留。
 
 ### 6.7 开场简报
@@ -499,17 +503,27 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 
 来源只用宿主已落库的事实（计划、任务、简报、审计、审批、消息），具体读库函数由实现定。与原八段的对应：意图对应目标与 CEO 原话；已定决定对应计划状态；被否定的做法对应否决节；进展与进行中对应任务节；等 CEO 对应待决节；下一步对应计划状态里的待办与阻塞；引用是各节自带的记录 id。
 
+- **超限怎么少带（V0.4 复核补充）。** 标题与每行里的自由文本各自截到一行放得下的长度（数值由实现定，记进证据文档）。各节按上限取齐后全量仍超 4,000 字符时，从最后一行起整行少带（不截半行），末行之前加一句「简报到了长度上限，后面的条目没有带全」，末行永远保留。节表自下而上去，先少带的是 CEO 原话与预算（最近的消息对话窗口里已有，预算别处也拿得到）；CEO 原话最新的排在最前，少带的是更旧的。
+
 - **用在哪。** 首回合（新原生会话）、换会话、换引擎，三个入口同一份。后续回合不带；清账之后（§5.6）重发。
+- **按台账判定（V0.4）。** 上面几种情形在台账上是同一件事：这条原生会话没有送达记录。简报因此与说明块走同一条判定，由回合层（`runEnvelopeTurn`）在调用方给了 `segments` 时判，经 `segments` 回调的 `info` 交给调用方：`openingBrief: { text, hasToolChannel } | null`。调用方把它接在调用序号之后（原来摘要段的位置）。同一原生会话的后续回合 `openingBrief` 为 `null`；原生会话 id 为空的会话每次都整包，简报也每次都带。
 - **取代什么。** `handoffManagerEngine` 里的模型调用与 `summarizeBeforeRotate` 退役。审计边界记录 `manager.engine_handoff` 保留（标明由宿主生成），便于回看。库里已有的摘要行保留，作为对话记录仍可被检索。
-- **兜底模式。** 没有工具通道的管家车道，开场简报之后附宿主代查的【相关记录】（§6.4），末行改成指向只读查询。
+- **对话理解与计划预览两条路径（V0.4）。** 它们的首回合原先带「上一段对话的摘要」（`collectRecentExcerpt` 翻找最近一条成功摘要行）。摘要不再生成之后这一行只会越来越旧，所以一并退役：`collectRecentExcerpt` 不再翻找摘要行，`renderPreviousSummarySection` 退役，两条路径的首回合改带同一份开场简报（宿主现取，是现状）。它们不走台账，沿用原有的首回合判定；接入台账留给期三（§7.5）。
+- **兜底模式。** 没有工具通道的管家车道，开场简报之后附宿主代查的【相关记录】（§6.4），末行改成：「以上是宿主从记录里整理的索引；细节用只读查询 reads 查（get_project_state、get_task_briefs、get_task_discussion、search_resources）；更早的聊天这条车道查不了，缺了就照实说。」（信封车道里模型只能提交 `reads`；这条车道上确实取不到更早的聊天，不指一个用不上的工具。）
+  - 怎么判：`sessions.hostToolsAttached?.(session.id) === true` 算有工具通道（与动作模式同一个判据）。管家事件回合走信封车道（模型只能提交 `reads`，不能原生调工具），没有 MCP 工具通道，属于兜底模式。
+  - 查什么：本次触发文字（管家回合的 `input.text`）。`collectRelatedContext(store, { projectId, query, audience, limit: 5, maxChars: 800 })`，渲染成【相关记录（检索所得，不是全部）】一段，每条带种类、时间与记录 id；没有命中就不附这一段。渲染放在 `opening-brief.ts`，`search/` 下的文件不改。
 - **设置项。** `botSummarize`（关闭换会话摘要）随模型摘要退役，设置界面里的对应项一并去掉。
+  - 范围：`AppSettings` 的字段与默认值、`settings.ts` 的键表、`SETTINGS_UPDATE` 的处理、设置界面里的开关与说明文字。库里已有的 `botSummarize` 键值不动、不迁移。
+  - 保留不动：`AgentSessionPhase` 里的 `summarize` 相位与界面文案「正在整理这段对话」（不再有人设置它，另立清理）；库里已有的摘要行（界面照旧显示）。
+- **引擎交接（V0.4）。** `handoffManagerEngine` 只剩检测与审计：检测到引擎切换就写一条 `manager.engine_handoff`（`source: 'host'`、`botMessageId: null`，`reason` 写明开场简报由宿主生成），不再向旧引擎发请求、不再写摘要行。幂等键不变（旧会话 id → 目标运行时）。`bot/summary.ts` 整个退役。
+- **一次性管家调用（V0.4）。** 没有会话车道的那条路（`cliRunner`）只增不改：整包、历史段与调用序号之后插一段【相关记录（检索所得，不是全部）】（与会话车道兜底模式的位置一致；查询同上；没有命中时不插，提示词与原来逐字相同）。
 
 ### 6.8 schema 与一致性
 
 - **迁移。** 新增一个版本：建 `context_search` 表，并从源表全量回填。回填在一个事务里完成，版本键存在 `app_settings`（`contextIndexVersion`）；分词器或索引结构变化时递增键值并全量重建。
 - **一致。** 索引行与源记录在同一事务里写：`project_memory` 增删改、群消息发布、`appendBotMessage`、简报写入、交接快照插入与取代、团队记忆摘要状态变化，各处同步写索引。源文本哈希没变就跳过。
 - **重建。** `rebuildContextIndex(store)` 幂等：清空后按源表回填，重建两次行数不变。
-- **升版本要跑全量。** 当前 43 个用例文件钉着 v59（能力补全第一批与「按档案给成员选引擎」合入后的 dev 上实测）：18 个逐个列了迁移名（其中 1 个同时列了数据目录后缀），其余 25 个只断言版本号，都要补上新版。找法是全仓搜上一版的迁移名 `member_work_brief_v59` 与 `toBe(59)`。定向过滤覆盖不到它们，定稿后跑一次全量才能说「没有新失败」。
+- **升版本要跑全量。** 现在是 60（检索层的迁移合入之后，2026-12-26 集成时实测）：39 个用例文件断言 `toBe(60)`，其中 20 个逐个列了迁移名（含 `context_search_index_v60`）。找法是全仓搜上一版的迁移名与 `toBe(<旧版本号>)`，另外留意别的包为了表达「本包不升 schema」而写死的版本号。定向过滤覆盖不到它们，定稿后跑一次全量才能说「没有新失败」。
 
 ## 7. 期三：不预发
 
@@ -649,14 +663,17 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 | `src/utility/mcp/context-tools.ts`（新） | `ade_context_search`、`ade_context_read` |
 | `src/utility/mcp/ade-mcp-authorization.ts` | 两个新工具的可见面 |
 | 源表写入口（记忆、群消息、`appendBotMessage`、简报、交接、团队记忆摘要） | 同事务写索引 |
-| `src/utility/bot/opening-brief.ts`（新） | `buildOpeningBrief` |
-| `src/utility/bot/turn.ts` | 新原生会话带开场简报；去掉换会话前的模型摘要 |
-| `src/utility/bot/manager-handoff.ts` | 去掉模型调用，保留审计边界 |
-| `src/utility/bot/summary.ts` | `summarizeBeforeRotate` 退役 |
-| `src/utility/bot/manager-runtime.ts` | 首回合用开场简报替代摘要段 |
-| `src/utility/memory/prompt-memory.ts` | 超窗提示行 |
-| `src/shared/contracts.ts`、`src/utility/db/settings.ts`、`src/utility/index.ts`、设置界面组件 | `botSummarize` 退役 |
-| `src/utility/__tests__/context-index.test.ts`、`context-query.test.ts`、`context-tools.test.ts`、`opening-brief.test.ts`、`context-search-eval.test.ts`（新） | §11 的 I、J、K、L、N |
+| `src/utility/bot/opening-brief.ts`（新） | `buildOpeningBrief` 及简报、相关记录的渲染 |
+| `src/utility/bot/turn.ts` | 去掉换会话前的模型摘要；`segments` 的 `info` 加 `openingBrief`（按台账判定，§6.7） |
+| `src/utility/bot/manager-handoff.ts` | 去掉模型调用与摘要行，保留检测与审计边界 |
+| `src/utility/bot/summary.ts` | 删除 |
+| `src/utility/bot/manager-runtime.ts` | 首回合用开场简报替代摘要段；兜底模式下简报后接宿主代查；一次性车道插【相关记录】；把触发文字交给经营上下文（记忆代查） |
+| `src/utility/bot/context.ts` | `collectRecentExcerpt` 不再翻找摘要行；`renderPreviousSummarySection` 退役；对话上下文首回合带开场简报 |
+| `src/utility/bot/management-context.ts`、`src/utility/bot/management-tools.ts` | 已批准经验被上限挡在外面时代查最相关 3 条（§6.6） |
+| `src/shared/contracts.ts`、`src/utility/db/settings.ts`、`src/utility/index.ts`、`src/renderer/src/components/settings/AgentSessionSettingsSection.tsx` | `botSummarize` 退役 |
+| `src/utility/__tests__/context-index.test.ts`、`context-query.test.ts`、`context-tools.test.ts`、`context-search-eval.test.ts`（新） | §11 的 I、J、K、N |
+| `src/utility/__tests__/opening-brief.test.ts`、`v1.5-memory-related.test.ts`（新） | §11 的 L、W |
+| `bot-manager-handoff.test.ts`、`bot-turn.test.ts`、`bot-context.test.ts`、`bot-manager-runtime.test.ts`、`contract-v12-v14.test.ts` 等 | 改写为简报口径，逐条写进证据文档 |
 | `bot-manager-handoff.test.ts`、`bot-turn.test.ts`、`memory-approval.test.ts`、迁移用例 | 改写为简报口径；补新版迁移名 |
 
 期三：
@@ -684,7 +701,7 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 
 沿用 `bot-turn.test.ts` 的假会话端口写法；假端口记一份发送序（`send:<id>:<chars>`）与每次发送的全文。每条用例都要断言实际副作用（台账里存的内容、`send` 次数与全文、`open` 的参数、索引行数），不能只断言文本包含。
 
-对应关系：§4.2 → A；§5.3 → B；§5.4 → C；§5.5、§5.6 → D；§0 的不变量 → E；一次性路径 → F；§5.8 → H；§6.8 → I；§6.2、§6.4 → J；§6.5 → K；§6.7 → L；§6.3 → N；§7 → P；§8 → Q。
+对应关系：§4.2 → A；§5.3 → B；§5.4 → C；§5.5、§5.6 → D；§0 的不变量 → E；一次性路径 → F；§5.8 → H；§6.8 → I；§6.2、§6.4 → J；§6.5 → K；§6.7 → L；§6.3 → N；§7 → P；§8 → Q；§6.6 的记忆代查 → W。
 
 **A. 台账**
 
@@ -764,13 +781,23 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 
 **L. 开场简报**
 
-- L1 不调模型：假端口的 `send` 没有被调用。
+- L1 不调模型：假端口的 `send` 只被回合本身调用，没有 `phase: 'summarize'` 的发送；换会话与换引擎时也一样。
 - L2 每一节在夹具有对应数据时都出现，并带记录 id；没有数据时节省略。
 - L3 各节与总量不超上限。
-- L4 首回合、换会话、换引擎三个入口都带简报；同一原生会话的第 2 回合不带。
+- L4 首回合、换会话、换引擎三个入口都带简报；同一原生会话的第 2 回合不带。应用重启后续接同一条原生会话（`isFirstTurn` 为真、台账里有记录）也不带。
 - L5 清账之后的下一回合重新带简报。
-- L6 换引擎仍写 `manager.engine_handoff` 审计，标明由宿主生成。
-- L7 兜底模式：简报之后有【相关记录】，不超过 5 条、800 字符。
+- L6 换引擎仍写 `manager.engine_handoff` 审计，标明由宿主生成；同一对（旧会话 id，目标运行时）只写一条。
+- L7 兜底模式：简报之后有【相关记录】，不超过 5 条、800 字符，查询是本次触发文字；没有命中时不附。
+- L8 受众：`team` 回合的相关记录里没有 private 消息；`team` 回合的简报不含待审批明细，也不含 private 与 control 消息；`private` 回合都带。
+- L9 对话理解路径：首回合带开场简报；库里即使有旧的摘要行也不再注入。
+- L10 一次性车道：没有命中时提示词与原来逐字相同；有命中时整包之后多一段【相关记录】。
+- L11 换会话前不再向旧会话发摘要请求；`botSummarize` 从设置里消失（`SETTINGS_UPDATE` 传它不再起作用、读回的对象里没有它），设置界面只剩一个开关。
+
+**W. 记忆超窗的宿主代查（§6.6）**
+
+- W1 已批准经验超过上限时，经营上下文的学习一节附上与触发文字最相关的 3 条（各不超过 200 字、合计不超过 800 字符），并写明还有多少条没带。
+- W2 不超过上限、没有触发文字或一条都不命中时不附。
+- W3 已经列在「已批准经验」里的记忆不会重复出现在代查里；模型经 `reads` 再查 `get_project_state` 时不带代查。
 
 **N. 评测集**
 
@@ -823,6 +850,12 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 | M26 | 对话起点按它在窗口里的位置，而不是消息的先后顺序 | H6 |
 | M27 | 台账不分原生会话（同一项目的所有会话共用一项） | A4、H7 |
 | M28 | 台账写入不跟 `end_turn` 走，抛错也记 | A5 |
+| M29 | 不看台账，`isFirstTurn` 之外的回合也带开场简报 | L4 |
+| M30 | 换会话前仍向旧会话发摘要请求 | L11 |
+| M31 | 简报后的代查不过受众闸 | L7、L8 |
+| M32 | `team` 回合的简报列出待审批明细 | L8 |
+| M33 | 对话上下文仍注入库里的旧摘要行 | L9 |
+| M34 | 记忆代查不排除已经列出的记忆 | W3 |
 
 变异脚本必须 `finally` 还原，并给子进程显式 `PATH`；开变异前先确认未变异的树全绿。
 
@@ -840,7 +873,8 @@ git diff --check
 各期的定向回归：
 
 - 期一：`pnpm test bot-turn-ledger bot-turn bot-manager-runtime bot-turn-mode bot-conversation bot-context bot-runtime bot-manager-handoff bot-action-mode agent-session-service d5-e-bot-closed-reopen`
-- 期二：`pnpm test context- opening-brief bot-manager-handoff bot-turn bot-manager-runtime bot-remember memory-approval memory-file db-migration`，另加一次全量（升 schema）。
+- 期二检索层：`pnpm test context- db-migration`，另加一次全量（升 schema）。
+- 期二后半：`pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager-runtime bot-context bot-conversation bot-runtime v15-a1-audience-readers contract-v12-v14 v1.5-memory-related management-context management-tools agent-session-service`，另加一次全量（不升 schema，由集成方跑）。
 - 期三：`pnpm test bot-manager-runtime bot-turn-mode bot-tools bot-management-turn bot-manager-events`
 - 期四：`pnpm test dsh-acp dsh-runtime planner core-02-profile-planner`
 
@@ -902,7 +936,7 @@ DSH 一次性挂 MCP 跑一个管家回合，只带开场简报与最近一轮�
 2. **换会话阈值。** 现行规则是窗口的一半。建议把上限改为 `min(窗口 × 0.5, 200_000)`，对上报窗口的驱动一律适用（Codex 走 `inputTokens` / `contextWindow`，DSH 走 `contextOccupancy`）。DSH 窗口 100 万 token，现行规则到 50 万才换；按实测 31 万 token 时每次调用已经不轻，而改后每回合涨一万 token 以内，20 万足够放几十个回合。没有占用数据时沿用 15 万字符。请确认这个数。
 3. **疑似压缩的回落比例 60%。** 没有实测依据，只有 DSH「保留约 16% 原文」这个旁证。取高了会把正常波动当成压缩（多发一次，无害），取低了会漏掉压缩（常驻说明被摘要掉，有害）。请确认是否接受「宁可多发」。
 4. **期次顺序变了。** V0.1 的期二是引擎通道、期三是选择性注入。V0.2 把检索层提前到期二，发现模式为期三，引擎通道顺延为期四。理由：检索层与期一互不依赖、可以并行，且是发现模式的前提；发现模式落地后常驻文本只剩三小块，引擎通道的收益变小，可以放到最后。请确认这个顺序。
-5. **开场简报取代两处模型摘要。** 换引擎交接与换会话摘要都改为宿主生成，`botSummarize` 开关和设置界面里的对应项退役。理由见 §2.4 与 §13 第三条。请确认。
+5. **开场简报取代两处模型摘要。** 换引擎交接与换会话摘要都改为宿主生成，`botSummarize` 开关和设置界面里的对应项退役。理由见 §2.4 与 §13 第三条。2026-12-26 用户对「期二后半（开场简报、两处模型摘要退役、代查接线）」回了「开工」，按此立包；真机对照的结果（§12.3 第 3 步）仍要回看这一条。
 6. **分词器与索引方案交给评测决定。** 加载已实测可行（§6.2）：N-API 预编译的 jieba 快约 5 倍、内存更省，倾向用它，纯 wasm 版作备选。索引方案在四个候选里由评测集的召回决定（§6.2）。请确认这个倾向。
 7. **`MEMORY.md` 导出去留（已移出本规格）。** 它是成员执行器的读取通道（提示词让执行器先读它），也是人可读的导出，不属于管家会话。要不要改成宿主代查另立规格，不阻塞本规格的各期。
 8. **成员群消息的唤醒维持现状。** 定向消息（@管家并要求回复）已经由投递引擎唤醒管家；非定向消息不唤醒。V0.2 初稿写的「成员在群里发言不唤醒管家」只看了管家事件队列，是错的，已更正（§7.5）；当时建议的「其余并入 10 分钟批次」撤回，它只会把被动进度变成打扰。请确认维持现状。

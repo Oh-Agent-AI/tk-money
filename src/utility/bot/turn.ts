@@ -13,7 +13,7 @@ import {
 } from '../../shared/orchestrator-audience'
 import { extractJsonValue, type StructuredCliResult } from '../runtime/cli-runner'
 import { handoffManagerEngine } from './manager-handoff'
-import { summarizeBeforeRotate } from './summary'
+import { openingBriefText } from './opening-brief'
 import type { BotTurnObservation } from './plan-diagnostics'
 import {
   assembleSegmentsForSend,
@@ -36,6 +36,14 @@ export interface BotTurnSegmentsInfo {
    * null 表示新原生会话或清过账，发完整窗口。
    */
   conversationCursor: string | null
+  /**
+   * 开场简报（§6.7，期二后半）：台账里没有这条原生会话的送达记录时才给——新原生会话、
+   * 换会话、换引擎、清账在台账上是同一件事（这条原生会话没有送达记录）；后续回合为 null。
+   * 原生会话 id 为空的会话对不上台账，每次都整包，简报也每次都带。text 是宿主从库里现取的
+   * 索引（不调模型）；hasToolChannel 按 sessions.hostToolsAttached 判，调用方据此决定
+   * 末行指向检索工具还是只读查询、简报之后要不要附宿主代查。
+   */
+  openingBrief: { text: string; hasToolChannel: boolean } | null
 }
 import {
   attachRepairTrail,
@@ -52,7 +60,8 @@ import {
 // 有常驻驱动的运行时（DSH、MiniMax Code、Codex），Bot 的两次模型调用改走会话服务的一个
 // 回合：只是换传输方式——提示词、上下文装配、解析约定和失败语义都与 runStructuredCli
 // 完全一致，返回形状也一样，调用方的清洗、卡片和失败文案都不用改。
-// 「第一回合」按原生会话 id 判（spec 5.1），换会话前先让旧会话写摘要（spec 5.4）。
+// 「第一回合」按原生会话 id 判（spec 5.1）；换会话不再向旧会话要摘要——新原生会话的
+// 首回合改带宿主现取的开场简报（会话上下文注入规格 §6.7）。
 // 管家对话的回合另有动作模式（spec 管家动作化 §4/§6.2，runBotActionTurn）：会话挂上了
 // 宿主工具时模型用自然语言回复、需要时调用工具，没有 JSON 提取；没挂上照旧走信封回合。
 
@@ -288,8 +297,8 @@ interface OpenedBotTurn {
 
 /**
  * 两种模式共用的内部步骤（spec 管家动作化 §6.2）：打开（必要时换）会话 → 判出是不是
- * 第一回合（spec 5.1）→ 超过窗口一半先写摘要再换会话（spec 5.4）。模式在它返回之后、
- * 装配提示词之前判定（spec 管家动作化 §4）。
+ * 第一回合（spec 5.1）→ 超过窗口一半真正换新（§5.5，换会话前不再有摘要请求）。模式在
+ * 它返回之后、装配提示词之前判定（spec 管家动作化 §4）。
  */
 async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotTurn> {
   const turnAudience = input.turnAudience ?? 'team'
@@ -304,13 +313,12 @@ async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotT
     contextKey: orchestratorContextKey(turnAudience)
   }
 
-  // 换引擎后的交接压缩（v1.5 交接压缩 spec §4.1）：对话理解、计划预览、Manager 回合
-  // 都经过这里，第一次打开新运行时的管家会话之前先让旧引擎写交接摘要（或宿主兜底）。
-  // 绝不抛出，这里再兜一层：交接失败只影响摘要行，回合照常打开新会话。
+  // 换引擎的交接边界（会话上下文注入规格 §6.7）：对话理解、计划预览、Manager 回合
+  // 都经过这里，第一次打开新运行时的管家会话之前先记一条审计（只检测与记录，不调模型）。
+  // 绝不抛出，这里再兜一层：交接失败只影响审计边界，回合照常打开新会话。
   try {
     await handoffManagerEngine({
       store: input.store,
-      sessions: input.sessions,
       projectId: input.projectId,
       toRuntimeId: input.binding.runtimeId,
       turnAudience
@@ -334,16 +342,10 @@ async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotT
     })
   }
 
-  // 换会话：旧会话留作已关闭的记录供回看，新会话从第一回合的上下文规则重新开始
+  // 换会话：旧会话留作已关闭的记录供回看，新会话从第一回合的上下文规则重新开始。
+  // 换会话前不再向旧会话发摘要请求（§6.7：开场简报由宿主从库里现取，不调模型），
+  // 新原生会话在台账上没有送达记录，首回合自然会带开场简报。
   if (shouldRotateSession(sessionMemoryById.get(session.id))) {
-    // 换会话前先让旧会话的 Agent 写一份摘要存库（spec 5.4；设置里可关；失败不挡换会话）
-    await summarizeBeforeRotate({
-      store: input.store,
-      sessions: input.sessions,
-      projectId: input.projectId,
-      sessionId: session.id,
-      binding: input.binding
-    })
     await input.sessions.close(session.id)
     sessionMemoryById.delete(session.id)
     // 真正换新（会话上下文注入规格 §5.5）：close 之后不带 fresh 的 open 会被服务层当作
@@ -498,8 +500,18 @@ async function runEnvelopeTurn<T>(
     // 但台账里有记录，说明块照旧省掉。原生会话 id 为空时对不上，按没给过处理退回整包。
     const nativeSessionId = session.nativeSessionId ?? null
     const entry = readSessionLedgerEntry(input.store, input.projectId, session.id, nativeSessionId)
+    // 开场简报与说明块走同一条判定（§6.7 按台账判定）：台账里没有这条原生会话的送达记录
+    // 才带——新原生会话、换会话、换引擎、清账在台账上是同一件事。取数出错时 openingBriefText
+    // 返回 null（少带一份索引，方向安全），回合照常。
+    const hasToolChannel = input.sessions.hostToolsAttached?.(session.id) === true
+    const openingBriefTextValue =
+      entry === null
+        ? openingBriefText(input.store, input.projectId, input.turnAudience ?? 'team', { hasToolChannel })
+        : null
+    const openingBrief =
+      openingBriefTextValue === null ? null : { text: openingBriefTextValue, hasToolChannel }
     const assembled = assembleSegmentsForSend(
-      input.segments({ isFirstTurn, conversationCursor: entry?.lastMessageId ?? null }),
+      input.segments({ isFirstTurn, conversationCursor: entry?.lastMessageId ?? null, openingBrief }),
       entry
     )
     prompt = assembled.text
