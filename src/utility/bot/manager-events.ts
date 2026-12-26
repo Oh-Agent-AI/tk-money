@@ -492,6 +492,9 @@ export function renderManagerEventBatch(
   if (events.some((event) => event.type === 'task_comment_added')) {
     lines.push('CEO 在任务卡上留了评论。先读评论和任务现状再决定：需要返工就退回或改派，需要回答就回答并说明你做了什么，不需要处理就说明理由。评论没有同步到项目聊天时，不要把原文复述到项目聊天里。')
   }
+  if (events.some((event) => event.type === 'member_turn_finished' || event.type === 'task_failed')) {
+    lines.push('成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、重新委派，或自己处理），直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。')
+  }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
 }

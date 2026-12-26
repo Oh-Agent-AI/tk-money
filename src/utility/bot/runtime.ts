@@ -1009,8 +1009,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
               })
             if (designated.length > 0) {
               lines.push(
-                '【这条消息指定的成员（用户点名，仅供参考，不构成直接投递）】',
-                ...designated
+                '【这条消息指定的成员（用户点名，优先派给他）】',
+                ...designated,
+                '先查这个成员与它的引擎；它能工作就由你委派给它；确实不能工作时，在授权范围内换人、补新成员或自己处理，并在回复里说明变化，不要默默换人。'
               )
             }
           }
