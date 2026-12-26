@@ -554,6 +554,37 @@ rl.on('line', (line) => {
     expect(fx.statuses[3].repair).toBeUndefined()
   })
 
+  it('D1 close 之后带 fresh 的 open 新建记录、原生会话 id 不同；不带 fresh 时仍续接（会话上下文注入规格 §5.5）', async () => {
+    // 假驱动的 sessionId 按引用实时读取：换值即模拟「下一次启动拿到不同的原生会话 id」
+    const behavior: FakeDriverBehavior = { nativeSessionId: 'native-d1-a', modelUsed: 'model-a' }
+    const fx = setup(behavior)
+    const open = (input: { fresh?: boolean } = {}) =>
+      fx.service.open({
+        projectId: fx.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex',
+        surface: 'bot',
+        ...input
+      })
+
+    const first = await open()
+    expect(first.nativeSessionId).toBe('native-d1-a')
+    await fx.service.closeAndWait(first.id)
+
+    // 不带 fresh（既有行为不变）：找回最近一条带原生 id 的已关闭记录续接，同一条记录
+    const resumed = await open()
+    expect(resumed.id).toBe(first.id)
+    expect(resumed.nativeSessionId).toBe('native-d1-a')
+    await fx.service.closeAndWait(resumed.id)
+
+    // close 之后带 fresh：新建记录，不再回落到刚关闭的那条；启动拿到的是新的原生会话 id
+    behavior.nativeSessionId = 'native-d1-b'
+    const fresh = await open({ fresh: true })
+    expect(fresh.id).not.toBe(first.id)
+    expect(fresh.nativeSessionId).toBe('native-d1-b')
+    expect(fx.store.getAgentSession(first.id)!.status).toBe('closed')
+  })
+
   it('keeps bot and panel sessions apart and reads pre-v11 records as panel', async () => {
     const fx = setup()
     const bot = await fx.service.open({

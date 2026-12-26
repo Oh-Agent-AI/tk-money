@@ -87,7 +87,9 @@ function stubHandlers(store: AdeStore): AdeBotToolHandlers {
     workflowStatus: unused,
     workflowCancel: unused,
     workflowDecision: unused,
-    workflowRetry: unused
+    workflowRetry: unused,
+    contextSearch: unused,
+    contextRead: unused
   }
 }
 

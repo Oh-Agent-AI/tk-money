@@ -17,6 +17,7 @@ import { TEAM_AUTO_ROUND_TRIP_LIMIT } from '../../shared/team-contracts'
 import { TEAM_DEFAULT_CONTEXT_KEY, type TeamContextBundle } from '../../shared/team-context-contracts'
 import { newId, nowIso, parseJsonArray, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { syncContextIndexForTeamMessageRow } from '../search/context-index'
 import {
   consumeTeamContext,
   ensureTeamContext,
@@ -571,6 +572,9 @@ function insertDeliveryReplyMessage(
         now,
         now
       )
+      const inserted = store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(id) as SqlRow
+      // 回复消息与检索索引同事务写入（规格 §6.8）：外层已在投递事务里
+      syncContextIndexForTeamMessageRow(store, inserted)
       for (let changeAttempt = 0; changeAttempt < 5; changeAttempt += 1) {
         const changeSeq = nextSeqNumber(store, 'team_changes', 'change_seq', delivery.projectId)
         try {

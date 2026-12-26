@@ -503,6 +503,47 @@ describe('runBotTurn（假会话端口）', () => {
       store.close()
     }
   })
+
+  it('D2 只有 contextOccupancy 时：used 超过 min(窗口一半, 20 万) 就换会话，不超过不换（§5.5）', async () => {
+    const store = newStore()
+    try {
+      // 只验证换会话机制：摘要关掉，send 次序里不出现 summarize 请求
+      store.updateAppSettings({ botSummarize: false })
+      // DSH 一百万 token 窗口报占用：26 万 > min(50 万, 20 万)，到 20 万就换，不等 50 万
+      const over = makeFakePort({
+        text: CHAT_TEXT,
+        usageByCall: [{ contextOccupancy: { used: 260_000, size: 1_000_000 } }]
+      })
+      const overInput = makeTurnInput(store, over.port)
+      await runBotTurn(overInput)
+      await runBotTurn(overInput)
+      expect(over.closes).toHaveLength(1)
+      expect(over.opens).toHaveLength(3)
+      expect(over.sends[1].sessionId).not.toBe(over.sends[0].sessionId)
+
+      // 没过阈值：不换
+      const under = makeFakePort({
+        text: CHAT_TEXT,
+        usageByCall: [{ contextOccupancy: { used: 190_000, size: 1_000_000 } }]
+      })
+      const underInput = makeTurnInput(store, under.port)
+      await runBotTurn(underInput)
+      await runBotTurn(underInput)
+      expect(under.closes).toHaveLength(0)
+
+      // 小窗口按窗口一半：夹具窗口小于 40 万 token，20 万的上限不起作用（D4）
+      const smallWindow = makeFakePort({
+        text: CHAT_TEXT,
+        usageByCall: [{ contextOccupancy: { used: 60_000, size: 100_000 } }]
+      })
+      const smallInput = makeTurnInput(store, smallWindow.port)
+      await runBotTurn(smallInput)
+      await runBotTurn(smallInput)
+      expect(smallWindow.closes).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
 })
 
 describe('格式修复只发生一次（spec 5.3，runBotTurn 显式打开）', () => {

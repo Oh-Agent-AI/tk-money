@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { BotMessageKind } from '../../shared/contracts'
+import type { MessageAudience } from '../../shared/orchestrator-audience'
 import { buildConversationPrompt } from '../bot/conversation'
-import { buildConversationContext, renderContextAsText } from '../bot/context'
+import {
+  buildConversationContext,
+  collectRecentConversationSlice,
+  collectRecentWindow,
+  renderContextAsText
+} from '../bot/context'
 import { AdeStore } from '../db/store'
 
 // ==================== 上下文装配：摘录、项目记忆、上一段摘要（spec 5.1 / 5.3 / 5.4 / 6.2） ====================
@@ -29,20 +35,21 @@ afterEach(() => {
 let seq = 0
 function seedMessage(
   text: string,
-  options?: { role?: 'user' | 'bot'; kind?: BotMessageKind; generatedBy?: string | null }
-): void {
+  options?: { role?: 'user' | 'bot'; kind?: BotMessageKind; generatedBy?: string | null; audience?: MessageAudience }
+): { id: string } {
   seq += 1
   const createdAt = new Date(Date.UTC(2026, 11, 1, 0, 0, seq)).toISOString()
-  store.createBotMessage({
+  const message = store.createBotMessage({
     projectId,
     role: options?.role ?? 'user',
     kind: options?.kind ?? 'text',
     text,
     generatedBy: options?.generatedBy ?? null,
     createdAt,
-    audience: 'team',
+    audience: options?.audience ?? 'team',
     conversationKey: `group:${projectId}`
   })
+  return { id: message.id }
 }
 
 function seedSummary(text: string, generatedBy: string | null): void {
@@ -260,5 +267,71 @@ describe('输出约定（spec 5.1）', () => {
       '你好'
     )
     expect(prompt).toContain('项目事实以本回合的上下文为准，之前回合里出现过的数字可能已经变了')
+  })
+})
+
+describe('会话车道的对话增量起点（会话上下文注入规格 §5.8 → H5/H6）', () => {
+  it('H5 team 回合的增量窗口不含 private 与 control 消息；private 回合都能读到', () => {
+    const teamIds = [
+      seedMessage('团队1').id,
+      seedMessage('团队2').id,
+      seedMessage('机密1', { audience: 'control' }).id,
+      seedMessage('悄悄话1', { audience: 'private' }).id,
+      seedMessage('团队3').id
+    ]
+    const teamSlice = collectRecentConversationSlice(store, projectId, 'team', null)
+    expect(teamSlice.messages.map((m) => m.text)).toEqual(['团队1', '团队2', '团队3'])
+    expect(teamSlice.lastMessageId).toBe(teamIds[4])
+
+    const privateSlice = collectRecentConversationSlice(store, projectId, 'private', null)
+    expect(privateSlice.messages.map((m) => m.text)).toEqual(['团队1', '团队2', '机密1', '悄悄话1', '团队3'])
+  })
+
+  it('H6 起点按消息的先后顺序比较：起点之后的新消息只发一次，不漏发也不多算', () => {
+    const ids = [
+      seedMessage('第1条').id,
+      seedMessage('第2条').id,
+      seedMessage('第3条').id,
+      seedMessage('第4条').id
+    ]
+    // 起点是第 2 条：只带第 3、4 条；lastMessageId 是第 4 条
+    const slice = collectRecentConversationSlice(store, projectId, 'team', ids[1])
+    expect(slice.messages.map((m) => m.text)).toEqual(['第3条', '第4条'])
+    expect(slice.lastMessageId).toBe(ids[3])
+    // 起点是最新一条：没有新消息
+    const emptySlice = collectRecentConversationSlice(store, projectId, 'team', ids[3])
+    expect(emptySlice.messages).toEqual([])
+    expect(emptySlice.lastMessageId).toBeNull()
+    // 起点比 20 条窗口还旧，或新消息比 20 条多：从最新往旧走满 20 条就停，
+    // 起点没走到就照旧发完整窗口（最近 20 条），不会漏发也不会重复
+    for (let i = 5; i <= 25; i++) seedMessage(`第${i}条`)
+    const deepSlice = collectRecentConversationSlice(store, projectId, 'team', ids[0])
+    const texts = deepSlice.messages.map((m) => m.text)
+    expect(texts).toHaveLength(20)
+    expect(new Set(texts).size).toBe(20)
+    expect(texts[0]).toBe('第6条')
+    expect(texts[19]).toBe('第25条')
+    const midSlice = collectRecentConversationSlice(store, projectId, 'team', ids[1])
+    expect(midSlice.messages.map((m) => m.text)).toEqual(texts)
+  })
+
+  it('H6 已发的最后一条不在本次受众可读的窗口里（受众变了）：发完整窗口', () => {
+    seedMessage('团队1')
+    seedMessage('团队2')
+    const privateId = seedMessage('悄悄话1', { audience: 'private' }).id
+    seedMessage('团队3')
+    // 起点是 private 消息，team 回合读不到它（可读集合里没有这条），照旧发完整窗口
+    const teamSlice = collectRecentConversationSlice(store, projectId, 'team', privateId)
+    expect(teamSlice.messages.map((m) => m.text)).toEqual(['团队1', '团队2', '团队3'])
+    // collectRecentWindow 的起点参数同一套语义（§5.8）
+    expect(collectRecentWindow(store, projectId, 'team', privateId).map((m) => m.text)).toEqual([
+      '团队1',
+      '团队2',
+      '团队3'
+    ])
+    // 同一个起点，private 回合能读到：只发它之后的新消息，不漏发也不多算
+    const privateSlice = collectRecentConversationSlice(store, projectId, 'private', privateId)
+    expect(privateSlice.messages.map((m) => m.text)).toEqual(['团队3'])
+    expect(privateSlice.lastMessageId).toBe(teamSlice.lastMessageId)
   })
 })

@@ -13,6 +13,7 @@ import { getManagerSettings } from './manager-policy'
 import { enqueueManagerEvent } from './manager-events'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
+import { syncContextIndexForBriefRow } from '../search/context-index'
 import { authorInfo, listTaskCommentRowsForMember, recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
@@ -343,6 +344,17 @@ function writeBriefJson(
     )
   }
   store.db.prepare('UPDATE member_work_turns SET brief_json = ? WHERE id = ?').run(briefJson, turn.id)
+  // 简报与检索索引同事务写入（规格 §6.8）：唯一收口函数的事务里补索引行
+  syncContextIndexForBriefRow(store, {
+    id: turn.id,
+    project_id: turn.projectId,
+    brief_json: briefJson,
+    task_id: turn.taskId,
+    member_id: turn.memberId,
+    created_at: turn.createdAt,
+    updated_at: turn.updatedAt,
+    finished_at: input.finishedAt
+  })
 }
 
 export function finishMemberWorkTurn(

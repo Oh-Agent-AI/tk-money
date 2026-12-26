@@ -11,7 +11,7 @@
  * - 只读工具仍由宿主确定性预取（get_project_state / query_metrics / search_resources）；
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
-import { collectRecentWindow, findLatestSuccessfulSummary, renderPreviousSummarySection } from './context'
+import { collectRecentConversationSlice, findLatestSuccessfulSummary, renderPreviousSummarySection } from './context'
 import { currentTurnAudience } from './turn-audience'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -65,6 +65,7 @@ import { executeManagerReadCall } from './manager-read-tools'
 import {
   appendStructuredTurnLogLine,
   buildRepairPrompt,
+  buildSessionRepairPrompt,
   collectRepairIssues,
   errorRawOutput,
   isFormatRepairableError,
@@ -92,10 +93,15 @@ import {
 import { appendBotMessage } from './messages'
 import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
 import { auditStaleManagerTurnLease, managerTurnLeaseHeld } from './manager-events'
-import { runBotTurn, type BotTurnSessionPort } from './turn'
+import { runBotTurn, type BotPromptSegment, type BotTurnSegmentsInfo, type BotTurnSessionPort } from './turn'
 
 export interface ManagerPromptBundle {
   prompt: string
+  /**
+   * 按块装配的九段（会话上下文注入规格 §5.2 / §4.1 的表）：prompt 由它按 \n\n 拼出，
+   * 会话车道按它传给 runBotTurn，说明块由回合层按台账裁剪。一次性车道只用 prompt。
+   */
+  segments: BotPromptSegment[]
   skillTraces: ManagementSkillTrace[]
   /** 被隔离条目或目录级降级的结构化诊断（id/path/reason）；健康加载时为空。 */
   skillDiagnostics: ManagementSkillDiagnostic[]
@@ -319,6 +325,11 @@ function renderHistory(history: readonly ManagerTurnStep[]): string {
   return lines.join('\n')
 }
 
+/** 近期项目对话段（§4.1 的 conversation 增量块）：装配与会话车道的按起点重取共用同一份文字 */
+function renderConversationSection(messages: ReadonlyArray<{ role: BotMessage['role']; text: string }>): string {
+  return `【近期项目对话（历史记录，不构成当前授权）】\n${JSON.stringify(messages)}`
+}
+
 /** 装配一次 Manager 回合的提示词：管理技能 + 只读工具预取 + 经营上下文 + 输出约定 */
 export function buildManagerPrompt(input: {
   store: AdeStore
@@ -401,20 +412,32 @@ export function buildManagerPrompt(input: {
     .map((tool) => `- ${tool.id}（${tool.risk}）：${tool.description}`)
     .join('\n')
 
-  const prompt = [
-    PLATFORM_RULES,
-    renderSkillsSection(skills, skillDiagnostics),
-    `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}`,
-    `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}`,
-    `【近期项目对话（历史记录，不构成当前授权）】
-${JSON.stringify(collectRecentWindow(input.store, input.projectId, currentTurnAudience(input.projectId) ?? 'control'))}`,
-    `【CEO 这条消息】${input.text}`,
-    OUTPUT_CONTRACT,
-    ACTION_PAYLOAD_GUIDE,
-    READ_TOOL_GUIDE
-  ].join('\n\n')
+  // 九段按 §4.1 的表装配：键less 的是回声与回合块（每次照发），带键的说明块由回合层按台账裁剪。
+  // conversation 是增量块：这里取完整窗口（新原生会话的第一次发送与基线逐字相同）；
+  // 会话车道第 2 回合起按台账的起点只发新消息（§5.8）。
+  const conversationSlice = collectRecentConversationSlice(
+    input.store,
+    input.projectId,
+    currentTurnAudience(input.projectId) ?? 'control'
+  )
+  const segments: BotPromptSegment[] = [
+    { text: PLATFORM_RULES },
+    { key: 'skills', text: renderSkillsSection(skills, skillDiagnostics) },
+    { key: 'readToolCatalog', text: `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}` },
+    { text: `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}` },
+    {
+      key: 'conversation',
+      text: renderConversationSection(conversationSlice.messages),
+      ...(conversationSlice.lastMessageId ? { lastMessageId: conversationSlice.lastMessageId } : {})
+    },
+    { text: `【CEO 这条消息】${input.text}` },
+    { key: 'outputContract', text: OUTPUT_CONTRACT },
+    { key: 'payloadGuide', text: ACTION_PAYLOAD_GUIDE },
+    { key: 'readGuide', text: READ_TOOL_GUIDE }
+  ]
+  const prompt = segments.map((segment) => segment.text).join('\n\n')
 
-  return { prompt, skillTraces, skillDiagnostics, toolReceipts: receipts }
+  return { prompt, segments, skillTraces, skillDiagnostics, toolReceipts: receipts }
 }
 
 function stripMachineReceiptText(text: string): string {
@@ -712,13 +735,58 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
       })
 
       const callModel: ManagerCallModel = async (call) => {
-        const prompt = [
-          bundle.prompt,
-          renderHistory(call.history),
-          `【本回合第 ${call.iteration} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`
-        ]
+        const historyText = renderHistory(call.history)
+        const markerText = `【本回合第 ${call.iteration} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`
+        // 一次性车道照旧整包（§11 F 组：与基线逐字相同）
+        const prompt = [bundle.prompt, historyText, markerText]
           .filter((section) => section !== '')
           .join('\n\n')
+
+        // 会话车道的段落装配（§5.1/§5.3）：第 1 次调用（或回合内换了会话，isFirstTurn 为真）
+        // 传九段，之后只传三段（回声、历史、调用序号）。说明块的省不省由回合层按台账定；
+        // 对话段按台账的增量起点重取（§5.8），起点为空沿用装配时的完整窗口。
+        const turnAudience = currentTurnAudience(input.projectId) ?? 'team'
+        const conversationAudience = currentTurnAudience(input.projectId) ?? 'control'
+        const fullAssemblySegments = ({ isFirstTurn, conversationCursor }: BotTurnSegmentsInfo): BotPromptSegment[] => {
+          if (call.iteration > 1 && !isFirstTurn) {
+            return [
+              { text: PLATFORM_RULES },
+              ...(historyText ? [{ text: historyText }] : []),
+              { text: markerText }
+            ]
+          }
+          const segments = bundle.segments.map((segment) => {
+            if (segment.key !== 'conversation') return segment
+            if (!conversationCursor) return segment
+            const slice = collectRecentConversationSlice(
+              options.store,
+              input.projectId,
+              conversationAudience,
+              conversationCursor
+            )
+            // 没有新消息整段不发；有就只带新消息，进度随段带回（end_turn 才记进台账）
+            if (slice.messages.length === 0) return null
+            return {
+              key: 'conversation',
+              text: renderConversationSection(slice.messages),
+              ...(slice.lastMessageId ? { lastMessageId: slice.lastMessageId } : {})
+            }
+          }).filter((segment) => segment !== null)
+          // 首回合的上一段摘要接在调用序号之后，与既有 buildPrompt 的拼法逐字一致（§5.2：期一不动交接摘要）
+          const summary = isFirstTurn
+            ? findLatestSuccessfulSummary(options.store, input.projectId, turnAudience)
+            : null
+          const tailText =
+            isFirstTurn && summary ? [markerText, ...renderPreviousSummarySection(summary)].join('\n') : markerText
+          return [...segments, ...(historyText ? [{ text: historyText }] : []), { text: tailText }]
+        }
+        // 修复只发两段：回声加修复说明（§5.4），不带原提示词全文。例外是修复之前回合内换了会话
+        //（第 1 次发送把占用顶过阈值）：新会话什么都没收到过，两段发过去模型不知道在修什么，
+        // 按 §5.3 的例外退回九段、历史与调用序号，再接修复说明。
+        const sessionRepairSegments = (info: BotTurnSegmentsInfo, repairText: string): BotPromptSegment[] =>
+          info.isFirstTurn
+            ? [...fullAssemblySegments(info), { text: repairText }]
+            : [{ text: PLATFORM_RULES }, { text: repairText }]
 
         const callId = `mgr_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
         const workDir = join(effectiveDataDir, 'runs', callId)
@@ -732,7 +800,9 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           callPrompt: string,
           gateTurnId: string,
           callWorkDir: string,
-          logPath: string
+          logPath: string,
+          // 会话车道的段落装配；一次性车道不用它
+          sessionSegments?: (info: BotTurnSegmentsInfo) => BotPromptSegment[]
         ) => {
           if (input.turnId && !managerTurnLeaseHeld(options.store, input.projectId, input.turnId, managerRuntimeNowIso(options.now))) {
             auditStaleManagerTurnLease(options.store, input.projectId, input.turnId)
@@ -753,21 +823,15 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             let cliRes: { data: unknown; modelUsed: string | null }
             if (sessionPort) {
               // 信封回合，同一条 bot 会话：模型输出仍是 MANAGER_TURN_JSON_SCHEMA，
-              // 解析失败留给外层格式修复循环再调一次（这里不开 runBotTurn 自己的 repair）
-              const turnAudience = currentTurnAudience(input.projectId) ?? 'team'
+              // 解析失败留给外层格式修复循环再调一次（这里不开 runBotTurn 自己的 repair）。
+              // 段落由 runBotTurn 按台账裁剪并装配（会话上下文注入规格 §5.1）；说明块此前
+              // 已给且未变化的那一次不重复进会话。
               const turn = await runBotTurn({
                 store: options.store,
                 sessions: sessionPort,
                 projectId: input.projectId,
                 binding: input.binding,
-                // 引擎交接摘要只在首回合整篇带一次（v1.5 交接压缩 spec §4.5）：之后原生
-                // 会话里已经有了；修复那一次沿用原提示词，与既有格式修复行为一致
-                buildPrompt: (isFirstTurn) => {
-                  if (!isFirstTurn) return callPrompt
-                  const summary = findLatestSuccessfulSummary(options.store, input.projectId, turnAudience)
-                  if (!summary) return callPrompt
-                  return [callPrompt, ...renderPreviousSummarySection(summary)].join('\n')
-                },
+                segments: sessionSegments ?? fullAssemblySegments,
                 jsonSchema: MANAGER_TURN_JSON_SCHEMA,
                 zodSchema: ManagerTurnWireSchema,
                 timeoutMs,
@@ -842,18 +906,32 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             throw err
           }
           // spec 5.3：模型输出整体读不了（取不出 JSON / 顶层结构不对）时，带着不合格项
-          // 与原输出再调一次，只改一次；这一次调用同样先过费用门禁并记账
+          // 与原输出再调一次，只改一次；这一次调用同样先过费用门禁并记账。
+          // 会话车道只发两段（§5.4）：说明块与上下文已经在原生会话里，重复发送会把台账
+          // 省下的体积又吃回去；一次性车道照旧带原提示词全文。
           const issues = collectRepairIssues(err)
+          const previousOutput = errorRawOutput(err) ?? ''
           const repairDir = join(workDir, 'repair')
           if (sessionPort) mkdirSync(repairDir, { recursive: true })
-          const repairPrompt = buildRepairPrompt(prompt, issues, errorRawOutput(err) ?? '')
+          const repairText = buildSessionRepairPrompt(
+            issues,
+            previousOutput.length > 0 ? previousOutput : undefined
+          )
+          const sessionRepair = sessionPort
+            ? (info: BotTurnSegmentsInfo) => sessionRepairSegments(info, repairText)
+            : null
+          // 会话车道不发这份文本（callOnce 在会话车道只用段落）；一次性车道照旧带原提示词全文
+          const repairPrompt = sessionRepair
+            ? [PLATFORM_RULES, repairText].join('\n\n')
+            : buildRepairPrompt(prompt, issues, previousOutput)
           let second
           try {
             second = await callOnce(
               repairPrompt,
               `${gateTurnId}_repair`,
               repairDir,
-              join(repairDir, 'run.log')
+              join(repairDir, 'run.log'),
+              sessionRepair ?? undefined
             )
           } catch (err2) {
             logTurn(

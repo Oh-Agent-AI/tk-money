@@ -16,6 +16,7 @@ import {
 } from '../../shared/contracts'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { removeContextIndexRow, syncContextIndexForMemory } from '../search/context-index'
 
 // ==================== 行映射 ====================
 
@@ -310,13 +311,17 @@ export function createProjectMemory(
     }
     approvedContentHash = createHash('sha256').update(content).digest('hex')
   }
-  store.db
-    .prepare(
-      `INSERT INTO project_memory (id, project_id, content, source, source_retrospective_id, created_at, approved_content_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(id, input.projectId, content, source, input.sourceRetrospectiveId ?? null, createdAt, approvedContentHash)
-  return getProjectMemory(store, id)!
+  // 记忆与检索索引同事务写入（规格 §6.8）：包一层保存点，外层没有事务时也能原子提交
+  return withTransaction(store, () => {
+    store.db
+      .prepare(
+        `INSERT INTO project_memory (id, project_id, content, source, source_retrospective_id, created_at, approved_content_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.projectId, content, source, input.sourceRetrospectiveId ?? null, createdAt, approvedContentHash)
+    syncContextIndexForMemory(store, { id, projectId: input.projectId, content, createdAt })
+    return getProjectMemory(store, id)!
+  })
 }
 
 /** 修改一条记忆的内容；不改动来源与创建时间，编辑不改变排序 */
@@ -331,20 +336,24 @@ export function updateProjectMemoryContent(
   }
   const normalized = normalizeMemoryContent(content, true)
   if (normalized === existing.content) return existing
-  store.db
-    .prepare('UPDATE project_memory SET content = ?, approved_content_hash = NULL WHERE id = ?')
-    .run(normalized, id)
-  store.recordActivity({
-    projectId: existing.projectId,
-    actor: 'user',
-    action: 'memory.update',
-    eventType: 'project_memory_updated',
-    decision: 'allowed',
-    reason: '人工修改项目记忆',
-    before: { id: existing.id, content: existing.content, source: existing.source, approvedContentHash: existing.approvedContentHash },
-    after: { id: existing.id, content: normalized, source: existing.source, approvedContentHash: null }
+  return withTransaction(store, () => {
+    store.db
+      .prepare('UPDATE project_memory SET content = ?, approved_content_hash = NULL WHERE id = ?')
+      .run(normalized, id)
+    // 内容变了要重写索引行（源哈希变了）；批准状态由查询时现算，这里不用管
+    syncContextIndexForMemory(store, { id: existing.id, projectId: existing.projectId, content: normalized, createdAt: existing.createdAt })
+    store.recordActivity({
+      projectId: existing.projectId,
+      actor: 'user',
+      action: 'memory.update',
+      eventType: 'project_memory_updated',
+      decision: 'allowed',
+      reason: '人工修改项目记忆',
+      before: { id: existing.id, content: existing.content, source: existing.source, approvedContentHash: existing.approvedContentHash },
+      after: { id: existing.id, content: normalized, source: existing.source, approvedContentHash: null }
+    })
+    return getProjectMemory(store, id)!
   })
-  return getProjectMemory(store, id)!
 }
 
 export interface ReconfirmProjectMemoryOptions {
@@ -361,6 +370,7 @@ export interface ReconfirmProjectMemoryOptions {
  * - 只写新的 approvedContentHash（当前 content 的 sha256），不改 content；
  * - 写 memory.reconfirm 审计：beforeJson/afterJson 含前后内容与 hash，metadata 含说明、操作者与时间。
  * 未调用本函数之前，编辑过的记忆 hash 为空，confirmedLessons / Planner 不会引用它。
+ * 记忆内容不变，检索索引不用动（批准状态由查询时按 isApprovedRetroMemory 现算，规格 §6.5）。
  */
 export function reconfirmProjectMemoryContent(
   store: AdeStore,
@@ -438,8 +448,11 @@ export function deleteProjectMemory(store: AdeStore, id: string): ProjectMemoryE
   if (!existing) {
     return null
   }
-  store.db.prepare('DELETE FROM project_memory WHERE id = ?').run(id)
-  return existing
+  return withTransaction(store, () => {
+    store.db.prepare('DELETE FROM project_memory WHERE id = ?').run(id)
+    removeContextIndexRow(store, 'memory', id)
+    return existing
+  })
 }
 
 export function listProjectMemory(store: AdeStore, projectId: string): ProjectMemoryEntry[] {

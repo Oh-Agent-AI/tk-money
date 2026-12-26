@@ -11,6 +11,14 @@ import type {
   AdeWorkflowRetryOutcome,
   AdeWorkflowStatusOutcome
 } from '../mcp/bot-tools'
+import {
+  capContextReadOutcome,
+  capContextSearchOutcome,
+  type AdeContextReadOutcome,
+  type AdeContextSearchOutcome
+} from '../mcp/context-tools'
+import { isContextIndexKind, type ContextIndexKind } from '../search/context-index'
+import { readContextItem, searchContext } from '../search/context-query'
 import type { RunItemStatus, WorkflowBatchStatus, WorkflowHostDeps } from '../executor/workflow-host'
 import type { DecisionOutcome } from '../workflow/run'
 import { getProjectWorkflowHost } from '../executor/workflow-host'
@@ -733,9 +741,62 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
           summary: `条目 ${args.itemId} 已重新派发：会重新产生付费调用，费用按项目授权照常预占与记账。批次状态：${batchStatusText(status.batchStatus)}。`
         }
       } catch (error) {
-        // 已取消的运行、非失败条目、别的实例推进的运行：协调器的拒绝原样透出
+        // 「已登记在库，但不在本实例内存里」等协调器拒绝原样透出
         return workflowError(error)
       }
+    },
+
+    // 会话上下文检索（V1.5 期二 §6.4/§6.5）：只读，项目身份取会话绑定的项目，
+    // 回合受众按当前回合取（与 projectRead 同一口径），查询层再过项目/受众/批准/状态闸
+    contextSearch(projectId, args): AdeContextSearchOutcome {
+      const result = searchContext(store, {
+        projectId,
+        query: args.query,
+        turnAudience: currentTurnAudience(projectId),
+        kinds: args.kinds?.filter((kind): kind is ContextIndexKind => isContextIndexKind(kind)),
+        since: args.since,
+        until: args.until,
+        taskId: args.taskId,
+        memberId: args.memberId,
+        approvedOnly: args.approvedOnly,
+        sort: args.sort,
+        limit: args.limit,
+        offset: args.offset
+      })
+      return capContextSearchOutcome(result)
+    },
+
+    contextRead(projectId, args): AdeContextReadOutcome {
+      if (!isContextIndexKind(args.kind)) {
+        return { status: 'not_found', reason: `未知记录种类：${args.kind}` }
+      }
+      const found = readContextItem(store, {
+        projectId,
+        kind: args.kind,
+        refId: args.refId,
+        offset: args.offset,
+        turnAudience: currentTurnAudience(projectId)
+      })
+      if (found.status === 'not_found') {
+        return { status: 'not_found', reason: found.reason }
+      }
+      return capContextReadOutcome({
+        status: 'found',
+        kind: found.kind,
+        refId: found.refId,
+        author: found.author,
+        at: found.at,
+        taskId: found.taskId,
+        source: found.source,
+        approvalStatus: found.approvalStatus,
+        recordStatus: found.recordStatus,
+        text: found.text,
+        offset: found.offset,
+        nextOffset: found.nextOffset,
+        totalChars: found.totalChars,
+        ...(found.approvedRetro === undefined ? {} : { approvedRetro: found.approvedRetro }),
+        ...(found.pendingConfirmation === undefined ? {} : { pendingConfirmation: found.pendingConfirmation })
+      })
     }
   }
 }

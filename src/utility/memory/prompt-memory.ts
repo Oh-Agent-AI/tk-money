@@ -104,6 +104,12 @@ export function renderMemoryPromptSection(
       lines.push(`- （管家记录，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
     }
   }
+  // 超窗可达（V1.5 会话上下文期二 §6.6）：有记忆被 30 条 / 2000 字的上限挡在提示词外时，
+  // 在记忆段末写明条数并指向检索工具；只加这一行，不附内容（内容由管家自己查）。
+  const omittedCount = entries.length - inPrompt.length
+  if (omittedCount > 0) {
+    lines.push(`另有 ${omittedCount} 条记忆未列出，用 ade_context_search 查。`)
+  }
   return lines.join('\n')
 }
 
