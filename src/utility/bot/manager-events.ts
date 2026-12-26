@@ -78,6 +78,7 @@ import {
   managerProgressEvidenceFromResult
 } from './manager-longrun'
 import { appendNeedsYou, openTaskAction } from './messages'
+import { explainManagerError } from './manager-error-explainer'
 import {
   readManagerFailureFacts,
   type ManagerFailureFacts
@@ -496,13 +497,18 @@ export function renderManagerEventBatch(
 export function postManagerEventBlockedCard(store: AdeStore, event: ManagerEventRecord): BotMessage {
   const task = store.getTask(event.ref)
   const taskInProject = task && task.projectId === event.projectId ? task : null
+  // 引擎报错原文对 CEO 没有直接意义：先按文本特征说一句人话；原文一个字不改，降为最后一行技术细节
+  const explained = explainManagerError(event.lastError)
+  const lines: string[] = [
+    'Manager 事件处理已暂停，需要你处理。',
+    `事件：${event.eventId}（${event.type}，关联 ${event.ref}）`,
+    `原因：${explained.summary}`
+  ]
+  if (explained.hint) lines.push(`建议：${explained.hint}`)
+  if (explained.detail) lines.push(`技术细节（排查用）：${explained.detail}`)
+  lines.push(`已自动尝试 ${event.attemptCount} 次。处理完原因后，前往项目看板的「项目设置」重试。`)
   return appendNeedsYou(store, event.projectId, {
-    text: [
-      'Manager 事件处理已暂停，需要你处理。',
-      `事件：${event.eventId}（${event.type}，关联 ${event.ref}）`,
-      `原因：${event.lastError ?? '自动处理失败'}`,
-      `已自动尝试 ${event.attemptCount} 次。处理完原因后，前往项目看板的「项目设置」重试。`
-    ].join('\n'),
+    text: lines.join('\n'),
     ...(taskInProject ? { actions: [openTaskAction(taskInProject.id)], taskId: taskInProject.id } : {})
   })
 }
