@@ -9,7 +9,7 @@
  *   即使策略开关全开也会被 authorizeManagerAction 拒绝。
  */
 import { createHash } from 'node:crypto'
-import type { SkillMeta, Task, TaskStatus } from '../../shared/contracts'
+import type { RuntimeProviderId, RuntimeTestResult, SkillMeta, Task, TaskStatus } from '../../shared/contracts'
 import {
   MANAGER_ACTION_TIER,
   MANAGER_ERROR_CODES,
@@ -97,16 +97,26 @@ import {
   assignTeamMemberTask,
   buildTeamMemberManualRoutes,
   deactivateTeamMember,
+  evaluateMemberEngineDeliveryVerification,
   evaluateTeamMemberBudgetAvailability,
   evaluateTeamMemberRuntimeAvailability,
   getTeamMemberById,
   getTeamMemberRow,
   inviteTeamMember,
+  listTeamMemberDirectory,
   pickTeamMemberRuntime,
   teamMemberVersion,
   validateTeamMemberTools,
   type TeamMemberLifecyclePorts
 } from '../db/team-member-lifecycle'
+import { listTeamMembers } from '../db/team-collaboration'
+import {
+  ManagerCostDeniedError,
+  ManagerTurnCostBudgetError,
+  authorizeManagerModelCall,
+  recordManagerModelCallResult
+} from './manager-cost-gate'
+import { runMemberDeliveryLiveTest } from '../runtime/member-delivery-live-test'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_plan',
@@ -162,6 +172,8 @@ export interface ManagerActionToolOptions {
   afterPlanPatchGraphValidation?: () => void
   /** D5-E E3：组队生命周期 Runtime/预算只读预检端口（生产默认走真实 Runtime 探测缓存与费用授权） */
   teamMemberLifecyclePorts?: TeamMemberLifecyclePorts
+  /** 测试注入：team_member_invite 的成员交付实测执行器（默认走真实 runMemberDeliveryLiveTest） */
+  memberDeliveryLiveTestRunner?: (runtimeId: RuntimeProviderId) => Promise<RuntimeTestResult>
   memberExecutionPorts?: import('../db/member-execution-control').MemberExecutionPorts
 }
 
@@ -622,11 +634,73 @@ function recordTeamActionBlockedAudit(
   return receipt
 }
 
-function performTeamMemberInvite(
+const OPEN_MEMBER_TASK_STATUSES: ReadonlySet<string> = new Set(['todo', 'running', 'needs_you', 'review'])
+
+interface DuplicateMemberCandidate {
+  memberId: string
+  shortId: string | null
+  displayName: string
+  role: string
+  runtimeId: string | null
+  status: string
+  openTasks: number
+}
+
+/** 同项目 active agent 中同 display_name（忽略大小写与首尾空白）或同 role 的成员（V1.5 §5.3 去重）。 */
+function findDuplicateMemberCandidates(
+  store: AdeStore,
+  projectId: string,
+  displayName: string,
+  role: string | undefined
+): DuplicateMemberCandidate[] {
+  const normalizedName = displayName.trim().toLowerCase()
+  const normalizedRole = (role?.trim() || 'general').toLowerCase()
+  const directory = listTeamMemberDirectory(store, projectId)
+  const tasks = store.listTasks(projectId)
+  return listTeamMembers(store, projectId)
+    .filter(
+      (member) =>
+        member.kind === 'agent' &&
+        member.status === 'active' &&
+        (member.displayName.trim().toLowerCase() === normalizedName ||
+          (member.role || 'general').trim().toLowerCase() === normalizedRole)
+    )
+    .map((member) => {
+      const summary = directory.find((entry) => entry.memberId === member.id)
+      return {
+        memberId: member.id,
+        shortId: summary?.shortId ?? null,
+        displayName: member.displayName,
+        role: member.role,
+        runtimeId: summary?.runtimeId ?? member.runtimeBindingRef ?? null,
+        status: member.status,
+        openTasks: tasks.filter(
+          (task) => task.assigneeMemberId === member.id && OPEN_MEMBER_TASK_STATUSES.has(task.status)
+        ).length
+      }
+    })
+}
+
+interface TeamMemberInviteReadinessContext {
+  runtimePick: ReturnType<typeof pickTeamMemberRuntime>
+  runtimeId: string
+  runtimeCheck: ReturnType<typeof evaluateTeamMemberRuntimeAvailability>
+  budget: ReturnType<typeof evaluateTeamMemberBudgetAvailability>
+  managerEnabled: boolean
+  manualRoutes: ReturnType<typeof buildTeamMemberManualRoutes>
+  readinessData: Record<string, unknown>
+}
+
+type TeamMemberInviteReadinessResult =
+  | { blocked: ManagerActionReceipt; ctx?: undefined }
+  | { blocked: null; ctx: TeamMemberInviteReadinessContext }
+
+/** team_member_invite 的同步只读预检（manager 开关 / Runtime / 预算 / 去重 / 工具授权）；阻塞时回执已记账。 */
+function prepareTeamMemberInviteReadiness(
   options: ManagerActionToolOptions,
   envelope: ManagerActionEnvelope,
   payload: Extract<ManagerActionEnvelope['action'], { kind: 'team_member_invite' }>['payload']
-): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
+): TeamMemberInviteReadinessResult {
   const { store, projectId } = options
   const ports = options.teamMemberLifecyclePorts
   // 没指定引擎时按能力档案选（§2.1）；给了就按给的。readinessData 带上来源与说明（§2.3）
@@ -658,15 +732,14 @@ function performTeamMemberInvite(
   } catch (err) {
     if (err instanceof TeamMemberLifecycleError) {
       return {
-        receipt: recordTeamActionBlockedAudit(
+        blocked: recordTeamActionBlockedAudit(
           options,
           envelope,
           'rejected',
           err.code,
           `超授权工具被拒绝，未创建成员：${err.message}。用户仍可手工增员或群内讨论。`,
           { ...readinessData, manualRoutes }
-        ),
-        wakeWorkflow: false
+        )
       }
     }
     throw err
@@ -674,7 +747,7 @@ function performTeamMemberInvite(
 
   if (!managerEnabled) {
     return {
-      receipt: recordTeamActionBlockedAudit(
+      blocked: recordTeamActionBlockedAudit(
         options,
         envelope,
         'approval_required',
@@ -683,33 +756,185 @@ function performTeamMemberInvite(
           (runtimeCheck.available ? '' : `另需注意 Runtime 待配置：${runtimeCheck.reason ?? ''}`) +
           (budget.status !== 'ok' ? `另需注意预算/额度：${budget.reason ?? ''}` : ''),
         readinessData
-      ),
-      wakeWorkflow: false
+      )
     }
   }
   if (!runtimeCheck.available) {
     return {
-      receipt: recordTeamActionBlockedAudit(
+      blocked: recordTeamActionBlockedAudit(
         options,
         envelope,
         'approval_required',
         'TEAM_RUNTIME_UNAVAILABLE',
         `Runtime 待配置：${runtimeCheck.reason ?? `Runtime ${runtimeId} 不可用`}。未自动扩员或启动推理；用户仍可手工增员或群内讨论。`,
         readinessData
-      ),
-      wakeWorkflow: false
+      )
     }
   }
   if (budget.status !== 'ok') {
     const code = budget.reasonCode ?? 'BUDGET_INSUFFICIENT'
     return {
-      receipt: recordTeamActionBlockedAudit(
+      blocked: recordTeamActionBlockedAudit(
         options,
         envelope,
         'approval_required',
         code,
         `预算/额度待批准或计费授权待确认：${budget.reason ?? '预算不足'}。未自动扩员或启动推理；用户仍可手工增员或群内讨论。`,
         readinessData
+      )
+    }
+  }
+
+  // V1.5 管家自主运营 §5.3 去重：同名或同角色已有 active 成员时，未声明复用或并行理由就拒绝并列出候选。
+  const duplicateCandidates = findDuplicateMemberCandidates(store, projectId, payload.displayName, payload.role)
+  const wantsReuse = payload.reuseExisting === true
+  const wantsParallel = payload.separateIdentity === true && Boolean(payload.parallelReason?.trim())
+  if (duplicateCandidates.length > 0 && !wantsReuse && !wantsParallel) {
+    const candidateList = duplicateCandidates
+      .map(
+        (candidate) =>
+          `「${candidate.displayName}」(#${candidate.shortId ?? '?'}，id=${candidate.memberId}，角色 ${candidate.role || '未标'}，引擎 ${candidate.runtimeId ?? '未绑'}，状态 ${candidate.status}，在办任务 ${candidate.openTasks})`
+      )
+      .join('；')
+    return {
+      blocked: recordTeamActionBlockedAudit(
+        options,
+        envelope,
+        'rejected',
+        'TEAM_MEMBER_DUPLICATE',
+        `已有同名或同角色的 active 成员：${candidateList}。未创建新成员；如要复用请传 reuseExisting: true，确需并行独立身份请同时传 separateIdentity: true 与 parallelReason，否则请先查看 get_team`,
+        { ...readinessData, candidates: duplicateCandidates, suggestion: 'reuseExisting' }
+      )
+    }
+  }
+
+  return {
+    blocked: null,
+    ctx: { runtimePick, runtimeId, runtimeCheck, budget, managerEnabled, manualRoutes, readinessData }
+  }
+}
+
+/**
+ * V1.5 管家自主运营 §5.3 绑定门 + §12 第 1 项：引擎没有当前身份与契约版本的 passed 交付实测时，
+ * 宿主在已有预算与授权内自动跑一次交付实测（算模型调用，占预算）；超预算 / 未授权 → approval_required + 待办卡。
+ * 在事务之外异步执行（真实模型调用不应持有数据库写事务）；通过后返回 null，由正常事务完成建成员。
+ */
+async function prepareTeamMemberInviteExecution(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: Extract<ManagerActionEnvelope['action'], { kind: 'team_member_invite' }>['payload']
+): Promise<ManagerActionReceipt | null> {
+  const prepared = prepareTeamMemberInviteReadiness(options, envelope, payload)
+  if (prepared.blocked) return prepared.blocked
+  const { ctx } = prepared
+  const { store, projectId } = options
+  const { runtimeId, readinessData } = ctx
+  let delivery = evaluateMemberEngineDeliveryVerification(store, runtimeId)
+  if (delivery.verified) return null
+
+  let spend: ReturnType<typeof authorizeManagerModelCall>
+  try {
+    spend = authorizeManagerModelCall(store, {
+      projectId,
+      runtimeId,
+      turnId: `member_delivery_live_test:${envelope.actionId}`,
+      iteration: 1
+    })
+  } catch (err) {
+    if (err instanceof ManagerCostDeniedError || err instanceof ManagerTurnCostBudgetError) {
+      const message =
+        `管家为邀请成员「${payload.displayName}」自动实测引擎 ${runtimeId} 的交付能力需要 CEO 批准：${err.message}。` +
+        '未执行实测，也未创建成员；批准预算或计费授权后可重试。'
+      appendNeedsYou(store, projectId, { text: message })
+      return recordTeamActionBlockedAudit(
+        options,
+        envelope,
+        'approval_required',
+        'TEAM_DELIVERY_TEST_APPROVAL_REQUIRED',
+        message,
+        {
+          ...readinessData,
+          deliveryTest: { runtimeId, status: 'not_run', approvalRequired: true, reason: err.message }
+        }
+      )
+    }
+    throw err
+  }
+  let probeResult: RuntimeTestResult
+  try {
+    const runner =
+      options.memberDeliveryLiveTestRunner ??
+      ((id: RuntimeProviderId) => runMemberDeliveryLiveTest(store, id))
+    probeResult = await runner(runtimeId as RuntimeProviderId)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    probeResult = {
+      runtimeId: runtimeId as RuntimeProviderId,
+      ok: false,
+      durationMs: 0,
+      version: null,
+      output: `实测失败：${message}`,
+      error: message
+    }
+  }
+  recordManagerModelCallResult(store, spend, {
+    outcome: 'returned',
+    ...(probeResult.error ? { error: probeResult.error } : {})
+  })
+  delivery = evaluateMemberEngineDeliveryVerification(store, runtimeId)
+  if (!probeResult.ok || !delivery.verified) {
+    const failureReason = probeResult.error ?? delivery.reason ?? '交付实测未通过'
+    return recordTeamActionBlockedAudit(
+      options,
+      envelope,
+      'rejected',
+      'MEMBER_RUNTIME_NOT_VERIFIED',
+      `引擎 ${runtimeId} 未通过成员交付实测，未创建成员：${failureReason}。${delivery.resolution ?? '请换用已通过实测的引擎或先完成实测。'}`,
+      {
+        ...readinessData,
+        deliveryTest: {
+          runtimeId,
+          status: probeResult.ok ? delivery.liveTestStatus : 'failed',
+          attempted: true,
+          reason: failureReason
+        }
+      }
+    )
+  }
+  return null
+}
+
+function performTeamMemberInvite(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: Extract<ManagerActionEnvelope['action'], { kind: 'team_member_invite' }>['payload']
+): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
+  const prepared = prepareTeamMemberInviteReadiness(options, envelope, payload)
+  if (prepared.blocked) {
+    return { receipt: prepared.blocked, wakeWorkflow: false }
+  }
+  const { ctx } = prepared
+  const { store, projectId } = options
+  const ports = options.teamMemberLifecyclePorts
+  const { runtimeId, readinessData } = ctx
+  const delivery = evaluateMemberEngineDeliveryVerification(store, runtimeId)
+  if (!delivery.verified) {
+    return {
+      receipt: recordTeamActionBlockedAudit(
+        options,
+        envelope,
+        'rejected',
+        'MEMBER_RUNTIME_NOT_VERIFIED',
+        `引擎 ${runtimeId} 未通过成员交付实测，未创建成员：${delivery.reason ?? '交付实测未通过'}。${delivery.resolution ?? ''}`,
+        {
+          ...readinessData,
+          deliveryTest: {
+            runtimeId,
+            status: delivery.liveTestStatus,
+            verified: false,
+            reason: delivery.reason
+          }
+        }
       ),
       wakeWorkflow: false
     }
@@ -747,7 +972,15 @@ function performTeamMemberInvite(
       actionId: envelope.actionId,
       status: 'applied',
       reason: inviteResultSummaryText(result),
-      data: result
+      data: {
+        ...result,
+        deliveryTest: {
+          runtimeId,
+          status: delivery.liveTestStatus,
+          verified: delivery.verified,
+          attempted: true
+        }
+      }
     },
     wakeWorkflow: false
   }
@@ -1939,6 +2172,49 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
           }
           if (outcome.wakeWorkflow) options.startWorkflow?.(projectId)
           return outcome.receipt
+        } catch (err) {
+          if (err instanceof ManagerActionAuthorizationError) {
+            return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, err.decision), safeEnvelope)
+          }
+          return {
+            actionId: safeEnvelope.actionId,
+            status: 'rejected',
+            reason: '动作执行失败：' + (err instanceof Error ? err.message : String(err))
+          }
+        }
+      }
+      if (safeEnvelope.action.kind === 'team_member_invite') {
+        // team_member_invite 的自动交付实测是真实模型调用（慢、要记账），必须在写事务之外先完成；
+        // 通过后由下面的正常事务完成成员创建与账本（performTeamMemberInvite 内再次校验实测已通过）。
+        try {
+          authorizeForWrite(safeEnvelope)
+          const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
+          if (freshVersion === null) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'rejected',
+              reason: withCode(
+                `无法读取目标 ${safeEnvelope.targetRef} 的当前版本`,
+                MANAGER_ERROR_CODES.ACTION_TARGET_INVALID
+              )
+            }
+          }
+          if (freshVersion !== safeEnvelope.expectedVersion) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'conflict',
+              reason: withCode(
+                `版本冲突：预期 ${safeEnvelope.expectedVersion}，当前 ${freshVersion}`,
+                MANAGER_ERROR_CODES.ACTION_STALE_VERSION
+              )
+            }
+          }
+          const blockedReceipt = await prepareTeamMemberInviteExecution(
+            options,
+            safeEnvelope,
+            safeEnvelope.action.payload
+          )
+          if (blockedReceipt) return blockedReceipt
         } catch (err) {
           if (err instanceof ManagerActionAuthorizationError) {
             return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, err.decision), safeEnvelope)

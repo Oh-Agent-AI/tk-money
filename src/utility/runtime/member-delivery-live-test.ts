@@ -22,7 +22,7 @@ import {
   genericSingleDeliveryPromptInstruction,
   parseMemberDeliveryLiveTestPayload
 } from '../executor/generic-agent'
-import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { detectInstalledRuntimes, resolveCliCommand, type ResolvedCommand } from './cli-detector'
 import { type BrainCliRuntimeId, runStructuredCli } from './cli-runner'
 import {
   currentEngineIdentityForRuntime,
@@ -115,7 +115,20 @@ export async function runMemberDeliveryLiveTest(
   options: MemberDeliveryLiveTestOptions = {}
 ): Promise<RuntimeTestResult> {
   const startedAt = Date.now()
-  const identity = memberDeliveryIdentityFor(runtimeId, options)
+  let identity: EngineIdentity
+  if (options.identity) {
+    identity = memberDeliveryIdentityFor(runtimeId, options)
+  } else if (options.cliRunnerOverride) {
+    identity = currentEngineIdentityForRuntime(runtimeId)
+  } else {
+    // 生产默认路径：先用探测缓存确认当前身份（缓存为空时会补一次探测；已有则只读）
+    try {
+      await detectInstalledRuntimes()
+    } catch {
+      // 探测失败按 unresolved 身份处理（不伪造身份）
+    }
+    identity = currentEngineIdentityForRuntime(runtimeId)
+  }
   const writeResult = (ok: boolean, detail: string | null, output: string): RuntimeTestResult => {
     recordMemberDeliveryLiveTestResult(store, runtimeId, {
       status: ok ? 'passed' : 'failed',

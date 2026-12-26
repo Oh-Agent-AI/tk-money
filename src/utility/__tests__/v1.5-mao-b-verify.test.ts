@@ -38,11 +38,32 @@ import {
   reverifyStaleProtocolsOnStartup
 } from '../runtime/protocol-reverify'
 import {
+  assignTeamMemberTask,
   evaluateTeamMemberRuntimeAvailability,
-  inviteTeamMember
+  inviteTeamMember,
+  memberEngineWorkReadiness
 } from '../db/team-member-lifecycle'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
+import {
+  DEFAULT_MANAGER_POLICY,
+  type ManagerActionProposal,
+  type ManagerActionReceipt
+} from '../../shared/manager-contracts'
+import { bindManagerActionProposal } from '../bot/manager-actions'
+import { createManagerActionTool } from '../bot/manager-executor'
+import { updateManagerSettings } from '../db/manager-policy'
+import {
+  confirmCostAuthorization,
+  revokeCostAuthorization
+} from '../db/cost-authorization'
+import { executeManagementTool } from '../bot/management-tools'
+import { listTeamMembers } from '../db/team-collaboration'
+import {
+  MemberProfileError,
+  createMemberProfileRepository
+} from '../members/member-profile-repository'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 // 探测缓存替身：档案只 peek 这份快照；B2 的服务路径仍走真实检测（用假 CLI + 解析器覆盖）
 const cacheStub: { snapshot: { probedAt: string; runtimes: RuntimeInfo[] } | null } = {
@@ -646,5 +667,443 @@ describe('B5 stale 在 defaultRuntimeAvailability 里算可用', () => {
     const unavailable = evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId)
     expect(unavailable.available).toBe(false)
     expect(unavailable.reason).toContain('缺少登录授权')
+  })
+})
+
+// ==================== C2 邀请自动实测 / 批准 ====================
+
+describe('C2 team_member_invite 指向没实测的引擎', () => {
+  function inviteEnvelope(
+    projectId: string,
+    actionId: string,
+    payload: Record<string, unknown>
+  ): ReturnType<typeof bindManagerActionProposal> {
+    const proposal = {
+      actionId,
+      targetRef: projectId,
+      expectedVersion: 0,
+      reason: 'MAO-B 测试邀请',
+      action: { kind: 'team_member_invite', payload }
+    } as unknown as ManagerActionProposal
+    return bindManagerActionProposal(projectId, proposal)
+  }
+
+  function setupInvite(options: { auth?: 'free' | 'revoked' } = {}) {
+    const store = newStore()
+    const projectId = store.createProject({
+      name: 'C2 邀请项目',
+      category: 'SaaS',
+      budgetDailyUsd: 50,
+      budgetMonthlyUsd: 1500
+    }).id
+    updateManagerSettings(store, projectId, {
+      enabled: true,
+      policy: { autoTeamMemberLifecycle: true }
+    })
+    if (options.auth === 'revoked') {
+      revokeCostAuthorization(store, projectId, 'C2 测试撤销授权')
+    } else {
+      confirmCostAuthorization(store, {
+        projectId,
+        billingMode: 'free',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 0
+      })
+    }
+    const codex = cacheInfo({
+      id: 'cli_codex',
+      resolvedPath: '/tmp/mao-b-codex',
+      version: 'codex 1.0.0'
+    })
+    seedCache(codex)
+    const policy = { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: true }
+    return { store, projectId, codex, policy }
+  }
+
+  it('C2a 宿主在预算内自动跑一次交付实测；通过后成员创建并绑定，费用入账', async () => {
+    const { store, projectId, codex, policy } = setupInvite()
+    const tool = createManagerActionTool({
+      store,
+      projectId,
+      policy,
+      memberDeliveryLiveTestRunner: (runtimeId) =>
+        runMemberDeliveryLiveTest(store, runtimeId, {
+          cliRunnerOverride: fakeCliRunner({ summary: '交付完成', body: '这是完整正文' }),
+          identity: { resolvedPath: codex.resolvedPath, version: codex.version }
+        })
+    })
+    const receipt = await tool.execute(
+      inviteEnvelope(projectId, 'c2-pass', {
+        displayName: '实测通过成员',
+        role: 'research',
+        runtimeId: 'cli_codex'
+      })
+    )
+    expect(receipt.status).toBe('applied')
+    const data = receipt.data as {
+      memberId: string
+      runtimeId: string
+      deliveryTest: { attempted: boolean; verified: boolean; status: string }
+    }
+    expect(data.runtimeId).toBe('cli_codex')
+    expect(data.deliveryTest).toMatchObject({ attempted: true, verified: true, status: 'passed' })
+    const members = listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')
+    expect(members).toHaveLength(1)
+    expect(members[0]!.id).toBe(data.memberId)
+    expect(members[0]!.runtimeBindingRef).toBe('cli_codex')
+    const liveTest = listRuntimeLiveTestObservations(store).cli_codex!
+    expect(liveTest.status).toBe('passed')
+    expect(liveTest.engineIdentityKey).toBe(identityKeyFor(codex))
+    // 实测算模型调用：记了一笔自动化调用凭证
+    const costRows = store.db
+      .prepare("SELECT id, provider, cost_source FROM cost_entries WHERE project_id = ? AND source = 'automation'")
+      .all(projectId) as Array<{ id: string; provider: string; cost_source: string }>
+    expect(costRows.length).toBeGreaterThanOrEqual(1)
+    expect(costRows[0]!.provider).toBe('cli_codex')
+    expect(costRows[0]!.cost_source).toBe('free')
+  })
+
+  it('C2b 自动实测失败 → 拒绝、不创建成员、回执带失败原因', async () => {
+    const { store, projectId, codex, policy } = setupInvite()
+    const tool = createManagerActionTool({
+      store,
+      projectId,
+      policy,
+      memberDeliveryLiveTestRunner: (runtimeId) =>
+        runMemberDeliveryLiveTest(store, runtimeId, {
+          cliRunnerOverride: fakeCliRunner({ body: '只有正文没有摘要' }),
+          identity: { resolvedPath: codex.resolvedPath, version: codex.version }
+        })
+    })
+    const receipt = await tool.execute(
+      inviteEnvelope(projectId, 'c2-fail', {
+        displayName: '实测失败成员',
+        role: 'research',
+        runtimeId: 'cli_codex'
+      })
+    )
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain('交付缺 summary')
+    expect(receipt.reason).toContain('MEMBER_RUNTIME_NOT_VERIFIED')
+    expect(listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')).toHaveLength(0)
+    const liveTest = listRuntimeLiveTestObservations(store).cli_codex!
+    expect(liveTest.status).toBe('failed')
+    expect(liveTest.detail).toContain('交付缺 summary')
+  })
+
+  it('C2c 需批准而未获批 → approval_required + 待办卡，不创建成员、不调用实测', async () => {
+    const { store, projectId, policy } = setupInvite({ auth: 'revoked' })
+    const runner = vi.fn(async () => {
+      throw new Error('不应调用实测')
+    })
+    let needsYouCount = 0
+    const tool = createManagerActionTool({
+      store,
+      projectId,
+      policy,
+      // 模拟既有预算预检端口放行，但真实费用门禁仍是撤销状态
+      teamMemberLifecyclePorts: {
+        budgetAvailability: () => ({ status: 'ok', reasonCode: null, reason: null })
+      },
+      memberDeliveryLiveTestRunner: runner as never
+    })
+    const receipt = await tool.execute(
+      inviteEnvelope(projectId, 'c2-approval', {
+        displayName: '待批准实测成员',
+        role: 'research',
+        runtimeId: 'cli_codex'
+      })
+    )
+    expect(receipt.status).toBe('approval_required')
+    const data = receipt.data as { reasonCode?: string }
+    expect(data.reasonCode).toBe('TEAM_DELIVERY_TEST_APPROVAL_REQUIRED')
+    expect(runner).not.toHaveBeenCalled()
+    expect(listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')).toHaveLength(0)
+    const messages = store.listBotMessages(projectId)
+    needsYouCount = messages.filter((message) => message.kind === 'needs_you').length
+    expect(needsYouCount).toBeGreaterThanOrEqual(1)
+    expect(messages.find((message) => message.kind === 'needs_you')!.text).toContain('需要 CEO 批准')
+  })
+})
+
+// ==================== C3 存量成员实测状态与 readiness ====================
+
+describe('C3 存量成员绑着未实测引擎', () => {
+  it('get_team 显示未实测；readiness 返回未验证；实测通过后两者都通过', () => {
+    const store = newStore()
+    const projectId = store.createProject({ name: 'C3 存量项目', category: 'SaaS' }).id
+    const member = inviteTeamMember(store, {
+      projectId,
+      displayName: '存量写手',
+      role: 'creative',
+      runtimeId: 'cli_codex',
+      separateIdentity: true
+    })
+
+    const beforeTeam = executeManagementTool('get_team', {}, { store, projectId })
+    expect(beforeTeam.ok).toBe(true)
+    if (!beforeTeam.ok) return
+    const beforeData = beforeTeam.result as {
+      members: Array<{ memberId: string; engineLiveTest: { status: string; verified: boolean; runtimeId: string | null } }>
+    }
+    const beforeMember = beforeData.members.find((item) => item.memberId === member.memberId)!
+    expect(beforeMember.engineLiveTest.status).toBe('not_run')
+    expect(beforeMember.engineLiveTest.verified).toBe(false)
+    expect(beforeMember.engineLiveTest.runtimeId).toBe('cli_codex')
+
+    const beforeReadiness = memberEngineWorkReadiness(store, projectId, member.memberId)
+    expect(beforeReadiness.ready).toBe(false)
+    expect(beforeReadiness.runtimeId).toBe('cli_codex')
+    expect(beforeReadiness.code).toBe('MEMBER_RUNTIME_NOT_VERIFIED')
+    expect(beforeReadiness.reason).toBeTruthy()
+    expect(beforeReadiness.resolution).toBeTruthy()
+
+    // 实测通过（当前身份 = unresolved:cli_codex，与未探测缓存一致）
+    seedPassedMemberDeliveryTest(store, 'cli_codex')
+    const afterReadiness = memberEngineWorkReadiness(store, projectId, member.memberId)
+    expect(afterReadiness).toMatchObject({
+      ready: true,
+      runtimeId: 'cli_codex',
+      code: null,
+      liveTestStatus: 'passed'
+    })
+    const afterTeam = executeManagementTool('get_team', {}, { store, projectId })
+    expect(afterTeam.ok).toBe(true)
+    if (!afterTeam.ok) return
+    const afterData = afterTeam.result as {
+      members: Array<{ memberId: string; engineLiveTest: { status: string; verified: boolean } }>
+    }
+    const afterMember = afterData.members.find((item) => item.memberId === member.memberId)!
+    expect(afterMember.engineLiveTest.status).toBe('passed')
+    expect(afterMember.engineLiveTest.verified).toBe(true)
+  })
+
+  it('get_team 单成员分支同样带引擎实测状态', () => {
+    const store = newStore()
+    const projectId = store.createProject({ name: 'C3 单成员项目', category: 'SaaS' }).id
+    const member = inviteTeamMember(store, {
+      projectId,
+      displayName: '单查写手',
+      role: 'creative',
+      runtimeId: 'cli_codex',
+      separateIdentity: true
+    })
+    const result = executeManagementTool('get_team', { memberId: member.memberId }, { store, projectId })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const data = result.result as {
+      member: { memberId: string; engineLiveTest: { status: string; verified: boolean } }
+    }
+    expect(data.member.memberId).toBe(member.memberId)
+    expect(data.member.engineLiveTest.status).toBe('not_run')
+    expect(data.member.engineLiveTest.verified).toBe(false)
+  })
+})
+
+// ==================== C4 去重 ====================
+
+describe('C4 同名 / 同角色去重', () => {
+  function setupDedupe() {
+    const store = newStore()
+    const projectId = store.createProject({
+      name: 'C4 去重项目',
+      category: 'SaaS',
+      budgetDailyUsd: 50,
+      budgetMonthlyUsd: 1500
+    }).id
+    updateManagerSettings(store, projectId, {
+      enabled: true,
+      policy: { autoTeamMemberLifecycle: true }
+    })
+    confirmCostAuthorization(store, {
+      projectId,
+      billingMode: 'free',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0
+    })
+    seedPassedMemberDeliveryTest(store, 'cli_codex')
+    const existing = inviteTeamMember(store, {
+      projectId,
+      displayName: '文案写手',
+      role: 'creative',
+      responsibility: '写文案',
+      runtimeId: 'cli_codex',
+      separateIdentity: true
+    })
+    const task = store.createTask({
+      projectId,
+      taskType: 'general',
+      agentRole: 'creative',
+      title: '文案在办任务'
+    })
+    assignTeamMemberTask(store, { projectId, taskId: task.id, memberId: existing.memberId })
+    const policy = { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: true }
+    return { store, projectId, existing, policy }
+  }
+
+  function inviteEnvelope(projectId: string, actionId: string, payload: Record<string, unknown>) {
+    return bindManagerActionProposal(projectId, {
+      actionId,
+      targetRef: projectId,
+      expectedVersion: 0,
+      reason: 'C4 去重测试',
+      action: { kind: 'team_member_invite', payload }
+    } as unknown as ManagerActionProposal)
+  }
+
+  it('C4a 同名 / 同角色存在且未声明理由 → 拒绝并列出候选', async () => {
+    const { store, projectId, existing, policy } = setupDedupe()
+    const tool = createManagerActionTool({ store, projectId, policy })
+
+    const sameName = await tool.execute(
+      inviteEnvelope(projectId, 'c4-same-name', {
+        displayName: ' 文案写手 ',
+        role: 'other-role',
+        runtimeId: 'cli_codex'
+      })
+    )
+    expect(sameName.status).toBe('rejected')
+    const sameNameData = sameName.data as {
+      reasonCode?: string
+      candidates?: Array<Record<string, unknown>>
+      suggestion?: string
+    }
+    expect(sameNameData.reasonCode).toBe('TEAM_MEMBER_DUPLICATE')
+    expect(sameNameData.suggestion).toBe('reuseExisting')
+    expect(sameNameData.candidates).toHaveLength(1)
+    expect(sameNameData.candidates![0]).toMatchObject({
+      memberId: existing.memberId,
+      displayName: '文案写手',
+      role: 'creative',
+      runtimeId: 'cli_codex',
+      status: 'active',
+      openTasks: 1
+    })
+    expect(sameName.reason).toContain(existing.memberId)
+    expect(sameName.reason).toContain('reuseExisting')
+
+    const sameRole = await tool.execute(
+      inviteEnvelope(projectId, 'c4-same-role', {
+        displayName: '另一名文案',
+        role: 'creative',
+        runtimeId: 'cli_codex'
+      })
+    )
+    expect(sameRole.status).toBe('rejected')
+    expect((sameRole.data as { candidates?: unknown[] }).candidates).toHaveLength(1)
+    expect(listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')).toHaveLength(1)
+  })
+
+  it('C4b reuseExisting 复用现有成员；separateIdentity + parallelReason 允许新建', async () => {
+    const { store, projectId, existing, policy } = setupDedupe()
+    const tool = createManagerActionTool({ store, projectId, policy })
+
+    const reused = await tool.execute(
+      inviteEnvelope(projectId, 'c4-reuse', {
+        displayName: '文案写手',
+        role: 'creative',
+        responsibility: '写文案',
+        runtimeId: 'cli_codex',
+        reuseExisting: true
+      })
+    )
+    expect(reused.status).toBe('applied')
+    expect((reused.data as { memberId: string; reused: boolean }).memberId).toBe(existing.memberId)
+    expect((reused.data as { reused: boolean }).reused).toBe(true)
+
+    const parallel = await tool.execute(
+      inviteEnvelope(projectId, 'c4-parallel', {
+        displayName: '文案写手',
+        role: 'creative',
+        responsibility: '写文案',
+        runtimeId: 'cli_codex',
+        separateIdentity: true,
+        parallelReason: '需要并行试稿'
+      })
+    )
+    expect(parallel.status).toBe('applied')
+    const parallelData = parallel.data as { memberId: string; created: boolean }
+    expect(parallelData.created).toBe(true)
+    expect(parallelData.memberId).not.toBe(existing.memberId)
+    expect(listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')).toHaveLength(2)
+  })
+})
+
+// ==================== C5 其它绑引擎入口 ====================
+
+describe('C5 成员设置 / 手工邀请入口同样要求有效实测', () => {
+  it('C5a 成员设置改绑未实测引擎 → MEMBER_RUNTIME_NOT_VERIFIED；实测通过后可保存', () => {
+    const store = newStore()
+    const projectId = store.createProject({ name: 'C5 设置项目', category: 'SaaS' }).id
+    const member = inviteTeamMember(store, {
+      projectId,
+      displayName: '改绑成员',
+      role: 'research',
+      runtimeId: 'cli_codex',
+      separateIdentity: true
+    })
+    const repo = createMemberProfileRepository(store)
+    let rejected: unknown
+    try {
+      repo.saveRuntimePreference({
+        projectId,
+        memberId: member.memberId,
+        runtimeId: 'cli_dsh',
+        modelOverride: null,
+        effort: null
+      })
+    } catch (error) {
+      rejected = error
+    }
+    expect(rejected).toBeInstanceOf(MemberProfileError)
+    expect((rejected as MemberProfileError).code).toBe('MEMBER_RUNTIME_NOT_VERIFIED')
+    expect(repo.getDetail(projectId, member.memberId)?.runtimePreference?.runtimeId).toBe('cli_codex')
+
+    seedPassedMemberDeliveryTest(store, 'cli_dsh')
+    const saved = repo.saveRuntimePreference({
+      projectId,
+      memberId: member.memberId,
+      runtimeId: 'cli_dsh',
+      modelOverride: 'model-x',
+      effort: 'high'
+    })
+    expect(saved.runtimePreference).toMatchObject({
+      runtimeId: 'cli_dsh',
+      modelOverride: 'model-x',
+      effort: 'high'
+    })
+  })
+
+  it('C5b 手工邀请（manual 入口）未实测引擎被拒绝；实测通过后可创建', () => {
+    const store = newStore()
+    const projectId = store.createProject({ name: 'C5 手工项目', category: 'SaaS' }).id
+    expect(() =>
+      inviteTeamMember(
+        store,
+        {
+          projectId,
+          displayName: '手工未实测成员',
+          role: 'research',
+          runtimeId: 'cli_codex'
+        },
+        { actor: 'user', origin: 'manual' }
+      )
+    ).toThrowError(expect.objectContaining({ code: 'MEMBER_RUNTIME_NOT_VERIFIED' }))
+    expect(listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')).toHaveLength(0)
+
+    seedPassedMemberDeliveryTest(store, 'cli_codex')
+    const created = inviteTeamMember(
+      store,
+      {
+        projectId,
+        displayName: '手工已实测成员',
+        role: 'research',
+        runtimeId: 'cli_codex'
+      },
+      { actor: 'user', origin: 'manual' }
+    )
+    expect(created.created).toBe(true)
+    expect(created.runtimeId).toBe('cli_codex')
+    expect(listTeamMembers(store, projectId).filter((member) => member.kind === 'agent')).toHaveLength(1)
   })
 })
