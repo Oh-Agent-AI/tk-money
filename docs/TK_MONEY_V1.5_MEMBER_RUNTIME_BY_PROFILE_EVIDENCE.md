@@ -149,7 +149,27 @@ E1 不变量：`git diff 9ac0c88 --stat -- src/utility/coordinator/plan-validati
 1. **`TeamMemberRuntimePickSource` 放在 `src/shared/manager-contracts.ts`**，不是规格 §2.1 字面写的 lifecycle 模块：`TeamMemberInviteResult` 在共享层，共享层不能 import utility 层。lifecycle 里 `TeamMemberRuntimePick` 引用共享层类型，语义与规格一致。
 2. **管家没给引擎时，执行器不再把解析结果当显式引擎传给 `inviteTeamMember`**（`payload.runtimeId` 缺省就不传该字段）：否则邀请回执里的来源会永远记成 `explicit`，C1 要求的 `profile_pick` 无从谈起。两条路径各自调 `pickTeamMemberRuntime`，同库同缓存确定性一致（C3 钉住）。代价是管家路径会算两次选择，无副作用（档案绝对只读）。
 3. **重放（replayed）回执的 `runtimeSource` / `runtimeNotes` 按当前库与缓存重新计算**，可能与当初创建成员时的来源不同（例如缓存后来变了）。成员实际绑定的引擎仍以 `memberRuntimeId` 读到的存储值为准（回执 `runtimeId` 字段），来源字段只描述本次请求的选择依据。规格未写重放场景，选了最简单的确定性做法。
-4. **`resolveTeamMemberInviteRuntimeId` 保留导出**（规格 §2.1 要求签名不变），但管家执行器改调 `pickTeamMemberRuntime` 取完整选择结果，仓库内暂无其他调用方。
+4. **`resolveTeamMemberInviteRuntimeId` 已在复核时删除**（`174cc01`）：工人版本按规格 §2.1「签名不变」保留了它的导出，但管家执行器改调 `pickTeamMemberRuntime` 取完整选择结果之后，它在仓库里已无任何调用方（见文末「复核记录」）。
 5. **候选排序的解释**：实测通过 > 握手验证时间 > 最近成功运行 > 名单顺序，是规格 §2.1 步骤 4 的直译；「没验证过的排后面」用空串排在 ISO 时间之后实现（not_applicable 引擎同样排后）。
 6. **降级也另选**：角色绑定只是「尚未探测」时通常所有引擎都尚未探测，结果退回角色绑定（A6）；只有别的引擎已有可用证据才另选。
 7. **契约与绑定**：本包对管家规划出的任务（契约里写了引擎）不起换引擎作用，`plan-validation.ts`、`shared/execution.ts`、`task-executor.ts` 一行未改（E1 有 diff 证据）。
+
+## 复核记录（集成方，2026-12-26）
+
+在工人交付的头 `89dfe80` 上做的，都是实际运行：
+
+- 重跑 `pnpm run typecheck`（通过）与任务书的五组定向用例：23/23、30/30、14/14、88/88、9/9，与工人所报一致。
+- 逐条看了被改的 2 条既有用例，都没有放宽：`v1.5-runtime-capability-profile.test.ts` E3 只是加了 `store` 首参、把降级原因写进期望（仍断言放行、`reason` 为 null）；`v1.5-team-lifecycle-prompt.test.ts` A1 新增 2 条断言，原断言未动。
+- 独立重做 3 个变异（备份 → 改 → 跑 → 从备份拷回 → 比对 md5；还原后 23 条恢复全绿）：M1 被 A3、A6、A7、C1、C3、C4、C6 抓到；M3 被 B2、B4 与 `v1.5-runtime-capability-profile.test.ts` E3 抓到；M5 被 C1 抓到。
+- 扫描新增行里的本机路径与真实 id：无。
+- 放行口径的核对（读代码）：改动前的判定是「不在 `RUNTIME_PROVIDER_IDS` 或 `isUsableAgentRuntime` 为假 → 不可用；缓存里 `available` 为假 → 不可用；`authStatus` 是 `missing_auth` → 不可用；其余放行」。`isUsableAgentRuntime` 的定义恰是「不是 `local_builtin` 且不是 `cli_mmx`」，与档案 V1 相同；V2、V3 与后两条逐条对应。所以今天挡的仍然挡、今天放的仍然放。
+
+追加的修正：
+
+- 删除 `resolveTeamMemberInviteRuntimeId`（`174cc01`）。规格 §2.1 写「签名不变」的前提是管家执行器继续经它解析引擎；执行器需要完整的来源与说明，工人改成直接调 `pickTeamMemberRuntime` 是对的，但留下了这个没有调用方的导出（`git grep` 全仓只有定义处）。
+
+复核时查清、没有改的：
+
+- 执行侧的运行时解析器 `src/utility/members/runtime-resolver.ts` 的 `defaultMemberRuntimeAvailability` 仍是改动前的口径（只看探测缓存，不读档案）；任务执行、成员上下文会话与投递门禁都走它。它与本包的判定在放行与拦截上相同，只在「降级」时没有说明。按规格「不动规划与执行」没有改，记为后续项。
+- 重放回执的 `runtimeSource` / `runtimeNotes` 按当前库与缓存重算（解读 3）：接受。来源字段只说明本次请求的选择依据，成员实际绑定的引擎以回执 `runtimeId` 为准。
+- 截至本次复核：全量回归没有在这一支上跑，本支也没有合入集成分支。
