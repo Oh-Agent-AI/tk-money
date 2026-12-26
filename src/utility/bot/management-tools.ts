@@ -15,11 +15,16 @@ import { countBriefRowsForTask, listBriefRowsForTask } from '../db/work-brief'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { listBuiltinTools } from '../tools/tool-registry'
 import {
+  MANAGEMENT_CONTEXT_LIMITS,
+  MANAGEMENT_MEMBER_OPEN_TASK_STATUSES,
   buildManagementContext,
+  buildManagementTeamRoster,
   renderManagementContextAsText,
   type ManagementContext,
+  type ManagementMemberSummary,
   type ManagementMetricSummary
 } from './management-context'
+import { managerTaskStateVersion } from './manager-versions'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -33,6 +38,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'search_resources',
   'read_artifact',
   'get_task_briefs',
+  'get_team',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -53,6 +59,7 @@ export const MANAGEMENT_TOOL_ERROR_CODES = {
   SKU_NOT_FOUND: 'MANAGEMENT_SKU_NOT_FOUND',
   CONTENT_METRIC_UNPUBLISHED: 'MANAGEMENT_CONTENT_METRIC_UNPUBLISHED',
   TASK_NOT_FOUND: 'MANAGEMENT_TASK_NOT_FOUND',
+  MEMBER_NOT_FOUND: 'MANAGEMENT_MEMBER_NOT_FOUND',
   EXECUTION_FAILED: 'MANAGEMENT_TOOL_EXECUTION_FAILED'
 } as const
 
@@ -314,6 +321,41 @@ export interface GetTaskBriefsResult {
   briefs: WorkBrief[]
 }
 
+// ==================== get_team（V1.5 管家团队名册 §2.3） ====================
+
+const GET_TEAM_SCHEMA = z
+  .object({
+    memberId: z.string().trim().min(1).max(256).optional()
+  })
+  .strict()
+
+export interface GetTeamResult {
+  /** 与团队层同一份摘要（同一装配路径、同一默认上限） */
+  members: ManagementMemberSummary[]
+  total: number
+  truncated: boolean
+  truncationNote: string | null
+}
+
+export interface GetTeamMemberTaskRef {
+  taskId: string
+  title: string
+  status: TaskStatus
+  stateVersion: number
+}
+
+export interface GetTeamMemberResult {
+  member: ManagementMemberSummary
+  /** 这个成员的在办任务清单（按状态版本从新到旧），最多 20 条 */
+  openTasks: GetTeamMemberTaskRef[]
+  total: number
+  truncated: boolean
+  truncationNote: string | null
+}
+
+/** get_team 单成员分支的在办任务清单上限（规格 §2.3：最多 20 条） */
+const GET_TEAM_OPEN_TASK_LIMIT = 20
+
 function readTextRange(
   filePath: string,
   offset: number,
@@ -541,7 +583,7 @@ export interface ReviewDeliveryResult {
 
 const GET_PROJECT_STATE_TOOL: ManagementToolDefinition = {
   id: 'get_project_state',
-  description: '读取项目八层经营上下文（业务/目标/交付/资源/财务/增长/学习/约束），只读。',
+  description: '读取项目经营上下文（业务/目标/交付/资源/团队/财务/增长/学习/约束），只读。',
   risk: 'read',
   inputSchema: GET_PROJECT_STATE_SCHEMA,
   execute: (input: z.infer<typeof GET_PROJECT_STATE_SCHEMA>, ctx) => {
@@ -914,6 +956,66 @@ const GET_TASK_BRIEFS_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_TEAM_TOOL: ManagementToolDefinition = {
+  id: 'get_team',
+  description:
+    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、在办任务数、进行中回合数与最近简报结果，只读。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
+  risk: 'read',
+  inputSchema: GET_TEAM_SCHEMA,
+  execute: (input: z.infer<typeof GET_TEAM_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    // 与团队层同一条装配路径、同一个默认上限；all 是未截断的全量名册，单成员查找不受上限影响
+    const roster = buildManagementTeamRoster(ctx.store, ctx.projectId, MANAGEMENT_CONTEXT_LIMITS.members)
+    if (!input.memberId) {
+      const { members } = roster
+      const result: GetTeamResult = {
+        members: members.items,
+        total: members.total,
+        truncated: members.truncated,
+        truncationNote: members.truncationNote
+      }
+      return ok(result)
+    }
+    const member = roster.all.find((entry) => entry.memberId === input.memberId)
+    if (!member) {
+      return fail(
+        MANAGEMENT_TOOL_ERROR_CODES.MEMBER_NOT_FOUND,
+        `成员不存在或不属于当前项目: ${input.memberId}`,
+        { memberId: input.memberId }
+      )
+    }
+    const memberOpenTasks = ctx.store
+      .listTasks(ctx.projectId)
+      .filter(
+        (task) =>
+          task.assigneeMemberId === member.memberId && MANAGEMENT_MEMBER_OPEN_TASK_STATUSES.has(task.status)
+      )
+      .sort(
+        (a, b) =>
+          managerTaskStateVersion(b) - managerTaskStateVersion(a) ||
+          compareIsoDesc(a.updatedAt, b.updatedAt) ||
+          a.id.localeCompare(b.id)
+      )
+    const truncated = memberOpenTasks.length > GET_TEAM_OPEN_TASK_LIMIT
+    const result: GetTeamMemberResult = {
+      member,
+      openTasks: memberOpenTasks.slice(0, GET_TEAM_OPEN_TASK_LIMIT).map((task) => ({
+        taskId: task.id,
+        title: task.title,
+        status: task.status,
+        stateVersion: managerTaskStateVersion(task)
+      })),
+      total: memberOpenTasks.length,
+      truncated,
+      truncationNote: truncated
+        ? `在办任务共 ${memberOpenTasks.length} 条，这里只带状态版本较新的 ${GET_TEAM_OPEN_TASK_LIMIT} 条，更早的没有带`
+        : null
+    }
+    return ok(result)
+  }
+}
+
 const PROPOSE_PLAN_TOOL: ManagementToolDefinition = {
   id: 'propose_plan',
   description: '生成计划提案记录；只产出提案，不创建目标、KR、计划或任务。',
@@ -992,6 +1094,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   SEARCH_RESOURCES_TOOL,
   READ_ARTIFACT_TOOL,
   GET_TASK_BRIEFS_TOOL,
+  GET_TEAM_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

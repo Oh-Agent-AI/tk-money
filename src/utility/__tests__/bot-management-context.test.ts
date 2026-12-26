@@ -214,7 +214,8 @@ describe('buildManagementContext 八层上下文', () => {
     expect(ctx.constraint.pendingApprovals.items).toHaveLength(1)
 
     const text = renderManagementContextAsText(ctx)
-    for (const heading of ['【业务】', '【目标】', '【交付】', '【资源】', '【财务】', '【增长】', '【学习】', '【约束】']) {
+    // V1.5 管家团队名册：新增【团队】段补进标题清单；既有八项与顺序不动（规格 §5）
+    for (const heading of ['【业务】', '【目标】', '【交付】', '【资源】', '【团队】', '【财务】', '【增长】', '【学习】', '【约束】']) {
       expect(text).toContain(heading)
     }
     expect(text).toContain('经营上下文项目')

@@ -41,6 +41,10 @@ import { getLatestPlanConfirmation } from '../db/analytics'
 import type { PlanConfirmationRecord } from '../db/store-shared'
 import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
+import { listOpenMemberWorkTurnsForMember } from '../db/member-work-turns'
+import type { TeamMemberSummary } from '../../shared/manager-contracts'
+import { listTeamMembersReadOnly } from '../db/team-collaboration'
+import { listTeamMemberDirectoryReadOnly } from '../db/team-member-lifecycle'
 import {
   acceptedArtifactRejectionReason,
   isAcceptedArtifact,
@@ -55,9 +59,10 @@ import { listBuiltinTools } from '../tools/tool-registry'
 
 // ==================== 经营型 Manager 管理上下文（SPEC V1.1 §8） ====================
 //
-// 每回合一次性、只读地装配八层经营上下文：
-// business / objective / delivery / resource / finance / growth / learning / constraint。
-// 索引类（账号、SKU、任务、阻塞、Sprint、产物、指标、发布、费用、经验、待审批）
+// 每回合一次性、只读地装配经营上下文：
+// business / objective / delivery / resource / team / finance / growth / learning / constraint。
+// 团队层（V1.5 管家团队名册）是后来加的只读事实层，排在资源层之后；八个既有层的标题与顺序不变。
+// 索引类（账号、SKU、任务、阻塞、Sprint、产物、指标、发布、费用、经验、待审批、成员）
 // 全部有上限；超限时标记 truncated，并写明「更早的没有带」。
 // 数据一律来自既有 store / 领域模块，不在这里计算新事实。
 
@@ -72,7 +77,8 @@ export const MANAGEMENT_CONTEXT_LIMITS = {
   costs: 20,
   memories: 20,
   approvals: 20,
-  sprints: 20
+  sprints: 20,
+  members: 50
 } as const
 
 export interface BuildManagementContextOptions {
@@ -86,6 +92,7 @@ export interface BuildManagementContextOptions {
   memoryLimit?: number
   approvalLimit?: number
   sprintLimit?: number
+  memberLimit?: number
 }
 
 export interface ManagementLayerBase {
@@ -132,7 +139,7 @@ function layerMeta(indices: readonly ManagementIndex<unknown>[]): ManagementLaye
   }
 }
 
-// ==================== 八层结构 ====================
+// ==================== 上下文层结构 ====================
 
 export interface ManagementAccountSummary {
   id: string
@@ -224,6 +231,8 @@ export interface ManagementTaskSummary {
   targetArtifactId: string | null
   /** 任务当前的执行成员（V1.5 第二包 §2.2）；没有为 null */
   assigneeMemberId: string | null
+  /** 执行成员的显示名（V1.5 管家团队名册 §2.2）；执行人不在名册（如已删除）时为 null，任务行退回只写 id */
+  assigneeName: string | null
   /** 这个任务最新一条工作简报的摘要（V1.5 第二包 §2.2）；没有简报为 null */
   latestBrief: WorkBriefSummary | null
   createdAt: string
@@ -340,6 +349,32 @@ export interface ResourceLayer extends ManagementLayerBase {
     RuntimeBinding,
     'agentRole' | 'runtimeId' | 'modelOverride' | 'mediaRuntimeId' | 'enableAiMediaGen' | 'scope'
   >>
+}
+
+/**
+ * 团队名册里一个成员的只读事实摘要（V1.5 管家团队名册 §2.1）：
+ * 谁、什么角色、绑哪个引擎、手上有多少活。不做排序建议、不打分——选谁由模型判断。
+ */
+export interface ManagementMemberSummary {
+  memberId: string
+  shortId: string
+  displayName: string
+  /** agent 是执行成员，user 是项目负责人；管家自己不列 */
+  kind: 'agent' | 'user'
+  role: string | null
+  responsibility: string | null
+  status: 'active' | 'inactive'
+  runtimeId: string | null
+  /** 未到终态（todo / running / needs_you / review）且归属这个成员的任务数 */
+  openTasks: number
+  /** queued 与 running 的回合数 */
+  openTurns: number
+  /** 这个成员名下任务最新的一条简报；没有为 null */
+  latestBrief: WorkBriefSummary | null
+}
+
+export interface ManagementTeamLayer extends ManagementLayerBase {
+  members: ManagementIndex<ManagementMemberSummary>
 }
 
 export interface ManagementCostSummary {
@@ -467,6 +502,8 @@ export interface ManagementContext {
   objective: ObjectiveLayer
   delivery: DeliveryLayer
   resource: ResourceLayer
+  /** 团队名册（V1.5 管家团队名册 §2.1）：只读事实层，管家自己那一行不列 */
+  team: ManagementTeamLayer
   finance: FinanceLayer
   growth: GrowthLayer
   learning: LearningLayer
@@ -602,7 +639,11 @@ function latestBriefSummaries(store: AdeStore, taskIds: readonly string[]): Map<
   return map
 }
 
-function summarizeTask(task: Task, latestBrief: WorkBriefSummary | null = null): ManagementTaskSummary {
+function summarizeTask(
+  task: Task,
+  latestBrief: WorkBriefSummary | null = null,
+  assigneeName: string | null = null
+): ManagementTaskSummary {
   return {
     id: task.id,
     stateVersion: managerTaskStateVersion(task),
@@ -622,6 +663,7 @@ function summarizeTask(task: Task, latestBrief: WorkBriefSummary | null = null):
     actualCostUsd: task.actualCostUsd,
     targetArtifactId: task.targetArtifactId,
     assigneeMemberId: task.assigneeMemberId ?? null,
+    assigneeName,
     latestBrief,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -688,6 +730,84 @@ function compareIsoDesc(a: string | null, b: string | null): number {
   return a < b ? 1 : -1
 }
 
+// ==================== 团队名册（V1.5 管家团队名册 §2.1） ====================
+
+/** 在办任务的状态口径：团队层与只读工具 get_team 共用，只认归属（assigneeMemberId）到这个成员的任务。 */
+export const MANAGEMENT_MEMBER_OPEN_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>([
+  'todo',
+  'running',
+  'needs_you',
+  'review'
+])
+
+export interface ManagementTeamRoster {
+  /** 排序并按上限截断后的名册索引（团队层用） */
+  members: ManagementIndex<ManagementMemberSummary>
+  /** 排序后、未截断的全量名册（get_team 按成员 id 查单个成员用，避免被上限挡住真实成员） */
+  all: ManagementMemberSummary[]
+  /** 成员 id → 显示名，供任务摘要标注执行人名字 */
+  nameById: Map<string, string>
+}
+
+function summarizeRosterMember(
+  entry: TeamMemberSummary,
+  kind: 'agent' | 'user',
+  tasks: readonly Task[],
+  store: AdeStore,
+  projectId: string
+): ManagementMemberSummary {
+  const openTasks = tasks.filter(
+    (task) => task.assigneeMemberId === entry.memberId && MANAGEMENT_MEMBER_OPEN_TASK_STATUSES.has(task.status)
+  )
+  const openTurns = listOpenMemberWorkTurnsForMember(store, projectId, entry.memberId).length
+  // 最近简报复用任务摘要的 latestBriefSummaries（同一取行口径：finished_at / created_at / id 从新到旧）。
+  // map 按这个顺序插入，第一个值就是这个成员在办任务里最新的一条；没有为 null。
+  const latestBrief = latestBriefSummaries(store, openTasks.map((task) => task.id)).values().next().value ?? null
+  return {
+    memberId: entry.memberId,
+    shortId: entry.shortId,
+    displayName: entry.displayName,
+    kind,
+    role: entry.role || null,
+    responsibility: entry.responsibility || null,
+    status: entry.status,
+    runtimeId: entry.runtimeId || null,
+    openTasks: openTasks.length,
+    openTurns,
+    latestBrief
+  }
+}
+
+/**
+ * 团队名册的唯一装配路径（团队层与 get_team 共用）：数据只来自既有函数，不在这里算新事实。
+ * 名册来自只读目录（不补建默认团队——这条路径每回合都被预取，读路径不能写库），
+ * 去掉管家那一行（管家是读这份状态的人）；负责人排最前，其余按显示名。
+ */
+export function buildManagementTeamRoster(store: AdeStore, projectId: string, limit: number): ManagementTeamRoster {
+  const views = listTeamMembersReadOnly(store, projectId)
+  const directory = listTeamMemberDirectoryReadOnly(store, projectId)
+  // 目录摘要不带 kind，用同一名册的成员视图对齐
+  const kindById = new Map(views.map((view) => [view.id, view.kind]))
+  const tasks = store.listTasks(projectId)
+  const all = directory
+    .flatMap((entry) => {
+      const kind = kindById.get(entry.memberId)
+      return kind === 'agent' || kind === 'user' ? [{ entry, kind }] : []
+    })
+    .sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'user' ? -1 : 1
+      const byName = a.entry.displayName.localeCompare(b.entry.displayName)
+      if (byName !== 0) return byName
+      return a.entry.memberId.localeCompare(b.entry.memberId)
+    })
+    .map(({ entry, kind }) => summarizeRosterMember(entry, kind, tasks, store, projectId))
+  return {
+    members: buildIndex('成员', all, limit),
+    all,
+    nameById: new Map(all.map((member) => [member.memberId, member.displayName]))
+  }
+}
+
 export function buildManagementContext(
   store: AdeStore,
   projectId: string,
@@ -708,7 +828,8 @@ export function buildManagementContext(
     costs: resolveLimit(options?.costLimit, MANAGEMENT_CONTEXT_LIMITS.costs),
     memories: resolveLimit(options?.memoryLimit, MANAGEMENT_CONTEXT_LIMITS.memories),
     approvals: resolveLimit(options?.approvalLimit, MANAGEMENT_CONTEXT_LIMITS.approvals),
-    sprints: resolveLimit(options?.sprintLimit, MANAGEMENT_CONTEXT_LIMITS.sprints)
+    sprints: resolveLimit(options?.sprintLimit, MANAGEMENT_CONTEXT_LIMITS.sprints),
+    members: resolveLimit(options?.memberLimit, MANAGEMENT_CONTEXT_LIMITS.members)
   }
 
   // ---------- business ----------
@@ -797,6 +918,8 @@ export function buildManagementContext(
   }
 
   // ---------- delivery ----------
+  // 团队名册先于交付层装配：任务摘要的执行人名字来自这份名册（V1.5 管家团队名册 §2.2）。
+  const teamRoster = buildManagementTeamRoster(store, projectId, limits.members)
   const tasks = store.listTasks(projectId)
   const taskStatusCounts = emptyTaskStatusCounts()
   for (const task of tasks) {
@@ -808,7 +931,13 @@ export function buildManagementContext(
   const briefSummaries = latestBriefSummaries(store, tasks.map((task) => task.id))
   const tasksIndex = buildIndex(
     '任务',
-    tasks.map((task) => summarizeTask(task, briefSummaries.get(task.id) ?? null)),
+    tasks.map((task) =>
+      summarizeTask(
+        task,
+        briefSummaries.get(task.id) ?? null,
+        task.assigneeMemberId ? teamRoster.nameById.get(task.assigneeMemberId) ?? null : null
+      )
+    ),
     limits.tasks
   )
   const blockers = tasks.filter(isBlockedTask)
@@ -877,6 +1006,12 @@ export function buildManagementContext(
       status: tool.status
     })),
     runtimeBindings
+  }
+
+  // ---------- team（V1.5 管家团队名册 §2.1）：只读事实层，位置在资源层之后 ----------
+  const team: ManagementTeamLayer = {
+    ...layerMeta([teamRoster.members]),
+    members: teamRoster.members
   }
 
   // ---------- finance ----------
@@ -1033,6 +1168,7 @@ export function buildManagementContext(
     objective: objectiveLayer,
     delivery,
     resource,
+    team,
     finance,
     growth,
     learning,
@@ -1102,7 +1238,7 @@ function renderTaskBriefInline(brief: WorkBriefSummary): string {
   return `最新简报（第 ${brief.briefCount} 轮 · ${WORK_BRIEF_OUTCOME_LABELS[brief.outcome]}）：${parts.join('｜')}`
 }
 
-/** 把八层管理上下文渲染成放进提示词的中文文本；只使用上下文中已有的数字与结论 */
+/** 把管理上下文渲染成放进提示词的中文文本；只使用上下文中已有的数字与结论 */
 export function renderManagementContextAsText(ctx: ManagementContext): string {
   const lines: string[] = []
 
@@ -1196,7 +1332,10 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
   if (ctx.delivery.tasks.items.length > 0) {
     for (const task of ctx.delivery.tasks.items) {
       const extra = [
-        task.assigneeMemberId ? `执行人 ${task.assigneeMemberId}` : '',
+        // 执行人带显示名（V1.5 管家团队名册 §2.2）；按 assigneeMemberId 找不到名册成员（如已删除）时退回只写 id
+        task.assigneeMemberId
+          ? `执行人 ${task.assigneeName ? `${task.assigneeName}（${task.assigneeMemberId}）` : task.assigneeMemberId}`
+          : '',
         task.blockedReason ? `阻塞：${task.blockedReason}` : '',
         task.errorMessage ? `错误：${task.errorMessage}` : '',
         `重试 ${task.retryCount}`,
@@ -1282,6 +1421,34 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
     }
   } else {
     lines.push('- （暂无）')
+  }
+
+  // team（V1.5 管家团队名册 §2.2）：【团队】在【资源】之后、【财务】之前。
+  // team 在类型上是必需层；这里仍按可缺省处理——旧形状（没有 team）不抛错、也不出这一段（规格 §3 B5）。
+  if (ctx.team) {
+    lines.push('【团队】')
+    pushTruncation(lines, ctx.team)
+    if (ctx.team.members.items.length > 0) {
+      for (const member of ctx.team.members.items) {
+        const parts = [
+          `id=${member.memberId}`,
+          `#${member.shortId}`,
+          member.kind === 'user' ? '负责人' : 'agent',
+          member.role ? `角色 ${member.role}` : '',
+          `状态 ${member.status}`,
+          member.runtimeId ? `引擎 ${member.runtimeId}` : '',
+          `在办任务 ${member.openTasks}`,
+          `进行中回合 ${member.openTurns}`,
+          // 结果用 shared 的同一份标签（唤醒渲染、任务摘要行共用），不带自述正文
+          `最近简报 ${member.latestBrief ? WORK_BRIEF_OUTCOME_LABELS[member.latestBrief.outcome] : '无'}`
+        ]
+        lines.push(
+          `- ${member.displayName}（${parts.filter(Boolean).join('，')}）${member.responsibility ? `：${member.responsibility}` : ''}`
+        )
+      }
+    } else {
+      lines.push('- （暂无）')
+    }
   }
 
   // 5. finance
