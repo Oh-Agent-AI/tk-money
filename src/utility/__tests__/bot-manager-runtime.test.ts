@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { AgentSession, AgentTurnUsage, OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
 import type { ManagerTurn } from '../../shared/manager-contracts'
-import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runtime'
+import { buildManagerPrompt, createManagerTurnRunner, MANAGER_DUTY } from '../bot/manager-runtime'
 import { readSessionLedgerEntry } from '../bot/turn-ledger'
 import { buildRepairPrompt, buildSessionRepairPrompt, collectRepairIssues } from '../bot/structured-repair'
 import { createBotRuntime } from '../bot/runtime'
@@ -146,9 +146,47 @@ describe('Manager 提示词装配', () => {
     expect(bundle.prompt).toContain('【平台规则')
     expect(bundle.prompt).toContain('【经营上下文与工具结果')
     expect(bundle.prompt).toContain('【管理技能')
-    expect(bundle.skillTraces.length).toBe(4)
+    expect(bundle.skillTraces.length).toBe(5)
     expect(bundle.skillDiagnostics).toEqual([])
     expect(bundle.toolReceipts.length).toBe(3)
+  })
+
+  it('A1 MANAGER_DUTY 在 PLATFORM_RULES 之后带键 duty，首回合全文含，同原生会话第二回合按台账不再重发', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const bundle = buildManagerPrompt({ store, projectId, text: '请安排团队完成这件事' })
+    // 段落顺序：平台规则 → duty → skills（其余略）
+    expect(bundle.segments[0]).toEqual({ text: expect.stringContaining('【平台规则') })
+    expect(bundle.segments[1]).toEqual({ key: 'duty', text: MANAGER_DUTY })
+    expect(bundle.segments[2]).toMatchObject({ key: 'skills' })
+    expect(MANAGER_DUTY).toContain('你是项目负责人，对 CEO 委托的工作结果负责。')
+    expect(MANAGER_DUTY).toContain('只有涉及额外授权、重要经营决策、缺少外部凭据，或者合理解决方案已经耗尽时，才请求 CEO 介入。')
+    expect(bundle.prompt).toContain(MANAGER_DUTY)
+
+    const fake = fakeRotatingManagerSessions(projectId, [
+      JSON.stringify({ reply: '第一回合' }),
+      JSON.stringify({ reply: '第二回合' })
+    ])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    await runner.run({ projectId, text: '第一条', binding: BINDING })
+    await runner.run({ projectId, text: '第二条', binding: BINDING })
+
+    expect(fake.sends).toHaveLength(2)
+    expect(fake.sends[0]!.text).toContain(MANAGER_DUTY)
+    const recordId = fake.sends[0]!.sessionId
+    const entry = readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)
+    expect(Object.keys(entry?.blocks ?? {}).sort()).toEqual([
+      'duty',
+      'outputContract',
+      'payloadGuide',
+      'readGuide',
+      'readToolCatalog',
+      'skills'
+    ])
+    expect(entry?.blocks.duty).toBeDefined()
+    // 同原生会话第二回合：duty 块按台账裁掉，不再重发
+    expect(fake.sends[1]!.text).not.toContain(MANAGER_DUTY)
+    expect(fake.sends[1]!.text).toContain('【常驻说明】')
   })
 })
 
@@ -544,7 +582,8 @@ describe('Manager 会话驱动路径（实时事件来源）', () => {
 // fakeManagerSessions 多两件事：close 过才换记录（模拟换会话真正换新），send 可以按次序
 // 给用量与 stopReason。台账断言用真实库（readSessionLedgerEntry）。
 
-const FIVE_SESSION_BLOCK_MARKERS = [
+const SIX_SESSION_BLOCK_MARKERS = [
+  '你是项目负责人，对 CEO 委托的工作结果负责。',
   '【管理技能',
   '【可用只读工具',
   '【输出约定】',
@@ -630,7 +669,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     resetBotTurnUsageCacheForTests()
   })
 
-  it('B1 一个回合 3 次模型调用：第 1 次带九段，第 2、3 次只带回声、历史与调用序号；台账记下五个说明块', async () => {
+  it('B1 一个回合 3 次模型调用：第 1 次带十段，第 2、3 次只带回声、历史与调用序号；台账记下六个说明块', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
     const fake = fakeRotatingManagerSessions(projectId, [
@@ -644,18 +683,19 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(result.reply).toBe('三次调用的结论')
     expect(fake.sends).toHaveLength(3)
 
-    // 第 1 次调用：九段全量（新原生会话的第一次发送）
+    // 第 1 次调用：十段全量（新原生会话的第一次发送）
     const first = fake.sends[0]!.text
-    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(first).toContain(marker)
+    for (const marker of SIX_SESSION_BLOCK_MARKERS) expect(first).toContain(marker)
     expect(first).toContain('【经营上下文与工具结果（只读）】')
     expect(first).toContain('【CEO 这条消息】查一下现状再给结论')
     expect(first).toContain('【本回合第 1 次模型调用】')
     expect(first).not.toContain('【常驻说明】')
 
-    // 台账副作用：五个说明块记为已送达
+    // 台账副作用：六个说明块记为已送达
     const recordId = fake.sends[0]!.sessionId
     const entry = readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)
     expect(Object.keys(entry?.blocks ?? {}).sort()).toEqual([
+      'duty',
       'outputContract',
       'payloadGuide',
       'readGuide',
@@ -665,7 +705,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
 
     // 第 2、3 次调用：说明块与经营上下文不再发，历史与调用序号照带；回声每次都在
     for (const [index, send] of [fake.sends[1]!, fake.sends[2]!].entries()) {
-      for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(send.text).not.toContain(marker)
+      for (const marker of SIX_SESSION_BLOCK_MARKERS) expect(send.text).not.toContain(marker)
       expect(send.text).not.toContain('【经营上下文与工具结果（只读）】')
       expect(send.text).toContain('【平台规则')
       expect(send.text).toContain('只返回一个 JSON 对象，不要输出任何其他内容。')
@@ -695,7 +735,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(fake.sends[1]!.text.length).toBeLessThan(1_000)
   })
 
-  it('B3 回合内换会话：第 1 次调用后占用过阈值，第 2 次调用重新传九段并接历史与调用序号', async () => {
+  it('B3 回合内换会话：第 1 次调用后占用过阈值，第 2 次调用重新传十段并接历史与调用序号', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
     const fake = fakeRotatingManagerSessions(
@@ -715,9 +755,9 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(fake.opened[2]?.fresh).toBe(true)
     expect(fake.sends[1]!.sessionId).not.toBe(fake.sends[0]!.sessionId)
 
-    // 第 2 次调用（新原生会话的第一回合）：五个说明块与经营上下文重新带上，历史与调用序号照接
+    // 第 2 次调用（新原生会话的第一回合）：六个说明块与经营上下文重新带上，历史与调用序号照接
     const second = fake.sends[1]!.text
-    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(second).toContain(marker)
+    for (const marker of SIX_SESSION_BLOCK_MARKERS) expect(second).toContain(marker)
     expect(second).toContain('【经营上下文与工具结果（只读）】')
     expect(second).toContain('【已完成步骤与真实回执】')
     expect(second).toContain('【本回合第 2 次模型调用】')
@@ -739,13 +779,13 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(repairSend.startsWith('【平台规则')).toBe(true)
     expect(repairSend).toContain('【格式修复】你上一次的回复程序读不了：')
     expect(repairSend).toContain(badOutput)
-    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(repairSend).not.toContain(marker)
+    for (const marker of SIX_SESSION_BLOCK_MARKERS) expect(repairSend).not.toContain(marker)
     expect(repairSend).not.toContain('【经营上下文与工具结果（只读）】')
     // 回声行补上：本次发送不带输出约定块
     expect(repairSend).toContain('只返回一个 JSON 对象，不要输出任何其他内容。')
     // 台账在第一次发送后就已记账，修复那一次不重发也不覆盖
     const entry = readSessionLedgerEntry(store, projectId, fake.sends[0]!.sessionId, `native_of_${fake.sends[0]!.sessionId}`)
-    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(6)
   })
 
   it('C2 两次都不合格：仍带两轮不合格项报错，会话里的修复发送还是只有两段（既有语义不变）', async () => {
@@ -763,7 +803,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(fake.sends[1]!.text).not.toContain('【管理技能')
   })
 
-  it('C3 修复之前回合内换了会话（第 1 次发送把占用顶过阈值）：修复发送退回九段再接修复说明，不把两段发进一条空会话', async () => {
+  it('C3 修复之前回合内换了会话（第 1 次发送把占用顶过阈值）：修复发送退回十段再接修复说明，不把两段发进一条空会话', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
     const badOutput = '这不是 JSON'
@@ -782,8 +822,8 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(fake.closes).toHaveLength(1)
     expect(fake.sends[1]!.sessionId).not.toBe(fake.sends[0]!.sessionId)
     const repairSend = fake.sends[1]!.text
-    // 新会话什么都没收到过：五个说明块与经营上下文先补齐（没有指引行），修复说明接在后面
-    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(repairSend).toContain(marker)
+    // 新会话什么都没收到过：六个说明块与经营上下文先补齐（没有指引行），修复说明接在后面
+    for (const marker of SIX_SESSION_BLOCK_MARKERS) expect(repairSend).toContain(marker)
     expect(repairSend).toContain('【经营上下文与工具结果（只读）】')
     expect(repairSend).toContain('【CEO 这条消息】在吗')
     expect(repairSend).not.toContain('【常驻说明】')
@@ -796,22 +836,23 @@ describe('会话上下文期一：会话车道按台账少发', () => {
       fake.sends[1]!.sessionId,
       `native_of_${fake.sends[1]!.sessionId}`
     )
-    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(6)
   })
 
-  it('E1/E2 一次完整会话（首回合、3 次迭代、一次修复）：五个说明块与经营上下文各完整出现一次，平台规则每次都在', async () => {
+  it('E1/E2 一次完整会话（首回合、3 次迭代、一次修复）：六个说明块与经营上下文各完整出现一次，平台规则每次都在', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
     const text = '查一下现状再给结论'
-    // 回合开始前装配一次：同一进程同一库状态，九段与 runner 内部的那份逐字相同
+    // 回合开始前装配一次：同一进程同一库状态，十段与 runner 内部的那份逐字相同
     const preBundle = buildManagerPrompt({ store, projectId, text })
-    const fiveBlocksAndContext = [
-      preBundle.segments[1]!, // skills
-      preBundle.segments[2]!, // readToolCatalog
-      preBundle.segments[3]!, // 经营上下文与工具结果（回合块）
-      preBundle.segments[6]!, // outputContract
-      preBundle.segments[7]!, // payloadGuide
-      preBundle.segments[8]! // readGuide
+    const sixBlocksAndContext = [
+      preBundle.segments[1]!, // duty
+      preBundle.segments[2]!, // skills
+      preBundle.segments[3]!, // readToolCatalog
+      preBundle.segments[4]!, // 经营上下文与工具结果（回合块）
+      preBundle.segments[7]!, // outputContract
+      preBundle.segments[8]!, // payloadGuide
+      preBundle.segments[9]! // readGuide
     ].map((segment) => segment.text)
 
     const fake = fakeRotatingManagerSessions(projectId, [
@@ -829,7 +870,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     // 5 次发送：回合 1 一次；回合 2 的整包、修复、两次三段
     expect(fake.sends).toHaveLength(5)
     const concatenated = fake.sends.map((send) => send.text).join('\n\n')
-    for (const blockText of fiveBlocksAndContext) {
+    for (const blockText of sixBlocksAndContext) {
       expect(concatenated).toContain(blockText)
     }
 
@@ -1162,9 +1203,9 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     await runner.run({ projectId, text: '第二条', binding: BINDING })
 
     expect(fake.sends).toHaveLength(2)
-    // 第 2 回合：五个说明块被台账裁掉，带指引行；CEO 消息与经营上下文照发
+    // 第 2 回合：六个说明块被台账裁掉，带指引行；CEO 消息与经营上下文照发
     const second = fake.sends[1]!.text
-    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(second).not.toContain(marker)
+    for (const marker of SIX_SESSION_BLOCK_MARKERS) expect(second).not.toContain(marker)
     expect(second).toContain('【常驻说明】')
     expect(second).toContain('【经营上下文与工具结果（只读）】')
     expect(second).toContain('【CEO 这条消息】第二条')

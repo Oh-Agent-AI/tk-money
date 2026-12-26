@@ -124,6 +124,27 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
     }
   })
 
+  it('A5 member_turn_finished 与 task_failed 的事件提示含「继续解决」职责句；其它事件不带', () => {
+    const { store, projectId } = setup()
+    try {
+      enqueueManagerEvent(store, projectId, event({ eventId: 'turn-a5', type: 'member_turn_finished', ref: 'turn-a5' }))
+      enqueueManagerEvent(store, projectId, event({ eventId: 'fail-a5', type: 'task_failed', ref: 'task-a5', stateVersion: 2 }))
+      enqueueManagerEvent(store, projectId, event({ eventId: 'review-a5', type: 'task_review_ready', ref: 'task-rv', stateVersion: 3 }))
+      const all = listPendingManagerEvents(store, projectId)
+      const dutyLine = '成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、重新委派，或自己处理），直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。'
+      const memberBatch = renderManagerEventBatch(all.filter((entry) => entry.type === 'member_turn_finished'))
+      expect(memberBatch).toContain('继续解决')
+      expect(memberBatch).toContain(dutyLine)
+      const failedBatch = renderManagerEventBatch(all.filter((entry) => entry.type === 'task_failed'))
+      expect(failedBatch).toContain('继续解决')
+      expect(failedBatch).toContain(dutyLine)
+      const reviewBatch = renderManagerEventBatch(all.filter((entry) => entry.type === 'task_review_ready'))
+      expect(reviewBatch).not.toContain('继续解决')
+    } finally {
+      store.close()
+    }
+  })
+
   it('频控只延后事件：窗口内保持 pending，窗口到或 force 后处理，不丢任何事件', async () => {
     const { store, projectId } = setup()
     try {

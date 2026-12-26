@@ -17,7 +17,7 @@ export const SESSION_CONTEXT_LEDGER_KEY = 'session_context_ledger_v1'
  * 期一进台账的说明块键（§4.1 的表）。conversation 是增量块，走 lastMessageId（§5.8），
  * 不按哈希记；平台规则与经营上下文、CEO 这条消息没有键，每次照发。
  */
-export const LEDGER_BLOCK_KEYS = ['skills', 'readToolCatalog', 'outputContract', 'payloadGuide', 'readGuide'] as const
+export const LEDGER_BLOCK_KEYS = ['duty', 'skills', 'readToolCatalog', 'outputContract', 'payloadGuide', 'readGuide'] as const
 
 export type LedgerBlockKey = (typeof LEDGER_BLOCK_KEYS)[number]
 
