@@ -64,7 +64,8 @@ export function tokenize(text: string): string {
 /**
  * 查询侧切词：与入库侧同一份中文切法。中文段出二元词组（一组一个词，词间是 AND）；
  * 非中文段整段一个短语词（unicode61 会按标点切开再比对相邻序列，product_intro.txt
- * 这类文件名因此查得到）。返回的是未加引号的原始词，MATCH 表达式由调用方拼装。
+ * 这类文件名因此查得到）。中英粘在一起的一段（SKU-2048库存、iPhone15手机壳）两半都算词，
+ * 否则型号会被丢掉、只剩中文在约束；纯标点不算词。返回的是未加引号的原始词，MATCH 表达式由调用方拼装。
  */
 export function contextQueryTerms(query: string): string[] {
   const terms: string[] = []
@@ -75,6 +76,9 @@ export function contextQueryTerms(query: string): string[] {
     if (!cjkRuns) {
       terms.push(segment)
       continue
+    }
+    for (const run of segment.split(CJK_SEGMENT)) {
+      if (run && /[A-Za-z0-9]/.test(run)) terms.push(run)
     }
     for (const run of cjkRuns) {
       const chars = Array.from(run)

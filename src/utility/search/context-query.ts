@@ -6,7 +6,7 @@
 // 摘录从源文本切（J7），取回按源表现读（索引只用于定位，正文永远以源表为准）。
 
 import type { MessageAudience } from '../../shared/orchestrator-audience'
-import { parseMessageAudience, readableAudiences } from '../../shared/orchestrator-audience'
+import { parseMessageAudience, projectConversationKey, readableAudiences } from '../../shared/orchestrator-audience'
 import type { SqlRow } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { getProjectMemory, rowToProjectMemoryEntry } from '../db/okr'
@@ -245,30 +245,32 @@ export function searchContext(store: AdeStore, input: ContextSearchInput): Conte
     page = any
   }
 
-  const items: ContextSearchItem[] = page.rows.map((row) => {
+  // 源记录此刻读不到的命中（索引行过期、状态离开 current、受众变了）不返回：搜得到却读不到的条目只会误导
+  const items: ContextSearchItem[] = page.rows.flatMap((row) => {
     const kindRaw = String(row.kind)
     const kind = (kindRaw === 'memory' || kindRaw === 'team_message' || kindRaw === 'bot_message' ||
       kindRaw === 'brief' || kindRaw === 'handoff' || kindRaw === 'digest' ? kindRaw : 'memory') as ContextIndexKind
     const refId = String(row.ref_id)
+    const source = readContextSource(store, kind, refId, input.projectId, input.turnAudience ?? null)
+    if (!source) return []
     const flags = kind === 'memory'
       ? memoryApprovalFlags(store, input.projectId, refId)
       : { approvedRetro: undefined as boolean | undefined, pendingConfirmation: undefined as boolean | undefined }
-    const source = readContextSource(store, kind, refId, input.projectId, input.turnAudience ?? null)
-    return {
+    return [{
       kind,
       refId,
       at: String(row.at),
       title: CONTEXT_KIND_TITLES[kind],
-      excerpt: cutContextExcerpt(source?.text ?? '', input.query),
+      excerpt: cutContextExcerpt(source.text, input.query),
       score: -Number(row.rank_score ?? 0),
       ...(flags.approvedRetro === undefined ? {} : { approvedRetro: flags.approvedRetro }),
       ...(flags.pendingConfirmation === undefined ? {} : { pendingConfirmation: flags.pendingConfirmation })
-    }
+    }]
   })
   return {
     matched,
     total: page.total,
-    hasMore: offset + items.length < page.total,
+    hasMore: offset + page.rows.length < page.total,
     items
   }
 }
@@ -335,6 +337,8 @@ function readContextSource(
     case 'bot_message': {
       const row = store.db.prepare('SELECT * FROM bot_messages WHERE id = ?').get(refId) as SqlRow | undefined
       if (!row || String(row.project_id) !== projectId) return null
+      // 与 botMessageReadableInTurn 同一口径：只读项目聊天里的行；别的会话键的行任何回合都读不到
+      if (String(row.conversation_key ?? '') !== projectConversationKey(projectId)) return null
       if (!audienceOk(row.audience, 'private')) return null
       return {
         text: String(row.text ?? ''),

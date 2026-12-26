@@ -48,6 +48,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS context_search USING fts5(
 )
 `
 
+/**
+ * （种类，记录 id）→ 索引行号的映射表。FTS5 表的 kind、ref_id 是 UNINDEXED 列，按它们查是全表扫描
+ * （实测 6 万行约 60 毫秒），而每写一条消息都要定位一到两次；映射表带主键，定位是对数级。
+ * 与索引表同事务维护：写入、删除、重建都成对发生。
+ */
+const CONTEXT_INDEX_KEYS_DDL = `
+CREATE TABLE IF NOT EXISTS context_index_keys (
+  kind TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  fts_rowid INTEGER NOT NULL,
+  PRIMARY KEY (kind, ref_id)
+) WITHOUT ROWID
+`
+
 export interface ContextIndexEntry {
   kind: ContextIndexKind
   refId: string
@@ -69,6 +84,7 @@ export function contextSourceHash(text: string): string {
 
 export function ensureContextSearchTable(db: DatabaseSync): void {
   db.exec(CONTEXT_SEARCH_DDL)
+  db.exec(CONTEXT_INDEX_KEYS_DDL)
 }
 
 interface VersionKeyDb {
@@ -91,6 +107,25 @@ function writeContextIndexVersion(db: VersionKeyDb, version: string, now: string
 
 // ==================== 行级维护 ====================
 
+interface IndexKeyRow {
+  source_hash?: unknown
+  fts_rowid?: unknown
+}
+
+/** 按（种类，记录 id）定位索引行：走映射表的主键，不扫描 FTS 表 */
+export function readContextIndexKey(db: DatabaseSync, kind: string, refId: string): IndexKeyRow | undefined {
+  return db
+    .prepare('SELECT source_hash, fts_rowid FROM context_index_keys WHERE kind = ? AND ref_id = ?')
+    .get(kind, refId) as IndexKeyRow | undefined
+}
+
+function writeContextIndexKey(db: DatabaseSync, kind: string, refId: string, sourceHash: string, ftsRowid: number): void {
+  db.prepare(
+    `INSERT INTO context_index_keys (kind, ref_id, source_hash, fts_rowid) VALUES (?, ?, ?, ?)
+     ON CONFLICT(kind, ref_id) DO UPDATE SET source_hash = excluded.source_hash, fts_rowid = excluded.fts_rowid`
+  ).run(kind, refId, sourceHash, ftsRowid)
+}
+
 /**
  * 同键（kind, ref_id）先删后写：源文本哈希没变就跳过；文本为空（软删、正文清空）只删不写。
  * 返回 'unchanged' | 'written' | 'removed'，供调用方与测试辨认。
@@ -98,32 +133,40 @@ function writeContextIndexVersion(db: VersionKeyDb, version: string, now: string
 export function upsertContextIndexRowRaw(db: DatabaseSync, entry: ContextIndexEntry): 'unchanged' | 'written' | 'removed' {
   ensureContextSearchTable(db)
   const sourceHash = contextSourceHash(entry.text)
-  const existing = db
-    .prepare('SELECT source_hash FROM context_search WHERE kind = ? AND ref_id = ?')
-    .get(entry.kind, entry.refId) as { source_hash?: unknown } | undefined
+  const existing = readContextIndexKey(db, entry.kind, entry.refId)
   if (existing && String(existing.source_hash ?? '') === sourceHash) return 'unchanged'
-  db.prepare('DELETE FROM context_search WHERE kind = ? AND ref_id = ?').run(entry.kind, entry.refId)
+  if (existing) {
+    db.prepare('DELETE FROM context_search WHERE rowid = ?').run(Number(existing.fts_rowid))
+    db.prepare('DELETE FROM context_index_keys WHERE kind = ? AND ref_id = ?').run(entry.kind, entry.refId)
+  }
   if (!entry.text.trim()) return 'removed'
-  db.prepare(
-    `INSERT INTO context_search (text, kind, ref_id, project_id, audience, at, source_hash, task_id, member_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    tokenize(entry.text),
-    entry.kind,
-    entry.refId,
-    entry.projectId,
-    entry.audience,
-    entry.at,
-    sourceHash,
-    entry.taskId ?? null,
-    entry.memberId ?? null
-  )
+  const inserted = db
+    .prepare(
+      `INSERT INTO context_search (text, kind, ref_id, project_id, audience, at, source_hash, task_id, member_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      tokenize(entry.text),
+      entry.kind,
+      entry.refId,
+      entry.projectId,
+      entry.audience,
+      entry.at,
+      sourceHash,
+      entry.taskId ?? null,
+      entry.memberId ?? null
+    )
+  writeContextIndexKey(db, entry.kind, entry.refId, sourceHash, Number(inserted.lastInsertRowid))
   return 'written'
 }
 
 export function removeContextIndexRowRaw(db: DatabaseSync, kind: ContextIndexKind, refId: string): void {
   ensureContextSearchTable(db)
-  db.prepare('DELETE FROM context_search WHERE kind = ? AND ref_id = ?').run(kind, refId)
+  const existing = readContextIndexKey(db, kind, refId)
+  if (existing) {
+    db.prepare('DELETE FROM context_search WHERE rowid = ?').run(Number(existing.fts_rowid))
+  }
+  db.prepare('DELETE FROM context_index_keys WHERE kind = ? AND ref_id = ?').run(kind, refId)
 }
 
 /** AdeStore 封装：调用方都在自己的源表事务里调用，保存点嵌套后与源写入同事务提交 */
@@ -354,29 +397,36 @@ function readIndexableRows(db: DatabaseSync): IndexableRow[] {
   return rows
 }
 
-/** 清空后按源表回填（§6.8）；返回索引行数。调用方负责事务。 */
+/** 清空后按源表回填（§6.8）；返回索引行数。调用方负责事务。索引行号从 1 顺排，映射表同步重建。 */
 export function backfillContextIndex(db: DatabaseSync): number {
   ensureContextSearchTable(db)
   db.exec('DELETE FROM context_search')
+  db.exec('DELETE FROM context_index_keys')
   const insert = db.prepare(
-    `INSERT INTO context_search (text, kind, ref_id, project_id, audience, at, source_hash, task_id, member_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO context_search (rowid, text, kind, ref_id, project_id, audience, at, source_hash, task_id, member_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+  const insertKey = db.prepare(
+    'INSERT INTO context_index_keys (kind, ref_id, source_hash, fts_rowid) VALUES (?, ?, ?, ?)'
   )
   let count = 0
   for (const row of readIndexableRows(db)) {
     if (!row.text.trim()) continue
+    count += 1
+    const hash = contextSourceHash(row.text)
     insert.run(
+      count,
       tokenize(row.text),
       row.kind,
       row.refId,
       row.projectId,
       row.audience,
       row.at,
-      contextSourceHash(row.text),
+      hash,
       row.taskId,
       row.memberId
     )
-    count += 1
+    insertKey.run(row.kind, row.refId, hash, count)
   }
   return count
 }

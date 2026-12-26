@@ -10,6 +10,8 @@ import { recordTaskHandoff } from '../db/task-handoffs'
 import { saveTeamDigest } from '../db/team-memory'
 import { inviteTeamMember } from '../db/team-member-lifecycle'
 import { createProjectMemory, updateProjectMemoryContent } from '../db/okr'
+import { createBotMessage } from '../db/bot-messages'
+import { projectConversationKey } from '../../shared/orchestrator-audience'
 import {
   RELATED_CONTEXT_MAX_CHARS,
   RELATED_CONTEXT_MAX_ITEMS,
@@ -75,6 +77,11 @@ describe('J 检索', () => {
       expect(searchContext(store, { projectId: project.id, query: 'TikTok 预算' }).items.map((item) => item.refId)).toEqual([tiktok])
       expect(searchContext(store, { projectId: project.id, query: 'SKU-2048' }).items.map((item) => item.refId)).toEqual([sku])
       expect(searchContext(store, { projectId: project.id, query: 'SKU-1024' })).toMatchObject({ matched: 'none', total: 0 })
+      // 型号和中文粘在一起：两半都是约束，不会把只提到库存的记录也捞回来（复核补充）
+      sendTeamMessage(store, {
+        send: { projectId: project.id, clientRequestId: 'j2-c', operationKind: 'message', text: '仓库库存充足，本周不用补货', mode: 'discuss' }
+      })
+      expect(searchContext(store, { projectId: project.id, query: 'SKU-2048库存' }).items.map((item) => item.refId)).toEqual([sku])
     } finally {
       store.close()
     }
@@ -404,6 +411,54 @@ describe('K 闸门', () => {
       readContextItem(store, { projectId: project.id, kind: itemId.kind, refId: itemId.refId })
       collectRelatedContext(store, { projectId: project.id, query: '达人佣金' })
       expect(store.listAuditLogs(project.id, 100).length).toBe(before)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('K7 取回只读项目聊天里的管家消息；别的会话键的行任何回合都读不到（与索引同一口径）', () => {
+    const { store, project } = setup()
+    try {
+      const orphan = createBotMessage(store, { projectId: project.id, role: 'user', kind: 'text', text: '面板会话里的达人报价' })
+      const inChat = createBotMessage(store, {
+        projectId: project.id,
+        role: 'user',
+        kind: 'text',
+        text: '项目聊天里的达人报价',
+        conversationKey: projectConversationKey(project.id),
+        audience: 'team'
+      })
+      expect(orphan.conversationKey).toBeNull()
+      expect(readContextItem(store, { projectId: project.id, kind: 'bot_message', refId: orphan.id, turnAudience: 'private' })).toMatchObject({
+        status: 'not_found'
+      })
+      expect(
+        readContextItem(store, { projectId: project.id, kind: 'bot_message', refId: inChat.id, turnAudience: 'team' })
+      ).toMatchObject({ status: 'found', text: '项目聊天里的达人报价' })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('J9 源记录此刻读不到的命中不返回：源行已被删，或源记录的受众变了', () => {
+    const { store, project } = setup()
+    try {
+      // 源行已删而索引行还在
+      const removed = sendTeamMessage(store, {
+        send: { projectId: project.id, clientRequestId: 'j9-a', operationKind: 'message', text: '达人幽灵记录一', mode: 'discuss' }
+      }).messageId
+      store.db.prepare('DELETE FROM team_messages WHERE id = ?').run(removed)
+      // 源记录的受众改成 private，索引没跟上：team 回合读不到，private 回合读得到
+      const shifted = sendTeamMessage(store, {
+        send: { projectId: project.id, clientRequestId: 'j9-b', operationKind: 'message', text: '达人报价已更新', mode: 'discuss' }
+      }).messageId
+      store.db.prepare("UPDATE team_messages SET audience = 'private' WHERE id = ?").run(shifted)
+
+      expect(searchContext(store, { projectId: project.id, query: '幽灵记录' }).items).toEqual([])
+      expect(searchContext(store, { projectId: project.id, query: '达人报价', turnAudience: 'team' }).items).toEqual([])
+      expect(
+        searchContext(store, { projectId: project.id, query: '达人报价', turnAudience: 'private' }).items.map((item) => item.refId)
+      ).toEqual([shifted])
     } finally {
       store.close()
     }

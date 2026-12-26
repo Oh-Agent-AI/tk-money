@@ -23,10 +23,13 @@ import {
   CONTEXT_INDEX_VERSION_KEY,
   countContextIndexRows,
   readContextIndexVersion,
+  readContextIndexKey,
   rebuildContextIndex,
+  removeContextIndexRow,
   renderDigestIndexText,
   renderHandoffIndexText,
-  renderWorkBriefIndexText
+  renderWorkBriefIndexText,
+  upsertContextIndexRowRaw
 } from '../search/context-index'
 
 const dirs: string[] = []
@@ -100,6 +103,10 @@ describe('分词纯函数（§6.2）', () => {
     expect(contextQueryTerms('玩具厂')).toEqual(['玩具', '具厂'])
     expect(contextQueryTerms('TikTok 预算')).toEqual(['TikTok', '预算'])
     expect(contextQueryTerms('SKU-2048')).toEqual(['SKU-2048'])
+    // 中英粘在一起的一段两半都算词；纯标点不算词（复核补充）
+    expect(contextQueryTerms('SKU-2048库存')).toEqual(['SKU-2048', '库存'])
+    expect(contextQueryTerms('达人-合作')).toEqual(['达人', '合作'])
+    expect(contextQueryTerms('3.5万')).toEqual(['3.5', '万'])
   })
 
   it('适配点：换分词器后 tokenize 跟着变，复位后回到二元词组', () => {
@@ -380,5 +387,68 @@ describe('索引文本的渲染（§6.1）', () => {
     expect(renderWorkBriefIndexText('不是 JSON')).toBe('')
     expect(renderHandoffIndexText(null)).toBe('')
     expect(renderDigestIndexText('', '也不是 JSON')).toBe('')
+  })
+})
+
+describe('索引行的定位（复核补充）', () => {
+  function keyPlan(store: AdeStore): string {
+    const rows = store.db
+      .prepare('EXPLAIN QUERY PLAN SELECT source_hash, fts_rowid FROM context_index_keys WHERE kind = ? AND ref_id = ?')
+      .all('team_message', 'x') as Array<{ detail: string }>
+    return rows.map((row) => row.detail).join(' | ')
+  }
+
+  it('I6 （种类，记录 id）经映射表按主键定位，不扫描 FTS 表；映射表与索引行一一对应，删除与重建都成对', () => {
+    const { store, project } = setup()
+    try {
+      const ids = ['a', 'b', 'c'].map((suffix) => sendIndexedMessage(store, project.id, `key-${suffix}`, `达人合作进展 ${suffix}`))
+      const memory = createProjectMemory(store, { projectId: project.id, content: '玩具厂的账期', source: 'ceo' })
+      expect(countContextIndexRows(store)).toBe(4)
+      const keys = store.db
+        .prepare('SELECT kind, ref_id, source_hash, fts_rowid FROM context_index_keys ORDER BY kind, ref_id')
+        .all() as Array<{ kind: string; ref_id: string; source_hash: string; fts_rowid: number }>
+      expect(keys).toHaveLength(4)
+      // 每个映射行都指向索引表里同一条记录
+      for (const key of keys) {
+        const indexRow = store.db
+          .prepare('SELECT kind, ref_id, source_hash FROM context_search WHERE rowid = ?')
+          .get(key.fts_rowid) as { kind: string; ref_id: string; source_hash: string } | undefined
+        expect(indexRow).toEqual({ kind: key.kind, ref_id: key.ref_id, source_hash: key.source_hash })
+      }
+      expect(readContextIndexKey(store.db, 'memory', memory.id)?.source_hash).toBe(keys.find((key) => key.ref_id === memory.id)!.source_hash)
+
+      // 源文本没变：哈希相同，不重写（行号不变）
+      const before = readContextIndexKey(store.db, 'team_message', ids[0]!)!.fts_rowid
+      expect(
+        upsertContextIndexRowRaw(store.db, {
+          kind: 'team_message',
+          refId: ids[0]!,
+          projectId: project.id,
+          audience: 'team',
+          at: '2026-12-26T00:00:00.000Z',
+          text: '达人合作进展 a'
+        })
+      ).toBe('unchanged')
+      expect(readContextIndexKey(store.db, 'team_message', ids[0]!)!.fts_rowid).toBe(before)
+
+      // 删除：索引行与映射行一起消失
+      store.db.prepare('DELETE FROM project_memory WHERE id = ?').run(memory.id)
+      removeContextIndexRow(store, 'memory', memory.id)
+      expect(readContextIndexKey(store.db, 'memory', memory.id)).toBeUndefined()
+      expect(countContextIndexRows(store)).toBe(3)
+      expect((store.db.prepare('SELECT COUNT(*) AS n FROM context_index_keys').get() as { n: number }).n).toBe(3)
+
+      // 重建：映射表同步重建，行数一致
+      rebuildContextIndex(store)
+      expect(countContextIndexRows(store)).toBe(3)
+      expect((store.db.prepare('SELECT COUNT(*) AS n FROM context_index_keys').get() as { n: number }).n).toBe(3)
+
+      // 定位走映射表主键（SEARCH），不扫 FTS 表
+      const plan = keyPlan(store)
+      expect(plan).toContain('SEARCH')
+      expect(plan).not.toContain('SCAN')
+    } finally {
+      store.close()
+    }
   })
 })

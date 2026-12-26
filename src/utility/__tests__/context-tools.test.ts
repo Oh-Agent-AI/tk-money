@@ -249,4 +249,33 @@ describe('回执上限（J8）', () => {
     expect(small.text).toBe('短记忆')
     expect(small.note).toBeUndefined()
   })
+
+  it('取回裁剪按字留满：一页 8,000 字的正文只裁掉放不下的那一点，nextOffset 接在留下的字后面', () => {
+    const page = Array.from({ length: 8_000 }, (_, i) => '解压玩具库存物流'[i % 8]).join('')
+    const outcome = capContextReadOutcome({
+      status: 'found',
+      kind: 'memory',
+      refId: 'mem_long',
+      author: 'CEO 交代',
+      at: '2026-12-26T00:00:00.000Z',
+      taskId: null,
+      source: 'ceo',
+      approvalStatus: null,
+      recordStatus: null,
+      text: page,
+      offset: 8_000,
+      nextOffset: 16_000,
+      totalChars: 20_000
+    })
+    const envelope = JSON.stringify({ tool: 'ade_context_read', requestId: 'req_' + 'x'.repeat(48), ...outcome })
+    expect(envelope.length).toBeLessThanOrEqual(8_000)
+    // 对半砍只会剩 4,000 字；按字留满应接近 7,800 的回执上限
+    const kept = Array.from(outcome.text!).length
+    expect(kept).toBeGreaterThanOrEqual(7_000)
+    expect(outcome.nextOffset).toBe(8_000 + kept)
+    expect(outcome.totalChars).toBe(20_000)
+    expect(outcome.note).toContain('nextOffset')
+    // 接着读不重不漏：从 nextOffset 取的那一页正好接上
+    expect(outcome.nextOffset).toBeLessThan(16_000)
+  })
 })

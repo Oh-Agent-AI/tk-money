@@ -214,23 +214,32 @@ export function capContextSearchOutcome(result: ContextSearchResult): AdeContext
   return outcome
 }
 
-/** 取回回执裁剪：正文从尾部收，直到 JSON 不超过上限字符；收过就补回 nextOffset。 */
+/**
+ * 取回回执裁剪：正文放不下时按字（码点）二分，留得下多少留多少，nextOffset 接在留下的字后面。
+ * 取回的分页本来就按字计（查询层），这里不能用对半砍：一页 8,000 字的正文对半砍只剩 4,000，
+ * 长记录要翻一倍的页数。
+ */
 export function capContextReadOutcome(outcome: AdeContextReadOutcome): AdeContextReadOutcome {
-  if (outcome.status !== 'found') return outcome
-  let clipped = 0
-  while (JSON.stringify(outcome).length > CONTEXT_READ_RECEIPT_CHARS && outcome.text && outcome.text.length > 1) {
-    const nextLength = Math.floor(outcome.text.length / 2)
-    clipped += outcome.text.length - nextLength
-    outcome.text = outcome.text.slice(0, nextLength)
+  if (outcome.status !== 'found' || !outcome.text) return outcome
+  const fits = (text: string): boolean =>
+    JSON.stringify({ ...outcome, text }).length <= CONTEXT_READ_RECEIPT_CHARS
+  if (fits(outcome.text)) return outcome
+  const chars = Array.from(outcome.text)
+  // 空串按定义放得下；万一信封自己就超限（正常到不了），不动 nextOffset，免得调用方原地打转
+  if (!fits('')) return outcome
+  let low = 0
+  let high = chars.length
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2)
+    if (fits(chars.slice(0, mid).join(''))) low = mid
+    else high = mid
   }
-  const clippedText = outcome.text
-  if (clipped > 0 && outcome.nextOffset == null && outcome.offset != null && clippedText != null) {
-    outcome.nextOffset = outcome.offset + clippedText.length
+  return {
+    ...outcome,
+    text: chars.slice(0, low).join(''),
+    nextOffset: (outcome.offset ?? 0) + low,
+    note: '正文因回执字符上限被截短；按 nextOffset 继续读。'
   }
-  if (clipped > 0) {
-    outcome.note = '正文因回执字符上限被截短；按 nextOffset 继续读。'
-  }
-  return outcome
 }
 
 export type { ContextIndexKind }
