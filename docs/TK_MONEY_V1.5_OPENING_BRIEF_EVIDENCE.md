@@ -1,0 +1,198 @@
+# 会话上下文 期二后半 包一：开场简报与摘要退役 证据文档
+
+包任务书：`.zcode/briefs/v1.5-opening-brief.md`。规格唯一依据：`docs/TK_MONEY_V1.5_SESSION_CONTEXT_INJECTION_SPEC_V0.1.md`（标题 V0.4）。本文只记本包实测过的事；「读代码得出 / 推断」在原处标明。
+
+## 1. 基线与提交
+
+- 基线提交 `a83f555`（`origin/dev` `ab83a82` + 规格 V0.4），分支 `feat/v1.5-opening-brief`。
+- 本包提交（按顺序）：
+
+| 提交 | 内容 |
+|---|---|
+| 1 | 新增 `src/utility/bot/opening-brief.ts` 与 `src/utility/__tests__/opening-brief.test.ts`（简报本体，L2/L3/L8 的简报级断言） |
+| 2 | `turn.ts` 的台账判定接简报、删换会话摘要调用；`manager-handoff.ts` 瘦身为检测加审计；删除 `bot/summary.ts`；改写 `bot-manager-handoff.test.ts`、`bot-turn.test.ts` 摘要组 |
+| 3 | `manager-runtime.ts` 两条车道接简报与宿主代查；改写 B3/C3、F1→L10，新增 L4 三入口与 L7 |
+| 4 | `context.ts` 首回合带简报、退役摘要翻找与渲染；改写 `bot-context.test.ts`、`v15-a1-audience-readers.test.ts` |
+| 5 | `botSummarize` 设置退役（contracts / db/settings / utility/index / 设置界面）；改写 `contract-v12-v14.test.ts`，新增 L11 设置半边 |
+| 6 | 补强 L8 的相关记录受众闸断言；恢复 handoff D4 的逐字断言 |
+
+- 工作树里的 `node_modules`、`resources` 是指向主检出的软链，未 add、未装依赖。
+
+## 2. 改动文件
+
+新增：
+
+- `src/utility/bot/opening-brief.ts`
+- `src/utility/__tests__/opening-brief.test.ts`
+
+删除：
+
+- `src/utility/bot/summary.ts`
+
+修改：
+
+- `src/utility/bot/turn.ts`（`BotTurnSegmentsInfo.openingBrief`；台账无记录时现取简报；删 `summarizeBeforeRotate` 调用）
+- `src/utility/bot/manager-handoff.ts`（只剩 `detectManagerEngineHandoff`、幂等查询与 `manager.engine_handoff` 审计）
+- `src/utility/bot/manager-runtime.ts`（两条车道接简报与代查；`buildManagerPrompt` 函数体未动）
+- `src/utility/bot/context.ts`（`collectRecentExcerpt` 不再翻找摘要行；`renderPreviousSummarySection`、`findLatestSuccessfulSummary` 退役；首回合带简报）
+- `src/shared/contracts.ts`（`AppSettings` 去掉 `botSummarize`）
+- `src/utility/db/settings.ts`（读写只剩 `agentAutoName`）
+- `src/utility/index.ts`（`SETTINGS_UPDATE` 不再读 `botSummarize`）
+- `src/renderer/src/components/settings/AgentSessionSettingsSection.tsx`（只剩「让 Agent 给新会话起标题」一个开关，说明文字同步改）
+- 测试：`bot-manager-handoff.test.ts`、`bot-turn.test.ts`、`bot-manager-runtime.test.ts`、`bot-context.test.ts`、`v15-a1-audience-readers.test.ts`、`contract-v12-v14.test.ts`
+
+未动（按任务书）：`src/utility/search/**`、`src/utility/mcp/**`、`src/utility/memory/**`、`src/utility/bot/management-context.ts`、`src/utility/bot/management-tools.ts`、`src/utility/db/schema.ts`、规格文档、`bot-turn-ledger.test.ts`。变异检查对 `src/utility/search/context-query.ts` 做过临时变异，「备份 → 改 → 跑 → 还原 → md5 比对」后与 HEAD 逐字节一致（见 §8）。
+
+## 3. 规格 §6.7 各条的落点
+
+| §6.7 条目 | 落点 |
+|---|---|
+| `buildOpeningBrief(store, projectId, turnAudience)` 纯函数、只读库、不调模型 | `opening-brief.ts` 的 `buildOpeningBrief`（`options.now` 供测试固定预览过期判断）；对外入口 `openingBriefText` 包了 try/catch，取数或渲染出错返回 null（不带简报、回合照常） |
+| 指针清单：每项一行、带记录 id、合计 4,000 字符 | 各节构造函数逐节写行，行内带目标/Sprint/计划 token/任务/审批/否决/消息 id；`renderOpeningBrief` 末尾按 `OPENING_BRIEF_MAX_CHARS` 截断 |
+| 节表（目标 2 行 / 计划 5 行 / 任务 10 行 / 待决 5 行 / 否决 3 行 / 预算 1 行 / CEO 原话 5 条各 200 字 1,000 字符 / 末行 1 行） | 同名的 `BRIEF_*` 常量逐节收口（§6 常量清单）；空节整节省略（L2） |
+| 用在哪：首回合、换会话、换引擎同一份；后续回合不带；清账后重发；原生 id 为空每次都带 | `turn.ts` `runEnvelopeTurn`：`readSessionLedgerEntry` 为 null 才给 `info.openingBrief`；`saveSessionLedgerDelivery` / `clearSessionLedgerEntry` 不动，清账后条目消失自然重带（L5 用例钉住） |
+| 按台账判定，不看 `isFirstTurn`；经 segments 的 info 交给调用方 | `BotTurnSegmentsInfo.openingBrief: { text, hasToolChannel } | null`；`isFirstTurn` 只保留原有的「传不传首回合段」职责 |
+| 取代什么：`handoffManagerEngine` 模型调用与 `summarizeBeforeRotate` 退役；审计边界保留（标明由宿主生成）；库里已有摘要行保留可检索 | `manager-handoff.ts` 瘦身（审计 `source: 'host'`、`modelUsed: null`、`botMessageId: null`，reason 写明宿主生成）；`bot/summary.ts` 删除；摘要行不再生成、检索层与窗口过滤照旧跳过它们 |
+| 对话理解与计划预览：`collectRecentExcerpt` 不再翻找摘要行、`renderPreviousSummarySection` 退役、首回合带同一份简报、沿用原有首回合判定 | `context.ts`：`recent: 'excerpt'` 时 `openingBrief` 现取；`renderRecentSections` 在原摘要位置渲染简报；window/none 模式为 null |
+| 兜底模式：简报后附宿主代查【相关记录】，末行指向只读查询 | `manager-runtime.ts`：`fullAssemblySegments` 的尾段在简报后附 `renderRelatedContextSection(collectRelatedContext(...))`（查询为 `input.text`、受众为本回合受众、空命中不附）；一次性车道在整包末尾附同一段（L10）；简报末行两种写法按 `hasToolChannel` 切换 |
+
+## 4. §11 L1–L11 用例对照
+
+| 用例 | 文件与用例名 | 断言要点 |
+|---|---|---|
+| L1 | `bot-manager-handoff.test.ts` B1、A1；`bot-turn.test.ts` L11 | 换引擎的事件序只有 open + 本回合 interpret；整个回归里没有任何 `phase: 'summarize'` 的发送（换会话、换引擎都一样） |
+| L2 | `opening-brief.test.ts` L2 | 七节在夹具有对应数据时都出现且带记录 id；空项目除预算外全部省略 |
+| L3 | `opening-brief.test.ts` L3 | 各节行数、CEO 原话条数与字符、渲染总量、渲染层截断都在上限内 |
+| L4 | `bot-turn.test.ts` L4；`bot-manager-runtime.test.ts` L4 两条；`bot-manager-handoff.test.ts` D1 | 首回合带简报；同一原生会话第 2 回合不带；应用重启后续接（isFirstTurn 真、台账有记录）不带；回合内换会话与换引擎入口（走真实 `createManagerTurnRunner`）都带 |
+| L5 | `bot-turn.test.ts` L5 | 占用回落触发清账后的下一回合重新带简报 |
+| L6 | `bot-manager-handoff.test.ts` B1、A4、A4b；`bot-manager-runtime.test.ts` L4 入口三 | 换引擎写一条 `manager.engine_handoff` 审计，`source: 'host'`、`modelUsed: null`、`botMessageId: null`、reason 写明宿主生成；同一对（旧会话 id，目标运行时）只写一条 |
+| L7 | `bot-manager-runtime.test.ts` L7 | 兜底模式简报后附【相关记录】；8 条命中、每条摘录 200 字的夹具只带 3 条（800 字符收口）；查询是本次触发文字；没有命中不附；有工具通道不附且末行改指检索工具 |
+| L8 | `opening-brief.test.ts` L8 | team 回合的简报不含待审批明细、不含 private/control 消息；private 回合都带；相关记录同口径（team 查不到 private 消息，private 查得到） |
+| L9 | `bot-context.test.ts` L9、跨页摘录用例；`v15-a1-audience-readers.test.ts` 默认窗口用例 | 对话理解首回合带开场简报；成功与失败的旧摘要行既不进摘录也不注入；window/none 模式不带简报 |
+| L10 | `bot-manager-runtime.test.ts` L10（原 F1） | 一次性车道无命中时每次调用提示词与基线逐字相同（含修复公式）；有命中时整包之后多一段【相关记录】，其余不变 |
+| L11 | `bot-turn.test.ts` L11；`contract-v12-v14.test.ts` 设置两条 | 换会话不再向旧会话发摘要请求、新会话首回合带简报；`SETTINGS_UPDATE` 传 `botSummarize` 不再起作用、读回对象没有它；库里的旧设置行不动、不迁移；设置界面只剩一个开关（组件改了，没有组件测试文件） |
+
+## 5. 改动的既有用例逐条清单
+
+格式：原来断言什么 → 现在断言什么 → 为什么必须改。
+
+`bot-manager-handoff.test.ts`（整文件改写为简报口径）：
+
+1. A1–A5、A4b（检测与幂等 6 条）：原来「无审计、无 summarize 发送；摘要行条数 0/1/2」→ 现在「无审计（或恰一条）、无 summarize 发送、不落摘要行」，A4/A4b 的摘要行断言换成审计 metadata 断言（含 `source: 'host'`）→ 交接不再产生摘要行，检测与幂等的行为面不变，断言对象从摘要行换成只写审计。
+2. B1：原来「先 summarize（30 秒、八段 outputSchema）后 open，摘要行与审计齐备，generatedBy 记旧引擎模型」→ 现在「无任何发往旧会话的请求，审计 `source: 'host'`、`botMessageId: null`、reason 写明宿主生成」→ 模型调用退役（§6.7）。
+3. D1：原来「对话理解首回合整篇带交接摘要、第二回合不带」→ 现在「换引擎后的首回合带开场简报、第二回合不带、库里的旧摘要行不注入」→ 首回合的附加内容从模型摘要换成宿主简报（§6.7）。
+4. D4：断言不变（一次性路径提示词与基线逐字相同、不交接）；期望提示词的注释补了「夹具无命中、代查不附段」→ 公式本身没有变。
+
+`bot-turn.test.ts`：
+
+5. 四处夹具行 `store.updateAppSettings({ botSummarize: false })` 删除（换会话机制三条、计划回合一条）：它们只是把摘要关掉以保持 send 序列干净 → 退役后没有 summarize 发送可关，断言全部未变。
+
+`bot-manager-runtime.test.ts`：
+
+6. B3、C3：删除夹具里的 `store.updateAppSettings({ botSummarize: false })` → 同上，断言未变。
+7. F1 → L10：原来钉「cliRunnerOverride 下每次调用提示词与基线逐字相同（含修复）」→ 现在钉两半：无命中时逐字相同（原断言逐条保留）、有命中时整包之后多一段【相关记录】→ 一次性车道只增不改（§6.4），有命中是新行为，需要新断言。
+
+`bot-context.test.ts`：
+
+8. 「摘要查找跨页」→「跨页摘录无重复无遗漏；深处的旧摘要行不进摘录也不再注入」：摘录的全部断言保留，`ctx.previousSummary` 断言换成「旧摘要不注入 + 【开场简报】在场」→ `findLatestSuccessfulSummary` 退役（§6.7）。
+9. 「summary 行不算在摘录里；最近一条成功的摘要单独带」→ L9 用例：摘录排除断言保留；摘要注入断言换成开场简报断言（含节位置在最近对话之前）→ 同上。
+10. 「window 模式照旧固定 20 条，不带摘要；none 模式整节不带」→ 「window 模式照旧固定 20 条、不带简报」：`previousSummary` 断言换成 `openingBrief` 为 null；【上一段对话的摘要】换成【开场简报】→ 同上。
+
+`v15-a1-audience-readers.test.ts`：
+
+11. 「默认 team 窗口排除旧私聊归档、control 和 private」：窗口与受众断言全部保留；`excerpt.previousSummary` 与 `findLatestSuccessfulSummary` 两条断言换成 `openingBrief` 三条断言（简报在场、不含 team 不可读的 private/旧摘要内容）→ 函数退役，它保护的「team 读不到 private 行」由 L8 与本用例的简报断言接住。
+
+`contract-v12-v14.test.ts`：
+
+12. 「应用设置默认均为 true，支持部分改写与持久化」→ 去掉 `botSummarize` 形状断言，`agentAutoName` 的部分改写与持久化断言保留 → 设置项退役（§14 第 5 项）。
+13. RPC 用例的 SETTINGS_UPDATE 段：结果形状去掉 `botSummarize`，并新增「params 传 `botSummarize` 不再起作用、读回对象里没有它」→ 同上。
+
+## 6. 退役用例表
+
+| 用例 | 它原来钉的是什么 | 仍然成立的部分由谁接住 |
+|---|---|---|
+| handoff B2（超时/非 JSON/八段全空→宿主兜底） | 旧引擎失败时宿主按库内记录拼摘要 | 无（兜底摘要整体退役）；「换引擎仍写审计」由 B1 接住 |
+| handoff B3（botSummarize=false→兜底） | 换会话摘要的设置开关 | 无；「设置传了不再起作用」由 L11 设置半边接住 |
+| handoff B4（旧会话 failed/回合中→兜底） | 旧会话不可用时的特例 | 无（不再向旧会话发请求，特例随之消失） |
+| handoff B5（八段解析与截断） | `parseManagerHandoffSummary` / `renderManagerHandoffDocument` | 无（两个函数随功能退役） |
+| handoff B6（兜底摘要空段不输出行） | 兜底文档的空节处理 | 无 |
+| handoff C1（team 回合摘要行不含待审批标题） | 交接摘要的 D-1 受众规则 | L8（opening-brief.test.ts）在简报上接住同一规则 |
+| handoff C2（control 回合摘要行含待审批标题） | 同上（control 侧） | L8 的 private 半边接住 |
+| handoff C3（private 管家文本不进 team 兜底摘要） | 兜底摘录的受众过滤 | L8（简报与相关记录的受众过滤） |
+| handoff C4（CEO 刚发的消息不进「最近结论与决定」） | 兜底摘录只取管家的话 | 无（该节随兜底摘要退役；CEO 原话节本来就取 user 行） |
+| handoff D2（Manager 会话路径首回合带摘要段、修复那次不追加） | 会话路径首回合的摘要消费 | 修复不追加由 manager-runtime 既有 C1 接住；首回合内容由 L4 接住 |
+| handoff E1（带交接摘要的首回合记忆段仍在、摘录带满 20 条） | 首回合附加内容不挤掉记忆与摘录 | bot-context 摘录用例与 manager-runtime B1 接住（首回合附加物换成简报后同样不挤占） |
+| bot-turn「成功：换会话前先发 summarize」 | 换会话前的摘要请求与存库 | L11 接住「不再发请求」；「新会话按第一回合装配」由 L11 的简报断言接住 |
+| bot-turn「失败：不重试、不换方式」 | 摘要失败的如实记录行 | 无（失败不再产生任何请求或记录） |
+| bot-turn「设置关闭：跳过摘要」 | 设置开关的跳过行为 | L11 设置半边接住「设置不再存在」 |
+
+## 7. 数值常量清单
+
+`src/utility/bot/opening-brief.ts`：
+
+| 常量 | 值 | 来源 |
+|---|---|---|
+| `OPENING_BRIEF_MAX_CHARS` | 4,000 | §6.7 的表 |
+| `BRIEF_OBJECTIVE_MAX_LINES` | 2 | §6.7 的表 |
+| `BRIEF_PLAN_MAX_LINES` | 5 | §6.7 的表 |
+| `BRIEF_TASK_MAX_LINES` | 10 | §6.7 的表 |
+| `BRIEF_PENDING_MAX_LINES` | 5 | §6.7 的表 |
+| `BRIEF_REJECTED_MAX_LINES` | 3 | §6.7 的表 |
+| `BRIEF_CEO_QUOTE_MAX_ITEMS` | 5 | §6.7 的表 |
+| `BRIEF_CEO_QUOTE_CHARS` | 200 | §6.7 的表 |
+| `BRIEF_CEO_QUOTE_MAX_CHARS` | 1,000 | §6.7 的表 |
+| `BRIEF_TASK_BRIEF_CLAUSE_CHARS` | 80 | 规格未定，实现取值（§9 待确认） |
+| `BRIEF_TASK_COMMENT_CLAUSE_CHARS` | 60 | 同上 |
+| `BRIEF_REJECTED_REASON_CHARS` | 120 | 同上 |
+
+复用（检索层已有、本包未改，代查上限由 `collectRelatedContext` 收口）：`RELATED_CONTEXT_MAX_ITEMS` 5、`RELATED_CONTEXT_MAX_CHARS` 800、`CONTEXT_EXCERPT_CHARS` 200。任务节排序（running → review → failed → todo）与「待确认的计划预览只列在计划状态节」见 §9。
+
+## 8. 变异检查
+
+前置：全部改动已提交；变异前整棵树的定向回归全绿（§9 第 2 条）。脚本流程逐条：「核对目标文件 md5 等于 HEAD → 备份 → node 字符串替换（断言替换后内容变了）→ 跑定向用例（断言指定用例失败）→ 从备份拷回 → 比对 md5」；备份在脚本最后退出时清理；子进程用显式 PATH。结果：`ALL-MUTATIONS-CAUGHT`。
+
+| 编号 | 变异 | 抓到它的用例 |
+|---|---|---|
+| M8 | 去掉疑似压缩的清账（`rememberSend` 不再 `clearSessionLedgerEntry`） | bot-turn L5；bot-turn-ledger D3 |
+| M20 | 开场简报里调用模型（构建简报前向会话发一次 `phase: 'summarize'` 请求） | bot-manager-handoff B1；bot-turn L11 |
+| M21 | 换引擎不再写审计边界（`recordActivity` 被 `if (false)` 短路） | bot-manager-handoff B1 |
+| M22 | 代查不受条数与字符上限约束（`collectRelatedContext` 的钳制与默认上限一起去掉） | bot-manager-runtime L7 |
+| M29 | 不看台账，按 `isFirstTurn` 决定简报 | bot-turn L4（重启续接半边） |
+| M30 | 换会话前仍向旧会话发摘要请求（close 之前插 summarize 发送） | bot-turn L11 |
+| M31 | 代查不过受众闸（`audienceFilter` 恒返回全部受众） | opening-brief L8；context-query K1 |
+| M32 | team 回合的简报列出待审批明细（受众条件去掉） | opening-brief L8 |
+| M33 | 对话上下文仍注入库里的旧摘要行（首回合把最新一条 summary 行拼回简报） | bot-context L9；v15-a1 默认窗口用例 |
+
+## 9. 验证命令与结果（实测）
+
+```
+export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"
+pnpm run typecheck        # 通过（node 与 web 两份配置均无错误）
+pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager-runtime bot-context bot-conversation bot-runtime v15-a1-audience-readers contract-v12-v14 agent-session-service
+                          # 12 个文件 231 条用例全部通过（关键词额外匹配到 bot-turn-mode.test.ts）
+pnpm run build            # 通过（主进程、preload、renderer 均构建成功）
+git diff --check          # 干净
+node <变异脚本>            # ALL-MUTATIONS-CAUGHT（9/9）
+```
+
+没有跑全量 `pnpm test`（按任务书留给集成方）。没有跳过用例、没有放宽断言；每一步提交前都跑过当时的定向回归。
+
+## 10. 未验证范围
+
+- 真实模型与真机：简报能否顶替八段交接摘要（§13 的「意图带对话语气」只能靠目标与 CEO 原话近似）、换引擎时「从 CEO 发消息到首次模型调用之间最多 30 秒的等待」是否消失、§12.3 第 3 步的开场简报实测、DSH 真机占用回落清账的真实触发——全部未测，留给集成方。
+- MCP 工具通道下的简报（`hasToolChannel: true` 的末行写法）只有假端口用例（端口上的 `hostToolsAttached` 恒真），没有真机验证。
+- 渲染层只改了设置组件的开关与文案，没有组件测试文件可跑；桌面交互未实测。
+
+## 11. 解读与待确认
+
+1. **待确认的计划预览只列在「计划状态」节**：§6.7 的节表与「等 CEO 决定」的数据来源都提到它，为避免同一份索引重复，只在计划状态节列出（每项带 token 与生成日期）。要改回两处都列，改 `pendingSection` 即可。
+2. **「进行中的任务」的口径**：`running / review / failed / todo` 进入任务节（running 优先），`needs_you` 归「等 CEO 决定」节，`done / cancelled` 不列。§6.7 没写死状态集合。
+3. **任务行简报句 / 评论句 / 否决理由的截断（80 / 60 / 120 字）**：规格未定，取「一行放得下标题、执行人、阻塞、简报、评论」的值；调整只动常量。
+4. **节标题与末行文案自定**：全文以【开场简报】开头；有工具通道的末行用 §6.7 的表原文；兜底末行指向只读查询 `reads`（`tool = search_resources`）——兜底车道只有 reads 通道，没有 MCP 工具可指。
+5. **简报取数失败时不带简报**：`openingBriefText` 捕获一切异常返回 null，回合照常（少带一份索引，方向安全）。规格未写失败语义。
+6. **会话车道尾段的连接符**：调用序号、简报、相关记录之间用 `\n\n`（期一的摘要是 `\n` 连接）。逐字基线断言只覆盖一次性车道（F1/L10）；会话车道首回合的内容由 §6.7 重新定义，无逐字基线可对。
+7. **D-1 受众规则的落实**：待审批明细只在 `control / private` 回合列出（沿用交接兜底 `renderHostSupplement` 的口径）；private 回合按 `readableAudiences` 同时可读 control 与 team 内容。CEO 原话与相关记录走 `readableAudiences` 过滤，team 回合天然看不到 private/control 行。
+8. **一次性车道的代查位置**：整包最末（调用序号之后）；格式修复那次沿用扩展后的 prompt（原 F1 的 `buildRepairPrompt` 公式不变）。
+9. **`buildOpeningBrief` 的 `options.now`**：只用于计划预览的过期判断（测试固定时钟）；生产路径现取当前时间。
+10. **M22 的变异对象在「不要改」清单里**（`src/utility/search/context-query.ts`）：变异是脚本内的临时行为，跑完即从备份还原并断言 md5 与 HEAD 一致；交付树里该文件与基线逐字节相同。
+11. **`ManagerEngineHandoffResult` 收窄**：`document` 字段删除（不再渲染文档），`source` 收窄为恒 `'host'`、`botMessageId` 恒 `null`。唯一调用方 `openBotTurnSession` 一直忽略返回值（读代码得出）。
