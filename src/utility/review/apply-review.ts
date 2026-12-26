@@ -15,6 +15,7 @@ import {
   nonAutomaticReason
 } from '../../shared/execution'
 import { runTaskExecutor } from '../executor/task-executor'
+import { resolveTaskRuntime } from '../members/task-runtime'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import type { NativeAgentSessionPort } from '../executor/generic-agent'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -212,7 +213,7 @@ export async function applyReviewDecision(
     )
   }
 
-  const runtimeId = deps.store.getRuntimeBinding(reviewed.agentRole, reviewed.projectId).runtimeId
+  const { runtimeId } = resolveTaskRuntime(deps.store, reviewed, dispatch)
   const runtimeGap = executionRuntimeGapReason(
     reviewed,
     runtimeId,

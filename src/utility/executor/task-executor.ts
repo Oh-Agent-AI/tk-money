@@ -852,7 +852,7 @@ export async function runTaskExecutor(
     taskRuntimeResolution.priority <= 3 &&
     !taskRuntimeResolution.available
   ) {
-    const reason = `${RUNTIME_UNAVAILABLE_ERROR_PREFIX}：${taskRuntimeResolution.reason ?? `所选 Runtime ${binding.runtimeId} 当前不可用`}（来源 ${taskRuntimeResolution.source}，拒绝静默降级到其他引擎）`
+    const reason = `${RUNTIME_UNAVAILABLE_ERROR_PREFIX}：${taskRuntimeResolution.reason ?? `所选 Runtime ${binding.runtimeId} 当前不可用`}（来源 ${taskRuntimeResolution.source}，目标 Runtime ${binding.runtimeId}，拒绝静默降级到其他引擎）`
     store.transitionTask({
       taskId: task.id,
       toStatus: 'needs_you',
@@ -874,14 +874,16 @@ export async function runTaskExecutor(
     hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
   )
   if (runtimeGap) {
+    const resolutionSource = taskRuntimeResolution?.source ?? 'role_binding'
+    const reason = `${runtimeGap}（解析来源 ${resolutionSource}，目标 Runtime ${binding.runtimeId}）`
     store.transitionTask({
       taskId: task.id,
       toStatus: 'needs_you',
       actor: task.agentRole,
-      reason: runtimeGap,
-      summary: runtimeGap
+      reason,
+      summary: reason
     })
-    throw new Error(runtimeGap)
+    throw new Error(reason)
   }
   if (
     dispatch.kind === 'run' &&
@@ -889,7 +891,7 @@ export async function runTaskExecutor(
     !options.agentSessions
   ) {
     const reason =
-      '原生 Session 执行需要 AgentSessionService（当前执行入口未提供），不能开始，也不会退回一次性 CLI'
+      `原生 Session 执行需要 AgentSessionService（当前执行入口未提供），不能开始，也不会退回一次性 CLI（解析来源 ${taskRuntimeResolution?.source ?? 'role_binding'}，目标 Runtime ${binding.runtimeId}）`
     store.transitionTask({
       taskId: task.id,
       toStatus: 'needs_you',
