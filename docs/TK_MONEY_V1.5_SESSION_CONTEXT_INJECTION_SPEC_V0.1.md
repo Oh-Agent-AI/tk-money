@@ -509,6 +509,7 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 - **按台账判定（V0.4）。** 上面几种情形在台账上是同一件事：这条原生会话没有送达记录。简报因此与说明块走同一条判定，由回合层（`runEnvelopeTurn`）在调用方给了 `segments` 时判，经 `segments` 回调的 `info` 交给调用方：`openingBrief: { text, hasToolChannel } | null`。调用方把它接在调用序号之后（原来摘要段的位置）。同一原生会话的后续回合 `openingBrief` 为 `null`；原生会话 id 为空的会话每次都整包，简报也每次都带。
 - **取代什么。** `handoffManagerEngine` 里的模型调用与 `summarizeBeforeRotate` 退役。审计边界记录 `manager.engine_handoff` 保留（标明由宿主生成），便于回看。库里已有的摘要行保留，作为对话记录仍可被检索。
 - **对话理解与计划预览两条路径（V0.4）。** 它们的首回合原先带「上一段对话的摘要」（`collectRecentExcerpt` 翻找最近一条成功摘要行）。摘要不再生成之后这一行只会越来越旧，所以一并退役：`collectRecentExcerpt` 不再翻找摘要行，`renderPreviousSummarySection` 退役，两条路径的首回合改带同一份开场简报（宿主现取，是现状）。它们不走台账，沿用原有的首回合判定；接入台账留给期三（§7.5）。
+  - 动作回合（V0.4 复核补充）：挂上了宿主工具的管家对话走动作模式，它的首回合提示词带【对话摘录（只读）】，简报就在这一段里，同样带。这条车道上模型有的是宿主 MCP 工具、没有 `reads`，末行用有工具通道的写法（`buildConversationContext` 的 `openingBriefToolChannel`，由动作模式的装配传 `true`）；信封模式缺省指只读查询。
 - **兜底模式。** 没有工具通道的管家车道，开场简报之后附宿主代查的【相关记录】（§6.4），末行改成：「以上是宿主从记录里整理的索引；细节用只读查询 reads 查（get_project_state、get_task_briefs、get_task_discussion、search_resources）；更早的聊天这条车道查不了，缺了就照实说。」（信封车道里模型只能提交 `reads`；这条车道上确实取不到更早的聊天，不指一个用不上的工具。）
   - 怎么判：`sessions.hostToolsAttached?.(session.id) === true` 算有工具通道（与动作模式同一个判据）。管家事件回合走信封车道（模型只能提交 `reads`，不能原生调工具），没有 MCP 工具通道，属于兜底模式。
   - 查什么：本次触发文字（管家回合的 `input.text`）。`collectRelatedContext(store, { projectId, query, audience, limit: 5, maxChars: 800 })`，渲染成【相关记录（检索所得，不是全部）】一段，每条带种类、时间与记录 id；没有命中就不附这一段。渲染放在 `opening-brief.ts`，`search/` 下的文件不改。
@@ -792,6 +793,7 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 - L9 对话理解路径：首回合带开场简报；库里即使有旧的摘要行也不再注入。
 - L10 一次性车道：没有命中时提示词与原来逐字相同；有命中时整包之后多一段【相关记录】。
 - L11 换会话前不再向旧会话发摘要请求；`botSummarize` 从设置里消失（`SETTINGS_UPDATE` 传它不再起作用、读回的对象里没有它），设置界面只剩一个开关。
+- L12 动作回合（挂上了宿主工具的管家对话）的首回合带开场简报，末行指 `ade_context_search`、`ade_context_read`（这条车道上没有 `reads`）；同一原生会话的第 2 回合不带；工具没挂上、退回信封模式时末行指只读查询。
 
 **W. 记忆超窗的宿主代查（§6.6）**
 
@@ -856,6 +858,7 @@ CREATE VIRTUAL TABLE context_search USING fts5(
 | M32 | `team` 回合的简报列出待审批明细 | L8 |
 | M33 | 对话上下文仍注入库里的旧摘要行 | L9 |
 | M34 | 记忆代查不排除已经列出的记忆 | W3 |
+| M35 | 动作回合的简报末行指只读查询 `reads`（不按车道选末行） | L12 |
 
 变异脚本必须 `finally` 还原，并给子进程显式 `PATH`；开变异前先确认未变异的树全绿。
 
@@ -874,7 +877,7 @@ git diff --check
 
 - 期一：`pnpm test bot-turn-ledger bot-turn bot-manager-runtime bot-turn-mode bot-conversation bot-context bot-runtime bot-manager-handoff bot-action-mode agent-session-service d5-e-bot-closed-reopen`
 - 期二检索层：`pnpm test context- db-migration`，另加一次全量（升 schema）。
-- 期二后半：`pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager-runtime bot-context bot-conversation bot-runtime v15-a1-audience-readers contract-v12-v14 v1.5-memory-related management-context management-tools agent-session-service`，另加一次全量（不升 schema，由集成方跑）。
+- 期二后半：`pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager-runtime bot-context bot-conversation bot-runtime bot-action-mode v15-a1-audience-readers contract-v12-v14 v1.5-memory-related management-context management-tools agent-session-service`，另加一次全量（不升 schema，由集成方跑）。
 - 期三：`pnpm test bot-manager-runtime bot-turn-mode bot-tools bot-management-turn bot-manager-events`
 - 期四：`pnpm test dsh-acp dsh-runtime planner core-02-profile-planner`
 

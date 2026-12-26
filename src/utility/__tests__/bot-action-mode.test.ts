@@ -17,6 +17,7 @@ import {
   type BotTurnSessionPort
 } from '../bot/turn'
 import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_VISIBLE_TASK_TOOLS } from '../mcp/bot-tools'
+import { TEAM_MCP_TOOL_NAMES } from '../mcp/team-tools'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
@@ -842,5 +843,51 @@ describe('buildActionPrompt 与 buildConversationPrompt 的共用（spec 管家�
     expect(withStyle).toContain('先给数据再下结论')
     // 没有摘录时（第二回合）不带对话摘录一节
     expect(buildActionPrompt('', '小管', '', '在吗')).not.toContain('【对话摘录')
+  })
+})
+
+// ==================== 开场简报在动作模式的首回合（会话上下文注入规格 §6.7 → L12） ====================
+//
+// 动作模式的提示词只有第一回合带【对话摘录（只读）】，开场简报就在这一段里。这条车道上
+// 模型有的是宿主 MCP 工具、没有 reads，简报末行要指检索工具，不能指只读查询。
+
+describe('开场简报在动作模式的首回合（会话上下文注入规格 §6.7 → L12）', () => {
+  it('L12 首回合的提示词带开场简报，末行指向检索工具；同一原生会话的第 2 回合不带', async () => {
+    const fx = setupActionFixture({
+      attached: true,
+      steps: [{ text: '收到，我先看一下现状。' }, { text: '看完了。' }]
+    })
+    await fx.bot.send(fx.projectId, '在吗')
+    const first = fx.sends[0]!.text
+    // 简报在【对话摘录（只读）】里，排在 CEO 这条消息之前
+    expect(first.indexOf('【对话摘录（只读）】')).toBeLessThan(first.indexOf('【开场简报】'))
+    expect(first.indexOf('【开场简报】')).toBeLessThan(first.indexOf('【CEO 这条消息】'))
+    // 末行按有工具通道的写法：不指只读查询 reads
+    expect(first).toContain('细节用 ade_context_search、ade_context_read 查')
+    expect(first).not.toContain('只读查询 reads 查')
+    expect(first).not.toContain('这条车道查不了')
+    // 简报点名的工具，这条车道上的模型真有：两个检索工具是管家级工具（在提示词的工具清单里），
+    // ade_team_read_messages 是团队工具（宿主 MCP 的 tools/list 按可见范围规则给出）
+    for (const tool of ['ade_context_search', 'ade_context_read']) {
+      expect(ADE_BOT_TOOL_DEFINITIONS.map((definition) => definition.name)).toContain(tool)
+      expect(first).toContain(`- ${tool}：`)
+    }
+    expect(TEAM_MCP_TOOL_NAMES).toContain('ade_team_read_messages')
+
+    // 同一原生会话的第 2 回合：不带摘录，也就不带简报
+    await fx.bot.send(fx.projectId, '再说一遍')
+    expect(fx.sends).toHaveLength(2)
+    expect(fx.sends[1]!.text).not.toContain('【对话摘录')
+    expect(fx.sends[1]!.text).not.toContain('【开场简报】')
+  })
+
+  it('L12 对照：信封模式的首回合（工具通道没挂上）简报末行指只读查询 reads', async () => {
+    const fx = setupActionFixture({ attached: false, steps: [] })
+    await fx.bot.send(fx.projectId, '在吗')
+    const first = fx.sends[0]!.text
+    expect(fx.sends[0]!.options?.outputSchema).toBeDefined()
+    expect(first).toContain('【开场简报】')
+    expect(first).toContain('只读查询 reads 查')
+    expect(first).not.toContain('细节用 ade_context_search、ade_context_read 查')
   })
 })
