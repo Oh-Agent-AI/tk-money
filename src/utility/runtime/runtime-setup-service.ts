@@ -1,3 +1,4 @@
+import { needsCodexLogin, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import {
@@ -533,6 +534,10 @@ export class RuntimeSetupService {
     const latestInstall = this.latestOperationFor(runtimeId)
     const realRun = info?.lastRealRun ?? null
     const liveTest = this.liveTestState(runtimeId, binary)
+    if (runtimeId === 'cli_codex' && needsCodexLogin(realRun, liveTest)) {
+      auth.status = 'missing_auth'
+      auth.detail = CODEX_AUTH_REQUIRED
+    }
     const sourceUrl = this.installSourceUrl(runtimeId)
     const installReason =
       getRuntimeCliOverrides(this.store)[runtimeId]
@@ -997,7 +1002,9 @@ export class RuntimeSetupService {
       existing.finishedAt = this.isoNow()
     } else {
       existing.phase = 'failed'
-      existing.error = '尚未检测到已登录凭据。请先在终端完成登录，再重新检测。'
+      existing.error = state.auth.detail === CODEX_AUTH_REQUIRED
+        ? CODEX_AUTH_REQUIRED
+        : '尚未检测到已登录凭据。请先在终端完成登录，再重新检测。'
       existing.finishedAt = this.isoNow()
     }
     this.audit(

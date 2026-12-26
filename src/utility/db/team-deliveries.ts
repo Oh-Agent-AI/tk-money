@@ -1,3 +1,5 @@
+import { TeamDeliveryDispatchError } from './team-delivery-error'
+export { TeamDeliveryDispatchError } from './team-delivery-error'
 /**
  * D5-E E4 定向投递状态机（SPEC V1.2 §3 team_deliveries、§4.2、§4.3、§5.3）。
  * - 只为明确 mentionIds 且 requestReply=true / mode=ask 的非通知消息创建投递；
@@ -746,6 +748,7 @@ function replyTextNonEmpty(text: string): boolean {
 }
 
 export interface TeamDeliveryDispatchInput {
+  temporaryRuntimeId?: import('../../shared/runtime-descriptors').RuntimeProviderId
   deliveryId: string
   projectId: string
   memberId: string
@@ -824,19 +827,6 @@ export interface TeamDeliveryEngineOptions {
   hooks?: {
     beforeDispatchCall?: (deliveryId: string) => void | Promise<void>
     afterReceiptPersisted?: (deliveryId: string) => void | Promise<void>
-  }
-}
-
-export class TeamDeliveryDispatchError extends Error {
-  constructor(
-    readonly phase: 'before_send' | 'after_send' | 'unknown',
-    message: string,
-    readonly reasonCode?: string,
-    /** 由宿主门禁复核触发的拒绝：按原门禁规则延后/阻断/取消，而不是普通重试 */
-    readonly gateOutcome?: 'defer' | 'block' | 'cancel'
-  ) {
-    super(message)
-    this.name = 'TeamDeliveryDispatchError'
   }
 }
 
@@ -1949,6 +1939,9 @@ export function createSessionTeamDeliveryDriver(
         projectId: input.projectId,
         memberId: input.memberId,
         contextKey: input.contextKey,
+        ...(input.temporaryRuntimeId ? {
+          runtimeId: input.temporaryRuntimeId, endpointId: null, modelOverride: null, effort: null
+        } : {}),
         ...(input.taskId ? { taskId: input.taskId } : {}),
         ...(input.runId ? { runId: input.runId } : {})
       })
@@ -1958,6 +1951,9 @@ export function createSessionTeamDeliveryDriver(
           `成员会话打开被阻断：${opened.continuity.reason}`,
           opened.continuity.reason === 'PROJECT_PAUSED' ? 'PROJECT_PAUSED' : 'DELIVERY_SESSION_BLOCKED'
         )
+      }
+      if (input.temporaryRuntimeId && opened.session.runtimeId !== input.temporaryRuntimeId) {
+        throw new TeamDeliveryDispatchError('before_send', '实际会话与临时授权引擎不符', 'SESSION_RUNTIME_MISMATCH')
       }
       // 会话握手是异步窗口：打开后先复核一次，发送前（驱动排队/延迟握手后）在服务内再复核一次
       const assertGate = (): void => {

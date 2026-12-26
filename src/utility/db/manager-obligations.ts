@@ -1,7 +1,7 @@
 /**
  * 管家自主运营 · 请求义务（V1.5 规格 §5.6，迁移 v61）。
  *
- * 纯数据层：只读写 `manager_request_obligations` 与 `manager_obligation_links`。
+ * 纯数据层：关联请求、决策、任务与成员回合。
  * 包 C 只做表、基础读写与委派侧的链接 / 状态推进；完整状态机（ceo_request 入队建 open、
  * 管家回合完成写 replied_at、任务签收 / 完成判定 satisfied、提示词注入）由包 D 接着做。
  */
@@ -11,8 +11,9 @@ import {
   parseMessageAudience,
   type MessageAudience
 } from '../../shared/orchestrator-audience'
+import { mergeApprovalPayload } from './approvals'
 import type { AdeStore } from './store'
-import { nowIso, type SqlRow } from './store-shared'
+import { nowIso, withTransaction, type SqlRow } from './store-shared'
 
 export type ManagerRequestObligationState =
   | 'open'
@@ -240,7 +241,14 @@ export function addObligationLink(store: AdeStore, input: AddObligationLinkInput
   return rowToLink(row)
 }
 
-/** 委派生效：义务推到 in_progress；不覆盖 satisfied / closed 终态。 */
+export function hasPendingDecision(store: AdeStore, obligation: ManagerRequestObligation): boolean {
+  return Boolean(store.db.prepare(
+    `SELECT 1 FROM approvals WHERE project_id = ? AND status = 'pending' AND kind = 'manager_decision'
+      AND json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.obligationId') = ? LIMIT 1`
+  ).get(obligation.projectId, obligation.id))
+}
+
+/** 委派生效时保留待决策与终态。 */
 export function markObligationInProgress(
   store: AdeStore,
   obligationId: string,
@@ -249,6 +257,7 @@ export function markObligationInProgress(
   const current = getObligationById(store, obligationId)
   if (!current) return null
   if (TERMINAL_STATES.has(current.state)) return current
+  if (current.state === 'waiting_ceo' && hasPendingDecision(store, current)) return current
   if (current.state !== 'in_progress') {
     store.db
       .prepare(`UPDATE manager_request_obligations SET state = 'in_progress', updated_at = ? WHERE id = ?`)
@@ -399,7 +408,7 @@ export function findObligationForCeoEvent(
 export interface RecordObligationReplyInput {
   obligationId: string
   projectId?: string
-  /** 本回合 id：用于查 manager_action_ledger 里本回合已生效的动作（request_approval） */
+  /** 本回合 id：用于关联本回合创建的待决策记录 */
   turnId?: string | null
   /** 模型本回合提出、需要 CEO 补充的问题 */
   questions?: readonly string[]
@@ -410,13 +419,17 @@ export interface RecordObligationReplyInput {
  * 管家回合以 completed 收尾（规格 §5.6 写入点第 2 条）：
  * - 写 replied_at（不覆盖 satisfied / closed 终态）；
  * - 有 links（来自真实委派）→ in_progress（不降回 answered）；
- * - 无 links 且有 applied 的 request_approval 或 questions → waiting_ceo；
+ * - 有待处理决策或 questions → waiting_ceo；
  * - 否则 → answered。
  */
 export function recordObligationReply(
   store: AdeStore,
   input: RecordObligationReplyInput
 ): ManagerRequestObligation | null {
+  return withTransaction(store, () => linkDecisionAndRecordReply(store, input))
+}
+
+function linkDecisionAndRecordReply(store: AdeStore, input: RecordObligationReplyInput) {
   const current = getObligationById(store, input.obligationId)
   if (!current) return null
   if (input.projectId && current.projectId !== input.projectId) return null
@@ -433,20 +446,23 @@ export function recordObligationReply(
   const links = listObligationLinks(store, current.id)
   let appliedApproval = false
   if (input.turnId) {
-    const rows = store.db
-      .prepare(
-        `SELECT DISTINCT action_kind FROM manager_action_ledger
-          WHERE project_id = ? AND turn_id = ? AND action_kind = 'request_approval'`
-      )
-      .all(current.projectId, input.turnId) as SqlRow[]
+    const rows = store.db.prepare(
+      `SELECT a.id FROM manager_action_ledger l JOIN approvals a
+        ON a.project_id = l.project_id AND a.id = json_extract(
+          CASE WHEN json_valid(l.receipt_json) THEN l.receipt_json END, '$.data.approvalId')
+       WHERE l.project_id = ? AND l.turn_id = ? AND l.action_kind IN ('request_approval','request_decision')
+         AND a.kind = 'manager_decision' AND a.status = 'pending'`
+    ).all(current.projectId, input.turnId)
+    for (const row of rows) mergeApprovalPayload(store, String(row.id), { obligationId: current.id })
     appliedApproval = rows.length > 0
   }
-  const waitingCeo = appliedApproval || (input.questions?.length ?? 0) > 0
+  const waitingCeo = appliedApproval || (input.questions?.length ?? 0) > 0 ||
+    (current.state === 'waiting_ceo' && hasPendingDecision(store, current))
   let nextState: ManagerRequestObligationState
-  if (links.length > 0) {
-    nextState = 'in_progress'
-  } else if (waitingCeo) {
+  if (waitingCeo) {
     nextState = 'waiting_ceo'
+  } else if (links.length > 0) {
+    nextState = current.state === 'needs_followup' ? 'needs_followup' : 'in_progress'
   } else if (current.state === 'in_progress') {
     // 不把 in_progress 降回 answered
     nextState = 'in_progress'
@@ -464,11 +480,10 @@ export function recordObligationReply(
 }
 
 /** 该义务是否还有未结束的关联工作：任务 todo / running / review，或未结束的成员回合。 */
-function obligationHasOpenWork(
+export function obligationHasOpenWork(
   store: AdeStore,
   projectId: string,
-  obligationId: string,
-  excludeTurnId?: string
+  obligationId: string
 ): boolean {
   for (const link of listObligationLinks(store, obligationId)) {
     if (link.linkKind === 'task') {
@@ -479,7 +494,6 @@ function obligationHasOpenWork(
       continue
     }
     if (link.linkKind === 'member_turn') {
-      if (excludeTurnId && link.linkRef === excludeTurnId) continue
       const row = store.db
         .prepare('SELECT status, task_id FROM member_work_turns WHERE id = ? AND project_id = ?')
         .get(link.linkRef, projectId) as { status?: string; task_id?: string | null } | undefined
@@ -497,13 +511,44 @@ function obligationHasOpenWork(
   return false
 }
 
-/**
- * 任务状态到达 done / failed / cancelled / needs_you / review 时同步关联义务（规格 §5.6 写入点第 4 条）：
- * - review：保持 in_progress（等待验收）；
- * - done 且没有其它未结束关联 → satisfied（写 satisfied_at）；
- * - failed / cancelled / needs_you 且没有其它未结束关联 → needs_followup；
- * - 有其它未结束关联 → 保持现状；终态（satisfied / closed）不覆盖。
- */
+// 只在所有工作收口后汇总。按任务当前状态判定，改派留下的旧任务回合不重复计入。
+// 只认已应用委派的显式接手关系。链中间失败不重复计入，所有叶子必须成功。
+const inquirySuccessor = `
+  SELECT 1 FROM member_work_turns r
+  JOIN manager_action_ledger a ON a.project_id = r.project_id AND a.action_id = r.manager_action_id
+  WHERE r.project_id = w.project_id AND r.obligation_id = w.obligation_id
+    AND r.kind = 'inquiry' AND a.action_kind = 'delegate_member_work'
+    AND json_extract(a.envelope_json, '$.action.payload.retryOfTurnId') = w.id`
+
+export function canRetryInquiry(store: AdeStore, projectId: string, sourceId: string, turnId: string): boolean {
+  return Boolean(store.db.prepare(
+    `SELECT 1 FROM member_work_turns w
+      WHERE w.project_id = ? AND w.source_message_id = ? AND w.id = ?
+        AND w.obligation_id IS NOT NULL AND w.kind = 'inquiry' AND w.status = 'failed'
+        AND NOT EXISTS (${inquirySuccessor})`
+  ).get(projectId, sourceId, turnId))
+}
+
+function settleObligation(store: AdeStore, current: ManagerRequestObligation, at: string) {
+  if (current.state === 'waiting_ceo' && hasPendingDecision(store, current)) return current
+  if (obligationHasOpenWork(store, current.projectId, current.id)) return current
+  const incomplete = store.db.prepare(
+    `SELECT 1 FROM manager_obligation_links l
+      LEFT JOIN tasks t ON t.id = l.link_ref AND t.project_id = l.project_id
+      WHERE l.project_id = ? AND l.obligation_id = ? AND l.link_kind = 'task'
+        AND (t.id IS NULL OR t.status <> 'done') LIMIT 1`
+  ).get(current.projectId, current.id)
+  if (incomplete) return markObligationNeedsFollowup(store, current.id, at)
+  const unresolved = store.db.prepare(
+    `SELECT 1 FROM member_work_turns w
+      WHERE w.project_id = ? AND w.obligation_id = ? AND w.kind = 'inquiry'
+        AND w.status <> 'succeeded' AND NOT EXISTS (${inquirySuccessor}) LIMIT 1`
+  ).get(current.projectId, current.id)
+  return unresolved
+    ? markObligationNeedsFollowup(store, current.id, at)
+    : markObligationSatisfied(store, current.id, at)
+}
+
 export function syncObligationsForTask(
   store: AdeStore,
   projectId: string,
@@ -524,18 +569,10 @@ export function syncObligationsForTask(
     if (!obligationId) continue
     const current = getObligationById(store, obligationId)
     if (!current || current.projectId !== projectId || TERMINAL_STATES.has(current.state)) continue
-    const status = String(task.status)
-    if (status === 'review') {
-      const updated = markObligationInProgress(store, current.id, at)
-      if (updated) touched.push(updated)
-      continue
-    }
-    if (status !== 'done' && status !== 'failed' && status !== 'cancelled' && status !== 'needs_you') continue
-    if (obligationHasOpenWork(store, projectId, current.id)) continue
-    const updated =
-      status === 'done'
-        ? markObligationSatisfied(store, current.id, at)
-        : markObligationNeedsFollowup(store, current.id, at)
+    if (current.state === 'waiting_ceo' && hasPendingDecision(store, current)) continue
+    const updated = OPEN_TASK_STATUSES.has(task.status)
+      ? markObligationInProgress(store, current.id, at)
+      : settleObligation(store, current, at)
     if (updated) touched.push(updated)
   }
   return touched
@@ -552,7 +589,7 @@ export interface ObligationTurnSyncInput {
 
 /**
  * 成员回合收口时推进义务：
- * - kind = inquiry 且 succeeded，且没有其它未结束关联 → satisfied（satisfied_at）；
+ * - 问询完成后复核全部关联任务与问询，全部通过才标记 satisfied；
  * - failed / cancelled / uncertain，且没有其它未结束关联 → needs_followup；
  * - 任务型回合 succeeded 不在这里判定（由任务状态同步决定，review 时保持 in_progress）；
  * - 终态不覆盖。
@@ -565,16 +602,9 @@ export function syncObligationsForTurn(
   if (!turn.obligationId) return null
   const current = getObligationById(store, turn.obligationId)
   if (!current || current.projectId !== turn.projectId || TERMINAL_STATES.has(current.state)) return current
-  if (turn.status === 'succeeded') {
-    if (turn.kind !== 'inquiry') return current
-    if (obligationHasOpenWork(store, current.projectId, current.id, turn.id)) return current
-    return markObligationSatisfied(store, current.id, at)
-  }
-  if (turn.status === 'failed' || turn.status === 'cancelled' || turn.status === 'uncertain') {
-    if (obligationHasOpenWork(store, current.projectId, current.id, turn.id)) return current
-    return markObligationNeedsFollowup(store, current.id, at)
-  }
-  return current
+  if (OPEN_TURN_STATUSES.has(turn.status)) return current
+  if (turn.kind === 'task' && turn.status === 'succeeded') return current
+  return settleObligation(store, current, at)
 }
 
 // ==================== 读侧：来源摘录、可见性与提示词视图 ====================

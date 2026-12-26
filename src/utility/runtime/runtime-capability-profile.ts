@@ -1,3 +1,4 @@
+import { needsCodexLogin, CODEX_AUTH_REQUIRED } from './codex-auth'
 /**
  * V1.5 运行时能力档案（规格 §2.1）：把宿主已经分别掌握的安装/登录、协议握手、
  * 能力护照、真实实测与最近运行成败汇成每个引擎一份只读档案，并按固定规则给出
@@ -274,6 +275,10 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
     storedLiveTest && !liveTestRecordExpired
       ? { status: storedLiveTest.status, at: storedLiveTest.at, detail: storedLiveTest.detail }
       : ({ status: 'not_run' as const, at: null, detail: null } as const)
+  if (runtimeId === 'cli_codex' && needsCodexLogin(cacheInfo?.lastRealRun, liveTest)) {
+    auth.status = 'missing_auth'
+    auth.detail = CODEX_AUTH_REQUIRED
+  }
   const protocolRecordExpired =
     storedProtocol !== undefined &&
     storedProtocol.status === 'verified' &&

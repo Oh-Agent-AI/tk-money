@@ -38,7 +38,7 @@ function addedTaskCount(envelope: ManagerActionEnvelope): number {
 }
 
 function recoveryAttemptCount(envelope: ManagerActionEnvelope): number {
-  return envelope.action.kind === 'resolve_blocker' ? 1 : 0
+  return envelope.action.kind === 'resolve_blocker' && envelope.action.payload.strategy === 'retry' ? 1 : 0
 }
 
 function toManagerActionAppliedRecord(row: SqlRow): ManagerActionAppliedRecord {

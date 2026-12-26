@@ -213,6 +213,8 @@ function preAuthorizedDenial(
         ? null
         : { reason: '未授权自动验收内部交付（autoReviewInternalDeliveries 关闭）', outcome: 'denied' }
     case 'resolve_blocker': {
+      // 升级仅交还 CEO，不重新执行任务。
+      if (action.payload.strategy === 'escalate') return null
       if (!policy.autoRecoverFailedTasks) {
         return { reason: '未授权自动恢复失败任务（autoRecoverFailedTasks 关闭）', outcome: 'denied' }
       }

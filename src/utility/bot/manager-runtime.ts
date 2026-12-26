@@ -1,3 +1,4 @@
+import { CODEX_AUTH_REQUIRED } from '../runtime/codex-auth'
 /**
  * Manager 对话回合接线（SPEC V1.1 §3.3 / §7.6；MGR-01·02·06 的集成层）。
  *
@@ -246,7 +247,7 @@ const ACTION_PAYLOAD_GUIDE = [
   '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "update_dependencies", taskKey, dependsOnKeys } | { type: "update_bindings", taskKey, artifactBindings } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }；update_dependencies 只替换全部显式依赖，空数组表示清空，from=task 绑定边独立保留，禁止借 inputRefs 传绑定；update_bindings 需人工确认并按最新已签收输出刷新快照',
   '- dispatch_task: { taskId } 校验指定任务并唤醒调度器，启动顺序由调度器决定。不要用它给成员发一句自由聊天。',
   '- assign_member_work: { memberId, title, instruction, kind: "task"|"inquiry", taskId? } 向指定成员注入本任务或本问询提示词。kind=task 时必须绑定已确认任务，执行仍由调度器放行，并受 autoDispatchApprovedTasks 约束。kind=inquiry 只能问询，不能改执行、发布或花费。targetRef 在绑定任务时用 taskId，问询时用 memberId。',
-  '- delegate_member_work: { memberId, sourceMessageId?, taskId?, instruction, expectedResult, replyToConversation? } 在项目群聊里以管家身份 @ 指定成员并建立真实工作请求。给了 taskId 是任务型（绑定已确认的 todo 任务并把任务执行人设为该成员，执行由调度器放行，并受 autoDispatchApprovedTasks 约束）；不给 taskId 是问询型（只能回答，不能改执行、发布或花费）。宿主会校验成员与引擎（未通过有效交付实测的引擎会被拒绝），并由宿主模板渲染 @ 成员群消息（正文只由 instruction 与 expectedResult 生成，不要自己写群聊文本）；sourceMessageId 缺省取本回合 CEO 请求消息，replyToConversation 缺省 true（成员回合结束后由宿主把成员回复写回群聊）。派工优先用它。targetRef 绑定任务时用 taskId，问询时用 memberId；expectedVersion 任务用该任务 stateVersion，问询用该成员 version。',
+  '- delegate_member_work: { memberId, sourceMessageId?, taskId?, instruction, expectedResult, retryOfTurnId?, temporaryRuntimeId?, replyToConversation? } 接手失败问询时必须带原 turnId 作为 retryOfTurnId 并沿用 sourceMessageId，可换成员和改写要求。 在项目群聊里以管家身份 @ 指定成员并建立真实工作请求。给了 taskId 是任务型（绑定已确认的 todo 任务并把任务执行人设为该成员，执行由调度器放行，并受 autoDispatchApprovedTasks 约束）；不给 taskId 是问询型（只能回答，不能改执行、发布或花费）。宿主会校验成员与引擎（正式交付需有效实测。问询可用 temporaryRuntimeId 单次选择 CEO 已授权的免费或订阅引擎，已验证原生会话且未做交付实测时也可问询，不改变成员配置），并由宿主模板渲染 @ 成员群消息（正文只由 instruction 与 expectedResult 生成，不要自己写群聊文本）；sourceMessageId 缺省取本回合 CEO 请求消息，replyToConversation 缺省 true（成员回合结束后由宿主把成员回复写回群聊）。派工优先用它。targetRef 绑定任务时用 taskId，问询时用 memberId；expectedVersion 任务用该任务 stateVersion，问询用该成员 version。',
   '- pause_member_work: { memberId, taskId?, turnId? } 暂停指定成员当前正在运行的任务、问询或会话。宿主会走既有停止路径，并在停止确认后才算暂停。不能暂停整个项目。targetRef 用 memberId，expectedVersion 用该成员 version。',
   '- start_member_work: { memberId, taskId?, turnId? } 启动该成员已安排、且现有调度门禁已经允许的待办工作。任务启动仍受 autoDispatchApprovedTasks 和确认计划/依赖约束。不要用它发布或花费。targetRef 用 memberId。',
   '- continue_member_work: { memberId, taskId?, turnId? } 仅在 Manager 暂停且停止已确认后，继续该成员被暂停的工作。项目级暂停只能由 CEO 恢复。targetRef 用 memberId。',
@@ -255,10 +256,10 @@ const ACTION_PAYLOAD_GUIDE = [
   '- cancel_task: { taskId, reason } 取消任务。进行中的任务宿主先停止原执行，停止确认后才取消；停止未确认时任务会进入「需要你处理」。取消必需质检或发布类任务时回执会标出，转述时原样告诉 CEO。targetRef 用 taskId，expectedVersion 用该任务 stateVersion。',
   // V1.5 任务级运行控制的硬规则：停止结果未确认时不得宣称生效（规格 §2.5）
   '- 硬规则：改派与取消进行中的任务都要先停止原执行。回执里的停止结果是 unconfirmed 或 timeout、或任务处于需要你处理时，不得宣称新成员已接手或任务已取消；如实转述原因并引导 CEO 对账。',
-  // V1.5 按档案给成员选引擎（规格 §2.4）：省略 runtimeId 时宿主按档案选；任务契约仍钉角色绑定的引擎
-  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，把回执里的原因与手工路线原样告诉 CEO，不要换说法、不要替 CEO 找绕路。省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。任务执行用的是角色绑定的引擎；角色绑定的引擎对成员不可用时，规划出来的任务会被拒——先请 CEO 改角色绑定，或改派给绑定了可用引擎的角色。改角色绑定用 request_decision 请 CEO 在决策卡上选择（切换项带 proposal { kind: "role_binding", agentRole, runtimeId }），或带 proposal 的 request_approval；CEO 选中后由宿主改绑定；不要让 CEO 自己去设置菜单找。',
+  // V1.5 按档案给成员选引擎（规格 §2.4）：省略 runtimeId 时宿主按档案选；正式任务遵守执行契约
+  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，按自主运营技能核对可用替代方案，不能绕过授权。省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。任务领取时按显式执行契约、成员偏好、角色绑定解析引擎，改派不覆盖已有契约。改角色绑定用 request_decision 请 CEO 在决策卡上选择（切换项带 proposal { kind: "role_binding", agentRole, runtimeId }），或带 proposal 的 request_approval；CEO 选中后由宿主改绑定；不要让 CEO 自己去设置菜单找。',
   '- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }。targetRef 用 memberId，expectedVersion 用该成员 version。outcome 是 waiting 时成员仍处于启用，不能说成已停用。',
-  '- 硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。CEO 要新成员而条件不满足时，如实说明缺什么，并引导到「群与成员」面板手动创建。',
+  '- 硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。授权范围内无可行方案时，说明缺少的授权或资源以及已尝试的措施。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
   '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_decision: { subject, detail, options: [{ key, label, detail?, recommended?, proposal?: { kind: "role_binding", agentRole, runtimeId } }] }。需要 CEO 在几个方案里做决定时用它：options 必须是 2–4 个且 key 互不重复；label 用中文写清动作与对象，detail 写影响、代价或后果；推荐项加 recommended:true（只放一个）。选项带 proposal 时 CEO 选中后由宿主执行并生效（当前支持改角色执行引擎绑定：agentRole 用角色 id，runtimeId 用 get_runtime_capabilities 返回的引擎 id）；没有可执行变更的选项不带 proposal。它和审批请求都会生成持久化决策卡与决策记录。',
@@ -613,7 +614,8 @@ export function renderTurnActionFactsSection(
 
 function renderTurnMessage(result: ManagerTurnResult): string {
   const visible = stripMachineReceiptText(result.reply?.trim() || '')
-  const lines: string[] = [visible || userFacingFallback(result)]
+  const loginRequired = result.error?.reason.includes(CODEX_AUTH_REQUIRED)
+  const lines: string[] = [visible || (loginRequired ? '本次请求已暂停。' : userFacingFallback(result))]
   const factsSection = renderTurnActionFactsSection(result.receipts, result.steps)
   if (factsSection !== '') {
     lines.push('', factsSection)
@@ -632,7 +634,7 @@ function renderTurnMessage(result: ManagerTurnResult): string {
     for (const item of result.continuation.nextSteps) lines.push(`- 建议：${item}`)
   }
   if (result.error) {
-    lines.push('', `【回合中止】${result.error.code}：${result.error.reason}`)
+    lines.push('', loginRequired ? CODEX_AUTH_REQUIRED : `【回合中止】${result.error.code}：${result.error.reason}`)
   }
   return lines.join('\n')
 }

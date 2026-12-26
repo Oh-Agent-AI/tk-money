@@ -40,8 +40,7 @@ import {
 import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
 import { buildChildSessionContext } from '../db/session-lineage'
 import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
-import { resolveMemberRuntime, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
-import type { ResolvedMemberRuntime } from '../../shared/member-contracts'
+import { resolveTaskRuntime, TaskRuntimeUnavailable } from '../members/task-runtime'
 export type { NativeAgentSessionPort } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import {
@@ -787,53 +786,8 @@ export async function runTaskExecutor(
     throw new Error(`该任务已有执行中的 Run（${runningRun.id}），请等待其完成或先取消后再执行`)
   }
 
-  const roleBinding = store.getRuntimeBinding(task.agentRole, task.projectId)
-  const globalRoleBinding = store.getRuntimeBinding(task.agentRole)
-  const isVideoAssembly = dispatch.kind === 'run' && dispatch.executorId === 'video_assembly'
-  let taskRuntimeResolution: ResolvedMemberRuntime | null = null
-  if (!isVideoAssembly && dispatch.kind !== 'human' && dispatch.kind !== 'blocked') {
-    // 每次新创建的 AgentRun 在领取时冻结自身 Runtime 快照（Run snapshot）；retryOfRunId 只是关联原 Run，
-    // 不把旧失败 Run 的引擎快照强制套到新 Run 上。已存在 Run 的执行中快照由会话/执行分支单独保持。
-    const explicitRuntimeId = task.execution?.runtimeId
-    const taskExplicit = explicitRuntimeId
-      ? {
-          runtimeId: explicitRuntimeId,
-          modelOverride: explicitRuntimeId === roleBinding.runtimeId ? roleBinding.modelOverride : null,
-          effort: explicitRuntimeId === roleBinding.runtimeId ? (roleBinding.effort ?? null) : null
-        }
-      : null
-    const member = resolveTaskAgentMember(store, task)
-    if (member) {
-      taskRuntimeResolution = resolveMemberRuntimeForMember(store, {
-        projectId: task.projectId,
-        memberId: member.id,
-        snapshot: null,
-        taskExplicit
-      })
-    } else {
-      taskRuntimeResolution = resolveMemberRuntime({
-        snapshot: null,
-        taskExplicit,
-        projectRoleBinding: {
-          runtimeId: roleBinding.runtimeId,
-          modelOverride: roleBinding.modelOverride,
-          effort: roleBinding.effort ?? null
-        },
-        globalDefault: {
-          runtimeId: globalRoleBinding.runtimeId,
-          modelOverride: globalRoleBinding.modelOverride,
-          effort: globalRoleBinding.effort ?? null
-        }
-      })
-    }
-  }
-  const resolvedHighPriorityRuntime =
-    taskRuntimeResolution &&
-    taskRuntimeResolution.priority >= 1 &&
-    taskRuntimeResolution.priority <= 3 &&
-    taskRuntimeResolution.runtimeId
-      ? taskRuntimeResolution
-      : null
+  const { roleBinding, isVideoAssembly, taskRuntimeResolution, resolvedHighPriorityRuntime } =
+    resolveTaskRuntime(store, task, dispatch)
   const binding: RuntimeBinding = isVideoAssembly
     ? { ...roleBinding, runtimeId: 'local_builtin', modelOverride: null, endpointId: null }
     : !resolvedHighPriorityRuntime
@@ -906,6 +860,9 @@ export async function runTaskExecutor(
       reason,
       summary: reason
     })
+    if (taskRuntimeResolution.runtimeId) {
+      throw new TaskRuntimeUnavailable(taskRuntimeResolution.runtimeId, taskRuntimeResolution.source, reason)
+    }
     throw new Error(reason)
   }
 

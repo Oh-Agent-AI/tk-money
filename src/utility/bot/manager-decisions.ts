@@ -8,6 +8,7 @@
  * - 响应 = 第一次选中的 optionKey + 可选备注；宿主在同一事务里执行该选项的结构化 proposal、
  *   把 response 写回 payload_json、写审计，并投递 decision_resolved 事件把结果交还管家。
  */
+import { createHash } from 'node:crypto'
 import type { Approval, AgentRole, BotMessage } from '../../shared/contracts'
 import { AGENT_ROLES } from '../../shared/contracts'
 import { agentRoleLabel } from '../../shared/agent-role-label'
@@ -28,6 +29,7 @@ import {
   mergeApprovalPayload,
   resolveApproval
 } from '../db/approvals'
+import { getObligationById, hasPendingDecision, markObligationNeedsFollowup } from '../db/manager-obligations'
 import { enqueueManagerEvent } from '../db/manager-events'
 import { getManagerSettings } from '../db/manager-policy'
 import type { AdeStore } from '../db/store'
@@ -54,6 +56,11 @@ export interface CreateManagerDecisionCardInput {
 export interface CreateManagerDecisionCardResult {
   approval: Approval
   message: BotMessage
+}
+
+function bindingVersion(binding: ReturnType<AdeStore['getRuntimeBinding']>): string {
+  // 包括来源、更新时间和模型配置，审批负载不需要保存整份绑定。
+  return createHash('sha256').update(JSON.stringify(binding)).digest('hex')
 }
 
 function normalizeSubject(subject: string): string {
@@ -102,11 +109,13 @@ export function normalizeDecisionOptions(
       ? raw.detail.trim()
       : undefined
     validateProposal(raw.proposal)
-    const resolvedDetail =
-      detail ?? (raw.proposal ? describeRoleBindingProposal(raw.proposal) : undefined)
+    // 两个界面共用此投影。带副作用的按钮和说明都由宿主生成。
+    const resolvedDetail = raw.proposal ? describeRoleBindingProposal(raw.proposal) : detail
     normalized.push({
       key,
-      label,
+      label: raw.proposal
+        ? `切换「${agentRoleLabel(raw.proposal.agentRole)}」到「${runtimeProviderLabel(raw.proposal.runtimeId)}」`
+        : label,
       ...(resolvedDetail ? { detail: resolvedDetail } : {}),
       ...(raw.recommended === true ? { recommended: true } : {}),
       ...(raw.proposal ? { proposal: raw.proposal } : {})
@@ -131,7 +140,17 @@ export function createManagerDecisionCard(
   const reviewerReason = reason.trim() || '需要 CEO 决策'
 
   return withTransaction(store, () => {
+    const bindingVersions: ManagerDecisionApprovalPayload['bindingVersions'] = {}
+    for (const option of options) {
+      if (!option.proposal) continue
+      const { agentRole, runtimeId } = option.proposal
+      const before = store.getRuntimeBinding(agentRole, projectId)
+      bindingVersions[agentRole] = bindingVersion(before)
+      option.detail = `本项目「${agentRoleLabel(agentRole)}」角色的执行引擎：${runtimeProviderLabel(before.runtimeId)} → 「${runtimeProviderLabel(runtimeId)}」。` +
+        (before.runtimeId === runtimeId ? '保留当前模型和推理强度。' : '后续调用将使用新引擎的默认模型和推理强度。')
+    }
     const payload: ManagerDecisionApprovalPayload = {
+      bindingVersions,
       v: 1,
       decisionKind,
       managerActionId,
@@ -220,6 +239,13 @@ export function respondManagerDecision(
   store: AdeStore,
   input: RespondManagerDecisionInput
 ): RespondManagerDecisionResult {
+  return withTransaction(store, () => resolveDecisionInTransaction(store, input))
+}
+
+function resolveDecisionInTransaction(
+  store: AdeStore,
+  input: RespondManagerDecisionInput
+): RespondManagerDecisionResult {
   const approval = getApproval(store, input.approvalId)
   if (!approval) throw new Error(`决策记录不存在：${input.approvalId}`)
   if (approval.kind !== MANAGER_DECISION_APPROVAL_KIND) {
@@ -261,53 +287,62 @@ export function respondManagerDecision(
     throw new Error('该决策已裁决，不能重复裁决')
   }
 
-  if (option.proposal) validateProposal(option.proposal)
+  if (option.proposal) {
+    validateProposal(option.proposal)
+    const role = option.proposal.agentRole
+    if (payload.bindingVersions?.[role] !== bindingVersion(store.getRuntimeBinding(role, approval.projectId))) {
+      throw new Error('原引擎配置已变化或决策缺少配置快照，请让管家按当前配置重新发起决策')
+    }
+  }
   const note = typeof input.note === 'string' && input.note.trim() ? input.note.trim() : null
   const actor = input.actor?.trim() || 'ceo'
   const decidedAt = new Date().toISOString()
 
-  const response = withTransaction(store, () => {
-    const effect = option.proposal
-      ? applyDecisionProposal(store, approval.projectId, option.proposal)
-      : null
-    const decisionResponse: ManagerDecisionResponse = {
+  const effect = option.proposal
+    ? applyDecisionProposal(store, approval.projectId, option.proposal)
+    : null
+  const response: ManagerDecisionResponse = {
+    optionKey: option.key,
+    optionLabel: option.label,
+    ...(option.detail ? { optionDetail: option.detail } : {}),
+    note,
+    decidedAt,
+    actor,
+    effect
+  }
+  resolveApproval(store, approval.id, 'resolved', note ?? undefined)
+  mergeApprovalPayload(store, approval.id, {
+    response,
+    ...(option.proposal ? { selectedProposal: option.proposal } : {})
+  })
+  store.recordActivity({
+    projectId: approval.projectId,
+    taskId: approval.taskId,
+    actor,
+    action: 'manager.decision_resolved',
+    eventType: 'manager_decision_resolved',
+    decision: 'allowed',
+    reason: `决策「${payload.subject}」选择「${option.label}」${
+      effect ? `：${formatDecisionEffectText(effect)}` : ''
+    }`,
+    metadata: {
+      approvalId: approval.id,
+      messageId: payload.messageId ?? null,
+      decisionKind: payload.decisionKind,
+      managerActionId: payload.managerActionId,
       optionKey: option.key,
       optionLabel: option.label,
-      ...(option.detail ? { optionDetail: option.detail } : {}),
       note,
-      decidedAt,
-      actor,
       effect
     }
-    resolveApproval(store, approval.id, 'resolved', note ?? undefined)
-    mergeApprovalPayload(store, approval.id, {
-      response: decisionResponse,
-      ...(option.proposal ? { selectedProposal: option.proposal } : {})
-    })
-    store.recordActivity({
-      projectId: approval.projectId,
-      taskId: approval.taskId,
-      actor,
-      action: 'manager.decision_resolved',
-      eventType: 'manager_decision_resolved',
-      decision: 'allowed',
-      reason: `决策「${payload.subject}」选择「${option.label}」${
-        effect ? `：${formatDecisionEffectText(effect)}` : ''
-      }`,
-      metadata: {
-        approvalId: approval.id,
-        messageId: payload.messageId ?? null,
-        decisionKind: payload.decisionKind,
-        managerActionId: payload.managerActionId,
-        optionKey: option.key,
-        optionLabel: option.label,
-        note,
-        effect
-      }
-    })
-    return decisionResponse
   })
 
+  if (payload.obligationId) {
+    const obligation = getObligationById(store, payload.obligationId)
+    if (obligation?.projectId === approval.projectId && obligation.state === 'waiting_ceo') {
+      if (!hasPendingDecision(store, obligation)) markObligationNeedsFollowup(store, obligation.id)
+    }
+  }
   let eventEnqueued = false
   if (getManagerSettings(store, approval.projectId).enabled) {
     const enqueued = enqueueManagerEvent(
@@ -322,6 +357,7 @@ export function respondManagerDecision(
       },
       {
         decisionId: approval.id,
+        obligationId: payload.obligationId,
         decisionKind: payload.decisionKind,
         managerActionId: payload.managerActionId,
         messageId: payload.messageId ?? null,

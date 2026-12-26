@@ -177,11 +177,11 @@ describe('request_decision：结构化决策请求与持久化记录', () => {
     expect(message.actions.map((action) => action.type)).toEqual(['choose_decision', 'choose_decision'])
     const [switchAction, keepAction] = message.actions
     expect(switchAction).toMatchObject({
-      label: '切换 creative 到 ZCode CLI',
+      label: '切换「创意」到「ZCode CLI」',
       recommended: true,
       approvalId: approval.id,
       decisionKey: 'switch',
-      decisionDetail: SWITCH_OPTION.detail
+      decisionDetail: expect.stringContaining('→ 「ZCode CLI」')
     })
     expect(keepAction).toMatchObject({
       label: '保持现状',
@@ -235,7 +235,7 @@ describe('request_decision：结构化决策请求与持久化记录', () => {
     const payload = parseManagerDecisionApprovalPayload(approval.payloadJson)!
     expect(payload.decisionKind).toBe('request_approval')
     expect(payload.options.map((option) => option.key)).toEqual(['approve', 'reject'])
-    expect(payload.options[0].label).toBe('批准并切换')
+    expect(payload.options[0].label).toBe('切换「创意」到「ZCode CLI」')
     expect(payload.options[0].detail).toContain('「创意」角色')
     expect(payload.options[0].detail).toContain('「ZCode CLI」')
     expect(payload.options[0].detail).not.toContain('cli_zcode')
@@ -357,7 +357,7 @@ describe('统一裁决：宿主执行、持久化响应与唤醒管家', () => {
     expect(replies).toHaveLength(1)
     expect(replies[0].audience).toBe('control')
     expect(replies[0].text).toBe(
-      '已选择「切换 creative 到 ZCode CLI」：创意角色执行引擎要不要切换（「创意」角色执行引擎从「Codex CLI」切换为「ZCode CLI」）；补充说明：同意，先试运行。'
+      '已选择「切换「创意」到「ZCode CLI」」：创意角色执行引擎要不要切换（「创意」角色执行引擎从「Codex CLI」切换为「ZCode CLI」）；补充说明：同意，先试运行。'
     )
     const binding = store.getRuntimeBinding('creative', projectId)
     expect(binding.runtimeId).toBe('cli_zcode')
@@ -370,8 +370,8 @@ describe('统一裁决：宿主执行、持久化响应与唤醒管家', () => {
     const payload = parseManagerDecisionApprovalPayload(resolved.payloadJson)!
     expect(payload.response).toMatchObject({
       optionKey: 'switch',
-      optionLabel: '切换 creative 到 ZCode CLI',
-      optionDetail: SWITCH_OPTION.detail,
+      optionLabel: '切换「创意」到「ZCode CLI」',
+      optionDetail: expect.stringContaining('→ 「ZCode CLI」'),
       note: '同意，先试运行',
       actor: 'ceo',
       effect: {
@@ -398,7 +398,7 @@ describe('统一裁决：宿主执行、持久化响应与唤醒管家', () => {
       decisionId: approval.id,
       messageId: message.id,
       optionKey: 'switch',
-      optionLabel: '切换 creative 到 ZCode CLI',
+      optionLabel: '切换「创意」到「ZCode CLI」',
       note: '同意，先试运行',
       subject: '创意角色执行引擎要不要切换',
       effect: { agentRole: 'creative', from: 'cli_codex', to: 'cli_zcode' }
@@ -553,7 +553,7 @@ describe('两条真实入口共用同一裁决函数', () => {
         }
       })) as { ok: boolean; result?: BotMessage[]; error?: string }
       expect(acted.ok, acted.error).toBe(true)
-      expect(acted.result?.[0]?.text).toContain('已选择「切换 creative 到 ZCode CLI」')
+      expect(acted.result?.[0]?.text).toContain('已选择「切换「创意」到「ZCode CLI」」')
       expect(store.getBotMessage(second.message.id)?.actedAt).not.toBeNull()
       expect(store.getApproval(second.approval.id)?.status).toBe('resolved')
       const again = (await util.handleRequest({
@@ -610,3 +610,42 @@ function submitDecisionSync(store: AdeStore, projectId: string): Approval {
     managerActionId: 'sync-decision'
   }).approval
 }
+
+it('执行选项不采用误导性文案，旧卡不能覆盖更新后的项目绑定', async () => {
+  const { store, projectId } = setup()
+  const { message, approval } = await submitDecision(store, projectId, [
+    { ...SWITCH_OPTION, label: '保持当前设置', detail: '不修改引擎' }, KEEP_OPTION
+  ])
+  expect(message.actions[0].label).toBe('切换「创意」到「ZCode CLI」')
+  expect(message.actions[0].decisionDetail).toContain('→ 「ZCode CLI」')
+  store.setRuntimeBinding({ projectId, agentRole: 'creative', runtimeId: 'cli_dsh' })
+  expect(() => respondManagerDecision(store, { approvalId: approval.id, optionKey: 'switch' })).toThrow('配置已变化')
+  expect(store.getRuntimeBinding('creative', projectId).runtimeId).toBe('cli_dsh')
+  expect(getManagerEvent(store, `decision_resolved:${approval.id}`)).toBeNull()
+})
+
+it('续办事件写入失败时裁决和配置一同回滚，重试只生效一次', async () => {
+  const { store, projectId } = setup()
+  const { approval } = await submitDecision(store, projectId)
+  const before = store.getRuntimeBinding('creative', projectId)
+  const choose = () => respondManagerDecision(store, { approvalId: approval.id, optionKey: 'switch' })
+  store.db.exec(`CREATE TEMP TRIGGER fail_event BEFORE INSERT ON manager_events
+    WHEN NEW.type='decision_resolved' BEGIN SELECT RAISE(ABORT,'event failure'); END`)
+  expect(choose).toThrow('event failure')
+  expect(store.getApproval(approval.id)?.status).toBe('pending')
+  expect(store.getRuntimeBinding('creative', projectId)).toEqual(before)
+  store.db.exec('DROP TRIGGER fail_event')
+  expect(choose().eventEnqueued).toBe(true)
+  expect(choose().alreadyDecided).toBe(true)
+})
+
+it('升级前未存绑定版本的卡不能修改配置，仍可选择不变更', async () => {
+  const { store, projectId } = setup()
+  const { approval } = await submitDecision(store, projectId)
+  const before = store.getRuntimeBinding('creative', projectId)
+  store.db.prepare("UPDATE approvals SET payload_json = json_remove(payload_json, '$.bindingVersions') WHERE id = ?")
+    .run(approval.id)
+  expect(() => respondManagerDecision(store, { approvalId: approval.id, optionKey: 'switch' })).toThrow('缺少配置快照')
+  expect(respondManagerDecision(store, { approvalId: approval.id, optionKey: 'keep' }).response.effect).toBeNull()
+  expect(store.getRuntimeBinding('creative', projectId)).toEqual(before)
+})

@@ -1,3 +1,4 @@
+import { codexAuthFailed, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { spawn } from 'node:child_process'
 import {
   appendFileSync,
@@ -1625,6 +1626,9 @@ async function executeStructuredCli<T>(
       req.logPath,
       `\n[${new Date().toISOString()}] [failed] exitCode=${exitCode ?? 'null'} signal=${exitSignal ?? 'null'}\n`
     )
+    if (req.runtimeId === 'cli_codex' && codexAuthFailed(stdout, stderr)) {
+      throw new Error(CODEX_AUTH_REQUIRED)
+    }
     const baseMessage = `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
     if (req.runtimeId === 'cli_zcode' && detail.includes('Select a model before sending a message')) {
       throw new StructuredCliNotStartedError(

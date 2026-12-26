@@ -1,3 +1,4 @@
+import { enqueueDueInquiryFollowups } from './inquiry-followup'
 import type {
   BotAction,
   BotMessage,
@@ -640,6 +641,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       try {
         const wf = workflows.get(project.id)
         if (!wf?.running) {
+          enqueueDueInquiryFollowups(store, project.id)
           emitProjectIdleEventIfNeeded(store, project.id, { waitingOnHuman: wf?.waiting ?? false })
         }
       } catch {

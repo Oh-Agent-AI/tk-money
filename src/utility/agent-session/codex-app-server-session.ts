@@ -1,3 +1,5 @@
+import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from '../runtime/codex-version'
+export { parseCodexVersionFromUserAgent } from '../runtime/codex-version'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -77,9 +79,6 @@ const HOST_MCP_SETTLE_TIMEOUT_MS = 8_000
 const HOST_MCP_POLL_TIMEOUT_MS = 5_000
 const HOST_MCP_POLL_INTERVAL_MS = 100
 
-/** v2 的 thread/turn 协议从 0.175.0 起稳定；更老的版本握手字段对不上 */
-const MIN_CODEX_CLI_VERSION = { major: 0, minor: 175, patch: 0 }
-
 /**
  * 裁剪 Codex 自带的 MCP servers / apps（2026-12-19 本机 codex-cli 0.178.0 + darwin-x64 实测）：
  * 不带这两个覆盖时每次 `thread/start` 约 1.1 秒（MCP/插件/应用注册），带上后约 60ms；
@@ -90,12 +89,6 @@ const CODEX_TRIM_BUNDLED_TOOLS_ARGS = ['-c', 'mcp_servers={}', '-c', 'features.a
 
 /** 握手时退订本驱动用不到的通知流（schema: ClientCapabilities.optOutNotificationMethods，T3 Code 同款做法） */
 const CODEX_OPT_OUT_NOTIFICATION_METHODS = ['turn/diff/updated']
-
-interface CodexVersion {
-  major: number
-  minor: number
-  patch: number
-}
 
 /** 一个进行中的回合；通知都按 threadId / turnId 对到这里 */
 interface CodexActiveTurn {
@@ -113,24 +106,6 @@ interface CodexActiveTurn {
   interruptReason: 'cancel' | 'timeout' | null
   /** 已经为哪个 turnId 发过 turn/interrupt，避免重复发送 */
   interruptSentForTurnId: string | null
-}
-
-/** userAgent 形如 `tk-money/0.175.0 (Windows …)`：clientInfo.name 后面跟的是 CLI 版本 */
-export function parseCodexVersionFromUserAgent(userAgent: unknown): CodexVersion | null {
-  if (typeof userAgent !== 'string') return null
-  const match = /(\d+)\.(\d+)\.(\d+)/.exec(userAgent)
-  if (!match) return null
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) }
-}
-
-function formatCodexVersion(version: CodexVersion): string {
-  return `${version.major}.${version.minor}.${version.patch}`
-}
-
-function isCodexVersionAtLeast(version: CodexVersion, min: CodexVersion): boolean {
-  if (version.major !== min.major) return version.major > min.major
-  if (version.minor !== min.minor) return version.minor > min.minor
-  return version.patch >= min.patch
 }
 
 /** 线程要不要写进用户自己的 Codex 会话目录；不写就不能续接（通用 SessionPersistenceMode 的别名） */

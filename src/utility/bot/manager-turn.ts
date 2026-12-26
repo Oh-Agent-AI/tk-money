@@ -662,7 +662,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       }
 
       if (receipt.status === 'applied') {
-        if (envelope.action.kind === 'resolve_blocker') {
+        if (envelope.action.kind === 'resolve_blocker' && envelope.action.payload.strategy === 'retry') {
           recoveryAttemptsUsed += 1
         } else if (envelope.action.kind === 'propose_plan_patch') {
           additionalTasksUsed += envelope.action.payload.changes.filter(

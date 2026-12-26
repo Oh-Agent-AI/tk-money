@@ -1,3 +1,4 @@
+import { codexLoginStatus, needsCodexLogin, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { execFile, spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path'
@@ -1267,11 +1268,7 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
   if (meta.id === 'cli_codex') {
     const authProbe = await runProbeCommand(resolved, ['login', 'status'], DEFAULT_PROBE_TIMEOUT_MS)
     const authText = `${authProbe.stdout}\n${authProbe.stderr}`.toLowerCase()
-    if (authProbe.ok && /logged in|authenticated/.test(authText)) {
-      authStatus = 'ready'
-    } else if (/not logged in|login required|not authenticated|unauthorized/.test(authText)) {
-      authStatus = 'missing_auth'
-    }
+    authStatus = codexLoginStatus(authProbe.ok, authText)
   }
 
   const probeTimeoutMs = probeTimeoutMsFor(meta.id)
@@ -1383,7 +1380,13 @@ export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
 
   // 返回值永远是新建的副本（含 lastRealRun 现填），调用方改动不会污染缓存
   const decorate = (runtimes: readonly RuntimeInfo[]): RuntimeInfo[] =>
-    runtimes.map((info) => ({ ...info, lastRealRun: fillLastRealRun(info.id) }))
+    runtimes.map((info) => {
+      const lastRealRun = fillLastRealRun(info.id)
+      if (info.id === 'cli_codex' && (needsCodexLogin(lastRealRun) || info.authStatus === 'missing_auth')) {
+        return { ...info, lastRealRun, authStatus: 'missing_auth' as const, note: CODEX_AUTH_REQUIRED }
+      }
+      return { ...info, lastRealRun }
+    })
 
   function startRound(): Promise<RuntimeInfo[]> {
     const round = ++roundSequence

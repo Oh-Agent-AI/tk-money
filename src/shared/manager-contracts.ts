@@ -169,6 +169,10 @@ export interface DelegateMemberWorkPayload {
   taskId?: string
   instruction: string
   expectedResult: string
+  /** 重新接手同一 CEO 请求下失败的问询。 */
+  retryOfTurnId?: string
+  /** 单次问询显式选择已授权的会话引擎，不修改成员绑定。 */
+  temporaryRuntimeId?: RuntimeInfo['id']
   /** 缺省 true：成员回合收口后由宿主把成员回复写回群聊 */
   replyToConversation?: boolean
 }

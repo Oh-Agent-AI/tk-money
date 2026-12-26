@@ -1,3 +1,4 @@
+import { INQUIRY_FOLLOWUP_PREFIX, inquiryFollowupCurrent } from '../bot/inquiry-followup'
 /**
  * ADE-13/14 调度切片的最小纵向流程：物化到期槽位 → 门禁 → 入队 manager_events
  * → 沿用既有领取/租约/重试/完成路径 → 同步检查状态与回执。
@@ -575,6 +576,14 @@ export function admitManagerEventForDispatch(
   event: ManagerEventRecord,
   nowMs: number = Date.now()
 ): SchedulerEventAdmission {
+  if (event.type === 'member_turn_finished' && event.eventId.startsWith(INQUIRY_FOLLOWUP_PREFIX)) {
+    const obligationId = event.eventId.slice(INQUIRY_FOLLOWUP_PREFIX.length)
+    if (!inquiryFollowupCurrent(store, event.projectId, obligationId, event.ref)) {
+      const reason = '原问询已接手或无需跟进'
+      withdrawPendingManagerEvent(store, event.projectId, event.eventId, reason, new Date(nowMs).toISOString())
+      return { allowed: false, code: 'INQUIRY_FOLLOWUP_STALE', reason }
+    }
+  }
   if (event.type === 'scheduled_check') return admitScheduledCheckEvent(store, event, nowMs)
   if (event.type === 'work_order_recheck') return admitWorkOrderRecheckEvent(store, event, nowMs)
   if (event.type === 'project_idle') return admitProjectIdleEvent(store, event, nowMs)

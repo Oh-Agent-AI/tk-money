@@ -374,15 +374,20 @@ describe('A4 信号：管家事件、卡与兜底升级', () => {
     const b = makeTask('B：等待中的下游', 'todo', a.id)
 
     await runOneRound()
-    store.transitionTask({
-      taskId: b.id,
-      toStatus: 'needs_you',
-      actor: 'manager',
-      reason: 'Manager 升级给 CEO：上游已取消，需要 CEO 决定'
+    const policy = { ...getManagerSettings(store, projectId).policy, maxRecoveryAttempts: 0 }
+    const tool = createManagerActionTool({ store, projectId, policy })
+    const receipt = await tool.execute({
+      actionId: 'escalate-blocked', projectId, targetRef: b.id,
+      expectedVersion: managerTaskStateVersion(store.getTask(b.id)!),
+      reason: '上游已取消，需要 CEO 决定',
+      action: { kind: 'resolve_blocker', payload: { taskId: b.id, strategy: 'escalate' } }
     })
+    expect(receipt.status).toBe('applied')
+    expect(store.getTask(b.id)?.status).toBe('needs_you')
+    expect(store.listBotMessages(projectId).filter(m => m.taskId === b.id && m.kind === 'needs_you')).toHaveLength(1)
     const drained = await bot.processManagerEvents(projectId, { force: true })
     expect(drained.status).toBe('processed')
-    expect(needsYouCards()).toHaveLength(0)
+    expect(store.listBotMessages(projectId).filter(m => m.taskId === b.id && m.kind === 'needs_you')).toHaveLength(1)
   })
 })
 

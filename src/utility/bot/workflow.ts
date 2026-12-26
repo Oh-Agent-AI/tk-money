@@ -1,3 +1,4 @@
+import { resolveTaskRuntime, TaskRuntimeUnavailable } from '../members/task-runtime'
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
@@ -183,7 +184,14 @@ function pickNextReadyTask(
 /** 一个任务的执行结果：执行承诺永不以异常结束，等待与处理都只认这两种结果。 */
 type TaskOutcome =
   | { kind: 'returned'; task: Task; run: AgentRun }
-  | { kind: 'threw'; message: string }
+  | { kind: 'threw'; message: string; fault?: { runtimeId: string; source: string } }
+
+function thrownOutcome(error: unknown): TaskOutcome {
+  const fault = error instanceof TaskRuntimeUnavailable
+    ? { runtimeId: error.runtimeId, source: error.source }
+    : undefined
+  return { kind: 'threw', message: errorMessageOf(error), fault }
+}
 
 interface RunningTask {
   taskId: string
@@ -217,6 +225,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
   const maxConcurrent = Math.max(1, getManagerSettings(store, projectId).policy.maxConcurrentTaskRuns ?? 1)
   const running = new Map<string, RunningTask>()
   // 本轮执行异常收场、任务仍是待办的：本轮不再挑它（不然会挑到同一个任务打转）
+  const isolatedRuntimes = new Set<string>()
   const attemptedFailures = new Set<string>()
   // 项目级原因停止派发新任务（在跑的跑完再收尾）；null 表示可以继续派发
   let stopDispatchReason: string | null = null
@@ -247,10 +256,10 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         })
         .then(
           (result): TaskOutcome => ({ kind: 'returned', task: result.task, run: result.run }),
-          (error: unknown): TaskOutcome => ({ kind: 'threw', message: errorMessageOf(error) })
+          thrownOutcome
         )
     } catch (error) {
-      outcome = Promise.resolve({ kind: 'threw', message: errorMessageOf(error) })
+      outcome = Promise.resolve(thrownOutcome(error))
     }
     running.set(task.id, { taskId: task.id, task, outcome })
   }
@@ -388,6 +397,10 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         const excluded = new Set<string>([...attemptedFailures, ...running.keys()])
         const next = pickNextReadyTask(store, projectId, excluded, runningMutexKeys())
         if (!next) break
+        if (isolatedRuntimes.size && isolatedRuntimes.has(resolveTaskRuntime(store, next).runtimeId)) {
+          attemptedFailures.add(next.id)
+          continue
+        }
         launch(next)
       }
     }
@@ -415,7 +428,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
 
     if (outcome.kind === 'threw') {
       // 执行异常：任务级——事件 + 卡（额度内），本轮不再挑它；引擎不可用、费用闸预算类拦截是项目级
-      const ready = entry.task
+      const ready = store.getTask(entry.task.id) ?? entry.task
       const errMsg = outcome.message
       emitManagerEvent(
         store,
@@ -427,7 +440,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           occurredAt: new Date().toISOString(),
           stateVersion: managerTaskStateVersion(ready)
         },
-        { title: ready.title, status: ready.status, reason: errMsg }
+        { title: ready.title, status: ready.status, reason: errMsg, ...(outcome.fault ? { runtimeFault: outcome.fault } : {}) }
       )
       if (humanCardAllowed(humanItems.length)) {
         ctx.failureCounts.set(ready.id, (ctx.failureCounts.get(ready.id) ?? 0) + 1)
@@ -436,6 +449,11 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
       }
       waitingOnHuman = true
       attemptedFailures.add(ready.id)
+      // 只有宿主提供可信引擎标识时才局部隔离。无范围的旧异常仍保守停派。
+      if (outcome.fault) {
+        isolatedRuntimes.add(outcome.fault.runtimeId)
+        continue
+      }
       failedTaskIds.add(ready.id)
       if (isRuntimeUnavailableFailure(errMsg)) {
         noteProjectLevelFailure('runtime_unavailable', errMsg)
@@ -538,7 +556,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     )
 
   for (const task of readyWithoutExecutor()) {
-    const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
+    const { runtimeId } = resolveTaskRuntime(store, task)
     const runtimeGap = executionRuntimeGapReason(
       task,
       runtimeId,

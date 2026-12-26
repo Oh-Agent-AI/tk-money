@@ -66,6 +66,9 @@ export interface ManagerDecisionResponse {
 export interface ManagerDecisionApprovalPayload {
   v: 1
   decisionKind: ManagerDecisionKind
+  /** 仅宿主写入，按角色保存制卡时的绑定版本，旧卡缺失时拒绝执行变更。 */
+  bindingVersions?: Partial<Record<AgentRole, string>>
+  obligationId?: string
   managerActionId: string
   reason: string
   subject: string
@@ -175,6 +178,8 @@ export function parseManagerDecisionApprovalPayload(
   return {
     v: 1,
     decisionKind: raw.decisionKind,
+    ...(isRecord(raw.bindingVersions) ? { bindingVersions: raw.bindingVersions as Partial<Record<AgentRole, string>> } : {}),
+    ...(typeof raw.obligationId === 'string' ? { obligationId: raw.obligationId } : {}),
     managerActionId: raw.managerActionId,
     reason: raw.reason,
     subject: raw.subject,

@@ -1,3 +1,4 @@
+import { resolveTaskRuntime } from '../members/task-runtime'
 import type { Task, TaskPriority } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { evaluateDependency, resolveTaskDependencies } from './dependency-gate'
@@ -28,7 +29,7 @@ export function dependencySatisfied(store: AdeStore, task: Task): boolean {
 /** Role dispatch can run, and a generic text task has a usable agent binding. */
 export function automaticRunAllowed(store: AdeStore, task: Task): boolean {
   if (!canAutoExecute(task)) return false
-  const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
+  const { runtimeId } = resolveTaskRuntime(store, task)
   return executionRuntimeGapReason(
     task,
     runtimeId,

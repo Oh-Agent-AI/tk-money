@@ -1,3 +1,4 @@
+import { TaskRuntimeUnavailable } from '../members/task-runtime'
 /**
  * 蜂群调度 V0.2 包 B：有界并发（规格 §5、§7 B 组）。
  *
@@ -506,6 +507,27 @@ describe('B6 取消单个任务', () => {
 // ==================== B7 项目级停止·引擎不可用 ====================
 
 describe('B7 项目级停止：引擎不可用', () => {
+  it('隔离故障引擎，同引擎待办保留，其他引擎继续执行', async () => {
+    setConcurrency(1)
+    store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex', projectId })
+    // 同角色的显式任务契约可指向不同引擎，调度与执行必须使用相同解析。
+    const execution = { ...genericDocumentExecution(), runtimeId: 'cli_codex' as const }
+    const first = makeTask('故障', { execution, createdAt: '2026-12-26T00:00:01.000Z' })
+    const queued = makeTask('同引擎', { execution, createdAt: '2026-12-26T00:00:02.000Z' })
+    const other = makeTask('其他引擎', {
+      execution: { ...execution, runtimeId: 'cli_dsh' }, createdAt: '2026-12-26T00:00:03.000Z'
+    })
+    const started: string[] = []
+    await loop(async input => {
+      started.push(input.taskId)
+      if (input.taskId === first.id) throw new TaskRuntimeUnavailable('cli_codex', 'task_explicit', 'RUNTIME_UNAVAILABLE')
+      return doneRunner()(input)
+    })
+    expect(started).toEqual([first.id, other.id])
+    expect(store.getTask(queued.id)?.status).toBe('todo')
+    expect(store.getTask(other.id)?.status).toBe('done')
+  })
+
   it('RUNTIME_UNAVAILABLE 抛错后不再起新任务；在跑的跑完；报告写明原因', async () => {
     setConcurrency(2)
     const a = makeTask('A：引擎不可用', { createdAt: '2026-12-26T00:00:01.000Z' })

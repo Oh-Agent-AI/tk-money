@@ -674,7 +674,7 @@ describe('D 提示词', () => {
     // 规则原文（§2.4 的两句）逐字在行内
     expect(inviteLine).toContain('省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。')
     expect(inviteLine).toContain('建成员之前先用 get_runtime_capabilities 看结论。')
-    expect(inviteLine).toContain('任务执行用的是角色绑定的引擎；角色绑定的引擎对成员不可用时，规划出来的任务会被拒——先请 CEO 改角色绑定，或改派给绑定了可用引擎的角色。')
+    expect(inviteLine).toContain('任务领取时按显式执行契约、成员偏好、角色绑定解析引擎，改派不覆盖已有契约。')
   })
 
   it('D2 停用行与硬规则句逐字不变', () => {
@@ -682,7 +682,7 @@ describe('D 提示词', () => {
     const projectId = store.createProject({ name: '选引擎提示词不变项目', category: 'SaaS' }).id
     const { prompt } = buildManagerPrompt({ store, projectId, text: '停用行不变检查' })
     expect(prompt).toContain('- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }。targetRef 用 memberId，expectedVersion 用该成员 version。outcome 是 waiting 时成员仍处于启用，不能说成已停用。')
-    expect(prompt).toContain('硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。CEO 要新成员而条件不满足时，如实说明缺什么，并引导到「群与成员」面板手动创建。')
+    expect(prompt).toContain('硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。授权范围内无可行方案时，说明缺少的授权或资源以及已尝试的措施。')
     // 停用行没有被追加邀请行的新句子
     const deactivateLine = managerPromptLine(prompt, '- team_member_deactivate:')
     expect(deactivateLine.endsWith('outcome 是 waiting 时成员仍处于启用，不能说成已停用。')).toBe(true)

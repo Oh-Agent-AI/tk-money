@@ -1,3 +1,7 @@
+import { TeamDeliveryDispatchError } from '../db/team-deliveries'
+import { registerInquiryProtocolProbe } from '../runtime/protocol-reverify'
+import { enqueueDueInquiryFollowups } from '../bot/inquiry-followup'
+import { admitManagerEventForDispatch } from '../scheduler/service'
 /**
  * V1.5 管家自主运营 · 包 D（规格 §5.6 / §5.7）：请求义务状态机、失败再入、提示词注入与开场简报。
  *
@@ -19,6 +23,7 @@ import { createBotRuntime } from '../bot/runtime'
 import { buildManagementContext, renderManagementContextAsText } from '../bot/management-context'
 import { buildOpeningBrief, renderOpeningBrief } from '../bot/opening-brief'
 import { renderManagerEventBatch } from '../bot/manager-events'
+import { respondManagerDecision } from '../bot/manager-decisions'
 import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, routeTeamSend, sendTeamMessage } from '../db/team-collaboration'
@@ -206,6 +211,8 @@ function delegateEnvelope(
     taskVersion?: number
     sourceMessageId?: string
     instruction?: string
+    temporaryRuntimeId?: RuntimeInfo['id']
+    retryOfTurnId?: string
     expectedResult?: string
     replyToConversation?: boolean
   }
@@ -222,6 +229,8 @@ function delegateEnvelope(
         memberId: input.memberId,
         ...(input.sourceMessageId !== undefined ? { sourceMessageId: input.sourceMessageId } : {}),
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        temporaryRuntimeId: input.temporaryRuntimeId,
+        retryOfTurnId: input.retryOfTurnId,
         instruction: input.instruction ?? '写一条 30 秒口播文案',
         expectedResult: input.expectedResult ?? '一份可直接发布的文案',
         ...(input.replyToConversation !== undefined
@@ -764,6 +773,156 @@ describe('F 失败再入', () => {
     expect(oldText).toBe(renderManagerEventBatch([unconcernedEvent]))
   })
 
+  it('群聊整轮：点名旧写手 → 收到故障诊断 → 创建替补 → 按新 ID 真正 @ → 返回文案', async () => {
+    const { store, projectId } = setupProject()
+    const info = seedReadyRuntime(store)
+    const old = addAgentMember(store, projectId, '文案写手')
+    seedCache(info, cacheInfo({ id: 'cli_agy', available: false }))
+    store.db.prepare("UPDATE team_members SET runtime_binding_ref = 'cli_agy' WHERE id = ?").run(old)
+    store.db.prepare("UPDATE team_member_runtime_prefs SET runtime_id = 'cli_agy' WHERE member_id = ?").run(old)
+    policyFor(store, projectId, { autoTeamMemberLifecycle: true })
+    const calls: string[] = []
+    setMemberWorkDriver({ async dispatch(input) {
+      calls.push(input.memberId)
+      return { turnRef: 'writer', replyText: '捏一下，给忙碌的双手放个假。' }
+    } })
+    const delegate = (memberId: string) => ({
+      reply: '安排写手', questions: [], actions: [{
+        actionId: 'delegate-' + memberId, targetRef: memberId, expectedVersion: 0, reason: '文案',
+        action: { kind: 'delegate_member_work', payload: { memberId, instruction: '写一条文案', expectedResult: '一句文案' } }
+      }]
+    })
+    const turns: unknown[] = [delegate(old), {
+      reply: '找替补', questions: [], actions: [{
+        actionId: 'invite-backup', targetRef: projectId, expectedVersion: 0, reason: '旧写手引擎不可用',
+        action: { kind: 'team_member_invite', payload: {
+          displayName: '替补写手', role: 'research', responsibility: '文案创作', runtimeId: 'cli_codex',
+          separateIdentity: true, parallelReason: '旧写手引擎不可用，保留原有会话'
+        } }
+      }]
+    }, null, { reply: '请查看替补写手的回复。', questions: [], actions: [] }]
+    let next = ''
+    const { prompts, receipt } = await sendCeoGroupMessage(store, '/tmp', projectId, '请给我个文案', turns, {
+      mentionIds: [old],
+      onModelCall(prompt) {
+        const row = store.db.prepare("SELECT id FROM team_members WHERE project_id = ? AND display_name = '替补写手'")
+          .get(projectId) as { id: string } | undefined
+        if (row && prompt.includes(row.id)) {
+          next = row.id
+          turns[2] = delegate(row.id)
+        }
+      }
+    })
+    expect(prompts[1]).toContain('MEMBER_RUNTIME_UNAVAILABLE')
+    expect(next).toBeTruthy()
+    expect(calls).toEqual([next])
+    const messages = teamRowsOfKind(store, projectId, ['manager_delegation', 'member_reply'])
+    expect(messages).toHaveLength(2)
+    expect(JSON.parse(String(messages[0].mention_ids_json))).toEqual([next])
+    expect(messages[1].reply_to_id).toBe(messages[0].id)
+    expect(getObligationBySourceMessage(store, projectId, receipt.messageId!)?.state).toBe('satisfied')
+  })
+
+  it('协议失败触发受控重握手，空回复不能满足原请求，结果不明不得直接重派', async () => {
+    const { store, projectId } = setupProject()
+    const info = seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '写手')
+    const sourceMessageId = createCeoMessage(store, projectId)
+    const failProtocol = () => saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'failed', detail: '握手中断', verifiedAt: null, binaryPath: info.resolvedPath,
+      version: info.version, engineIdentityKey: engineIdentityOf(info)
+    })
+    failProtocol()
+    const probe = vi.fn(async () => { seedReadyRuntime(store); return true })
+    registerInquiryProtocolProbe(store, probe)
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    setMemberWorkDriver({ async dispatch() { return { turnRef: 'empty', replyText: '   ' } } })
+    const request = { memberId, sourceMessageId, temporaryRuntimeId: 'cli_codex' as const }
+    const first = await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'empty' }))
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(first.status).toBe('applied')
+    const { turnId, obligationId } = first.data as { turnId: string; obligationId: string }
+    expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
+    const duplicate = await tool.execute(delegateEnvelope(projectId, {
+      ...request, actionId: 'replay', retryOfTurnId: turnId
+    }))
+    expect(duplicate.status).toBe('rejected')
+    failProtocol()
+    await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'second-probe' }))
+    expect(probe).toHaveBeenCalledTimes(1)
+  })
+
+  it('原成员引擎不可用时展示授权候选，问询临时切换，成员绑定保持原状', async () => {
+    const { store, projectId } = setupProject()
+    const info = seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案写手')
+    const sourceMessageId = createCeoMessage(store, projectId, '请给我个文案', { mentionIds: [memberId] })
+    seedCache(info, cacheInfo({ id: 'cli_agy', available: false }))
+    store.db.prepare("UPDATE team_members SET runtime_binding_ref = 'cli_agy' WHERE id = ?").run(memberId)
+    store.db.prepare("UPDATE team_member_runtime_prefs SET runtime_id = 'cli_agy' WHERE member_id = ?").run(memberId)
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const calls: string[] = []
+    setMemberWorkDriver({
+      async dispatch(input) {
+        calls.push(String(input.temporaryRuntimeId))
+        expect(input.recheckGate?.()).toBeNull()
+        return { turnRef: 'new', replyText: '试试这款解压玩具' }
+      }
+    })
+    const request = { memberId, sourceMessageId }
+    const failed = await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'old-engine' }))
+    expect(failed.status).toBe('rejected')
+    expect(failed.data).toMatchObject({ inquiryRuntimeIds: ['cli_codex'] })
+    const denied = await tool.execute(delegateEnvelope(projectId, {
+      ...request, actionId: 'unauthorized', temporaryRuntimeId: 'cli_dsh'
+    }))
+    expect(denied.status).toBe('rejected')
+    const result = await tool.execute(delegateEnvelope(projectId, {
+      ...request, actionId: 'temporary', temporaryRuntimeId: 'cli_codex'
+    }))
+    expect(result.status).toBe('applied')
+    expect(calls).toEqual(['cli_codex'])
+    expect(getObligationById(store, (result.data as { obligationId: string }).obligationId)?.state).toBe('satisfied')
+    expect((await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'original' }))).status).toBe('rejected')
+  })
+
+  it('管家创建替补并真实委派，同一来源的无关成功不抵消失败', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案写手')
+    const sourceMessageId = createCeoMessage(store, projectId, '请给我个文案', { mentionIds: [memberId] })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId, { autoTeamMemberLifecycle: true }) })
+    const request = { memberId, sourceMessageId }
+    setMemberWorkDriver({ async dispatch() {
+      throw new TeamDeliveryDispatchError('before_send', '引擎不可用', 'DELIVERY_SESSION_BLOCKED')
+    } })
+    const first = await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'original' }))
+    const { turnId, obligationId } = first.data as { turnId: string; obligationId: string }
+    expect(getManagerEvent(store, 'member_turn_finished:' + turnId)?.payloadJson).toContain('DELIVERY_SESSION_BLOCKED')
+    expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
+    const invite = await tool.execute({
+      projectId, actionId: 'invite', targetRef: projectId, expectedVersion: 0, reason: '替补',
+      action: { kind: 'team_member_invite', payload: {
+        displayName: '替补写手', role: 'research', runtimeId: 'cli_codex', separateIdentity: true,
+        responsibility: '撰写文案', parallelReason: '原成员无法工作，保留已有身份'
+      } }
+    })
+    expect(invite.status).toBe('applied')
+    const replacement = (invite.data as { memberId: string }).memberId
+    expect(replacement).not.toBe(memberId)
+    setMemberWorkDriver({ async dispatch(input) {
+      return { turnRef: input.deliveryId, replyText: '替补完成文案' }
+    } })
+    await tool.execute(delegateEnvelope(projectId, { sourceMessageId, memberId: replacement, actionId: 'unrelated' }))
+    expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
+    const result = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'replacement', sourceMessageId, memberId: replacement, retryOfTurnId: turnId
+    }))
+    expect(result.status).toBe('applied')
+    expect(getObligationById(store, obligationId)?.state).toBe('satisfied')
+    expect(listObligationLinks(store, obligationId).filter(link => link.linkKind === 'delegation_message')).toHaveLength(3)
+  })
+
   it('F3 再入后再次 delegate_member_work：义务从 needs_followup 回到 in_progress，旧失败回合不再挡路', async () => {
     const { store, projectId } = setupProject('F3 项目')
     seedReadyRuntime(store)
@@ -790,6 +949,16 @@ describe('F 失败再入', () => {
     })
     expect(getObligationById(store, firstData.obligationId)?.state).toBe('needs_followup')
 
+    const later = Date.now() + 20 * 60_000
+    expect(enqueueDueInquiryFollowups(store, projectId, later)).toBe(0)
+    store.db.prepare("UPDATE manager_events SET status = 'processed', processed_at = ? WHERE event_id = ?")
+      .run(new Date().toISOString(), 'member_turn_finished:' + firstData.turnId)
+    expect(enqueueDueInquiryFollowups(store, projectId)).toBe(0)
+    expect(enqueueDueInquiryFollowups(store, projectId, later)).toBe(1)
+    expect(enqueueDueInquiryFollowups(store, projectId, later)).toBe(0)
+    const reminder = getManagerEvent(store, 'inquiry_followup:' + firstData.obligationId)!
+    expect(admitManagerEventForDispatch(store, reminder, later).allowed).toBe(true)
+
     // 再入后重新委派（同一来源消息 → 同一义务，新增 member_turn 关联并回到 in_progress）
     setMemberWorkDriver({
       async dispatch() {
@@ -799,10 +968,11 @@ describe('F 失败再入', () => {
     const second = await tool.execute(
       delegateEnvelope(projectId, {
         actionId: 'act-f3-second',
-        memberId,
+        retryOfTurnId: firstData.turnId,
+        memberId: addAgentMember(store, projectId, '替补研究员'),
         sourceMessageId: ceoMessageId,
         instruction: '重新核对标题',
-        expectedResult: '结论'
+        expectedResult: '列明标题核对依据'
       })
     )
     expect(second.status).toBe('applied')
@@ -816,6 +986,12 @@ describe('F 失败再入', () => {
     const finalObligation = getObligationById(store, firstData.obligationId)
     expect(finalObligation?.state).toBe('satisfied')
     expect(finalObligation?.satisfiedAt).not.toBeNull()
+    expect(admitManagerEventForDispatch(store, reminder, later).allowed).toBe(false)
+    const duplicate = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'act-f3-duplicate', memberId, sourceMessageId: ceoMessageId, retryOfTurnId: firstData.turnId
+    }))
+    expect(duplicate.status).toBe('rejected')
+    expect(getObligationById(store, firstData.obligationId)?.state).toBe('satisfied')
     // 只有一行义务（同一来源消息不重复建）
     const count = store.db
       .prepare('SELECT COUNT(*) AS n FROM manager_request_obligations WHERE project_id = ?')
@@ -893,4 +1069,73 @@ describe('syncObligationsForTask 幂等', () => {
     expect(getObligationById(store, obligation.id)?.state).toBe('satisfied')
     expect(getObligationById(store, obligation.id)?.satisfiedAt).toBe('2026-12-26T10:00:00.000Z')
   })
+})
+
+it.each([true, false])('两个必需任务一成一败必须继续跟进，先失败=%s', async (failFirst) => {
+  const { store, projectId } = setupProject('多项交付')
+  seedReadyRuntime(store)
+  const memberId = addAgentMember(store, projectId, '写手')
+  const a = addTask(store, projectId, '标题')
+  const b = addTask(store, projectId, '正文')
+  store.savePlanConfirmation('both', projectId, [a.id, b.id])
+  const sourceMessageId = createCeoMessage(store, projectId, '给我标题和正文')
+  const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+  for (const t of [a, b]) {
+    const r = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'delegate-' + t.id, memberId, taskId: t.id,
+      taskVersion: managerTaskStateVersion(t), sourceMessageId, expectedResult: t.title
+    }))
+    expect(r.status).toBe('applied')
+  }
+  const fail = () => store.transitionTask({ taskId: a.id, toStatus: 'failed', actor: 'user', reason: '失败' })
+  if (failFirst) fail()
+  store.transitionTask({ taskId: b.id, toStatus: 'review', actor: 'user', reason: '提交' })
+  store.transitionTask({ taskId: b.id, toStatus: 'done', actor: 'user', reason: '签收' })
+  if (!failFirst) fail()
+  expect(getObligationBySourceMessage(store, projectId, sourceMessageId)).toMatchObject({
+    state: 'needs_followup', satisfiedAt: null
+  })
+})
+
+it('委派不能绕过改派开关，已授权的改派收口旧回合', async () => {
+  const { store, projectId } = setupProject('委派权限')
+  seedReadyRuntime(store)
+  const a = addAgentMember(store, projectId, '原成员')
+  const b = addAgentMember(store, projectId, '接手成员')
+  const t = addTask(store, projectId, '文案')
+  store.savePlanConfirmation('p', projectId, [t.id])
+  const sourceMessageId = createCeoMessage(store, projectId)
+  const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+  const send = (memberId: string, actionId: string) => tool.execute(delegateEnvelope(projectId, {
+    memberId, actionId, sourceMessageId, taskId: t.id, taskVersion: managerTaskStateVersion(store.getTask(t.id)!)
+  }))
+  expect((await send(a, 'first')).status).toBe('applied')
+  policyFor(store, projectId, { autoReassignTasks: false })
+  expect((await send(b, 'blocked')).status).toBe('approval_required')
+  expect(store.getTask(t.id)?.assigneeMemberId).toBe(a)
+  expect(teamRowsOfKind(store, projectId, ['manager_delegation'])).toHaveLength(1)
+  policyFor(store, projectId, { autoReassignTasks: true })
+  expect((await send(b, 'allowed')).status).toBe('applied')
+  expect(store.getTask(t.id)?.assigneeMemberId).toBe(b)
+  expect(store.db.prepare('SELECT status FROM member_work_turns WHERE task_id = ? ORDER BY rowid').all(t.id))
+    .toEqual([{ status: 'cancelled' }, { status: 'queued' }])
+})
+
+it('新决策挂到原始请求，CEO 裁决后恢复跟进', async () => {
+  const { store, projectId } = setupProject('新决策')
+  const { receipt } = await sendCeoGroupMessage(store, '/tmp', projectId, '帮我选方案', [
+    { reply: '请选择', questions: [], actions: [{
+      actionId: 'choose', targetRef: projectId, expectedVersion: 0, reason: '需要决定',
+      action: { kind: 'request_decision', payload: {
+        subject: '选择方案', detail: '二选一', options: [{ key: 'a', label: '甲' }, { key: 'b', label: '乙' }]
+      } }
+    }] },
+    { reply: '等待选择', questions: [], actions: [] }
+  ])
+  const original = () => getObligationBySourceMessage(store, projectId, receipt.messageId!)
+  expect(original()?.state).toBe('waiting_ceo')
+  const row = store.db.prepare("SELECT id FROM approvals WHERE kind='manager_decision'").get()!
+  respondManagerDecision(store, { approvalId: String(row.id), optionKey: 'a' })
+  expect(original()?.state).toBe('needs_followup')
+  expect(parseEventPayload(store, 'decision_resolved:' + row.id)?.obligationId).toBe(original()?.id)
 })

@@ -15,6 +15,11 @@ import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import { syncContextIndexForBriefRow } from '../search/context-index'
 import { authorInfo, listTaskCommentRowsForMember, recordMemberReplyMessage, recordTeamSystemEvent } from './team-collaboration'
+import { findManagerActionRecord } from './manager-state'
+import { getCostAuthorization } from './cost-authorization'
+import { authorizeTeamDeliveryCall, recordTeamDeliveryCallResult, type ManagerCallSpend } from '../bot/manager-cost-gate'
+import { inquiryRuntimeAllowed } from '../members/inquiry-runtime'
+import { TeamDeliveryDispatchError } from './team-delivery-error'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
 import { syncObligationsForTurn } from './manager-obligations'
@@ -688,11 +693,30 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
       expectedResult: turn.expectedResult,
       task
     })
-    store.db
+    const claimed = store.db
       .prepare(`UPDATE member_work_turns SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'`)
       .run(nowIso(), turn.id)
+    if (!claimed.changes) continue
+    let spend: ManagerCallSpend | undefined
     try {
+      const action = turn.managerActionId
+        ? findManagerActionRecord(store, projectId, turn.managerActionId)?.envelope.action : null
+      const temporaryRuntimeId = action?.kind === 'delegate_member_work' ? action.payload.temporaryRuntimeId : undefined
+      if (temporaryRuntimeId) {
+        if (!inquiryRuntimeAllowed(store, projectId, temporaryRuntimeId)) throw new TeamDeliveryDispatchError('before_send', '临时问询授权或引擎状态已变化')
+        const auth = authorizeTeamDeliveryCall(store, {
+          projectId, deliveryId: turn.id, attempt: 1, memberId: turn.memberId, runtimeId: temporaryRuntimeId
+        })
+        if (!auth.ok) throw new TeamDeliveryDispatchError('before_send', auth.reason)
+        spend = auth.spend
+      }
       const receipt = await memberWorkDriver.dispatch({
+        ...(temporaryRuntimeId ? {
+          temporaryRuntimeId,
+          recheckGate: () => inquiryRuntimeAllowed(store, projectId, temporaryRuntimeId) &&
+            getCostAuthorization(store, projectId).authorizationId === spend?.authorizationId
+            ? null : { outcome: 'block' as const, reasonCode: 'INQUIRY_AUTH_CHANGED' }
+        } : {}),
         deliveryId: turn.id,
         projectId,
         memberId: turn.memberId,
@@ -707,6 +731,10 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         adeSessionId: null,
         nativeSessionId: null
       })
+      if (spend) {
+        recordTeamDeliveryCallResult(store, spend, { outcome: 'returned' })
+        spend = undefined
+      }
       const stop = receipt.stopReason
       if (queuedInquiryIsPaused(store, getMemberWorkTurn(store, turn.id) ?? turn)) {
         markPausedInquiryQueued(store, turn.id)
@@ -717,10 +745,10 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
           sessionId: receipt.adeSessionId ?? null,
           selfReportNotApplicable: true
         })
-      } else if (stop === 'error' || stop === 'timeout' || stop === 'unknown') {
+      } else if (stop === 'error' || stop === 'timeout' || stop === 'unknown' || !receipt.replyText?.trim()) {
         finishMemberWorkTurn(store, turn.id, {
           status: 'uncertain',
-          resultSummary: receipt.replyText ?? `问询结果未确认（${stop}）`,
+          resultSummary: receipt.replyText?.trim() || `问询结果未确认（${stop ?? '空回复'}）`,
           sessionId: receipt.adeSessionId ?? null,
           selfReportNotApplicable: true
         })
@@ -733,8 +761,11 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         })
       }
     } catch (err) {
+      const notSent = err instanceof TeamDeliveryDispatchError && err.phase === 'before_send'
+      if (spend) recordTeamDeliveryCallResult(store, spend, { outcome: notSent ? 'not_charged' : 'unknown' })
       finishMemberWorkTurn(store, turn.id, {
-        status: 'uncertain',
+        status: notSent ? 'failed' : 'uncertain',
+        blockerText: err instanceof TeamDeliveryDispatchError ? err.reasonCode ?? err.message : null,
         resultSummary: err instanceof Error ? err.message : String(err),
         selfReportNotApplicable: true
       })

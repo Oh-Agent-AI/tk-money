@@ -76,6 +76,9 @@ import { automaticRunAllowed, dependencySatisfied } from './task-selection'
 import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
 import { COST_RUNTIME_WILDCARD, isRuntimeAllowedByList } from '../../shared/cost-authorization'
+import { isSessionCapableRuntime } from '../../shared/runtime-descriptors'
+import { probeInquiryProtocol } from '../runtime/protocol-reverify'
+import { inquiryRuntimeAllowed } from '../members/inquiry-runtime'
 import { getCostAuthorization } from '../db/cost-authorization'
 import { createProjectMemory } from '../db/okr'
 import { getManagerSettings } from '../db/manager-policy'
@@ -115,6 +118,7 @@ import {
 import { ensureDefaultTeam, listTeamMembers, recordManagerDelegationMessage, recordTeamSystemEvent } from '../db/team-collaboration'
 import {
   addObligationLink,
+  canRetryInquiry,
   ensureObligationForSourceMessage,
   findObligationForCeoEvent,
   markObligationInProgress
@@ -1222,13 +1226,15 @@ function resolveDelegateSourceMessageId(
 function delegateRuntimeGate(
   store: AdeStore,
   projectId: string,
-  member: NonNullable<ReturnType<typeof getTeamMemberRow>>
+  member: NonNullable<ReturnType<typeof getTeamMemberRow>>,
+  explicitRuntimeId?: string | null,
+  sessionOnly = false
 ):
   | { ok: true; runtimeId: string; profile: ReturnType<typeof buildRuntimeCapabilityProfile> }
   | { ok: false; code: 'MEMBER_RUNTIME_UNAVAILABLE' | 'MEMBER_RUNTIME_NOT_VERIFIED'; reason: string; data: Record<string, unknown> } {
   const repairSuggestions = ['验证引擎', '换引擎', '换成员', '新建可用成员']
   const resolved = resolveMemberRuntimeForMember(store, { projectId, memberId: member.id })
-  const runtimeId = resolved.runtimeId
+  const runtimeId = explicitRuntimeId ?? resolved.runtimeId
   if (!runtimeId) {
     return {
       ok: false,
@@ -1256,7 +1262,7 @@ function delegateRuntimeGate(
       }
     }
   }
-  if (profile.liveTest.status !== 'passed') {
+  if (!sessionOnly && profile.liveTest.status !== 'passed') {
     const detail = profile.liveTest.detail ? `（${profile.liveTest.detail}）` : ''
     return {
       ok: false,
@@ -1274,6 +1280,22 @@ function delegateRuntimeGate(
     }
   }
   return { ok: true, runtimeId, profile }
+}
+
+function assertDispatchableTask(store: AdeStore, projectId: string, envelope: ManagerActionEnvelope, task: Task): void {
+  assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+  if (task.status !== 'todo') {
+    throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
+  }
+  if (!findConfirmedPlanForTask(store, projectId, task.id)) {
+    throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+  }
+  if (!dependencySatisfied(store, task)) {
+    throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
+  }
+  if (!automaticRunAllowed(store, task)) {
+    throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
+  }
 }
 
 /**
@@ -1313,9 +1335,25 @@ function performDelegateMemberWork(
     })
   }
 
-  const runtimeGate = delegateRuntimeGate(store, projectId, member)
+  const temporary = payload.temporaryRuntimeId
+  if (temporary && (payload.taskId || !inquiryRuntimeAllowed(store, projectId, temporary))) {
+    return blocked('INQUIRY_RUNTIME_NOT_ALLOWED', '临时引擎仅限已授权、可用的免费或订阅问询会话', { runtimeId: temporary })
+  }
+  const taskId = payload.taskId ?? null
+  const task = taskId ? store.getTask(taskId) : null
+  if (taskId && (!task || task.projectId !== projectId)) {
+    throw new Error(`任务不存在或不属于当前项目：${taskId}`)
+  }
+  const explicit = task?.execution?.runtimeId ?? temporary
+  const runtimeGate = delegateRuntimeGate(store, projectId, member, explicit, Boolean(temporary))
   if (!runtimeGate.ok) {
-    return blocked(runtimeGate.code, runtimeGate.reason, { memberId: member.id, ...runtimeGate.data })
+    const authorized = getCostAuthorization(store, projectId).allowedRuntimeIds
+    const inquiryRuntimeIds = authorized.filter(id => isSessionCapableRuntime(id) &&
+      inquiryRuntimeAllowed(store, projectId, id))
+    return blocked(runtimeGate.code, runtimeGate.reason, {
+      memberId: member.id, ...runtimeGate.data, inquiryRuntimeIds,
+      requiredCapability: payload.taskId ? 'delivery' : 'session'
+    })
   }
 
   const source = resolveDelegateSourceMessageId(store, projectId, payload, options.turnId)
@@ -1323,27 +1361,21 @@ function performDelegateMemberWork(
     return blocked(source.code, source.reason, { memberId: member.id })
   }
 
-  const taskId = payload.taskId ?? null
-  let task: Task | null = null
-  if (taskId) {
-    const found = store.getTask(taskId)
-    if (!found || found.projectId !== projectId) {
-      throw new Error(`任务不存在或不属于当前项目：${taskId}`)
+  if (payload.retryOfTurnId && (taskId || !canRetryInquiry(store, projectId, source.sourceMessageId, payload.retryOfTurnId))) {
+    return blocked('INVALID_INQUIRY_RETRY', '只能接手同一请求下尚未被接手的失败问询', { retryOfTurnId: payload.retryOfTurnId })
+  }
+  if (task && taskId) {
+    // 委派已有负责人的任务也属于改派，执行时同时核对回合授权与最新项目策略。
+    if (task.assigneeMemberId && task.assigneeMemberId !== member.id &&
+      (!options.policy.autoReassignTasks || !getManagerSettings(store, projectId).policy.autoReassignTasks)) {
+      return {
+        receipt: recordTeamActionBlockedAudit(options, envelope, 'approval_required',
+          'TEAM_REASSIGN_NOT_AUTHORIZED', '未授权 Manager 改派任务（autoReassignTasks 关闭），请由 CEO 手动改派',
+          { taskId, memberId: member.id }),
+        wakeWorkflow: false
+      }
     }
-    task = found
-    assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
-    if (task.status !== 'todo') {
-      throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以委派`)
-    }
-    if (!findConfirmedPlanForTask(store, projectId, task.id)) {
-      throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动委派`)
-    }
-    if (!dependencySatisfied(store, task)) {
-      throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前委派`)
-    }
-    if (!automaticRunAllowed(store, task)) {
-      throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
-    }
+    assertDispatchableTask(store, projectId, envelope, { ...task, assigneeMemberId: member.id })
   }
 
   // ---- 以下开始写库（在同一事务内，任何一步失败整体回滚）----
@@ -1353,9 +1385,13 @@ function performDelegateMemberWork(
     sourceMessageId: source.sourceMessageId,
     initialState: 'in_progress'
   })
-  if (taskId) {
+  if (task && taskId) {
     // 执行器按 tasks.assignee_member_id 解析成员（resolveTaskAgentMember）；已归属该成员时不重复写归属
-    if (task!.assigneeMemberId !== member.id) {
+    if (task.assigneeMemberId && task.assigneeMemberId !== member.id) {
+      registerTaskReassignment(store, projectId, envelope, {
+        taskId, toMemberId: member.id, reason: envelope.reason
+      })
+    } else if (!task.assigneeMemberId) {
       assignTeamMemberTask(store, { projectId, taskId, memberId: member.id, actor: 'manager' })
     }
   }
@@ -1409,6 +1445,7 @@ function performDelegateMemberWork(
 
   const engine = {
     runtimeId: runtimeGate.runtimeId,
+    ...(temporary ? { temporary: true } : {}),
     verdict: runtimeGate.profile.verdict.member,
     liveTestStatus: runtimeGate.profile.liveTest.status
   }
@@ -1539,25 +1576,16 @@ function gateRemovedNotice(removedGate: 'required_review' | 'publish' | null): s
   return ''
 }
 
-/**
- * reassign_task 的执行（规格 §2.2）：顺序固定为「事务一登记改派（交接快照 → 换归属 → 收口旧回合
- * → 审计）→ 需要时 stopTaskWorkAndWait → 重新读取后写回执」。
- * 为什么先登记、后停：执行器在停止确认后把任务退回 todo；先停后登记的话，从「退回待办」到
- * 「改派落库」之间执行循环可能已按旧归属重新派发。先登记就没有这个窗口：旧运行终止前任务仍是
- * running，不会被重新派发（单任务单运行）；终止后的第一次派发就是新成员——执行者每次派发都按
- * assigneeMemberId 现场解析。
- */
-async function performTaskReassign(
-  options: ManagerActionToolOptions,
+function registerTaskReassignment(
+  store: AdeStore,
+  projectId: string,
   envelope: ManagerActionEnvelope,
-  payload: ReassignTaskPayload,
-  ports: MemberExecutionPorts
-): Promise<{ receipt: ManagerActionReceipt; wakeWorkflow: boolean }> {
-  const { store, projectId } = options
+  payload: ReassignTaskPayload
+) {
   const precheck = assertTaskReassignPrecheck(store, projectId, payload.taskId, payload.toMemberId)
 
   // ---- 事务一：登记改派（先交接快照，再换归属，再收口旧回合，最后审计）----
-  const registration = withTransaction(store, () => {
+  return withTransaction(store, () => {
     const fromMemberId = precheck.task.assigneeMemberId ?? null
     // 1) 交接快照先于归属变更：快照才是「交接时点」的事实
     recordTaskHandoff(store, {
@@ -1597,8 +1625,26 @@ async function performTaskReassign(
         statusAtRegistration: precheck.task.status
       })
     })
-    return { fromMemberId, statusAtRegistration: precheck.task.status }
+    return { fromMemberId, toMemberName: precheck.toMemberName, statusAtRegistration: precheck.task.status }
   })
+}
+
+/**
+ * reassign_task 的执行（规格 §2.2）：顺序固定为「事务一登记改派（交接快照 → 换归属 → 收口旧回合
+ * → 审计）→ 需要时 stopTaskWorkAndWait → 重新读取后写回执」。
+ * 为什么先登记、后停：执行器在停止确认后把任务退回 todo；先停后登记的话，从「退回待办」到
+ * 「改派落库」之间执行循环可能已按旧归属重新派发。先登记就没有这个窗口：旧运行终止前任务仍是
+ * running，不会被重新派发（单任务单运行）；终止后的第一次派发就是新成员——执行者每次派发都按
+ * assigneeMemberId 现场解析。
+ */
+async function performTaskReassign(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: ReassignTaskPayload,
+  ports: MemberExecutionPorts
+): Promise<{ receipt: ManagerActionReceipt; wakeWorkflow: boolean }> {
+  const { store, projectId } = options
+  const registration = registerTaskReassignment(store, projectId, envelope, payload)
 
   // ---- 2. 登记时任务是 running → 停旧运行并等收尾；待办任务跳过 ----
   let stop: TaskStopSettlement = 'no_active_run'
@@ -1640,7 +1686,7 @@ async function performTaskReassign(
     taskStatus,
     runId: stopRunId
   }
-  const reassignedTo = precheck.toMemberName
+  const reassignedTo = registration.toMemberName
   let reason: string
   let warning: string | null = null
   switch (stop) {
@@ -2085,7 +2131,9 @@ function performManagerAction(
     case 'resolve_blocker': {
       const task = taskForAction(store, projectId, envelope)
       assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
-      if (task.status !== 'failed' && task.status !== 'needs_you') {
+      const blockedTodo = task.status === 'todo' && action.payload.strategy === 'escalate' &&
+        resolveTaskDependencies(store, task).some(dep => store.getTask(dep.upstreamTaskId)?.status === 'cancelled')
+      if (!blockedTodo && task.status !== 'failed' && task.status !== 'needs_you') {
         throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 failed / needs_you 任务可以恢复`)
       }
       if (task.taskType === 'publish') {
@@ -2306,19 +2354,7 @@ function performManagerAction(
         const taskId = action.payload.taskId
         if (!taskId) throw new Error('任务派发必须绑定已确认任务')
         const task = taskForAction(store, projectId, { ...envelope, action: { kind: 'dispatch_task', payload: { taskId } } })
-        assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
-        if (task.status !== 'todo') {
-          throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
-        }
-        if (!findConfirmedPlanForTask(store, projectId, task.id)) {
-          throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
-        }
-        if (!dependencySatisfied(store, task)) {
-          throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
-        }
-        if (!automaticRunAllowed(store, task)) {
-          throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
-        }
+        assertDispatchableTask(store, projectId, envelope, task)
         const turn = createMemberWorkTurn(store, {
           projectId,
           memberId: member.id,
@@ -2671,6 +2707,26 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
       }
 
       try {
+        // 只允许已授权项目成员的问询在写事务外做零提示词握手。写入前重新校验版本与授权。
+        if (safeEnvelope.action.kind === 'delegate_member_work' && !safeEnvelope.action.payload.taskId) {
+          const payload = safeEnvelope.action.payload
+          const member = getTeamMemberRow(store, projectId, payload.memberId)
+          if (member?.kind === 'agent' && member.status === 'active' && getManagerSettings(store, projectId).enabled &&
+            !store.getBotState(projectId)?.paused && resolveDelegateSourceMessageId(store, projectId, payload, options.turnId).ok &&
+            host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action) === safeEnvelope.expectedVersion) {
+            authorizeForWrite(safeEnvelope)
+            const id = payload.temporaryRuntimeId ??
+              resolveMemberRuntimeForMember(store, { projectId, memberId: member.id }).runtimeId
+            const cost = getCostAuthorization(store, projectId)
+            if (id && isSessionCapableRuntime(id) && cost.status === 'active' && isRuntimeAllowedByList(cost.allowedRuntimeIds, id)) {
+              const profile = buildRuntimeCapabilityProfile(store, id)
+              if (profile.install.status === 'installed' && profile.auth.status === 'ready' &&
+                (profile.protocol.status === 'unverified' || profile.protocol.status === 'failed')) {
+                await probeInquiryProtocol(store, id)
+              }
+            }
+          }
+        }
         let wakeWorkflow = false
         const receipt = withTransaction(store, (): ManagerActionReceipt => {
           // 事务内用同一判定再读首次记录：防止同回合并发/重入时重复执行或覆盖账本。

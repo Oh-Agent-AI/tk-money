@@ -212,6 +212,9 @@ function RuntimeCard({
       {view.binary.reason && view.status !== 'ready' ? (
         <p className="text-[10px] text-fg-muted leading-relaxed">{view.binary.reason}</p>
       ) : null}
+      {view.auth.status === 'missing_auth' && view.auth.detail ? (
+        <p className="text-[11px] text-warning-fg leading-relaxed">{view.auth.detail}</p>
+      ) : null}
       {view.protocol.detail && view.protocol.status !== 'not_applicable' ? (
         <p className="text-[10px] text-fg-muted leading-relaxed">{view.protocol.detail}</p>
       ) : null}

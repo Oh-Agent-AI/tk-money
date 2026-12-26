@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { RuntimeInfo, RuntimeProviderId } from '../../shared/contracts'
 import { createRuntimeDetector, type RuntimeStaticMeta } from '../runtime/cli-detector'
+import { CODEX_AUTH_REQUIRED, codexAuthFailed, codexLoginStatus, needsCodexLogin } from '../runtime/codex-auth'
+import { resolveRuntimeProtocolState } from '../runtime/runtime-protocol-state'
 
 // 全部用替身，不拉起真实 CLI；缓存过期用注入的 now 控制，不真的等待
 
@@ -264,5 +266,46 @@ describe('createRuntimeDetector（探测缓存 / 在途去重 / 并发限制）'
         '1.0.0-cli_claude'
       ])
     })
+  })
+})
+
+describe('Codex 认证与会话能力分离', () => {
+  it('否定登录状态优先，不能把 not logged in 当成已登录', () => {
+    expect(codexLoginStatus(true, 'Not logged in')).toBe('missing_auth')
+    expect(codexLoginStatus(true, 'not authenticated')).toBe('missing_auth')
+    expect(codexLoginStatus(true, 'Logged in using ChatGPT')).toBe('ready')
+  })
+
+  it('读取未截断的终态错误，忽略工具和模型正文中的认证文字', () => {
+    const message = 'Your access token could not be refreshed. Please sign in again.'
+    expect(codexAuthFailed(JSON.stringify({ type: 'turn.failed', error: { message } }), 'x'.repeat(4000))).toBe(true)
+    expect(codexAuthFailed('', 'codex_models_manager::manager: 401 Unauthorized: Could not parse your authentication token.')).toBe(true)
+    expect(codexAuthFailed(JSON.stringify({ type: 'item.completed', text: message }), 'MCP 401 Unauthorized')).toBe(false)
+  })
+
+  it('真实认证失败覆盖缓存，重新实测成功可恢复', async () => {
+    const meta = makeMeta('cli_codex')
+    let last: RuntimeInfo['lastRealRun'] = null
+    const detector = createRuntimeDetector({
+      metas: [meta], probe: async () => ({ ...makeInfo(meta), authStatus: 'ready' }),
+      lastRealRun: () => last
+    })
+    await detector.detect()
+    last = { ok: false, at: '2026-01-01T00:00:00Z', error: CODEX_AUTH_REQUIRED }
+    expect(detector.peek()?.runtimes[0]).toMatchObject({ authStatus: 'missing_auth', note: CODEX_AUTH_REQUIRED })
+    expect((await detector.detect({ force: true }))[0].authStatus).toBe('missing_auth')
+    const live = { status: 'failed', at: last.at, detail: last.error }
+    expect(needsCodexLogin(null, live)).toBe(true)
+    last = { ok: true, at: '2026-01-01T00:01:00Z', error: null }
+    expect(needsCodexLogin(last, live)).toBe(false)
+    expect(detector.peek()?.runtimes[0].authStatus).toBe('ready')
+  })
+
+  it('常驻会话提前提示最低版本，达标后仍须握手', () => {
+    const protocol = (version: string) => resolveRuntimeProtocolState({
+      driverKind: 'codex_app_server', binary: { version, resolvedPath: '/bin/codex' }, stored: undefined
+    })
+    expect(protocol('codex-cli 0.172.0-alpha.2').detail).toContain('0.175.0')
+    expect(protocol('codex-cli 0.175.0').status).toBe('unverified')
   })
 })

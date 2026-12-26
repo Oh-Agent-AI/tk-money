@@ -1,3 +1,4 @@
+import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from './codex-version'
 /**
  * 协议握手状态的共用判定（V1.5 运行时能力档案 §2.1 抽出的纯函数）。
  *
@@ -39,6 +40,16 @@ export function resolveRuntimeProtocolState(input: {
       status: 'not_applicable',
       detail: '该 Runtime 不通过常驻会话协议运行，无需 ACP/app-server 握手。',
       verifiedAt: null
+    }
+  }
+  if (driverKind === 'codex_app_server') {
+    const version = parseCodexVersionFromUserAgent(binary.version)
+    if (version && !isCodexVersionAtLeast(version, MIN_CODEX_CLI_VERSION)) {
+      return {
+        status: 'failed',
+        detail: `Codex 常驻会话需要 CLI >= ${formatCodexVersion(MIN_CODEX_CLI_VERSION)}，当前为 ${formatCodexVersion(version)}。请升级或选择新版可执行文件后验证连接。单次推理可独立实测。`,
+        verifiedAt: null
+      }
     }
   }
   if (runtimeEngineIdentityChanged(stored, binary.engineIdentityKey ?? null)) {

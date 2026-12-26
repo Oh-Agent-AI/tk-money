@@ -173,3 +173,31 @@ export function reverifyStaleProtocolsOnStartup(input: {
     if (state.inFlight === run) state.inFlight = null
   })
 }
+
+type VerifyProtocol = (id: RuntimeProviderId) => Promise<boolean>
+const inquiryProbes = new WeakMap<AdeStore, VerifyProtocol>()
+
+/** 每个宿主按引擎合并并发请求。一次失败后至少等待五分钟，禁止用委派循环不断启动 CLI。 */
+export function registerInquiryProtocolProbe(store: AdeStore, verify: VerifyProtocol): void {
+  const probes = new Map<string, { started: number; pending: Promise<boolean> }>()
+  inquiryProbes.set(store, id => {
+    const prior = probes.get(id)
+    if (prior && Date.now() - prior.started < 300_000) return prior.pending
+    const pending = Promise.resolve().then(() => verify(id)).catch(() => false).then(ok => {
+      store.recordActivity({
+        actor: 'host', eventType: 'runtime_setup',
+        action: ok ? 'runtime.protocol_reverified' : 'runtime.protocol_reverify_failed',
+        decision: ok ? 'allowed' : 'blocked', reason: '问询委派前零提示词协议复核', metadata: { runtimeId: id }
+      })
+      return ok
+    })
+    probes.set(id, { started: Date.now(), pending })
+    return pending
+  })
+}
+
+export async function probeInquiryProtocol(store: AdeStore, id: RuntimeProviderId): Promise<void> {
+  if (process.env[REVERIFY_DISABLED_ENV] !== '1' && protocolRequired(RUNTIME_DESCRIPTORS[id].driverKind)) {
+    await inquiryProbes.get(store)?.(id)
+  }
+}

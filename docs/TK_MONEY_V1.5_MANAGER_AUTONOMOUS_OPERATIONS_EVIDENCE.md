@@ -88,3 +88,32 @@
 - 自动重握手在真实启动时的耗时与竞争、交付实测的真实花费与时长未验证。
 - 新 `source_kind`（`manager_delegation`、`member_reply`、`delegation_failed`、`team_member_joined`、`team_member_deactivated`）的渲染层展示未做桌面点验。
 - 推送到 `origin/dev`、清理旧 worktree 未做（合入 dev 按用户「可以合」执行；推送等用户发话）。
+
+## dev 增量复核 · 管家排障与替补
+
+本节以 `dev` 的 `b6518bb` 加本地修改为基线。上文的冻结树和全量回归结论只适用于原版本。
+
+### 验收场景
+
+在群里点名文案写手，请其给出一条文案。测试注入原成员引擎不可用的观测，并预先开启项目自动组队、授权免费使用替补引擎。群聊经 `routeTeamSend` 进入管家，模型返回值由脚本提供。测试要求第二次模型调用能看到宿主拒绝原因，后续模型调用能看到新成员 ID。只有该 ID 被用于真实委派和消息提及、替补回复关联委派消息且原请求满足时，整轮测试才通过。
+
+| 范围 | 已验证或已实现的边界 |
+| --- | --- |
+| AUT-01、02 | 问询回执提供所需能力和已授权候选。运行中的宿主可在委派前对已安装、已登录且授权的会话引擎做零提示词协议复核，同一引擎五分钟内复用结果。关闭自动重验时不启动探测。 |
+| AUT-03、07 | 单次问询可显式指定 temporaryRuntimeId。限 CEO 明确列出的免费或订阅引擎，复用团队投递计费和发送前复核。已验证原生会话可用于未做结构化交付实测的问询。正式任务不接受此覆盖。 |
+| AUT-04 | 同一轮调度中，宿主能定位到引擎的不可用异常只隔离该引擎。已启动任务不取消，其他引擎可继续。无可靠范围的异常和预算阻断保留原停止规则。 |
+| AUT-05、06 | 沿用组队授权、查重、独立身份理由和真实群聊提及。接手失败问询需原 sourceMessageId 和 retryOfTurnId。发送前明确失败可以重派，空回复、发送结果不明和取消不可直接重派。禁止重复接手。 |
+| AUT-08、09、11 | 管家技能说明替补和跟进方法。两条任务派发入口复用状态、计划、依赖和执行能力检查。旧入口仍保留，未全面迁移业务规则。 |
+| AUT-10 | 周期扫描在失败问询的原事件处理结束、请求仍需跟进且均已满 15 分钟后补提醒，每个请求至多一次。领取前再次检查是否已有接手或待决策事项。不自动重复调用成员。 |
+| AUT-12 | 完成模拟模型与故障注入。环境检测到 codex-cli 0.172.0-alpha.2，未找到 agy、dsh、zcode 或 claude。未做真实异构模型、Electron 人工点验或真实经营交付。 |
+
+### 复核命令
+
+```sh
+pnpm run typecheck
+pnpm test v1.5-mao v1.5-manager-delegation v1.5-swarm v1.5-member-runtime-by-profile v1.5-team-lifecycle v1.5-manager-decision-card v16-manager-member-loop management-skills manager-event-recovery manager-cost-gate v1.5-task-control-contract hc16-runtime v15-05d-plan-entry-points v15-d5e-b2-runtime-and-routing rel-06-session-adapter-verification
+pnpm test v1.5-mao-d-obligations
+git diff --check
+```
+
+Node 与 Web 类型检查通过。定向回归 21 个文件、292 条通过，其中请求义务文件单跑 21 条通过，已计入上述总数。差异空白检查通过。未运行全量回归。
