@@ -20,7 +20,7 @@ import type { ConversationInterpreter, InterpretResult } from '../bot/conversati
 import { buildAction } from '../bot/messages'
 import { computePreFlightIssues } from '../bot/preflight'
 import { createBotRuntime } from '../bot/runtime'
-import { pickReadyTask, skipCancelledBranches } from '../bot/task-selection'
+import { pickReadyTask } from '../bot/task-selection'
 import { runWorkflowLoop, type BotTaskRunner } from '../bot/workflow'
 import { previewPlan } from '../coordinator/planner'
 import { updateManagerSettings } from '../db/manager-policy'
@@ -750,7 +750,9 @@ describe('ready-task selection & skipped dependencies', () => {
     }
   })
 
-  it('cancels branches whose dependency was cancelled', () => {
+  it('leaves branches in todo when their dependency was cancelled (no auto-cancel)', async () => {
+    // 蜂群调度 V0.2：上游取消后宿主不再级联取消下游。本文件关闭了管家（setupProject），
+    // 所以信号走的是直接给 CEO 发卡这一支；下游本身留在待办，由依赖闸挡住。
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
@@ -758,11 +760,26 @@ describe('ready-task selection & skipped dependencies', () => {
       const b = createTask(store, projectId, { agentRole: 'compliance', title: 'B', parentTaskId: a.id })
       const c = createTask(store, projectId, { agentRole: 'research', title: 'C', parentTaskId: b.id })
       setTaskStatus(store, a.id, 'cancelled')
+      const { runner, taskIds } = createFakeRunner()
 
-      const skipped = skipCancelledBranches(store, projectId)
-      expect(skipped.map((t) => t.id).sort()).toEqual([b.id, c.id].sort())
-      expect(store.getTask(b.id)?.status).toBe('cancelled')
-      expect(store.getTask(c.id)?.status).toBe('cancelled')
+      const result = await runWorkflowLoop({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        projectId,
+        runTask: runner,
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+
+      expect(taskIds).toEqual([])
+      expect(store.getTask(b.id)?.status).toBe('todo')
+      expect(store.getTask(c.id)?.status).toBe('todo')
+      expect(result.waitingOnHuman).toBe(true)
+      const cards = store.listBotMessages(projectId).filter((m) => m.kind === 'needs_you')
+      expect(cards.map((card) => card.taskId)).toEqual([b.id])
+      expect(cards[0]!.text).toContain('上游已取消')
+      expect(cards[0]!.text).toContain('上游「A」已取消')
     } finally {
       store.close()
     }
@@ -1360,7 +1377,7 @@ describe('bot runtime send / act / status / pause', () => {
     ).toBe(true)
   })
 
-  it('cancel_task cancels the branch and the tasks depending on it', async () => {
+  it('cancel_task cancels only the named task and leaves the tasks depending on it in todo', async () => {
     const { projectId } = setupProject(store)
     const a = createTask(store, projectId, { agentRole: 'creative', title: 'A' })
     const b = createTask(store, projectId, { agentRole: 'compliance', title: 'B', parentTaskId: a.id })
@@ -1377,15 +1394,22 @@ describe('bot runtime send / act / status / pause', () => {
     const acted = await bot.act(projectId, message.id, message.actions[0].id, '先不做这个 SKU')
     expect(acted).toEqual([])
     expect(store.getTask(a.id)?.status).toBe('cancelled')
-    expect(store.getTask(b.id)?.status).toBe('cancelled')
-    expect(store.getTask(c.id)?.status).toBe('cancelled')
+    // 蜂群调度 V0.2：CEO 卡上的取消只取消点名的任务，单依赖链上的后代留在待办（由依赖闸挡住）
+    expect(store.getTask(b.id)?.status).toBe('todo')
+    expect(store.getTask(c.id)?.status).toBe('todo')
     const audit = store.listAuditLogs(projectId, 50)
-    expect(audit.filter((l) => l.action === 'task.transition' && l.actor === 'bot')).toHaveLength(3)
+    expect(audit.filter((l) => l.action === 'task.transition' && l.actor === 'bot')).toHaveLength(1)
 
-    // 收尾汇报要如实说明是被跳过的，不能说成“全部完成”
-    await waitUntil(() => bot.status(projectId).state === 'idle')
+    // 收尾汇报要如实说明有任务在等前置条件，不能说成“全部完成”
+    await waitUntil(() => bot.status(projectId).state !== 'running')
+    expect(bot.status(projectId).state).toBe('waiting')
+    const cards = store
+      .listBotMessages(projectId)
+      .filter((m) => m.kind === 'needs_you' && m.taskId === b.id)
+    expect(cards.some((card) => card.text.includes('上游已取消'))).toBe(true)
     const report = lastMessage(store, projectId)
-    expect(report.text).toContain('3 项已取消')
+    expect(report.kind).toBe('report')
+    expect(report.text).toContain('等待前置条件')
     expect(report.text).not.toContain('全部完成')
   })
 

@@ -1,7 +1,7 @@
 /**
  * M5-B（PM-06–PM-08）覆盖检查、影响摘要与级联模拟测试。
  * - 覆盖四档：verified / covered / partial / uncovered；done task 不等于 verified；
- * - 取消唯一覆盖任务必须报缺口并拒绝，级联取消后代，无关任务仍可执行；
+ * - 取消唯一覆盖任务必须报缺口并拒绝，后代不被隐式取消（蜂群调度 V0.2 起），无关任务仍可执行；
  * - 非关键分支失败时另一分支与无关任务仍可继续；
  * - 替换 / 改依赖 / 同批 link_task 补救 / 版本冲突 / 无效 TaskLink 报告。
  */
@@ -294,7 +294,7 @@ describe('M5-B 覆盖检查（PM-06）', () => {
 })
 
 describe('M5-B 取消与级联模拟（PM-08）', () => {
-  it('取消唯一覆盖任务：隐式取消后代、报缺口并拒绝；无关任务仍 ready；同批 link_task 补救后成功', () => {
+  it('取消唯一覆盖任务：不级联取消后代、报缺口并拒绝；无关任务仍 ready；同批 link_task 补救后成功', () => {
     const order = makeActiveOrder([registeredCriterion()])
     activeOrderIdForLinks = order.id
     const a = makeTask('注册采集')
@@ -315,16 +315,23 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     const sim = previewWorkOrderPatch(store, patch, { now: NOW })
     expect(sim.allowed).toBe(false)
     expect(sim.rejectionCodes).toContain('COVERAGE_GAP')
-    expect(sim.cascadedTaskIds.sort()).toEqual([b.id, c.id].sort())
-    expect(sim.taskChanges.map((item) => item.taskId)).toEqual(expect.arrayContaining([a.id, b.id, c.id]))
+    // 蜂群调度 V0.2：只取消点名的任务，后代留在待办（不再是 cascaded_cancelled，cascadedTaskIds 恒为空）
+    expect(sim.cascadedTaskIds).toEqual([])
+    expect(sim.taskChanges.map((item) => item.taskId)).toEqual([a.id])
+    expect(sim.taskChanges.some((item) => item.kind === 'cascaded_cancelled')).toBe(false)
     expect(sim.newGapCriterionIds).toEqual(['registered'])
     expect(sim.after.criteria[0].gap).toBe(true)
     expect(sim.after.criteria[0].status).toBe('uncovered')
     expect(sim.after.criteria[0].reasons).toEqual(expect.arrayContaining(['TASK_CANCELLED']))
     expect(sim.after.readyTaskIds).toEqual(expect.arrayContaining([u.id, r.id]))
     expect(sim.after.waitingTaskIds).toContain(w.id)
+    expect(sim.after.blockedTaskIds).toContain(b.id)
+    expect(sim.after.blockedTaskIds).toContain(c.id)
     expect(sim.after.readyTaskIds).not.toContain(a.id)
+    expect(sim.after.readyTaskIds).not.toContain(b.id)
+    // 受影响的任务仍含后代：取消上游让它们的可用性从 ready 变成 blocked（不是被取消）
     expect(sim.affectedTaskIds).toEqual(expect.arrayContaining([a.id, b.id, c.id]))
+    expect(sim.impact.cascadedTaskIds).toEqual([])
     expect(sim.impact.readyTaskIds).toContain(u.id)
 
     // preview 不改库，也不改 revision。
@@ -337,7 +344,7 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     expect(err.details.criterionIds).toEqual(['registered'])
     expect(Array.isArray(err.details.remedies)).toBe(true)
     expect((err.details.remedies as string[]).length).toBeGreaterThan(0)
-    expect(err.details.cascadedTaskIds).toEqual(expect.arrayContaining([b.id, c.id]))
+    expect(err.details.cascadedTaskIds).toEqual([])
     expect(getWorkOrder(store, order.id)?.revision).toBe(rev)
     expect(store.getTask(a.id)?.status).toBe('todo')
     expect(store.getTask(b.id)?.status).toBe('todo')
@@ -361,8 +368,9 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     expect(applied.revision).toBe(rev + 1)
     expect(getWorkOrder(store, order.id)?.revision).toBe(rev + 1)
     expect(store.getTask(a.id)?.status).toBe('cancelled')
-    expect(store.getTask(b.id)?.status).toBe('cancelled')
-    expect(store.getTask(c.id)?.status).toBe('cancelled')
+    // 蜂群调度 V0.2：后代不再被隐式取消，留在待办由依赖闸挡住（b 等 a，c 等 b）
+    expect(store.getTask(b.id)?.status).toBe('todo')
+    expect(store.getTask(c.id)?.status).toBe('todo')
     expect(store.getTask(u.id)?.status).toBe('todo')
     expect(store.getTask(w.id)?.status).toBe('todo')
     // 取消不删除历史 TaskLink（审计保留）；cancelled 任务不能算覆盖，新 link 负责覆盖。
@@ -378,7 +386,7 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     expect(audit?.eventType).toBe('work_order_coverage_patch')
   })
 
-  it('skip_task 与 cancel_task 共用同一级联模拟与缺口门槛', () => {
+  it('skip_task 与 cancel_task 共用同一缺口门槛：只跳过点名的任务，不级联取消后代', () => {
     const order = makeActiveOrder([registeredCriterion()])
     activeOrderIdForLinks = order.id
     const a = makeTask('待跳过采集')
@@ -397,9 +405,11 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     expect(sim.allowed).toBe(false)
     expect(sim.rejectionCodes).toContain('COVERAGE_GAP')
     expect(sim.taskChanges.find((item) => item.taskId === a.id)?.kind).toBe('skipped')
-    expect(sim.cascadedTaskIds).toEqual([b.id])
+    expect(sim.cascadedTaskIds).toEqual([])
+    expect(sim.taskChanges.map((item) => item.taskId)).toEqual([a.id])
     expect(sim.newGapCriterionIds).toEqual(['registered'])
     expect(store.getTask(a.id)?.status).toBe('todo')
+    expect(store.getTask(b.id)?.status).toBe('todo')
   })
 
   it('非关键分支失败：另一分支仍 covered，无关 todo 任务仍 ready；清理失败分支不产生新缺口', () => {
@@ -434,7 +444,10 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     expect(sim.allowed).toBe(true)
     expect(sim.newGapCriterionIds).toEqual([])
     expect(sim.after.readyTaskIds).toEqual(expect.arrayContaining([t2.id, unrelated.id]))
-    expect(sim.cascadedTaskIds).toEqual([t1c.id])
+    expect(sim.cascadedTaskIds).toEqual([])
+    expect(sim.taskChanges.map((item) => item.taskId)).toEqual([t1.id])
+    // 蜂群调度 V0.2：失败分支的下游留在待办、被依赖挡住，不被清理操作连带取消
+    expect(sim.after.blockedTaskIds).toContain(t1c.id)
   })
 
   it('replace_task 转移直接 link 与 support 引用；替换同批生效后覆盖仍在', () => {

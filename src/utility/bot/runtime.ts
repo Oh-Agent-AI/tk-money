@@ -110,6 +110,7 @@ import {
   managerEventClaimsStillHeld,
   type ManagerEventDrainResult
 } from './manager-events'
+import { reviewUpstreamCancelledAfterEvents } from './upstream-cancelled'
 import { createManagerTurnRunner } from './manager-runtime'
 import {
   detectMemberLifecycleClaim,
@@ -599,7 +600,22 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         error: '项目已暂停，Manager 的自动处理已暂停'
       }
     }
-    return managerEventDispatcher.drain(projectId, drainOptions)
+    const result = await managerEventDispatcher.drain(projectId, drainOptions)
+    // 蜂群调度 V0.2（包 A）：管家处理完 task_blocked 事件后复核——下游仍被同一个已取消的上游挡着、
+    // 且没有未处理的同类卡时才给 CEO 发卡；管家已经改依赖、补任务、取消或升级的这里都不发。
+    if (result.status === 'processed') {
+      const processedIds = new Set(result.eventIds)
+      try {
+        reviewUpstreamCancelledAfterEvents(
+          store,
+          projectId,
+          (result.events ?? []).filter((event) => processedIds.has(event.eventId))
+        )
+      } catch {
+        // 兜底复核是管理增强，失败不影响事件处理结果。
+      }
+    }
+    return result
   }
 
   async function processManagerEventsForAllProjects(): Promise<

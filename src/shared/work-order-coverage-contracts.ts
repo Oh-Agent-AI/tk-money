@@ -292,6 +292,10 @@ export type WorkOrderPatchChangeKind =
   | 'cancelled'
   | 'skipped'
   | 'replaced'
+  /**
+   * 蜂群调度 V0.2（2026-12-26）起不再产生：取消一个任务只取消它自己，不再级联取消待开始后代。
+   * 保留这个成员与 `cascadedTaskIds` 字段，只为读取旧的审计记录（work_order.coverage_patch_applied）。
+   */
   | 'cascaded_cancelled'
   | 'dependency_changed'
   | 'linked'
@@ -334,6 +338,7 @@ export interface WorkOrderPatchImpact {
   newGapCriterionIds: string[]
   closedGapCriterionIds: string[]
   affectedTaskIds: string[]
+  /** 蜂群调度 V0.2 起恒为空数组；字段保留以读旧审计记录与旧模拟结果。 */
   cascadedTaskIds: string[]
   blockedTaskIds: string[]
   readyTaskIds: string[]
@@ -356,6 +361,7 @@ export interface WorkOrderPatchSimulation {
   operations: WorkOrderPatchOperation[]
   taskChanges: WorkOrderPatchTaskChange[]
   linkChanges: WorkOrderPatchLinkChange[]
+  /** 蜂群调度 V0.2 起恒为空数组；字段保留以读旧审计记录。 */
   cascadedTaskIds: string[]
   affectedTaskIds: string[]
   newGapCriterionIds: string[]

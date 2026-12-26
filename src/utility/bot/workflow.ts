@@ -32,9 +32,9 @@ import {
   automaticRunAllowed,
   pickReadyTask,
   pickWorkflowStartTask,
-  skipCancelledBranches,
   sortByExecutionOrder
 } from './task-selection'
+import { scanUpstreamCancelledSignals } from './upstream-cancelled'
 
 export type BotTaskRunner = (options: {
   store: AdeStore
@@ -151,7 +151,8 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
   let stoppedEarlyReason: string | undefined
   let waitingOnHuman = false
 
-  skipCancelledBranches(store, projectId)
+  // 蜂群调度 V0.2：上游取消后下游留在待办（宿主不再级联取消），只把信号交给管家；管家关闭时才直接发卡
+  if (scanUpstreamCancelledSignals(store, projectId).waitingOnHuman) waitingOnHuman = true
   // 05D D2：先把工作流运行的状态回写到任务（重启后漏掉的停靠在这里补上），再开始这一轮的推进
   ctx.syncWorkflow?.()
 

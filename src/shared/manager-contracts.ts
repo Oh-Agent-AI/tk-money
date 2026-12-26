@@ -657,6 +657,8 @@ export type ManagerEventType =
   | 'member_turn_finished'
   /** V1.5 任务卡评论可达性 §2.2：用户在任务卡上发评论后唤醒管家（成员留言与投影行不产生） */
   | 'task_comment_added'
+  /** V1.5 蜂群调度 §4.4：上游被取消，下游留在待办等着管家改依赖、补任务或明确取消（ref 是下游任务） */
+  | 'task_blocked'
 
 export interface ManagerEvent {
   eventId: string

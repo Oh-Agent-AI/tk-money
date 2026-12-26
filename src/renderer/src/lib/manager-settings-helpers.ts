@@ -612,7 +612,8 @@ export const MANAGER_EVENT_TYPE_LABEL: Record<ManagerEventType, string> = {
   work_order_recheck: '工单复查',
   scheduled_check: '定时检查',
   member_turn_finished: '成员回合结束',
-  task_comment_added: '任务卡新评论'
+  task_comment_added: '任务卡新评论',
+  task_blocked: '上游取消待处理'
 }
 
 /** 费用门禁导致的事件失败（按宿主的稳定错误码判断，不解析自然语言）。 */
