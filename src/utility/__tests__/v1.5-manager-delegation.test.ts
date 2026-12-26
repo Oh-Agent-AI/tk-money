@@ -17,6 +17,8 @@ import {
   type ManagerPolicy
 } from '../../shared/manager-contracts'
 import { genericDocumentExecution } from '../../shared/execution'
+import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
+import { computeEngineIdentityKey } from '../runtime/runtime-engine-identity'
 import { parseManagerAction } from '../bot/manager-actions'
 import { authorizeManagerAction, resolveManagerPolicy } from '../bot/manager-policy'
 import { createManagerActionTool } from '../bot/manager-executor'
@@ -126,13 +128,25 @@ function seedCache(...infos: RuntimeInfo[]): void {
   cacheStub.snapshot = { probedAt: '2026-12-26T08:00:00.000Z', runtimes: infos }
 }
 
+/** 与 buildRuntimeCapabilityProfile 同口径的引擎身份（V1.5 §5.2）：外部 CLI = 解析路径 + 版本。 */
+function engineIdentityOf(info: RuntimeInfo): string {
+  return computeEngineIdentityKey({
+    runtimeId: info.id,
+    source: info.source ?? null,
+    resolvedPath: info.resolvedPath,
+    version: info.version,
+    contentHash: info.engineContentHash ?? null
+  })
+}
+
 function seedProtocol(store: AdeStore, info: RuntimeInfo, status: 'verified' | 'unverified' = 'verified'): void {
   saveRuntimeProtocolObservation(store, info.id as 'cli_codex', {
     status,
     detail: status === 'verified' ? '零提示词协议握手通过。' : '尚未执行零提示词协议握手。',
     verifiedAt: status === 'verified' ? '2026-12-24T00:00:00.000Z' : null,
     binaryPath: info.resolvedPath,
-    version: info.version
+    version: info.version,
+    engineIdentityKey: engineIdentityOf(info)
   })
 }
 
@@ -147,7 +161,9 @@ function seedLiveTest(
     at: '2026-12-25T07:00:00.000Z',
     detail,
     binaryPath: info.resolvedPath,
-    version: info.version
+    version: info.version,
+    engineIdentityKey: engineIdentityOf(info),
+    contractVersion: MEMBER_DELIVERY_CONTRACT_VERSION
   })
 }
 
