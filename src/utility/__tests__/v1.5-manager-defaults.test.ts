@@ -34,6 +34,7 @@ import { createManagerTurnRunner } from '../bot/manager-runtime'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import { evaluateProjectIdle } from '../bot/project-idle'
 import { createBotRuntime } from '../bot/runtime'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { confirmPlan } from '../coordinator/planner'
 import { listActualCosts } from '../db/actual-costs'
@@ -828,6 +829,7 @@ describe('C 默认可用但其余门禁原样', () => {
       budgetDailyUsd: 50,
       budgetMonthlyUsd: 1500
     })
+    seedPassedMemberDeliveryTest(store, 'cli_codex')
     // 订阅授权覆盖 cli_codex（与组队包 B3 相同的费用前提；不是 Manager 能力开关）
     confirmCostAuthorization(store, {
       projectId: project.id,

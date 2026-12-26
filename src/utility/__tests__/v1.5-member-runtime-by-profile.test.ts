@@ -553,7 +553,7 @@ describe('C 邀请流程', () => {
     const manual = inviteTeamMember(store, {
       projectId,
       displayName: '手动路径成员',
-      role: 'coordinator',
+      role: 'research',
       responsibility: '数据处理'
     })
     expect(manual.runtimeId).toBe('cli_claude')
@@ -618,7 +618,7 @@ describe('C 邀请流程', () => {
 
     const receipt = await tool.execute(envelopeOf(projectId, inviteProposal(projectId, 'act-pick-c5', {
       displayName: '角色绑定管家成员',
-      role: 'coordinator'
+      role: 'general'
     })))
     const data = inviteData(receipt)
     expect(receipt.status).toBe('applied')

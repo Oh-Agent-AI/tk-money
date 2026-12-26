@@ -24,6 +24,7 @@ import {
   getSessionLineage,
   recordChildSessionLineage
 } from '../db/session-lineage'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const stores: AdeStore[] = []
 const dirs: string[] = []
@@ -41,6 +42,8 @@ function setup() {
   const store = new AdeStore(join(dir, 'store.sqlite'))
   stores.push(store)
   const projectId = store.createProject({ name: 'B/C/D 项目', category: '玩具' }).id
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
+  seedPassedMemberDeliveryTest(store, 'cli_dsh')
   ensureDefaultTeam(store, projectId)
   const agentId = inviteTeamMember(store, {
     projectId,

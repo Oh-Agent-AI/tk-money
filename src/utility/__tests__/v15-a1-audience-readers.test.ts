@@ -28,6 +28,7 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { executeTeamMcpTool, resolveMcpTeamPrincipal } from '../mcp/team-tools'
 import { getToolSpec } from '../tools/tool-registry'
 import type { TeamMemoryModelRequest } from '../../shared/team-memory-contracts'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const dirs: string[] = []
 const stores: AdeStore[] = []
@@ -51,6 +52,7 @@ function openStore(): { store: AdeStore; projectId: string; dir: string } {
   const store = new AdeStore(join(dir, 'ade.sqlite'))
   stores.push(store)
   const project = store.createProject({ name: '受众读取项目', category: 'SaaS', projectDir: dir })
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
   // 经典对话路径用例：默认解锁后需显式关闭 Manager（§2.6）
   updateManagerSettings(store, project.id, { enabled: false })
   return { store, projectId: project.id, dir }

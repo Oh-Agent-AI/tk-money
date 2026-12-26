@@ -32,6 +32,7 @@ import { createMemberProfileRepository } from '../members/member-profile-reposit
 import { getMemberPromptIdentity } from '../members/identity'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { AgentSessionService as AgentSessionServiceType } from '../agent-session/service'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const dirs: string[] = []
 const services: Array<{ closeAll(): void | Promise<void> }> = []
@@ -65,6 +66,9 @@ function makeTempStore(prefix: string) {
   dirs.push(dir)
   const store = trackStore(new AdeStore(join(dir, 'store.sqlite'), join(dir, 'data')))
   const project = store.createProject({ name: 'Batch5 项目', category: '玩具', projectDir: join(dir, 'proj') })
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
+  seedPassedMemberDeliveryTest(store, 'cli_claude')
+  seedPassedMemberDeliveryTest(store, 'cli_dsh')
   const team = ensureDefaultTeam(store, project.id)
   initializeTeamProject(store, project.id)
   return { dir, store, projectId: project.id, userId: team.user.id, managerId: team.manager.id }
@@ -346,8 +350,11 @@ describe('Batch5 · 五级 Runtime 接入正式任务执行主链', () => {
     expect(r1.run.runtimeId).toBe('cli_dsh')
     expect(seenRuntime).toBe('cli_dsh')
 
-    // 成员偏好改为 local_builtin（无推理 Agent 能力）：必须阻断并提示，绝不回落 cli_dsh
-    repo.saveRuntimePreference({ projectId, memberId: agentId, runtimeId: 'local_builtin', modelOverride: null, effort: null })
+    // 成员偏好改为 local_builtin（无推理 Agent 能力）：必须阻断并提示，绝不回落 cli_dsh。
+    // 绑定门会拒绝把成员绑到未通过交付实测的引擎，这里直接写偏好行模拟历史已绑数据。
+    store.db
+      .prepare('UPDATE team_member_runtime_prefs SET runtime_id = ?, model_override = NULL, effort = NULL WHERE project_id = ? AND member_id = ?')
+      .run('local_builtin', projectId, agentId)
     const execNoExplicit: TaskExecution = genericDocumentExecution([])
     const t2 = store.createTask({ projectId, title: '不可用偏好阻断任务', agentRole: 'research', execution: execNoExplicit })
     assignTeamMemberTask(store, { projectId, taskId: t2.id, memberId: agentId })

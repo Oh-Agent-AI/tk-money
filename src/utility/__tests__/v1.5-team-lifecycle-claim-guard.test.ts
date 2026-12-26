@@ -43,6 +43,7 @@ import { assignTeamMemberTask, inviteTeamMember } from '../db/team-member-lifecy
 import { listTeamMembers } from '../db/team-collaboration'
 import { AdeStore } from '../db/store'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const dirs: string[] = []
 const stores: AdeStore[] = []
@@ -79,6 +80,7 @@ function setup(options: { managerEnabled?: boolean } = {}): { store: AdeStore; p
     budgetDailyUsd: 50,
     budgetMonthlyUsd: 1500
   }).id
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
   // 免费路径费用授权：模型调用与邀请预算都以此为前提（INT-16）
   allowFreeManagerRuntime(store, projectId, 'cli_codex')
   // V1.5 默认解锁后 Manager 默认启用：managerEnabled === false 必须显式写存值（§2.6）

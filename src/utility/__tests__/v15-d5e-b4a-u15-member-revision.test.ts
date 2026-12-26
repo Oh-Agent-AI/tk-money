@@ -7,6 +7,7 @@ import type { MemberProfileDetail } from '../../shared/member-contracts'
 import { ensureDefaultTeam } from '../db/team-collaboration'
 import { inviteTeamMember } from '../db/team-member-lifecycle'
 import { createUtilityRuntime } from '../index'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const tempDirs: string[] = []
 const cleanups: Array<() => void> = []
@@ -39,6 +40,8 @@ describe('U15 · 统一 member IPC 的 expectedRevision 乐观锁（Batch4A 右�
     })
     cleanups.push(() => { try { util.store.close() } catch { /* ignore */ } })
     const projectId = util.store.createProject({ name: 'U15 IPC', category: '玩具' }).id
+    seedPassedMemberDeliveryTest(util.store, 'cli_codex')
+    seedPassedMemberDeliveryTest(util.store, 'cli_dsh')
     ensureDefaultTeam(util.store, projectId)
     const memberId = inviteTeamMember(util.store, {
       projectId,
