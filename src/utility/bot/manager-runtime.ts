@@ -70,8 +70,7 @@ import {
   errorRawOutput,
   isFormatRepairableError,
   structuredTurnLogLine,
-  StructuredFormatError,
-  type RepairIssue
+  StructuredFormatError
 } from './structured-repair'
 import {
   authorizeManagerModelCall,
@@ -780,11 +779,13 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             isFirstTurn && summary ? [markerText, ...renderPreviousSummarySection(summary)].join('\n') : markerText
           return [...segments, ...(historyText ? [{ text: historyText }] : []), { text: tailText }]
         }
-        // 修复只发两段：回声加修复说明（§5.4），不带原提示词全文
-        const sessionRepairSegments = (issues: RepairIssue[], previousOutput: string | undefined): BotPromptSegment[] => [
-          { text: PLATFORM_RULES },
-          { text: buildSessionRepairPrompt(issues, previousOutput) }
-        ]
+        // 修复只发两段：回声加修复说明（§5.4），不带原提示词全文。例外是修复之前回合内换了会话
+        //（第 1 次发送把占用顶过阈值）：新会话什么都没收到过，两段发过去模型不知道在修什么，
+        // 按 §5.3 的例外退回九段、历史与调用序号，再接修复说明。
+        const sessionRepairSegments = (info: BotTurnSegmentsInfo, repairText: string): BotPromptSegment[] =>
+          info.isFirstTurn
+            ? [...fullAssemblySegments(info), { text: repairText }]
+            : [{ text: PLATFORM_RULES }, { text: repairText }]
 
         const callId = `mgr_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
         const workDir = join(effectiveDataDir, 'runs', callId)
@@ -911,11 +912,16 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           const previousOutput = errorRawOutput(err) ?? ''
           const repairDir = join(workDir, 'repair')
           if (sessionPort) mkdirSync(repairDir, { recursive: true })
+          const repairText = buildSessionRepairPrompt(
+            issues,
+            previousOutput.length > 0 ? previousOutput : undefined
+          )
           const sessionRepair = sessionPort
-            ? sessionRepairSegments(issues, previousOutput.length > 0 ? previousOutput : undefined)
+            ? (info: BotTurnSegmentsInfo) => sessionRepairSegments(info, repairText)
             : null
+          // 会话车道不发这份文本（callOnce 在会话车道只用段落）；一次性车道照旧带原提示词全文
           const repairPrompt = sessionRepair
-            ? sessionRepair.map((segment) => segment.text).join('\n\n')
+            ? [PLATFORM_RULES, repairText].join('\n\n')
             : buildRepairPrompt(prompt, issues, previousOutput)
           let second
           try {
@@ -924,7 +930,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
               `${gateTurnId}_repair`,
               repairDir,
               join(repairDir, 'run.log'),
-              sessionRepair ? () => sessionRepair : undefined
+              sessionRepair ?? undefined
             )
           } catch (err2) {
             logTurn(

@@ -757,6 +757,44 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(fake.sends[1]!.text).not.toContain('【管理技能')
   })
 
+  it('C3 修复之前回合内换了会话（第 1 次发送把占用顶过阈值）：修复发送退回九段再接修复说明，不把两段发进一条空会话', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    // 只验证换会话机制：摘要关掉
+    store.updateAppSettings({ botSummarize: false })
+    const badOutput = '这不是 JSON'
+    const fake = fakeRotatingManagerSessions(
+      projectId,
+      [badOutput, JSON.stringify({ reply: '换会话后修好了' })],
+      { usageBySend: [{ contextOccupancy: { used: 260_000, size: 1_000_000 } }] }
+    )
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '在吗', binding: BINDING })
+
+    expect(result.error).toBeUndefined()
+    expect(result.reply).toBe('换会话后修好了')
+    expect(fake.sends).toHaveLength(2)
+    // 修复那一次打开会话时占用已过阈值：先 close 再带 fresh 重开
+    expect(fake.closes).toHaveLength(1)
+    expect(fake.sends[1]!.sessionId).not.toBe(fake.sends[0]!.sessionId)
+    const repairSend = fake.sends[1]!.text
+    // 新会话什么都没收到过：五个说明块与经营上下文先补齐（没有指引行），修复说明接在后面
+    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(repairSend).toContain(marker)
+    expect(repairSend).toContain('【经营上下文与工具结果（只读）】')
+    expect(repairSend).toContain('【CEO 这条消息】在吗')
+    expect(repairSend).not.toContain('【常驻说明】')
+    expect(repairSend).toContain('【格式修复】你上一次的回复程序读不了：')
+    expect(repairSend).toContain(badOutput)
+    // 这次发送带上的说明块照常记进新会话的台账
+    const entry = readSessionLedgerEntry(
+      store,
+      projectId,
+      fake.sends[1]!.sessionId,
+      `native_of_${fake.sends[1]!.sessionId}`
+    )
+    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+  })
+
   it('E1/E2 一次完整会话（首回合、3 次迭代、一次修复）：五个说明块与经营上下文各完整出现一次，平台规则每次都在', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
