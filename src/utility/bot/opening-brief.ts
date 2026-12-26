@@ -18,6 +18,10 @@ import { getLatestPlanConfirmation } from '../db/analytics'
 import { listPlanPreviews } from '../db/plan-previews'
 import { listBriefRowsForTask } from '../db/work-brief'
 import { listUnconfirmedMemberWorkTurns } from '../db/member-work-turns'
+import {
+  listUnfinishedObligationViews,
+  OBLIGATION_PROMPT_LIMIT
+} from '../db/manager-obligations'
 import { authorInfo, listProjectTaskCommentRows } from '../db/team-collaboration'
 import { buildManagementTeamRoster } from './management-context'
 import {
@@ -36,6 +40,8 @@ export const BRIEF_PLAN_MAX_LINES = 5
 export const BRIEF_TASK_MAX_LINES = 10
 /** 等 CEO 决定节最多 5 行（§6.7 的表） */
 export const BRIEF_PENDING_MAX_LINES = 5
+/** 未完成的 CEO 请求节最多 5 行（V1.5 §5.6，与提示词节上限一致） */
+export const BRIEF_OBLIGATION_MAX_LINES = OBLIGATION_PROMPT_LIMIT
 /** 最近被否决的做法节最多 3 行（§6.7 的表） */
 export const BRIEF_REJECTED_MAX_LINES = 3
 /** CEO 原话最多 5 条（§6.7 的表） */
@@ -236,6 +242,35 @@ function pendingSection(store: AdeStore, projectId: string, turnAudience: Messag
 }
 
 /**
+ * 未完成的 CEO 请求节（V1.5 §5.6）：与管家提示词同源数据，只列本回合受众可读的来源消息；
+ * 没有未完成请求时整节省略（既有简报基线不变）。
+ */
+function unfinishedRequestsSection(
+  store: AdeStore,
+  projectId: string,
+  turnAudience: MessageAudience
+): OpeningBriefSection | null {
+  const views = listUnfinishedObligationViews(store, projectId, {
+    turnAudience,
+    limit: OBLIGATION_PROMPT_LIMIT
+  })
+  if (views.length === 0) return null
+  const lines = views.slice(0, BRIEF_OBLIGATION_MAX_LINES).map((view) => {
+    const excerpt = view.excerpt ? clampChars(view.excerpt, 120) : '（来源消息缺失）'
+    const memberName = clampChars(view.designatedMemberName ?? '无', 40)
+    const taskText =
+      view.tasks.length > 0
+        ? view.tasks.map((task) => `${clampChars(task.title, 60)}（${task.status}）`).join('、')
+        : '无'
+    const reasonText = view.lastFailureReason
+      ? `；最近失败原因：${clampChars(view.lastFailureReason, 100)}`
+      : ''
+    return `- [${view.obligation.state}] 请求 ${view.obligation.id}：${excerpt}（来源 ${view.obligation.sourceMessageId}）；指定成员：${memberName}；关联任务：${taskText}${reasonText}`
+  })
+  return { title: '未完成的 CEO 请求（宿主记录）', lines }
+}
+
+/**
  * 最近被否决的做法节（§6.7 的表：审计里最近的否决及理由，最多 3 行）。
  * CEO 的否决只有 approval.rejected 与 task.review_rejected 两个动作；
  * plan.proposal_rejected 是宿主校验拒绝管家的提案，不算（listAuditLogs 不能按动作过滤，
@@ -344,6 +379,7 @@ export function buildOpeningBrief(
   push(planSection(store, projectId, now))
   push(taskSection(store, projectId))
   push(pendingSection(store, projectId, turnAudience))
+  push(unfinishedRequestsSection(store, projectId, turnAudience))
   push(rejectedSection(store, projectId))
   push(budgetSection(store, projectId))
   push(ceoQuoteSection(store, projectId, turnAudience))

@@ -17,7 +17,7 @@ import { syncContextIndexForBriefRow } from '../search/context-index'
 import { authorInfo, listTaskCommentRowsForMember, recordMemberReplyMessage, recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
-import { markObligationNeedsFollowup } from './manager-obligations'
+import { syncObligationsForTurn } from './manager-obligations'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
@@ -276,11 +276,13 @@ function postConversationOutcome(store: AdeStore, turn: MemberWorkTurn, extra = 
   })
 }
 
-/** 委派回合失败 / 取消 / 结果不明时，把关联义务推进到 needs_followup（终态不覆盖；satisfied 留给包 D）。 */
+/**
+ * 成员回合收口时推进关联义务（V1.5 §5.6）：问询回合 succeeded 且无其它未结束关联 → satisfied；
+ * 失败 / 取消 / 结果不明且无其它未结束关联 → needs_followup；任务型回合成功由任务状态同步判定。
+ */
 function advanceObligationOnTurnClosure(store: AdeStore, turn: MemberWorkTurn): void {
   if (!turn.obligationId) return
-  if (turn.status === 'succeeded') return
-  markObligationNeedsFollowup(store, turn.obligationId)
+  syncObligationsForTurn(store, turn)
 }
 
 function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
@@ -302,7 +304,11 @@ function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
     resultSummary: turn.resultSummary,
     artifactRefs: JSON.parse(turn.artifactRefsJson || '[]'),
     blockerText: turn.blockerText,
-    requiresHumanReview: turn.kind === 'task'
+    requiresHumanReview: turn.kind === 'task',
+    // V1.5 §5.7：失败再入时把原请求与预期结果带到事件里（来自回合列，可能为 null）
+    obligationId: turn.obligationId,
+    sourceMessageId: turn.sourceMessageId,
+    expectedResult: turn.expectedResult
   })
 }
 

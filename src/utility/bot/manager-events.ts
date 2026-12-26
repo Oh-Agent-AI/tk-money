@@ -48,6 +48,14 @@ import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../d
 import { markMemberWorkTurnsConfirmed } from '../db/member-work-turns'
 import { getManagerSettings } from '../db/manager-policy'
 import {
+  buildObligationView,
+  findObligationForCeoEvent,
+  getObligationById,
+  listObligationsForLink,
+  recordObligationReply,
+  type ManagerRequestObligation
+} from '../db/manager-obligations'
+import {
   EMPTY_RUN_CHECKPOINT_USAGE,
   claimRunCheckpointLease,
   evaluateRunCheckpointResume,
@@ -287,6 +295,27 @@ export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcom
   return { kind: 'completed' }
 }
 
+/** 后台事件回合完成时，若本批含 ceo_request（失败重试等）按与 CEO 回合同一规则推进义务。 */
+function applyCeoRequestObligationReplies(
+  store: AdeStore,
+  projectId: string,
+  events: readonly ManagerEventRecord[],
+  turnId: string,
+  questions: readonly string[]
+): void {
+  for (const event of events) {
+    if (event.type !== 'ceo_request') continue
+    const obligation = findObligationForCeoEvent(store, projectId, event)
+    if (!obligation) continue
+    recordObligationReply(store, {
+      obligationId: obligation.id,
+      projectId,
+      turnId,
+      questions
+    })
+  }
+}
+
 /** 回合本身抛出异常（运行时没绑定、CLI 启动失败等）时的分类。 */
 export function thrownManagerTurnOutcome(error: unknown): ManagerTurnFailure {
   const message =
@@ -437,6 +466,113 @@ function collectWakeTaskBriefs(store: AdeStore, events: readonly ManagerEventRec
  * options.store 传入时（唯一的业务调用点持有 store），给每个涉及的任务附上最新一条工作简报；
  * 没有任何事件对得上带简报的任务时不追加任何行，渲染结果与改动前逐字一致。
  */
+const OBLIGATION_FAILURE_REASON_KEYS = ['blockerText', 'reason', 'resultSummary', 'errorMessage', 'error'] as const
+const OBLIGATION_EVENT_REASON_MAX_CHARS = 300
+
+function clampEventReasonText(text: string): string {
+  const normalized = text.trim().replace(/\s+/g, ' ')
+  const chars = [...normalized]
+  return chars.length > OBLIGATION_EVENT_REASON_MAX_CHARS
+    ? `${chars.slice(0, OBLIGATION_EVENT_REASON_MAX_CHARS - 1).join('')}…`
+    : normalized
+}
+
+/**
+ * 按本批事件找关联义务（去重，保持首次出现的顺序）：
+ * - member_turn_finished：先看 payload.obligationId，再按 manager_obligation_links(member_turn, ref) 反查；
+ * - task_failed / task_review_ready / task_accepted：按 manager_obligation_links(task, ref) 反查。
+ */
+function collectBatchObligations(
+  store: AdeStore,
+  events: readonly ManagerEventRecord[]
+): Array<{ obligation: ManagerRequestObligation; eventIndices: number[] }> {
+  const order: string[] = []
+  const byId = new Map<string, { obligation: ManagerRequestObligation; eventIndices: number[] }>()
+  const add = (obligation: ManagerRequestObligation, index: number): void => {
+    const existing = byId.get(obligation.id)
+    if (existing) {
+      if (!existing.eventIndices.includes(index)) existing.eventIndices.push(index)
+      return
+    }
+    byId.set(obligation.id, { obligation, eventIndices: [index] })
+    order.push(obligation.id)
+  }
+  for (const [index, event] of events.entries()) {
+    const payload = parsePayload(event.payloadJson)
+    const record =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : null
+    if (event.type === 'member_turn_finished') {
+      const payloadObligationId =
+        record && typeof record.obligationId === 'string' ? record.obligationId.trim() : ''
+      if (payloadObligationId) {
+        const byPayload = getObligationById(store, payloadObligationId)
+        if (byPayload && byPayload.projectId === event.projectId) add(byPayload, index)
+      }
+      for (const linked of listObligationsForLink(store, event.projectId, 'member_turn', event.ref)) {
+        add(linked, index)
+      }
+      continue
+    }
+    if (event.type === 'task_failed' || event.type === 'task_review_ready' || event.type === 'task_accepted') {
+      for (const linked of listObligationsForLink(store, event.projectId, 'task', event.ref)) {
+        add(linked, index)
+      }
+    }
+  }
+  return order.map((id) => byId.get(id)!)
+}
+
+function latestFailureReasonForEvents(
+  events: readonly ManagerEventRecord[],
+  eventIndices: readonly number[]
+): string | null {
+  for (let i = eventIndices.length - 1; i >= 0; i -= 1) {
+    const event = events[eventIndices[i]!]
+    if (!event) continue
+    const payload = parsePayload(event.payloadJson)
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue
+    const record = payload as Record<string, unknown>
+    for (const key of OBLIGATION_FAILURE_REASON_KEYS) {
+      const value = record[key]
+      if (typeof value === 'string' && value.trim()) return clampEventReasonText(value)
+    }
+  }
+  return null
+}
+
+/**
+ * 本批事件有关联义务时，每个义务输出一段【原 CEO 请求】（V1.5 §5.7）：
+ * 来源消息摘录、指定成员、当前状态与关联任务、最近失败原因，以及继续跟进的职责句。
+ * 没有关联义务时不输出任何行（既有提示词逐字不变）。
+ */
+function appendOriginalCeoRequests(
+  store: AdeStore,
+  events: readonly ManagerEventRecord[],
+  lines: string[]
+): void {
+  const items = collectBatchObligations(store, events)
+  if (items.length === 0) return
+  for (const item of items) {
+    const view = buildObligationView(store, item.obligation)
+    lines.push('【原 CEO 请求】')
+    lines.push(`- 来源消息摘录（${view.obligation.sourceMessageId}）：${view.excerpt ?? '（来源消息缺失）'}`)
+    lines.push(`- 指定成员：${view.designatedMemberName ?? '无'}`)
+    const taskText =
+      view.tasks.length > 0
+        ? view.tasks.map((task) => `${task.title}（${task.status}）`).join('、')
+        : '无'
+    const attemptText = view.attemptCount > 0 ? `；已尝试 ${view.attemptCount} 次` : ''
+    lines.push(`- 义务状态：${view.obligation.state}；关联任务：${taskText}${attemptText}`)
+    const failureReason = latestFailureReasonForEvents(events, item.eventIndices) ?? view.lastFailureReason
+    if (failureReason) lines.push(`- 最近失败原因：${failureReason}`)
+    lines.push(
+      '按管理技能继续跟进：查看 `get_task_briefs` 后恢复、改派、换人或重新委派；确实无可行方案再请求 CEO。'
+    )
+  }
+}
+
 export function renderManagerEventBatch(
   events: readonly ManagerEventRecord[],
   options: { priorActions?: readonly ManagerActionAppliedRecord[]; store?: AdeStore } = {}
@@ -471,6 +607,7 @@ export function renderManagerEventBatch(
         )
       }
     }
+    appendOriginalCeoRequests(options.store, events, lines)
   }
   const priorActions = options.priorActions ?? []
   if (priorActions.length > 0) {
@@ -952,6 +1089,11 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
           const commit = completeManagerEvents(store, projectId, claims, completedAt)
           markMemberWorkTurnsConfirmed(store, projectId, commit.applied)
           if (commit.stale.length > 0) auditStaleReceipts(store, projectId, turnId, commit.stale)
+          try {
+            applyCeoRequestObligationReplies(store, projectId, claimedEvents, turnId, turn.result.questions)
+          } catch {
+            // 义务推进失败不影响事件提交
+          }
           return {
             status: 'processed',
             eventIds: commit.applied,

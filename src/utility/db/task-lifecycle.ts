@@ -44,6 +44,7 @@ import {
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import { emitTaskAcceptedEvent } from './manager-event-emit'
+import { syncObligationsForTask } from './manager-obligations'
 import {
   captureTaskClaimSnapshot,
   lockTaskForRunningClaim,
@@ -1223,6 +1224,16 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     }
 
       noteTaskMemberWork(store, updated, input.memberBrief)
+      // V1.5 §5.6 写入点第 4 条：任务签收 / 完成 / 失败 / 取消 / 待验收时同步关联的 CEO 请求义务
+      if (
+        updated.status === 'done' ||
+        updated.status === 'failed' ||
+        updated.status === 'cancelled' ||
+        updated.status === 'needs_you' ||
+        updated.status === 'review'
+      ) {
+        syncObligationsForTask(store, updated.projectId, updated.id)
+      }
       return updated
     })
   } catch (error) {
@@ -1477,6 +1488,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
       freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)
       emitTaskAcceptedEvent(store, updated)
+      syncObligationsForTask(store, updated.projectId, updated.id)
 
       return updated
     })

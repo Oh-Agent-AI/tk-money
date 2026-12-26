@@ -12,6 +12,7 @@ import { assertPackageApprovalCurrent, assertPublishAccount, getPackagePublishBi
 import { rowToApproval, rowToPublishRecord } from './rows'
 import type { AdeStore } from './store'
 import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from './task-lifecycle'
+import { syncObligationsForTask } from './manager-obligations'
 
 function assertPublishDependencySatisfied(store: AdeStore, task: { id: string }, prefix: string): void {
   const current = store.getTask(task.id)
@@ -126,6 +127,7 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
          WHERE id = ?`
       )
       .run(targetAsset!.id, now, task.id)
+    syncObligationsForTask(store, task.projectId, task.id)
 
     store.recordActivity({
       projectId: task.projectId,
@@ -393,6 +395,7 @@ export function registerPublish(
         now,
         task.id
       )
+    syncObligationsForTask(store, task.projectId, task.id)
 
     // Increment account's objectiveCurrent when the track's objective measures published video count
     if (account.objectiveUnit === '条') {

@@ -89,6 +89,13 @@ import { emitTeamChangedHint } from '../db/team-deliveries'
 import { syncTeamMemoryTrigger } from '../db/team-memory-jobs'
 import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
+import { withTransaction } from '../db/store-shared'
+import {
+  ensureObligationForSourceMessage,
+  findObligationForCeoEvent,
+  recordObligationReply,
+  resolveCeoRequestSourceMessageId
+} from '../db/manager-obligations'
 import { replayUnconfirmedMemberWorkTurns } from '../db/member-work-turns'
 import {
   claimManagerEvents,
@@ -1132,13 +1139,55 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       const userMessage = created[0]
       const eventId = `ceo_request:${userMessage.id}`
       const turnId = `mgr_ceo_${userMessage.id}`
-      enqueueManagerEvent(store, projectId, {
-        eventId,
-        type: 'ceo_request',
-        ref: userMessage.id,
-        occurredAt: userMessage.createdAt,
-        stateVersion: 0
-      }, { text: promptText })
+      // V1.5 §5.6 写入点第 1 条：ceo_request 入队同事务建 open 义务；
+      // 建义务失败不能让 CEO 的消息发不出去（记审计后照旧入队，payload 不带 obligationId）。
+      const createdObligation: { id: string | null } = { id: null }
+      try {
+        withTransaction(store, () => {
+          const sourceMessageId = resolveCeoRequestSourceMessageId(
+            store,
+            projectId,
+            userMessage.id,
+            planOptions?.teamSourceMessageId ?? null
+          )
+          const obligation = ensureObligationForSourceMessage(store, {
+            projectId,
+            sourceMessageId,
+            sourceEventId: eventId,
+            initialState: 'open'
+          })
+          createdObligation.id = obligation.id
+          enqueueManagerEvent(store, projectId, {
+            eventId,
+            type: 'ceo_request',
+            ref: userMessage.id,
+            occurredAt: userMessage.createdAt,
+            stateVersion: 0
+          }, { text: promptText, obligationId: obligation.id })
+        })
+      } catch (err) {
+        createdObligation.id = null
+        try {
+          store.recordAudit({
+            projectId,
+            actor: 'host',
+            action: 'manager.obligation_create_failed',
+            eventType: 'manager_event',
+            decision: 'blocked',
+            reason: `CEO 请求义务创建失败，已继续入队 ceo_request 事件：${err instanceof Error ? err.message : String(err)}`,
+            metadataJson: JSON.stringify({ eventId, ref: userMessage.id })
+          })
+        } catch {
+          // 审计失败也不挡 CEO 消息
+        }
+        enqueueManagerEvent(store, projectId, {
+          eventId,
+          type: 'ceo_request',
+          ref: userMessage.id,
+          occurredAt: userMessage.createdAt,
+          stateVersion: 0
+        }, { text: promptText })
+      }
       // 与后台事件同一套领取与完成判定（INT-15）：带上租约，处理中退出后由启动检查恢复
       const [claim] = claimManagerEvents(store, projectId, [eventId], turnId)
       if (!claim) {
@@ -1196,6 +1245,37 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         const outcome = managerTurnOutcome(result)
         if (outcome.kind === 'completed') {
           completeManagerEvents(store, projectId, [claim])
+          // V1.5 §5.6 写入点第 2 条：只有 completed 收尾才写 replied_at 与状态；失败 / 重试不写
+          try {
+            const obligation = findObligationForCeoEvent(
+              store,
+              projectId,
+              { ref: claim.event.ref, payloadJson: claim.event.payloadJson },
+              { teamSourceMessageId: planOptions?.teamSourceMessageId ?? null }
+            )
+            if (obligation) {
+              recordObligationReply(store, {
+                obligationId: obligation.id,
+                projectId,
+                turnId,
+                questions: result.questions
+              })
+            }
+          } catch (err) {
+            try {
+              store.recordAudit({
+                projectId,
+                actor: 'host',
+                action: 'manager.obligation_reply_update_failed',
+                eventType: 'manager_event',
+                decision: 'blocked',
+                reason: `管家回合完成后更新 CEO 请求义务失败：${err instanceof Error ? err.message : String(err)}`,
+                metadataJson: JSON.stringify({ eventId, turnId })
+              })
+            } catch {
+              // 义务更新失败不影响回复落库
+            }
+          }
         } else {
           commitFailedManagerTurn(store, projectId, [claim], outcome, {
             turnId,
