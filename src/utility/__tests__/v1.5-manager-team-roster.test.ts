@@ -383,7 +383,14 @@ describe('C get_team', () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
     const data = result.result as GetTeamResult
-    expect(data.members).toEqual(ctx.team.members.items)
+    // V1.5 管家自主运营 §5.3：get_team 在团队层同一份摘要之上带 engineLiveTest（引擎交付实测状态）
+    const baseMembers = data.members.map(({ engineLiveTest: _engineLiveTest, ...rest }) => rest)
+    expect(baseMembers).toEqual(ctx.team.members.items)
+    for (const member of data.members) {
+      expect(member.engineLiveTest).toBeTruthy()
+      expect(typeof member.engineLiveTest.verified).toBe('boolean')
+      expect(member.engineLiveTest.runtimeId).toBe(member.runtimeId)
+    }
     expect(data.total).toBe(ctx.team.members.total)
     expect(data.truncated).toBe(ctx.team.members.truncated)
     expect(data.truncationNote).toBe(ctx.team.members.truncationNote)
