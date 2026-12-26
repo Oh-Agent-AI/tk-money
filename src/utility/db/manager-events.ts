@@ -148,7 +148,8 @@ const MANAGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'work_order_recheck',
   'scheduled_check',
   'member_turn_finished',
-  'task_comment_added'
+  'task_comment_added',
+  'task_blocked'
 ])
 
 function rowToManagerEvent(row: SqlRow): ManagerEventRecord {

@@ -58,8 +58,7 @@ function evaluateUpstream(
   store: AdeStore,
   task: Task,
   dependency: TaskDependencyRecord,
-  legacySingleParent: boolean,
-  multiUpstream: boolean
+  legacySingleParent: boolean
 ): DependencyBlocker | null {
   const { upstreamTaskId, sourceMask } = dependency
   const blocked = (blockedReason: string, detail: string): DependencyBlocker => ({
@@ -81,13 +80,18 @@ function evaluateUpstream(
       `上游任务「${parent.title}」不属于当前项目，不能启动下游`
     )
   }
+  if (parent.status === 'cancelled') {
+    // 蜂群调度 V0.2：上游已取消时下游留在待办，不会自动取消；单上游与多上游同一句文案，
+    // 由管家（或人）改依赖、补任务或明确取消。
+    return blocked(
+      '上游已取消',
+      `上游任务「${parent.title}」已取消；本任务不会自动取消，请修改计划补充或替换该依赖`
+    )
+  }
   if (parent.status !== 'done') {
-    const recovery = multiUpstream && parent.status === 'cancelled'
-      ? '。多前置任务缺少必需上游，请修改计划补充或替换该依赖；不会自动取消本任务或无关分支'
-      : ''
     return blocked(
       '等待上游任务完成',
-      `等待上游任务验收：「${parent.title}」（当前状态：${parent.status}）${recovery}`
+      `等待上游任务验收：「${parent.title}」（当前状态：${parent.status}）`
     )
   }
 
@@ -183,9 +187,8 @@ export function evaluateDependency(
   }
   const dependencies = resolveTaskDependencies(store, task)
   const legacySingleParent = dependencies.length === 1
-  const multiUpstream = dependencies.length > 1
   const blockers = dependencies
-    .map((dependency) => evaluateUpstream(store, task, dependency, legacySingleParent, multiUpstream))
+    .map((dependency) => evaluateUpstream(store, task, dependency, legacySingleParent))
     .filter((blocker): blocker is DependencyBlocker => blocker !== null)
   if (task.execution?.artifactBindings?.length) {
     const bindingResolution = resolveTaskArtifactBindings(store, task, task.execution)

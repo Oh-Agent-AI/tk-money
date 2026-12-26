@@ -492,6 +492,9 @@ export function renderManagerEventBatch(
   if (events.some((event) => event.type === 'task_comment_added')) {
     lines.push('CEO 在任务卡上留了评论。先读评论和任务现状再决定：需要返工就退回或改派，需要回答就回答并说明你做了什么，不需要处理就说明理由。评论没有同步到项目聊天时，不要把原文复述到项目聊天里。')
   }
+  if (events.some((event) => event.type === 'task_blocked')) {
+    lines.push('有任务因为上游被取消而在等待，宿主不会自动取消它。请决定：用 propose_plan_patch 的 update_dependencies 改依赖、用 add_task 补一个替代任务并把下游接上去，或用 cancel_pending_task 明确取消；超出授权、预算或需要 CEO 决定时用 resolve_blocker（strategy=escalate）或 request_approval 升级；不需要处理就说明理由。')
+  }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
 }

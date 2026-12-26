@@ -9,7 +9,6 @@ import { applyBotAction } from '../bot/actions'
 import { applyReviewDecision } from '../review/apply-review'
 import { buildAction } from '../bot/messages'
 import { evaluateDependency } from '../bot/dependency-gate'
-import { skipCancelledBranches } from '../bot/task-selection'
 import { PlanValidationError, validatePlanGraph } from '../coordinator/plan-graph'
 import { confirmPlan, previewPlan, rememberPlanPreview } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
@@ -388,11 +387,18 @@ describe('CORE-01 dependency gate (E04)', () => {
       })
       expect(rejectedBlocked.task.blockedReason).toBe('等待上游任务完成')
 
+      // 蜂群调度 V0.2：上游已取消时下游留在待办，不再被级联取消；依赖闸给出独立的短理由与说明。
       store.db.prepare(`UPDATE tasks SET status = 'cancelled' WHERE id = ?`).run(parent.id)
       store.db.prepare(`UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?`).run(child.id)
-      const skipped = skipCancelledBranches(store, project.id)
-      expect(skipped.map((task) => task.id)).toContain(child.id)
-      expect(store.getTask(child.id)?.status).toBe('cancelled')
+      const cancelledAttempt = await runTaskExecutor({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        taskId: child.id
+      })
+      expect(cancelledAttempt.task.status).toBe('needs_you')
+      expect(cancelledAttempt.task.blockedReason).toBe('上游已取消')
+      expect(cancelledAttempt.task.blockedReason).not.toBe('等待上游任务完成')
     } finally {
       store.close()
     }

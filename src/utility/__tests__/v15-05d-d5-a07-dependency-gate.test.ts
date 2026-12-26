@@ -8,7 +8,7 @@ import { applyBotAction } from '../bot/actions'
 import { evaluateDependency } from '../bot/dependency-gate'
 import { computeWorkOrderCoverage } from '../work-order-coverage'
 import { buildAction } from '../bot/messages'
-import { bindUpstreamArtifact, pickReadyTask, pickWorkflowStartTask, skipCancelledBranches } from '../bot/task-selection'
+import { bindUpstreamArtifact, pickReadyTask, pickWorkflowStartTask } from '../bot/task-selection'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -118,7 +118,6 @@ describe('D5 A1 / A07 多上游依赖放行与取消', () => {
     expect(store.listAgentRuns(downstream.id).some((run) => run.status === 'running')).toBe(false)
     setStatus(downstream.id, 'todo')
     expect(pickReadyTask(store, projectId)?.id).toBe(unrelated.id)
-    expect(skipCancelledBranches(store, projectId)).toEqual([])
     expect(store.getTask(downstream.id)?.status).toBe('todo')
 
     setStatus(unrelated.id, 'done')
@@ -135,7 +134,7 @@ describe('D5 A1 / A07 多上游依赖放行与取消', () => {
     expect(pickReadyTask(store, projectId)).toBeNull()
   })
 
-  it('一个上游取消、另一个完成时提示改计划，不把缺一项变成整卡或无关分支取消', () => {
+  it('一个上游取消、另一个完成时提示改计划，不自动取消下游或无关分支', () => {
     const cancelled = makeTask('A：取消上游', 'cancelled')
     const done = makeTask('B：完成上游', 'done')
     const downstream = makeTask('C：多前置汇合', 'todo', { parentTaskId: cancelled.id })
@@ -144,15 +143,16 @@ describe('D5 A1 / A07 多上游依赖放行与取消', () => {
 
     const decision = evaluateDependency(store, downstream)
     expect(decision.satisfied).toBe(false)
+    // 蜂群调度 V0.2：单上游与多上游同一句；上游已取消不再被写成「等待上游任务完成」
+    expect(decision.blockedReason).toBe('上游已取消')
     expect(decision.detail).toContain('修改计划')
     expect(decision.detail).toContain('不会自动取消')
-    expect(skipCancelledBranches(store, projectId)).toEqual([])
     expect(store.getTask(downstream.id)?.status).toBe('todo')
     expect(store.getTask(unrelated.id)?.status).toBe('todo')
     expect(pickReadyTask(store, projectId)?.id).toBe(unrelated.id)
   })
 
-  it('cancel_task 与递归跳过分清单关系旧链和多前置汇合，且不取消无关分支', async () => {
+  it('CEO 卡上的取消只取消点名的根任务：单前置旧链与多前置汇合都留在待办，无关分支不动', async () => {
     const root = makeTask('A：人工取消根卡')
     const other = makeTask('B：另一前置', 'done')
     const multi = makeTask('C：多前置下游', 'todo', { parentTaskId: root.id })
@@ -180,11 +180,11 @@ describe('D5 A1 / A07 多上游依赖放行与取消', () => {
     }, { projectId, message, action: message.actions[0] })
 
     expect(store.getTask(root.id)?.status).toBe('cancelled')
-    expect(store.getTask(legacySingle.id)?.status).toBe('cancelled')
+    // 蜂群调度 V0.2：不再沿单依赖链连带取消后代，下游都留在待办（由依赖闸挡住）
+    expect(store.getTask(legacySingle.id)?.status).toBe('todo')
     expect(store.getTask(multi.id)?.status).toBe('todo')
     expect(store.getTask(unrelated.id)?.status).toBe('todo')
-    expect(skipCancelledBranches(store, projectId).map((task) => task.id)).toEqual([])
-    expect(store.getTask(multi.id)?.status).toBe('todo')
+    expect(evaluateDependency(store, store.getTask(legacySingle.id)!).blockedReason).toBe('上游已取消')
     expect(starts).toEqual([projectId])
   })
 
