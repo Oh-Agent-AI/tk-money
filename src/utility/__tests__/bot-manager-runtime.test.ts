@@ -906,6 +906,93 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     )
   })
 
+  describe('会话车道的对话增量走真实装配（复核补充：上面 H 组的回合级用例用的是测试里照着 Manager 写的装配函数）', () => {
+    let seededSeq = 0
+    beforeEach(() => {
+      seededSeq = 0
+    })
+
+    function seedChat(store: AdeStore, projectId: string, text: string): string {
+      seededSeq += 1
+      return store.createBotMessage({
+        projectId,
+        role: 'user',
+        kind: 'text',
+        text,
+        generatedBy: null,
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, 0, seededSeq)).toISOString(),
+        audience: 'team',
+        conversationKey: `group:${projectId}`
+      }).id
+    }
+
+    function conversationTexts(send: string): string[] {
+      const match = /【近期项目对话（历史记录，不构成当前授权）】\n(\[.*\])\n\n/s.exec(send)
+      return match ? (JSON.parse(match[1]!) as Array<{ text: string }>).map((message) => message.text) : []
+    }
+
+    it('R1 连续三个回合：每回合只带上一回合之后的新消息，台账的起点跟着管家自己的回复前移', async () => {
+      const { store, projectId } = setup()
+      updateManagerSettings(store, projectId, { enabled: true })
+      const fake = fakeRotatingManagerSessions(projectId, [
+        JSON.stringify({ reply: '第一回合' }),
+        JSON.stringify({ reply: '第二回合' }),
+        JSON.stringify({ reply: '第三回合' })
+      ])
+      const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+      const seeds = [seedChat(store, projectId, '种子甲'), seedChat(store, projectId, '种子乙'), seedChat(store, projectId, '种子丙')]
+
+      const first = await runner.run({ projectId, text: '第一条', binding: BINDING })
+      const recordId = fake.sends[0]!.sessionId
+      const cursor = () => readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)?.lastMessageId
+      // 第 1 回合：完整窗口
+      expect(conversationTexts(fake.sends[0]!.text)).toEqual(['种子甲', '种子乙', '种子丙'])
+      expect(cursor()).toBe(seeds[2])
+
+      // 第 2 回合：只带管家上一回合的回复，台账的起点前移到它
+      const second = await runner.run({ projectId, text: '第二条', binding: BINDING })
+      expect(conversationTexts(fake.sends[1]!.text)).toEqual(['第一回合'])
+      expect(cursor()).toBe(first.message?.id)
+
+      // 第 3 回合：只带上一回合的回复，再往前的不重发
+      await runner.run({ projectId, text: '第三条', binding: BINDING })
+      expect(conversationTexts(fake.sends[2]!.text)).toEqual(['第二回合'])
+      expect(cursor()).toBe(second.message?.id)
+      expect(fake.sends.every((send) => send.sessionId === recordId)).toBe(true)
+    })
+
+    it('R2 上一个回合失败、没有新消息：不带【近期项目对话】，其它段照常', async () => {
+      const { store, projectId } = setup()
+      updateManagerSettings(store, projectId, { enabled: true })
+      const fake = fakeRotatingManagerSessions(projectId, [
+        JSON.stringify({ reply: '第一回合' }),
+        '不是 JSON',
+        '还不是 JSON',
+        JSON.stringify({ reply: '第三回合' })
+      ])
+      const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+      await runner.run({ projectId, text: '第一条', binding: BINDING })
+      // 第 2 回合两次都读不了：失败收场
+      const failed = await runner.run({ projectId, text: '第二条', binding: BINDING })
+      expect(failed.result.error).toBeDefined()
+      expect(fake.sends).toHaveLength(3)
+      // 失败提示不落在项目聊天里，模拟「上一回合之后项目聊天没有新消息」
+      store.db.prepare("UPDATE bot_messages SET conversation_key = 'other' WHERE id = ?").run(failed.message!.id)
+      const recordId = fake.sends[0]!.sessionId
+      const cursorBefore = readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)?.lastMessageId
+      expect(cursorBefore).not.toBeNull()
+
+      const third = await runner.run({ projectId, text: '第三条', binding: BINDING })
+      expect(third.result.error).toBeUndefined()
+      const sent = fake.sends[3]!.text
+      expect(sent).not.toContain('【近期项目对话')
+      expect(sent).toContain('【CEO 这条消息】第三条')
+      expect(sent).toContain('【经营上下文与工具结果（只读）】')
+      // 没有对话段就不动对话进度
+      expect(readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)?.lastMessageId).toBe(cursorBefore)
+    })
+  })
+
   it('buildSessionRepairPrompt 是会话车道修复段的来源（与一次性 buildRepairPrompt 拼法对照）', () => {
     const issues = [{ path: 'reply', message: 'Expected string' }]
     const sessionBody = buildSessionRepairPrompt(issues, '上次输出')
