@@ -218,6 +218,10 @@ import {
 import { getRuntimeCliOverrides } from './db/runtime-setup'
 import { readRunLogTail } from './runtime/cli-runner'
 import { RuntimeSetupService } from './runtime/runtime-setup-service'
+import {
+  reverifyStaleProtocolsOnStartup,
+  shouldAutoReverifyProtocolsOnStartup
+} from './runtime/protocol-reverify'
 import { verifyAndRecordSessionAdapter } from './agent-session/session-adapter-verification'
 import { loadSkillsFromDir } from './skills/skill-loader'
 import { getToolSpec, listBuiltinTools } from './tools/tool-registry'
@@ -394,6 +398,14 @@ export function createUtilityRuntime(options?: {
       }
     }
   })
+  // V1.5 管家自主运营 §5.2：启动后对「被角色绑定或 active 成员使用」且过期 / 未验证的引擎
+  // 自动重握手（零提示词、不花 token）；单飞、不阻塞启动。默认开，ADE_DISABLE_PROTOCOL_REVERIFY=1 关闭。
+  if (shouldAutoReverifyProtocolsOnStartup()) {
+    void reverifyStaleProtocolsOnStartup({ store, runtimeSetup }).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err)
+      console.error(`[runtime] 启动自动重握手失败: ${message}`)
+    })
+  }
   const autoPumpTeamDeliveries = process.env.ADE_DISABLE_AUTO_TEAM_DELIVERY !== '1'
   let teamDeliveryEngineRef: TeamDeliveryEngine | null = null
   function triggerAutoTeamPump(projectId: string): void {

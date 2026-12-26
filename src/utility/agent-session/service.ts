@@ -97,6 +97,7 @@ import {
   normalizeManualSessionTitle
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
+import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import {
   decideExecutionAuthorization,
@@ -2454,6 +2455,18 @@ export class AgentSessionService {
       }
       hooks?.beforeModelDispatch?.()
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
+      // V1.5 管家自主运营 §5.2：正常结束（end_turn）后把当前引擎身份的协议记录刷新为 verified；
+      // 失败 / 取消 / 超时不刷新。旁路逻辑，失败不影响回合结果。
+      if (result.stopReason === 'end_turn') {
+        try {
+          refreshRuntimeProtocolRecordAfterSuccessfulTurn({
+            store: this.store,
+            runtimeId: fresh.runtimeId
+          })
+        } catch {
+          // 刷新是旁路，不影响会话结果
+        }
+      }
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
       const nativeSessionId = session.sessionId
       if (
