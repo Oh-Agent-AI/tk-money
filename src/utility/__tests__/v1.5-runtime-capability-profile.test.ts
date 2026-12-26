@@ -10,10 +10,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RuntimeInfo, RuntimeTestResult } from '../../shared/contracts'
+import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
+import { seedVerifiedSessionObservation } from './helpers/session-adapter-observation-fixtures'
+import { buildManagementContext, renderManagementContextAsText } from '../bot/management-context'
 import { AdeStore } from '../db/store'
 import {
   listRuntimeLiveTestObservations,
-  saveRuntimeLiveTestObservation
+  saveRuntimeLiveTestObservation,
+  saveRuntimeProtocolObservation
 } from '../db/runtime-setup'
 import {
   configureRuntimeCliResolver,
@@ -21,7 +25,10 @@ import {
   resetRuntimeCliResolverForTests
 } from '../runtime/cli-detector'
 import { RuntimeSetupService } from '../runtime/runtime-setup-service'
-import { buildRuntimeCapabilityProfile } from '../runtime/runtime-capability-profile'
+import {
+  buildRuntimeCapabilityProfile,
+  listRuntimeCapabilityProfiles
+} from '../runtime/runtime-capability-profile'
 
 // 探测缓存替身：档案只能 peek 这份快照；谁真去探测（detectInstalledRuntimes）就计数。
 // 服务路径（runRealProbe / getState）仍走真实检测，但用配置解析器指向假脚本，不拉起真实 CLI。
@@ -230,10 +237,404 @@ describe('D 真实实测落库', () => {
   })
 })
 
-// 占位：A / B / C / E 段在实现各自规格条目时补齐
-describe('占位', () => {
-  it('占位：档案与工具用例随后补齐', () => {
-    expect(buildRuntimeCapabilityProfile).toBeTypeOf('function')
-    expect(saveRuntimeLiveTestObservation).toBeTypeOf('function')
+// ==================== C. 项目状态的绑定行（§2.2） ====================
+
+describe('C 项目状态的绑定行', () => {
+  /** 在给定库里建一个项目并绑定角色 → 引擎；缓存快照与观测由调用方准备。 */
+  function setupProjectWithBindings(
+    store: AdeStore,
+    bindings: Array<{ role: 'coordinator' | 'research'; runtimeId: RuntimeInfo['id'] }>
+  ): string {
+    const project = store.createProject({ name: '绑定行项目', category: 'SaaS' })
+    for (const binding of bindings) {
+      store.setRuntimeBinding({
+        projectId: project.id,
+        agentRole: binding.role,
+        runtimeId: binding.runtimeId
+      })
+    }
+    return project.id
+  }
+
+  function bindingLines(text: string): string[] {
+    return text.split('\n').filter((line) => line.includes(' → '))
+  }
+
+  it('C1 绑定了一个可用引擎 → 该行末尾有「结论：管家可用、成员可用」，没有括号原因', () => {
+    const store = newStore()
+    const info = cacheInfo({ id: 'cli_codex' })
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [info] }
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'verified',
+      detail: '零提示词协议握手通过。',
+      verifiedAt: '2026-12-24T00:00:00.000Z',
+      binaryPath: info.resolvedPath,
+      version: info.version
+    })
+    const projectId = setupProjectWithBindings(store, [{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    const text = renderManagementContextAsText(buildManagementContext(store, projectId))
+    const line = bindingLines(text).find((item) => item.includes('→ cli_codex'))
+    expect(line).not.toBeUndefined()
+    expect(line!.endsWith('；结论：管家可用、成员可用')).toBe(true)
+    expect(line!.includes('；结论：管家可用、成员可用（')).toBe(false)
+  })
+
+  it('C2 绑定了握手未验证的引擎 → 有「降级」与原因；长原因截到 80 字', () => {
+    const store = newStore()
+    // 两个引擎：cli_codex 握手未验证（降级，原因固定短句）；cli_claude 缺登录且缓存 note 很长（不可用，原因被截断）
+    const codexInfo = cacheInfo({ id: 'cli_codex' })
+    const claudeInfo = cacheInfo({
+      id: 'cli_claude',
+      authStatus: 'missing_auth',
+      note: `缺少登录授权标记${'A'.repeat(120)}`
+    })
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [codexInfo, claudeInfo] }
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'unverified',
+      detail: '尚未执行零提示词协议握手。',
+      verifiedAt: null,
+      binaryPath: codexInfo.resolvedPath,
+      version: codexInfo.version
+    })
+    const projectId = setupProjectWithBindings(store, [
+      { role: 'coordinator', runtimeId: 'cli_codex' },
+      { role: 'research', runtimeId: 'cli_claude' }
+    ])
+    const text = renderManagementContextAsText(buildManagementContext(store, projectId))
+    const codexLine = bindingLines(text).find((item) => item.includes('→ cli_codex'))!
+    expect(codexLine).toContain('；结论：管家降级、成员降级（协议握手未验证或已失效）')
+
+    // 长原因：每条截到 80 字（截断发生在渲染层，档案里的原因保留全文）
+    const claudeLine = bindingLines(text).find((item) => item.includes('→ cli_claude'))!
+    const conclusion = claudeLine.slice(claudeLine.indexOf('；结论：'))
+    const prefix = '；结论：管家不可用、成员不可用（'
+    expect(conclusion.startsWith(prefix)).toBe(true)
+    const reason = conclusion.slice(prefix.length).replace(/）$/, '')
+    expect(reason.startsWith('缺少登录授权（')).toBe(true)
+    expect(reason.length).toBeLessThanOrEqual(80)
+    expect(claudeLine).not.toContain('A'.repeat(90))
+  })
+
+  it('C3 没有绑定行 → 「运行时绑定：」这一段与改动前逐字一致；其余各段不受影响', () => {
+    const store = newStore()
+    const project = store.createProject({ name: '无绑定项目', category: 'SaaS' })
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [cacheInfo({ id: 'cli_codex' })] }
+    // 没有绑定行只有手工构造上下文这一条路（buildManagementContext 总会带上每角色的默认绑定）
+    const ctx = buildManagementContext(store, project.id)
+    ctx.resource.runtimeBindings = []
+    const text = renderManagementContextAsText(ctx)
+    // 逐字核对这一段（改动前就是「运行时绑定：」+「- （暂无）」两行）
+    const segment = text.split('\n')
+    const headerIndex = segment.findIndex((line) => line === '运行时绑定：')
+    expect(headerIndex).toBeGreaterThanOrEqual(0)
+    expect(segment[headerIndex + 1]).toBe('- （暂无）')
+    for (const heading of ['【业务】', '【目标】', '【交付】', '【资源】', '【财务】', '【增长】', '【学习】', '【约束】']) {
+      expect(text).toContain(heading)
+    }
+    expect(text).not.toContain('；结论：')
+  })
+
+  it('C4 同一个引擎绑了两个角色 → 两行都带结论', () => {
+    const store = newStore()
+    const info = cacheInfo({ id: 'cli_codex' })
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [info] }
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'verified',
+      detail: '零提示词协议握手通过。',
+      verifiedAt: '2026-12-24T00:00:00.000Z',
+      binaryPath: info.resolvedPath,
+      version: info.version
+    })
+    const projectId = setupProjectWithBindings(store, [
+      { role: 'coordinator', runtimeId: 'cli_codex' },
+      { role: 'research', runtimeId: 'cli_codex' }
+    ])
+    const text = renderManagementContextAsText(buildManagementContext(store, projectId))
+    const lines = bindingLines(text).filter((item) => item.includes('→ cli_codex'))
+    expect(lines).toHaveLength(2)
+    for (const line of lines) {
+      expect(line).toContain('；结论：管家可用、成员可用')
+    }
+  })
+})
+
+// ==================== A. 能力档案（§2.1） ====================
+
+describe('A 能力档案', () => {
+  /** 种一份「已安装、已登录」的探测缓存，默认只含 cli_codex。 */
+  function seedReadyCache(overrides: Partial<RuntimeInfo> & { id: RuntimeInfo['id'] } = { id: 'cli_codex' }): RuntimeInfo {
+    const info = cacheInfo(overrides)
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [info] }
+    return info
+  }
+
+  function seedVerifiedProtocol(store: AdeStore, info: RuntimeInfo): void {
+    saveRuntimeProtocolObservation(store, info.id as 'cli_codex', {
+      status: 'verified',
+      detail: '零提示词协议握手通过。',
+      verifiedAt: '2026-12-24T00:00:00.000Z',
+      binaryPath: info.resolvedPath,
+      version: info.version
+    })
+  }
+
+  function seedRuns(
+    store: AdeStore,
+    runtimeId: RuntimeInfo['id'],
+    runs: Array<{ status: 'succeeded' | 'failed'; startedAt: string; errorMessage?: string }>
+  ): void {
+    const project = store.createProject({ name: `档案运行项目 ${runtimeId}`, category: 'SaaS' })
+    const task = store.createTask({
+      projectId: project.id,
+      taskType: 'general',
+      agentRole: 'coordinator',
+      title: `档案运行任务 ${runtimeId}`
+    })
+    for (const run of runs) {
+      store.createAgentRun({
+        taskId: task.id,
+        projectId: project.id,
+        agentRole: 'coordinator',
+        runtimeId,
+        status: run.status,
+        startedAt: run.startedAt,
+        finishedAt: run.startedAt,
+        ...(run.errorMessage ? { errorMessage: run.errorMessage } : {})
+      })
+    }
+  }
+
+  it('A1 已安装、登录正常、握手已验证、没有失败运行 → 管家与成员都可用，reasons 为空', () => {
+    const store = newStore()
+    const info = seedReadyCache()
+    seedVerifiedProtocol(store, info)
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.verdict.manager).toBe('ready')
+    expect(profile.verdict.member).toBe('ready')
+    expect(profile.verdict.reasons).toEqual([])
+    expect(profile.recent.consecutiveFailures).toBe(0)
+    expect(profile.install.status).toBe('installed')
+    expect(profile.auth.status).toBe('ready')
+    expect(profile.protocol.status).toBe('verified')
+    expect(profile.liveTest.status).toBe('not_run')
+    expect(profile.displayName).toBe('Codex CLI (codex)')
+    expect(profile.toolChannel).toBe('thread_config')
+  })
+
+  it('A2 缓存里 available 为假 → 都不可用，原因含「未检测到可执行程序」与缓存的 note', () => {
+    const store = newStore()
+    seedReadyCache({ id: 'cli_codex', available: false, note: '未检测到 codex CLI（可通过 npm i -g @openai/codex 安装）' })
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.install.status).toBe('missing')
+    expect(profile.verdict.manager).toBe('unavailable')
+    expect(profile.verdict.member).toBe('unavailable')
+    expect(profile.verdict.reasons.some((reason) => reason.includes('未检测到可执行程序'))).toBe(true)
+    expect(profile.verdict.reasons.some((reason) => reason.includes('npm i -g @openai/codex'))).toBe(true)
+  })
+
+  it('A3 缓存里 authStatus 是 missing_auth → 都不可用，原因含「缺少登录授权」', () => {
+    const store = newStore()
+    seedReadyCache({ id: 'cli_codex', authStatus: 'missing_auth', note: '未登录 Codex CLI' })
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.auth.status).toBe('missing_auth')
+    expect(profile.auth.detail).toBe('未登录 Codex CLI')
+    expect(profile.verdict.manager).toBe('unavailable')
+    expect(profile.verdict.member).toBe('unavailable')
+    expect(profile.verdict.reasons.some((reason) => reason.includes('缺少登录授权'))).toBe(true)
+    expect(profile.verdict.reasons.some((reason) => reason.includes('未登录 Codex CLI'))).toBe(true)
+  })
+
+  it('A4 协议 unverified → 都降级；观测里的路径与缓存不同也按未验证降级', () => {
+    const store = newStore()
+    const info = seedReadyCache()
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'unverified',
+      detail: '尚未执行零提示词协议握手。',
+      verifiedAt: null
+    })
+    let profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.protocol.status).toBe('unverified')
+    expect(profile.verdict.manager).toBe('degraded')
+    expect(profile.verdict.member).toBe('degraded')
+    expect(profile.verdict.reasons).toContain('协议握手未验证或已失效')
+
+    // 路径或版本变了按未验证处理：观测存的是另一条路径
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'verified',
+      detail: '零提示词协议握手通过。',
+      verifiedAt: '2026-12-24T00:00:00.000Z',
+      binaryPath: '/somewhere/else/codex',
+      version: info.version
+    })
+    profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.protocol.status).toBe('unverified')
+    expect(profile.protocol.detail).toContain('路径或版本已变化')
+    expect(profile.verdict.manager).toBe('degraded')
+    expect(profile.verdict.reasons).toContain('协议握手未验证或已失效')
+  })
+
+  it('A5 不需要握手的引擎（structured_cli）不因协议降级，protocol.status 是 not_applicable', () => {
+    const store = newStore()
+    seedReadyCache({ id: 'cli_claude' })
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_claude')
+    expect(profile.protocol.status).toBe('not_applicable')
+    expect(profile.verdict.manager).toBe('ready')
+    expect(profile.verdict.member).toBe('ready')
+    expect(profile.verdict.reasons).toEqual([])
+  })
+
+  it('A6 真实实测记录是 failed → 都降级，原因含「最近一次真实实测失败」', () => {
+    const store = newStore()
+    const info = seedReadyCache()
+    saveRuntimeLiveTestObservation(store, 'cli_codex', {
+      status: 'failed',
+      at: '2026-12-25T07:00:00.000Z',
+      detail: '模型返回了不合法的 JSON',
+      binaryPath: info.resolvedPath,
+      version: info.version
+    })
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.liveTest.status).toBe('failed')
+    expect(profile.liveTest.detail).toBe('模型返回了不合法的 JSON')
+    expect(profile.verdict.manager).toBe('degraded')
+    expect(profile.verdict.member).toBe('degraded')
+    expect(profile.verdict.reasons).toContain('最近一次真实实测失败')
+  })
+
+  it('A7 缓存为空 → 都降级，原因含「本进程尚未探测」，install.status 是 unknown', () => {
+    const store = newStore()
+    cacheStub.snapshot = null
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.install.status).toBe('unknown')
+    expect(profile.install.version).toBeNull()
+    expect(profile.install.path).toBeNull()
+    expect(profile.auth.status).toBe('unknown')
+    expect(profile.verdict.manager).toBe('degraded')
+    expect(profile.verdict.member).toBe('degraded')
+    expect(profile.verdict.reasons).toContain('本进程尚未探测这个引擎')
+    // 缓存仍为空：建档案没有触发探测
+    expect(cacheStub.snapshot).toBeNull()
+  })
+
+  it('A8 最新 3 条 failed → 降级且 consecutiveFailures 是 3；夹一条最新的 succeeded → 不降级且 consecutiveFailures 是 0', () => {
+    const store = newStore()
+    seedReadyCache()
+    seedRuns(store, 'cli_codex', [
+      { status: 'failed', startedAt: '2026-12-25T01:00:00.000Z', errorMessage: '第一次失败' },
+      { status: 'failed', startedAt: '2026-12-25T02:00:00.000Z', errorMessage: '第二次失败' },
+      { status: 'failed', startedAt: '2026-12-25T03:00:00.000Z', errorMessage: '第三次失败' }
+    ])
+    let profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.recent.consecutiveFailures).toBe(3)
+    expect(profile.recent.lastError).toBe('第三次失败')
+    expect(profile.verdict.manager).toBe('degraded')
+    expect(profile.verdict.reasons).toContain('最近连续 3 次运行失败')
+
+    // 最新一条是 succeeded：连续失败从最新往回数遇到非 failed 就停
+    const store2 = newStore()
+    const readyInfo = seedReadyCache()
+    seedVerifiedProtocol(store2, readyInfo)
+    seedRuns(store2, 'cli_codex', [
+      { status: 'failed', startedAt: '2026-12-25T01:00:00.000Z' },
+      { status: 'failed', startedAt: '2026-12-25T02:00:00.000Z' },
+      { status: 'succeeded', startedAt: '2026-12-25T03:00:00.000Z' }
+    ])
+    profile = buildRuntimeCapabilityProfile(store2, 'cli_codex')
+    expect(profile.recent.consecutiveFailures).toBe(0)
+    expect(profile.recent.lastSuccessAt).toBe('2026-12-25T03:00:00.000Z')
+    expect(profile.verdict.manager).toBe('ready')
+    expect(profile.verdict.member).toBe('ready')
+  })
+
+  it('A9 local_builtin、cli_mmx 与未知 id → 都不可用，原因含「不是可用的推理引擎」，不抛错', () => {
+    const store = newStore()
+    seedReadyCache()
+    for (const runtimeId of ['local_builtin', 'cli_mmx', 'cli_unknown_engine'] as const) {
+      const profile = buildRuntimeCapabilityProfile(store, runtimeId)
+      expect(profile.runtimeId).toBe(runtimeId)
+      expect(profile.verdict.manager).toBe('unavailable')
+      expect(profile.verdict.member).toBe('unavailable')
+      expect(profile.verdict.reasons).toContain('不是可用的推理引擎')
+    }
+  })
+
+  it('A10 同时缺登录与握手未验证 → 两条原因都在，不可用优先', () => {
+    const store = newStore()
+    const info = seedReadyCache({ id: 'cli_codex', authStatus: 'missing_auth', note: '未登录 Codex CLI' })
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'unverified',
+      detail: null,
+      verifiedAt: null,
+      binaryPath: info.resolvedPath,
+      version: info.version
+    })
+    const profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.verdict.manager).toBe('unavailable')
+    expect(profile.verdict.member).toBe('unavailable')
+    expect(profile.verdict.reasons.length).toBe(2)
+    expect(profile.verdict.reasons[0]).toContain('缺少登录授权')
+    expect(profile.verdict.reasons[1]).toBe('协议握手未验证或已失效')
+  })
+
+  it('A11 有已验证的原生会话记录 → passport.native_session 是 verified；没有记录 → passport 是空对象', () => {
+    const store = newStore()
+    seedReadyCache()
+    seedVerifiedSessionObservation(store)
+    let profile = buildRuntimeCapabilityProfile(store, 'cli_codex')
+    expect(profile.passport.native_session).toBe('verified')
+    expect(profile.memberModes).toEqual({ oneShot: true, nativeSession: true, workspace: false })
+
+    const store2 = newStore()
+    seedReadyCache()
+    profile = buildRuntimeCapabilityProfile(store2, 'cli_codex')
+    expect(profile.passport).toEqual({})
+    expect(profile.memberModes).toEqual({ oneShot: true, nativeSession: false, workspace: false })
+  })
+
+  it('A12 listRuntimeCapabilityProfiles 的条数与顺序等于 RUNTIME_PROVIDER_IDS', () => {
+    const store = newStore()
+    const profiles = listRuntimeCapabilityProfiles(store)
+    expect(profiles.map((profile) => profile.runtimeId)).toEqual([...RUNTIME_PROVIDER_IDS])
+  })
+
+  it('A13 被动与只读：建档案不触发探测、不改库里的表与设置键', () => {
+    const store = newStore()
+    seedReadyCache()
+    seedVerifiedProtocol(store, cacheStub.snapshot!.runtimes[0]!)
+    seedVerifiedSessionObservation(store)
+    saveRuntimeLiveTestObservation(store, 'cli_codex', {
+      status: 'passed',
+      at: '2026-12-25T07:30:00.000Z',
+      detail: null,
+      binaryPath: cacheStub.snapshot!.runtimes[0]!.resolvedPath,
+      version: cacheStub.snapshot!.runtimes[0]!.version
+    })
+
+    const tablesBefore = store.db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+      .all()
+    const settingsBefore = store.db.prepare('SELECT key, value FROM app_settings ORDER BY key').all()
+
+    const beforeCalls = detectProbeCalls.count
+    listRuntimeCapabilityProfiles(store)
+    buildRuntimeCapabilityProfile(store, 'cli_unknown_engine')
+
+    expect(detectProbeCalls.count).toBe(beforeCalls)
+    expect(cacheStub.snapshot).not.toBeNull()
+    expect(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()).toEqual(tablesBefore)
+    expect(store.db.prepare('SELECT key, value FROM app_settings ORDER BY key').all()).toEqual(settingsBefore)
+  })
+
+  it('A14 确定性：同一份库与缓存，连续两次结果逐字相同', () => {
+    const store = newStore()
+    const info = seedReadyCache()
+    seedVerifiedProtocol(store, info)
+    seedVerifiedSessionObservation(store)
+    seedRuns(store, 'cli_codex', [
+      { status: 'failed', startedAt: '2026-12-25T01:00:00.000Z', errorMessage: '失败一次' }
+    ])
+    const first = JSON.stringify(listRuntimeCapabilityProfiles(store))
+    const second = JSON.stringify(listRuntimeCapabilityProfiles(store))
+    expect(second).toBe(first)
   })
 })
