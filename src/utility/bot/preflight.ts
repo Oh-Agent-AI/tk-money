@@ -1,7 +1,26 @@
-import type { BotPreFlightIssue, PlanPreview } from '../../shared/contracts'
+import type { BotPreFlightIssue, PlanPreview, PlanPreviewItem } from '../../shared/contracts'
 import { requiresSkuFootage, usesVideoResearch } from '../../shared/execution'
 import { agentRoleLabel } from '../../shared/agent-role-label'
 import type { AdeStore } from '../db/store'
+import { resolveRuntimeForTaskLike } from '../members/task-runtime'
+
+function previewItemRuntimeId(store: AdeStore, projectId: string, item: PlanPreviewItem): string {
+  const memberFields = item as PlanPreviewItem & {
+    assigneeMemberId?: string | null
+    assignee?: string | null
+  }
+  return resolveRuntimeForTaskLike(store, {
+    projectId,
+    agentRole: item.agentRole,
+    execution: item.execution ?? null,
+    assigneeMemberId: memberFields.assigneeMemberId,
+    assignee: memberFields.assignee
+  }).runtimeId
+}
+
+function isLocalOnlyRuntime(runtimeId: string): boolean {
+  return runtimeId === 'local_builtin' || runtimeId === 'cli_mmx'
+}
 
 function formatUsd(amount: number): string {
   return `$${amount.toFixed(2)}`
@@ -57,9 +76,14 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
 
   // runtime: 视频竞品拆解要靠外部推理 Agent 才能自动跑。通用文本任务另说，不把拆解提示套到文本上。
   // 这件事在确认计划前就该让 CEO 知道，所以按阻塞提醒；它只是拦"自动跑"，CEO 仍可以照常确认计划。
-  const hasResearchTask = preview.items.some((item) => usesVideoResearch(item))
-  const researchRuntimeId = store.getRuntimeBinding('research', preview.projectId).runtimeId
-  if (hasResearchTask && (researchRuntimeId === 'local_builtin' || researchRuntimeId === 'cli_mmx')) {
+  const researchItems = preview.items.filter((item) => usesVideoResearch(item))
+  const hasResearchTask = researchItems.length > 0
+  const researchNeedsModel = researchItems.length > 0
+    ? researchItems.some((item) => isLocalOnlyRuntime(previewItemRuntimeId(store, preview.projectId, item)))
+    : isLocalOnlyRuntime(
+        resolveRuntimeForTaskLike(store, { projectId: preview.projectId, agentRole: 'research' }).runtimeId
+      )
+  if (hasResearchTask && researchNeedsModel) {
     issues.push({
       kind: 'runtime',
       message: '计划里的竞品拆解需要模型：请先在设置里为「调研」角色绑定可用的 Agent，否则拆解任务会停下来等你。',
@@ -69,8 +93,8 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
 
   for (const item of preview.items) {
     if (item.execution?.mode !== 'agent' || item.execution.executorId !== 'generic_agent') continue
-    const runtimeId = store.getRuntimeBinding(item.agentRole, preview.projectId).runtimeId
-    if (runtimeId === 'local_builtin' || runtimeId === 'cli_mmx') {
+    const runtimeId = previewItemRuntimeId(store, preview.projectId, item)
+    if (isLocalOnlyRuntime(runtimeId)) {
       issues.push({
         kind: 'runtime',
         message: `任务「${item.title}」的通用执行需要为角色 ${item.agentRole} 绑定可用的 Agent。当前没有可用的 Agent，执行不会开始，也不会改走视频复刻或带货。`,

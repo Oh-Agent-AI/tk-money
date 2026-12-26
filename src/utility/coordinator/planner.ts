@@ -1,4 +1,5 @@
 import { getManagerAuthorityBotProfile } from '../members/identity'
+import { resolveRuntimeForTaskLike } from '../members/task-runtime'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -918,6 +919,24 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
   }
 }
 
+function resolvePlanItemTargetRuntimeId(
+  store: AdeStore,
+  projectId: string,
+  item: { agentRole: PlanProposal['items'][number]['agentRole']; execution?: PlanProposal['items'][number]['execution'] }
+): string {
+  const memberFields = item as typeof item & {
+    assigneeMemberId?: string | null
+    assignee?: string | null
+  }
+  return resolveRuntimeForTaskLike(store, {
+    projectId,
+    agentRole: item.agentRole,
+    execution: item.execution ?? null,
+    assigneeMemberId: memberFields.assigneeMemberId,
+    assignee: memberFields.assignee
+  }).runtimeId
+}
+
 function isBrainCliRuntime(runtimeId: RuntimeProviderId): runtimeId is BrainCliRuntimeId {
   return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
 }
@@ -1078,7 +1097,7 @@ export async function previewPlanWithRuntime(
   /** 预览来源（INT-14）：缺省 coordinator；基于已确认复盘的目标入口为 goal */
   source: PlanPreviewSource = 'coordinator'
 ): Promise<PlanPreview> {
-  const binding = store.getRuntimeBinding('coordinator', projectId)
+  const binding = resolveRuntimeForTaskLike(store, { projectId, agentRole: 'coordinator' }).roleBinding
   // 计划只由主 Agent 制定（spec-项目Bot §6.1）：规则计划器不单独给 CEO，只作为参考基线交给 Agent
   if (!isBrainCliRuntime(binding.runtimeId)) {
     throw new Error(NO_AGENT_PLAN_MESSAGE)
@@ -1546,7 +1565,7 @@ export async function previewPlanWithRuntime(
       const workspaceItems = cliRes.data.items.filter((item) =>
         item.execution?.runtimeMode === 'workspace')
       const codexWorkspaceItems = workspaceItems.filter((item) =>
-        store.getRuntimeBinding(item.agentRole, projectId).runtimeId === 'cli_codex')
+        resolvePlanItemTargetRuntimeId(store, projectId, item) === 'cli_codex')
       if (codexWorkspaceItems.length > 0) {
         const probe = workspaceIsolationProbe ??
           (cliRunnerOverride ? null : probeCodexWorkspaceAdapter)
@@ -1578,7 +1597,7 @@ export async function previewPlanWithRuntime(
         const runtimesToVerify = new Set<string>()
         for (const item of cliRes.data.items) {
           if (!executionRequiresNativeSession(item.execution)) continue
-          const runtimeId = store.getRuntimeBinding(item.agentRole, projectId).runtimeId
+          const runtimeId = resolvePlanItemTargetRuntimeId(store, projectId, item)
           if (isSessionDriverRuntime(runtimeId) || isResumableCliRuntime(runtimeId)) runtimesToVerify.add(runtimeId)
         }
         for (const runtimeId of runtimesToVerify) {

@@ -270,8 +270,10 @@ const COUNTEREXAMPLES: Counterexample[] = [
     }) })]
   },
   {
+    // G14 后预检与执行端一致按任务显式 runtimeId 解析：cli_claude 本身是可用推理引擎，
+    // 不再因「与角色绑定不同」被拒；local_builtin 对 generic_agent 才是两端一致拒绝的不支持 Runtime。
     name: '不支持的 Runtime', code: 'RUNTIME_UNAVAILABLE',
-    items: () => [baseItem({ execution: genericExecution({ runtimeId: 'cli_claude' }) })]
+    items: () => [baseItem({ execution: genericExecution({ runtimeId: 'local_builtin' }) })]
   },
   {
     name: '发布未经人工确认', code: 'APPROVAL_REQUIRED',
@@ -376,7 +378,8 @@ describe('INT-13 确认阶段重读当前状态', () => {
     return buildPlanPreviewFromManagerProposal({
       store: fixture.store,
       projectId: fixture.projectId,
-      proposal: { summary, items: [baseItem()] as unknown as ManagerPlanItem[] },
+      // 未显式钉死 execution.runtimeId 的任务随角色绑定解析；改角色绑定后预检与执行端一致拒跑。
+      proposal: { summary, items: [baseItem({ execution: genericExecution({ runtimeId: null }) })] as unknown as ManagerPlanItem[] },
       prompt: PROMPT,
       skills: SKILLS
     }).previewToken

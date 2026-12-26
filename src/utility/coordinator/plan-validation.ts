@@ -39,6 +39,7 @@ import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/to
 import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { selectHostExecutionRuntimeMode } from '../../shared/execution-routing'
+import { resolveRuntimeForTaskLike } from '../members/task-runtime'
 import { hostNativeSessionPolicy } from './host-native-session-policy'
 import { WORKFLOW_KIT_PLANNING_ENV, workflowKitPolicy } from './workflow-kit-policy'
 import { checkWorkflowPlanItem, outputKindFor, WORKFLOW_PLAN_ISSUE_CODES } from '../executor/workflow-kit-service'
@@ -144,6 +145,8 @@ export interface PlanItemDraft {
   skills: string[]
   estimatedCostUsd: number
   requiresHumanConfirm: boolean
+  assigneeMemberId?: string | null
+  assignee?: string | null
   execution?: unknown
   artifactBindings?: unknown
   requiredCapabilities?: string[]
@@ -310,12 +313,19 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     }
     return { issues, item: null }
   }
-  const binding = store.getRuntimeBinding(agentRole, projectId)
-  const runtimeCapabilityOptions = hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
+  const runtimeResolution = resolveRuntimeForTaskLike(store, {
+    projectId,
+    agentRole,
+    execution: parsed.execution,
+    assigneeMemberId: draft.assigneeMemberId,
+    assignee: draft.assignee
+  })
+  const targetRuntimeId = runtimeResolution.runtimeId
+  const runtimeCapabilityOptions = hostRuntimeAdapterCapabilityOptions(store, targetRuntimeId)
   const hostPolicy = hostNativeSessionPolicy()
   const selection = selectHostExecutionRuntimeMode({
     execution: parsed.execution,
-    runtimeId: binding.runtimeId,
+    runtimeId: targetRuntimeId,
     capabilityOptions: runtimeCapabilityOptions,
     policy: hostPolicy.selection,
     allowPaidAutomation: hostPolicy.allowPaidAutomation,
@@ -442,7 +452,7 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     }
     const runtimeGap = executionRuntimeGapReason(
       { execution, executionContractError: null, agentRole },
-      binding.runtimeId,
+      targetRuntimeId,
       runtimeCapabilityOptions
     )
     if (runtimeGap) add(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE, 'execution.runtimeId', runtimeGap,

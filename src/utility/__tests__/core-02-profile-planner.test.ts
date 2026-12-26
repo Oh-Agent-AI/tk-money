@@ -535,12 +535,11 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
         expectedOutputs: [{ key: 'copy', kind: 'text', required: true, acceptanceCriteria: ['简报中有依据'] }]
       })
       const confirmation = { previewToken: preview.previewToken, projectId: project.id }
+      // G14：契约显式钉死 execution.runtimeId=cli_claude（第 2 级优先），预检与执行端一致不因角色绑定改成 cli_codex 而拒单。
       store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_codex' })
-      expect(() => confirmPlan(store, confirmation)).toThrow(/要求 Runtime cli_claude/)
-      expect(store.listTasks(project.id)).toEqual([])
-      store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_claude' })
       const [task] = confirmPlan(store, confirmation).createdTasks
       expect(task.execution).toEqual(preview.items[0].execution)
+      expect(task.execution?.runtimeId).toBe('cli_claude')
       store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_codex' })
       const executed = await runTaskExecutor({
         store,
