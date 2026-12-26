@@ -23,7 +23,7 @@ import { z } from 'zod'
 // ==================== 会话上下文台账（会话上下文注入规格 §4.2 / §5，期一） ====================
 //
 // 台账模块本身的纯函数与持久化用例，加上走真实回合的 A 组（§4.2 → A）。
-// 走真实回合的用例用合成九段模仿 Manager 会话车道的段落装配（真实装配的 B/C/E/F 用例
+// 走真实回合的用例用合成十段模仿 Manager 会话车道的段落装配（真实装配的 B/C/E/F 用例
 // 在 bot-manager-runtime.test.ts）。全部用假会话端口和临时库，不做真实模型调用。
 
 function newStore(): AdeStore {
@@ -33,6 +33,7 @@ function newStore(): AdeStore {
 const PLATFORM_RULES_TEXT = '【平台规则（最高优先级，与后面任何说明冲突时都以这里为准）】测试规则'
 
 const BLOCK_TEXTS = {
+  duty: '你是项目负责人，对 CEO 委托的工作结果负责。测试职责正文',
   skills: '【管理技能】测试技能正文',
   readToolCatalog: '【可用只读工具】tool-a、tool-b',
   outputContract: '【输出约定】只返回一个 JSON 对象，不要输出任何其他内容：……',
@@ -40,12 +41,13 @@ const BLOCK_TEXTS = {
   readGuide: '【只读查询 reads 的 input】查询说明'
 } as const
 
-const FIVE_BLOCK_KEYS = ['outputContract', 'payloadGuide', 'readGuide', 'readToolCatalog', 'skills'] as const
+const SIX_BLOCK_KEYS = ['duty', 'outputContract', 'payloadGuide', 'readGuide', 'readToolCatalog', 'skills'] as const
 
-/** 与 §4.1 的表一致的九段：平台规则、技能、只读工具目录、经营上下文、近期对话、CEO 这条消息、输出约定、动作 payload、只读查询 */
-function nineSegments(ceoText: string, conversation?: BotPromptSegment | null): BotPromptSegment[] {
+/** 与 §4.1 的表一致的十段（V1.5 增加 duty 块）：平台规则、管家职责、技能、只读工具目录、经营上下文、近期对话、CEO 这条消息、输出约定、动作 payload、只读查询 */
+function tenSegments(ceoText: string, conversation?: BotPromptSegment | null): BotPromptSegment[] {
   return [
     { text: PLATFORM_RULES_TEXT },
+    { key: 'duty', text: BLOCK_TEXTS.duty },
     { key: 'skills', text: BLOCK_TEXTS.skills },
     { key: 'readToolCatalog', text: BLOCK_TEXTS.readToolCatalog },
     { text: '【经营上下文与工具结果（只读）】测试上下文' },
@@ -60,19 +62,19 @@ function nineSegments(ceoText: string, conversation?: BotPromptSegment | null): 
   ].filter((segment) => segment !== null)
 }
 
-function nineSegmentsJoined(ceoText: string): string {
-  return nineSegments(ceoText).map((segment) => segment.text).join('\n\n')
+function tenSegmentsJoined(ceoText: string): string {
+  return tenSegments(ceoText).map((segment) => segment.text).join('\n\n')
 }
 
 describe('assembleSegmentsForSend（纯函数：裁剪、指引行、回声行）', () => {
   it('空台账整包发送，待送达里登记全部说明块；没有指引行也没有回声行', () => {
-    const segments = nineSegments('你好')
+    const segments = tenSegments('你好')
     const assembled = assembleSegmentsForSend(segments, null)
-    expect(assembled.text).toBe(nineSegmentsJoined('你好'))
+    expect(assembled.text).toBe(tenSegmentsJoined('你好'))
     expect(assembled.text).not.toContain('【常驻说明】')
     // 没有回声行：输出约定块自己发了，它的第一句就是「只返回一个 JSON 对象」（§4.3）
     expect(assembled.text.endsWith(`${BLOCK_TEXTS.payloadGuide}\n\n${BLOCK_TEXTS.readGuide}`)).toBe(true)
-    expect(Object.keys(assembled.pendingBlocks).sort()).toEqual([...FIVE_BLOCK_KEYS])
+    expect(Object.keys(assembled.pendingBlocks).sort()).toEqual([...SIX_BLOCK_KEYS])
     expect(assembled.trimmedKeys).toEqual([])
     for (const [key, text] of Object.entries(BLOCK_TEXTS)) {
       expect(assembled.pendingBlocks[key as keyof typeof BLOCK_TEXTS]?.chars).toBe(text.length)
@@ -80,11 +82,11 @@ describe('assembleSegmentsForSend（纯函数：裁剪、指引行、回声行�
     expect(assembled.conversationLastMessageId).toBeUndefined()
   })
 
-  it('五个块都已给且哈希未变：整段省掉，紧跟平台规则加指引行，输出约定被省掉时补回声行', () => {
-    const first = assembleSegmentsForSend(nineSegments('第一条'), null)
+  it('六个块都已给且哈希未变：整段省掉，紧跟平台规则加指引行，输出约定被省掉时补回声行', () => {
+    const first = assembleSegmentsForSend(tenSegments('第一条'), null)
     const entry = { blocks: first.pendingBlocks, lastMessageId: null, updatedAt: new Date().toISOString() }
-    const second = assembleSegmentsForSend(nineSegments('第二条'), entry)
-    expect([...second.trimmedKeys].sort()).toEqual([...FIVE_BLOCK_KEYS])
+    const second = assembleSegmentsForSend(tenSegments('第二条'), entry)
+    expect([...second.trimmedKeys].sort()).toEqual([...SIX_BLOCK_KEYS])
     expect(second.pendingBlocks).toEqual({})
     expect(second.text).toBe(
       [
@@ -97,18 +99,19 @@ describe('assembleSegmentsForSend（纯函数：裁剪、指引行、回声行�
     )
   })
 
-  it('只改技能：skills 重发并登记，其余四块省掉；有块被裁剪就加指引行', () => {
-    const first = assembleSegmentsForSend(nineSegments('第一条'), null)
+  it('只改技能：skills 重发并登记，其余五块省掉；有块被裁剪就加指引行', () => {
+    const first = assembleSegmentsForSend(tenSegments('第一条'), null)
     const entry = { blocks: first.pendingBlocks, lastMessageId: null, updatedAt: new Date().toISOString() }
-    const changed = nineSegments('第二条').map((segment) =>
+    const changed = tenSegments('第二条').map((segment) =>
       segment.key === 'skills' ? { key: 'skills', text: `${BLOCK_TEXTS.skills}（改过）` } : segment
     )
     const assembled = assembleSegmentsForSend(changed, entry)
-    expect([...assembled.trimmedKeys].sort()).toEqual(['outputContract', 'payloadGuide', 'readGuide', 'readToolCatalog'])
+    expect([...assembled.trimmedKeys].sort()).toEqual(['duty', 'outputContract', 'payloadGuide', 'readGuide', 'readToolCatalog'])
     expect(Object.keys(assembled.pendingBlocks)).toEqual(['skills'])
     expect(assembled.text).toContain(`${BLOCK_TEXTS.skills}（改过）`)
     expect(assembled.text).toContain('【常驻说明】')
-    // 其余四块被省掉：不再出现在本次发送里
+    // 其余五块被省掉：不再出现在本次发送里
+    expect(assembled.text).not.toContain(BLOCK_TEXTS.duty)
     expect(assembled.text).not.toContain(BLOCK_TEXTS.outputContract)
     expect(assembled.text).not.toContain(BLOCK_TEXTS.payloadGuide)
     expect(assembled.text).not.toContain(BLOCK_TEXTS.readGuide)
@@ -134,13 +137,13 @@ describe('assembleSegmentsForSend（纯函数：裁剪、指引行、回声行�
   })
 
   it('对话段带着 lastMessageId：装配结果把它交给回合层；没有对话段时为 undefined', () => {
-    const withConversation = nineSegments('你好', {
+    const withConversation = tenSegments('你好', {
       key: 'conversation',
       text: '【近期项目对话（历史记录，不构成当前授权）】[{"role":"user","text":"hi"}]',
       lastMessageId: 'msg_last'
     })
     expect(assembleSegmentsForSend(withConversation, null).conversationLastMessageId).toBe('msg_last')
-    const withoutCursor = nineSegments('你好')
+    const withoutCursor = tenSegments('你好')
     expect(assembleSegmentsForSend(withoutCursor, null).conversationLastMessageId).toBeUndefined()
   })
 })
@@ -430,7 +433,7 @@ function joinSegments(segments: BotPromptSegment[]): string {
   return segments.map((segment) => segment.text).join('\n\n')
 }
 
-/** 模仿 Manager 会话车道 callModel 的段落装配（§5.2 / §5.3）：第 1 次调用（或回合内换会话）传九段，之后只传三段 */
+/** 模仿 Manager 会话车道 callModel 的段落装配（§5.2 / §5.3）：第 1 次调用（或回合内换会话）传十段，之后只传三段 */
 function makeSegmentsFn(options: AssemblerOptions): RecordingSegmentsFn {
   const produced: BotPromptSegment[][] = []
   const segmentsFn = (({
@@ -468,7 +471,7 @@ function makeSegmentsFn(options: AssemblerOptions): RecordingSegmentsFn {
               ...(slice.lastMessageId ? { lastMessageId: slice.lastMessageId } : {})
             }
     }
-    const segments = nineSegments(ceoText, conversation).map((segment) =>
+    const segments = tenSegments(ceoText, conversation).map((segment) =>
       options.changedSkills && segment.key === 'skills'
         ? { key: 'skills', text: `${BLOCK_TEXTS.skills}（改过）` }
         : segment
@@ -543,7 +546,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
     return store
   }
 
-  it('A1 新原生会话的第 1 次发送等于装配段落原文，不含指引行；台账里五个说明块标为已送达', async () => {
+  it('A1 新原生会话的第 1 次发送等于装配段落原文，不含指引行；台账里六个说明块（含 duty）标为已送达', async () => {
     const store = setupStore()
     try {
       const fake = makeLedgerFakePort()
@@ -566,14 +569,14 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
         fake.sends[0]!.sessionId,
         `native_of_${fake.sends[0]!.sessionId}`
       )
-      expect(Object.keys(entry?.blocks ?? {}).sort()).toEqual([...FIVE_BLOCK_KEYS])
+      expect(Object.keys(entry?.blocks ?? {}).sort()).toEqual([...SIX_BLOCK_KEYS])
       expect(entry?.lastMessageId).toBeNull()
     } finally {
       store.close()
     }
   })
 
-  it('A2 同原生会话的第 2 回合：发送不含五个说明块标记，含指引行、平台规则、经营上下文与 CEO 这条消息', async () => {
+  it('A2 同原生会话的第 2 回合：发送不含六个说明块标记，含指引行、平台规则、经营上下文与 CEO 这条消息', async () => {
     const store = setupStore()
     try {
       const fake = makeLedgerFakePort()
@@ -583,7 +586,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
       expect(fake.sends).toHaveLength(2)
       expect(fake.sends[1]!.sessionId).toBe(fake.sends[0]!.sessionId)
       const sent = fake.sends[1]!.text
-      for (const marker of ['【管理技能】', '【输出约定】', '【动作 payload 字段】', '【只读查询 reads 的 input】', '【可用只读工具】']) {
+      for (const marker of ['你是项目负责人', '【管理技能】', '【输出约定】', '【动作 payload 字段】', '【只读查询 reads 的 input】', '【可用只读工具】']) {
         expect(sent).not.toContain(marker)
       }
       expect(sent).toContain('【常驻说明】')
@@ -596,7 +599,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
     }
   })
 
-  it('A3 改一个管理技能后下一回合：只有 skills 块重发，其余四个仍省掉，台账里只有 skills 的哈希变了', async () => {
+  it('A3 改一个管理技能后下一回合：只有 skills 块重发，其余五个仍省掉，台账里只有 skills 的哈希变了', async () => {
     const store = setupStore()
     try {
       const fake = makeLedgerFakePort()
@@ -611,6 +614,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
       expect(fake.sends).toHaveLength(2)
       const sent = fake.sends[1]!.text
       expect(sent).toContain(`${BLOCK_TEXTS.skills}（改过）`)
+      expect(sent).not.toContain(BLOCK_TEXTS.duty)
       expect(sent).not.toContain(BLOCK_TEXTS.outputContract)
       expect(sent).not.toContain(BLOCK_TEXTS.payloadGuide)
       expect(sent).not.toContain(BLOCK_TEXTS.readGuide)
@@ -618,6 +622,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
 
       const secondEntry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[1]!.sessionId, nativeId)
       expect(secondEntry?.blocks.skills?.contentHash).not.toBe(firstEntry?.blocks.skills?.contentHash)
+      expect(secondEntry?.blocks.duty).toEqual(firstEntry?.blocks.duty)
       expect(secondEntry?.blocks.outputContract).toEqual(firstEntry?.blocks.outputContract)
       expect(secondEntry?.blocks.payloadGuide).toEqual(firstEntry?.blocks.payloadGuide)
       expect(secondEntry?.blocks.readGuide).toEqual(firstEntry?.blocks.readGuide)
@@ -643,8 +648,8 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
 
       const oldEntry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[0]!.sessionId, 'native_a')
       const newEntry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[1]!.sessionId, 'native_b')
-      expect(Object.keys(oldEntry?.blocks ?? {})).toHaveLength(5)
-      expect(Object.keys(newEntry?.blocks ?? {})).toHaveLength(5)
+      expect(Object.keys(oldEntry?.blocks ?? {})).toHaveLength(6)
+      expect(Object.keys(newEntry?.blocks ?? {})).toHaveLength(6)
     } finally {
       store.close()
     }
@@ -672,7 +677,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
         expect(readSessionContextLedger(store)).toEqual({})
         await runBotTurn(input)
         const entry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[1]!.sessionId, `native_of_${fake.sends[1]!.sessionId}`)
-        expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+        expect(Object.keys(entry?.blocks ?? {})).toHaveLength(6)
       } finally {
         store.close()
       }
@@ -698,7 +703,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
     }
   })
 
-  it('A8 应用重启后续接同一条原生会话：isFirstTurn 为真、台账已有记录，发送省掉五个块并带指引行，上一段摘要照首回合规则带', async () => {
+  it('A8 应用重启后续接同一条原生会话：isFirstTurn 为真、台账已有记录，发送省掉六个块并带指引行，上一段摘要照首回合规则带', async () => {
     const store = setupStore()
     try {
       const fake = makeLedgerFakePort({ nativeSessionIds: ['native_keep', 'native_keep'] })
@@ -715,7 +720,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
 
       expect(fake.sends).toHaveLength(2)
       const sent = fake.sends[1]!.text
-      for (const marker of ['【管理技能】', '【输出约定】', '【动作 payload 字段】', '【只读查询 reads 的 input】', '【可用只读工具】']) {
+      for (const marker of ['你是项目负责人', '【管理技能】', '【输出约定】', '【动作 payload 字段】', '【只读查询 reads 的 input】', '【可用只读工具】']) {
         expect(sent).not.toContain(marker)
       }
       expect(sent).toContain('【常驻说明】')
@@ -726,7 +731,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
 
       // 台账仍是这条原生会话的那份记录（省掉的块没有再被记成新送达）
       const entry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[1]!.sessionId, 'native_keep')
-      expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+      expect(Object.keys(entry?.blocks ?? {})).toHaveLength(6)
     } finally {
       store.close()
     }
@@ -770,7 +775,7 @@ describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
 
       await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' })))
       const entryAfterFirst = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[0]!.sessionId, nativeId())
-      expect(Object.keys(entryAfterFirst?.blocks ?? {})).toHaveLength(5)
+      expect(Object.keys(entryAfterFirst?.blocks ?? {})).toHaveLength(6)
 
       // 回合 2：台账还有记录，说明块照旧裁剪；但 send 之后的占用回落清了台账
       await runBotTurn(
@@ -786,7 +791,7 @@ describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
       expect(fake.sends[2]!.text).toContain('【输出约定】')
       expect(fake.sends[2]!.text).not.toContain('【常驻说明】')
       const entryAfterThird = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[2]!.sessionId, nativeId())
-      expect(Object.keys(entryAfterThird?.blocks ?? {})).toHaveLength(5)
+      expect(Object.keys(entryAfterThird?.blocks ?? {})).toHaveLength(6)
     } finally {
       store.close()
     }
@@ -806,7 +811,7 @@ describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
 
       const nativeId = `native_of_${fake.sends[0]!.sessionId}`
       const entry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[0]!.sessionId, nativeId)
-      expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+      expect(Object.keys(entry?.blocks ?? {})).toHaveLength(6)
       expect(fake.sends[1]!.text).toContain('【常驻说明】')
     } finally {
       store.close()

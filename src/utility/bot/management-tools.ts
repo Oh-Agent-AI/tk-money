@@ -1141,7 +1141,7 @@ const GET_TASK_DISCUSSION_TOOL: ManagementToolDefinition = {
 const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
   id: 'get_runtime_capabilities',
   description:
-    '查看每个推理引擎的安装、登录、协议握手、真实实测与最近运行成败，以及宿主按规则算出的「管家/成员」可用结论，只读。为成员选引擎、判断某个引擎能不能用之前先查；结论是降级或不可用的引擎不要派给它新工作；真实实测没做过（liveTest 为 not_run）时，这个引擎的输出能不能过交付契约还没有验证过。',
+    '查看每个推理引擎的安装、登录、协议握手、真实实测与最近运行成败，以及宿主按规则算出的「管家/成员」可用结论，只读。为成员选引擎、判断某个引擎能不能用之前先查；结论只作判断参考：不可用（未安装、缺登录）的引擎派了也会被宿主拒绝；结论是记录过期或降级的，按原因处理（宿主会自动重验，或换引擎、换成员、新建成员、自己处理），不要把事放下，也不要把技术问题交给 CEO。liveTest 为 not_run 表示这个引擎的交付能力还没验证过，派工前先完成实测。',
   risk: 'read',
   inputSchema: GET_RUNTIME_CAPABILITIES_SCHEMA,
   execute: (input: z.infer<typeof GET_RUNTIME_CAPABILITIES_SCHEMA>, ctx) => {

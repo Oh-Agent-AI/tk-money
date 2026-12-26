@@ -12,13 +12,14 @@ import { parseSkillMarkdown } from './skill-loader'
  *   （SPEC V1.1 §0.3 F-02）；
  * - 文件放在 skills/management/ 子目录，而 Worker 的 loadSkillsFromDir 只扫描顶层 *.md，
  *   两者天然不会混入；
- * - 只有本注册表中的四个 id 被认可，防止目录里误放的其它技能被当成管理技能装配。
+ * - 只有本注册表中的 id 被认可，防止目录里误放的其它技能被当成管理技能装配。
  */
 export const MANAGEMENT_SKILL_IDS = [
   'goal-management',
   'task-decomposition',
   'agent-delegation',
-  'delivery-review'
+  'delivery-review',
+  'autonomous-operations'
 ] as const
 
 export type ManagementSkillId = (typeof MANAGEMENT_SKILL_IDS)[number]

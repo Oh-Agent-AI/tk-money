@@ -103,10 +103,20 @@ afterEach(() => {
 })
 
 describe('management-skill-registry', () => {
-  it('loads exactly the four management skills from skills/management with complete traces', () => {
+  it('A2 loads exactly the five management skills (including autonomous-operations) from skills/management with complete traces', () => {
+    expect([...MANAGEMENT_SKILL_IDS]).toEqual([
+      'goal-management',
+      'task-decomposition',
+      'agent-delegation',
+      'delivery-review',
+      'autonomous-operations'
+    ])
+    expect(MANAGEMENT_SKILL_IDS).toContain('autonomous-operations')
     const bundle = loadManagementSkills(MANAGEMENT_SKILLS_DIR)
 
+    expect(bundle.skills).toHaveLength(5)
     expect(bundle.skills.map((skill) => skill.id)).toEqual([...MANAGEMENT_SKILL_IDS])
+    expect(bundle.skills.map((skill) => skill.id)).toContain('autonomous-operations')
     expect(bundle.traces.map((trace) => trace.id)).toEqual([...MANAGEMENT_SKILL_IDS])
     expect(bundle.diagnostics).toEqual([])
     expect(bundle.unavailableIds).toEqual([])
@@ -143,7 +153,30 @@ describe('management-skill-registry', () => {
     )
   })
 
-  it('isolates an unknown id while all four healthy skills still reach the Manager prompt', () => {
+  it('A2 autonomous-operations 正文含六项职责、情况策略表、升级边界、指定成员、查重与继续解决', () => {
+    const skill = healthySkill('autonomous-operations')
+    for (const responsibility of ['需求负责', '人员负责', '执行负责', '异常负责', '质量负责', '结果负责']) {
+      expect(skill.content).toContain(responsibility)
+    }
+    // 策略表关键句（情况 → 策略）
+    expect(skill.content).toContain('情况 → 策略')
+    expect(skill.content).toContain('等宿主重验或重查，仍不行才换')
+    expect(skill.content).toContain('用获准的备用引擎、换成员或新建成员')
+    expect(skill.content).toContain('先查重、再新建')
+    expect(skill.content).toContain('管家自行完成')
+    expect(skill.content).toContain('所有资源不可用')
+    // 升级边界、指定成员、查重、先读简报、失败后继续解决
+    expect(skill.content).toContain('只有涉及额外授权、重要经营决策、缺少外部凭据，或者可行方案已经耗尽时，才请求 CEO 介入')
+    expect(skill.content).toContain('不要默默换人')
+    expect(skill.content).toContain('`get_team` 查重')
+    expect(skill.content).toContain('优先复用已有成员、修复旧成员')
+    expect(skill.content).toContain('`get_task_briefs`')
+    expect(skill.content).toContain('继续解决')
+    // agent-delegation 指向新技能（引擎不可用 / 降级时的处理顺序）
+    expect(healthySkill('agent-delegation').content).toContain('autonomous-operations')
+  })
+
+  it('isolates an unknown id while all five healthy skills still reach the Manager prompt', () => {
     const { root, managementDir } = makeSkillsRoot()
     const badBody = 'UNKNOWN_MANAGEMENT_SKILL_BODY_7f4a'
     const badPath = path.resolve(managementDir, 'unknown-management-skill.md')
@@ -169,7 +202,7 @@ describe('management-skill-registry', () => {
     expect(prompt.skillDiagnostics).toEqual(bundle.diagnostics)
   })
 
-  it('isolates malformed frontmatter while the other three healthy skills stay usable', () => {
+  it('isolates malformed frontmatter while the other four healthy skills stay usable', () => {
     const { root, managementDir } = makeSkillsRoot()
     const badBody = 'MALFORMED_FRONTMATTER_BODY_7f4b'
     const badPath = path.resolve(managementDir, 'goal-management.md')
@@ -201,7 +234,7 @@ describe('management-skill-registry', () => {
     fs.writeFileSync(emptyPath, makeSkillMarkdown('agent-delegation', 'custom', emptyBody), 'utf-8')
 
     const bundle = loadManagementSkills(managementDir)
-    expect(bundle.skills.map((skill) => skill.id)).toEqual(['goal-management', 'delivery-review'])
+    expect(bundle.skills.map((skill) => skill.id)).toEqual(['goal-management', 'delivery-review', 'autonomous-operations'])
     expect(bundle.unavailableIds).toEqual(['task-decomposition', 'agent-delegation'])
     expect(bundle.diagnostics).toContainEqual(expect.objectContaining({
       code: 'invalid_scope', id: 'task-decomposition', path: scopePath
@@ -254,7 +287,8 @@ describe('management-skill-registry', () => {
     expect(bundle.skills.map((skill) => skill.id)).toEqual([
       'task-decomposition',
       'agent-delegation',
-      'delivery-review'
+      'delivery-review',
+      'autonomous-operations'
     ])
     expect(bundle.unavailableIds).toEqual(['goal-management'])
     const duplicateDiagnostics = bundle.diagnostics.filter((item) => item.code === 'duplicate_id')
@@ -294,7 +328,7 @@ describe('management-skill-registry', () => {
     expect(bundle.diagnostics.some((item) => item.code === 'invalid_scope' && item.id === 'goal-management')).toBe(true)
   })
 
-  it('reports a missing whitelisted skill without failing the remaining three', () => {
+  it('reports a missing whitelisted skill without failing the remaining four', () => {
     const { root, managementDir } = makeSkillsRoot()
     const missing = healthySkill('delivery-review')
     const missingPath = path.resolve(managementDir, 'delivery-review.md')
@@ -304,7 +338,8 @@ describe('management-skill-registry', () => {
     expect(bundle.skills.map((skill) => skill.id)).toEqual([
       'goal-management',
       'task-decomposition',
-      'agent-delegation'
+      'agent-delegation',
+      'autonomous-operations'
     ])
     expect(bundle.unavailableIds).toEqual(['delivery-review'])
     expect(bundle.diagnostics).toContainEqual(expect.objectContaining({
@@ -316,7 +351,7 @@ describe('management-skill-registry', () => {
     expect(prompt.prompt).not.toContain(missing.content)
     expect(prompt.prompt).toContain('missing_required')
     expect(prompt.prompt).toContain(missingPath)
-    expect(prompt.prompt).toContain('已加载 3/4 条管理技能')
+    expect(prompt.prompt).toContain('已加载 4/5 条管理技能')
   })
 
   it('degrades explicitly when the management directory is missing or not a directory', () => {
@@ -334,7 +369,7 @@ describe('management-skill-registry', () => {
     const prompt = promptFor(root)
     expect(prompt.skillTraces).toEqual([])
     expect(prompt.skillDiagnostics).toEqual(missing.diagnostics)
-    expect(prompt.prompt).toContain('加载降级：已加载 0/4')
+    expect(prompt.prompt).toContain('加载降级：已加载 0/5')
     expect(prompt.prompt).toContain('directory_missing')
     expect(prompt.prompt).toContain(missingDir)
     // 技能加载降级不影响平台规则：对外发布与花费仍必须由 CEO 决定
@@ -383,7 +418,7 @@ describe('management-skill-registry', () => {
     expect(bundle.skills).toEqual([])
     expect(bundle.traces).toEqual([])
     expect(bundle.unavailableIds).toEqual([...MANAGEMENT_SKILL_IDS])
-    expect(bundle.diagnostics.filter((item) => item.code === 'frontmatter_invalid')).toHaveLength(4)
+    expect(bundle.diagnostics.filter((item) => item.code === 'frontmatter_invalid')).toHaveLength(5)
     expect(new Set(bundle.diagnostics.map((item) => item.id))).toEqual(new Set(MANAGEMENT_SKILL_IDS))
     for (const diagnostic of bundle.diagnostics) {
       expect(path.isAbsolute(diagnostic.path)).toBe(true)
@@ -392,13 +427,13 @@ describe('management-skill-registry', () => {
 
     const prompt = promptFor(root)
     expect(prompt.skillTraces).toEqual([])
-    expect(prompt.prompt).toContain('本回合没有可用的管理技能（加载降级：已加载 0/4）')
+    expect(prompt.prompt).toContain('本回合没有可用的管理技能（加载降级：已加载 0/5）')
     expect(prompt.prompt).toContain('【管理技能加载诊断')
     expect(prompt.prompt).toContain('frontmatter_invalid')
     expect(prompt.prompt).not.toContain(corruptBody)
   })
 
-  it('isolates one unreadable file and still loads the remaining three', () => {
+  it('isolates one unreadable file and still loads the remaining four', () => {
     const { managementDir } = makeSkillsRoot()
     const error = Object.assign(new Error('EACCES: permission denied, open'), { code: 'EACCES' })
     const spy = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
@@ -406,7 +441,7 @@ describe('management-skill-registry', () => {
     })
     try {
       const bundle = loadManagementSkills(managementDir)
-      expect(bundle.skills).toHaveLength(3)
+      expect(bundle.skills).toHaveLength(4)
       const diagnostic = bundle.diagnostics.find((item) => item.code === 'file_unreadable')
       expect(diagnostic).toBeDefined()
       expect(diagnostic?.id).toBe(path.basename(diagnostic?.path ?? '', '.md'))

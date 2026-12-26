@@ -380,20 +380,22 @@ describe('B get_runtime_capabilities', () => {
     if (!exhausted.ok) expect(exhausted.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.BUDGET_EXHAUSTED)
   })
 
-  it('B7 工具说明与 READ_TOOL_GUIDE 里有指引（选引擎、不要派给它新工作、not_run）', () => {
+  it('B7 / A4 工具说明与 READ_TOOL_GUIDE 改为参考式指引（选引擎、结论只作判断参考、not_run），不再含「降级或不可用的引擎不要派给它新工作」', () => {
     const store = newStore()
     const projectId = setupProject(store)
     const tool = getManagementTool('get_runtime_capabilities')
     expect(tool).not.toBeNull()
-    expect(tool!.description).toContain('选引擎')
-    expect(tool!.description).toContain('不要派给它新工作')
-    expect(tool!.description).toContain('not_run')
     const bundle = buildManagerPrompt({ store, projectId, text: 'B7 指引' })
     const guideLine = bundle.prompt.split('\n').find((line) => line.startsWith('- get_runtime_capabilities:'))
     expect(guideLine).not.toBeUndefined()
-    expect(guideLine!).toContain('选引擎')
-    expect(guideLine!).toContain('不要派给它新工作')
-    expect(guideLine!).toContain('not_run')
+    for (const text of [tool!.description, guideLine!]) {
+      expect(text).not.toContain('降级或不可用的引擎不要派给它新工作')
+      expect(text).toContain('选引擎')
+      expect(text).toContain('结论只作判断参考')
+      expect(text).toContain('不要把事放下，也不要把技术问题交给 CEO')
+      expect(text).toContain('liveTest 为 not_run')
+      expect(text).toContain('派工前先完成实测')
+    }
   })
 })
 

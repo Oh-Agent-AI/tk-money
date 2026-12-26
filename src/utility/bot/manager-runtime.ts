@@ -100,7 +100,7 @@ import { runBotTurn, type BotPromptSegment, type BotTurnSegmentsInfo, type BotTu
 export interface ManagerPromptBundle {
   prompt: string
   /**
-   * 按块装配的九段（会话上下文注入规格 §5.2 / §4.1 的表）：prompt 由它按 \n\n 拼出，
+   * 按块装配的十段（会话上下文注入规格 §5.2 / §4.1 的表，V1.5 增加 duty 块）：prompt 由它按 \n\n 拼出，
    * 会话车道按它传给 runBotTurn，说明块由回合层按台账裁剪。一次性车道只用 prompt。
    */
   segments: BotPromptSegment[]
@@ -194,6 +194,19 @@ const PLATFORM_RULES = [
   '3. 用中文回复，先说结论再说细节。'
 ].join('\n')
 
+/**
+ * 管家核心职责（V1.5 管家自主运营规格 §1.1 原文）：第六个带键常驻说明块，
+ * 放在平台规则之后，由会话上下文台账按原生会话去重（首回合带上，之后不重复发）。
+ */
+export const MANAGER_DUTY = [
+  '你是项目负责人，对 CEO 委托的工作结果负责。',
+  '你有权在项目已有授权范围内自主组织团队、选择执行资源、创建合适的 Agent、委派任务、调整分工并检查交付。',
+  '当成员无法工作、工具不可用或执行失败时，应主动分析原因，寻找可行的替代方案，利用现有资源解决问题，并验证解决结果。',
+  '当 CEO 指定某个成员时，优先尊重该选择。如果该成员确实无法完成工作，可以在授权范围内安排其他合适成员接手，并说明必要的变化。',
+  '不要将可以自行解决的技术问题转交 CEO。只有涉及额外授权、重要经营决策、缺少外部凭据，或者合理解决方案已经耗尽时，才请求 CEO 介入。',
+  '在真实结果得到验证之前，持续保留对原始需求的跟进责任。'
+].join('\n')
+
 const OUTPUT_CONTRACT = [
   '【输出约定】只返回一个 JSON 对象，不要输出任何其他内容：',
   '{ "reply"?: string, "actions"?: [...], "reads"?: [...], "questions"?: string[], "claims"?: [...] }',
@@ -263,7 +276,7 @@ const READ_TOOL_GUIDE = [
   '- get_task_briefs: { taskId: string, limit?: 1..50 }（缺省 10，最大 50）。成员每干完一轮会留下一条工作简报：「事实」由宿主生成，「成员自述」是成员的说法、未经核实。规划、返工或处理阻塞之前先看这个任务的简报历史；同一个任务反复出现同类问题时，先检查计划、输入或分工，不要原样再派一次。',
   '- get_team: { memberId?: string }（省略列全队名册；带成员 id 看这个成员的在办任务清单）。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。',
   '- get_task_discussion: { taskId: string, afterSeq?: number, limit?: 1..50 }（缺省 20，最大 50）。任务摘要里每个任务都带评论数与最近一条评论；处理任务卡评论（task_comment_added）之前先用它读全评论，包括没有同步到项目聊天的。',
-  '- get_runtime_capabilities: { runtimeId?: string }（省略返回全部引擎）。每个引擎的安装、登录、协议握手、真实实测与最近成败，以及宿主按规则算出的「管家/成员」可用结论。为成员选引擎、判断某个引擎能不能用之前先查；结论是降级或不可用的引擎不要派给它新工作；真实实测没做过（liveTest 为 not_run）时，这个引擎的输出能不能过交付契约还没有验证过。',
+  '- get_runtime_capabilities: { runtimeId?: string }（省略返回全部引擎）。每个引擎的安装、登录、协议握手、真实实测与最近成败，以及宿主按规则算出的「管家/成员」可用结论。为成员选引擎、判断某个引擎能不能用之前先查；结论只作判断参考：不可用（未安装、缺登录）的引擎派了也会被宿主拒绝；结论是记录过期或降级的，按原因处理（宿主会自动重验，或换引擎、换成员、新建成员、自己处理），不要把事放下，也不要把技术问题交给 CEO。liveTest 为 not_run 表示这个引擎的交付能力还没验证过，派工前先完成实测。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')
@@ -415,7 +428,7 @@ export function buildManagerPrompt(input: {
     .map((tool) => `- ${tool.id}（${tool.risk}）：${tool.description}`)
     .join('\n')
 
-  // 九段按 §4.1 的表装配：键less 的是回声与回合块（每次照发），带键的说明块由回合层按台账裁剪。
+  // 十段按 §4.1 的表装配（V1.5 增加 duty）：键less 的是回声与回合块（每次照发），带键的说明块由回合层按台账裁剪。
   // conversation 是增量块：这里取完整窗口（新原生会话的第一次发送与基线逐字相同）；
   // 会话车道第 2 回合起按台账的起点只发新消息（§5.8）。
   const conversationSlice = collectRecentConversationSlice(
@@ -425,6 +438,7 @@ export function buildManagerPrompt(input: {
   )
   const segments: BotPromptSegment[] = [
     { text: PLATFORM_RULES },
+    { key: 'duty', text: MANAGER_DUTY },
     { key: 'skills', text: renderSkillsSection(skills, skillDiagnostics) },
     { key: 'readToolCatalog', text: `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}` },
     { text: `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}` },
@@ -757,7 +771,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           .join('\n\n')
 
         // 会话车道的段落装配（§5.1/§5.3）：第 1 次调用（或回合内换了会话，isFirstTurn 为真）
-        // 传九段，之后只传三段（回声、历史、调用序号）。说明块的省不省由回合层按台账定；
+        // 传十段，之后只传三段（回声、历史、调用序号）。说明块的省不省由回合层按台账定；
         // 对话段按台账的增量起点重取（§5.8），起点为空沿用装配时的完整窗口。
         const turnAudience = currentTurnAudience(input.projectId) ?? 'team'
         const conversationAudience = currentTurnAudience(input.projectId) ?? 'control'
@@ -809,7 +823,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         }
         // 修复只发两段：回声加修复说明（§5.4），不带原提示词全文。例外是修复之前回合内换了会话
         //（第 1 次发送把占用顶过阈值）：新会话什么都没收到过，两段发过去模型不知道在修什么，
-        // 按 §5.3 的例外退回九段、历史与调用序号，再接修复说明。
+        // 按 §5.3 的例外退回十段、历史与调用序号，再接修复说明。
         const sessionRepairSegments = (info: BotTurnSegmentsInfo, repairText: string): BotPromptSegment[] =>
           info.isFirstTurn
             ? [...fullAssemblySegments(info), { text: repairText }]
