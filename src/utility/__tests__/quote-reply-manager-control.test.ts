@@ -520,10 +520,15 @@ describe('Manager 可见回复不含机器回执', () => {
     })
     const replies = store.listBotMessages(project.id).map((item) => item.text)
     const managerReply = replies.at(-1) ?? ''
-    expect(managerReply).toBe('已暂停研究员的问询。')
+    // 回执事实栏（V1.5 回执事实栏 §5）：叙述后面多出宿主生成的【本回合宿主记录】一段，
+    // 停用生效行带宿主写的 targetRef 与原因；模型叙述部分仍不得泄漏机器回执与 id
+    expect(managerReply.startsWith('已暂停研究员的问询。\n\n【本回合宿主记录】\n- pause_member_work → ')).toBe(true)
+    expect(managerReply.endsWith('：已生效（Manager 已暂停「研究员」的问询。）')).toBe(true)
+    const narrative = managerReply.split('\n\n【本回合宿主记录】')[0] ?? ''
+    expect(narrative).toBe('已暂停研究员的问询。')
     expect(replies.join('\n')).not.toContain('【管理动作回执】')
     expect(replies.join('\n')).not.toContain('pause-visible')
-    expect(managerReply).not.toMatch(/memberId|task_|tmm_/)
+    expect(narrative).not.toMatch(/memberId|task_|tmm_/)
     store.close()
   })
 })
