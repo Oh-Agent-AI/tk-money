@@ -25,16 +25,23 @@ import {
 } from './messages'
 import { buildWorkflowReport } from './report'
 import { managerTaskStateVersion } from './manager-versions'
+import { isTaskExecutionPaused } from '../db/member-execution-pause-query'
 import {
   bindUpstreamArtifact,
   dependencySatisfied,
   hasActiveDependents,
+  hasOpenHumanItems,
   automaticRunAllowed,
-  pickReadyTask,
   pickWorkflowStartTask,
   sortByExecutionOrder
 } from './task-selection'
 import { scanUpstreamCancelledSignals } from './upstream-cancelled'
+import { isBudgetClassGuardrailBlock } from '../guardrails/guardrail-engine'
+import {
+  isConsecutiveFailureTrip,
+  isRuntimeUnavailableFailure,
+  latestBudgetClassGuardrailBlock
+} from './dispatch-stop'
 
 export type BotTaskRunner = (options: {
   store: AdeStore
@@ -45,7 +52,6 @@ export type BotTaskRunner = (options: {
 }) => Promise<{ task: Task; run: AgentRun }>
 
 export const MAX_NEEDS_HUMAN_PER_RUN = 3
-const MAX_CONSECUTIVE_FAILURES = 2
 
 /** 05D D2：工作流任务没有启动、保持待办时提示卡里的标记；同一张卡靠它去重。 */
 const WORKFLOW_START_CARD_MARK = '工作流没有启动'
@@ -58,7 +64,9 @@ export interface WorkflowLoopContext {
   runTask: BotTaskRunner
   isCancelled: () => boolean
   failureCounts: Map<string, number>
-  onTaskStarted?: (taskId: string | null) => void
+  /** 蜂群调度 V0.2（包 B §5.4）：窗口里有任务开始/结束（与 onTaskFinished 成对）。 */
+  onTaskStarted?: (taskId: string) => void
+  onTaskFinished?: (taskId: string) => void
   /**
    * 05D D2：工作流任务的启动路径。宿主没有装配 Workflow 依赖时不传——循环只发一张说明卡，
    * 已确认的工作流任务保持待办，不会被当成普通任务执行。
@@ -139,6 +147,55 @@ function isPublishGateTask(task: Task): boolean {
   return task.taskType === 'publish'
 }
 
+// ==================== 蜂群调度 V0.2（包 B §5.1）：有界并发的滑动窗口 ====================
+
+/** 同一账号轨道上的任务不同时执行（互斥键，§5.5）；没有账号轨道的任务没有键。 */
+function taskMutexKey(task: Task): string | null {
+  return task.accountTrackId ? `account:${task.accountTrackId}` : null
+}
+
+/**
+ * 窗口里挑下一个就绪任务：与 pickReadyTask 同一个候选口径（待办、可自动执行、没被暂停、依赖满足、
+ * 按执行顺序），另排除：在跑的、本轮已试过仍待办的、与在跑任务同互斥键的。
+ */
+function pickNextReadyTask(
+  store: AdeStore,
+  projectId: string,
+  excluded: ReadonlySet<string>,
+  runningMutexKeys: ReadonlySet<string>
+): Task | null {
+  const candidates = sortByExecutionOrder(
+    store.listTasks(projectId).filter((task) => {
+      if (task.status !== 'todo') return false
+      if (excluded.has(task.id)) return false
+      if (!automaticRunAllowed(store, task)) return false
+      if (isTaskExecutionPaused(store, task)) return false
+      const key = taskMutexKey(task)
+      return key === null || !runningMutexKeys.has(key)
+    })
+  )
+  for (const task of candidates) {
+    if (dependencySatisfied(store, task)) return task
+  }
+  return null
+}
+
+/** 一个任务的执行结果：执行承诺永不以异常结束，等待与处理都只认这两种结果。 */
+type TaskOutcome =
+  | { kind: 'returned'; task: Task; run: AgentRun }
+  | { kind: 'threw'; message: string }
+
+interface RunningTask {
+  taskId: string
+  /** 启动时的任务快照（异常收场时任务可能仍是待办，事件 id / 卡文案用它）。 */
+  task: Task
+  outcome: Promise<TaskOutcome>
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<WorkflowLoopResult> {
   const { store, projectId } = ctx
   const humanItems: string[] = []
@@ -156,8 +213,85 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
   // 05D D2：先把工作流运行的状态回写到任务（重启后漏掉的停靠在这里补上），再开始这一轮的推进
   ctx.syncWorkflow?.()
 
+  // 蜂群调度 V0.2（包 B §5.1）：有上限的滑动窗口。并发上限在循环开始时读一次，中途改设置下一轮才生效。
+  const maxConcurrent = Math.max(1, getManagerSettings(store, projectId).policy.maxConcurrentTaskRuns ?? 1)
+  const running = new Map<string, RunningTask>()
+  // 本轮执行异常收场、任务仍是待办的：本轮不再挑它（不然会挑到同一个任务打转）
+  const attemptedFailures = new Set<string>()
+  // 项目级原因停止派发新任务（在跑的跑完再收尾）；null 表示可以继续派发
+  let stopDispatchReason: string | null = null
+  // 连败熔断：自上次成功以来失败过的不同任务；任何任务完成就清零
+  const failedTaskIds = new Set<string>()
+
+  const runningMutexKeys = (): Set<string> => {
+    const keys = new Set<string>()
+    for (const taskId of running.keys()) {
+      const task = store.getTask(taskId)
+      const key = task ? taskMutexKey(task) : null
+      if (key) keys.add(key)
+    }
+    return keys
+  }
+
+  const launch = (task: Task): void => {
+    ctx.onTaskStarted?.(task.id)
+    let outcome: Promise<TaskOutcome>
+    try {
+      outcome = ctx
+        .runTask({
+          store: ctx.store,
+          guardrails: ctx.guardrails,
+          dataDir: ctx.dataDir,
+          taskId: task.id,
+          triggeredBy: 'bot'
+        })
+        .then(
+          (result): TaskOutcome => ({ kind: 'returned', task: result.task, run: result.run }),
+          (error: unknown): TaskOutcome => ({ kind: 'threw', message: errorMessageOf(error) })
+        )
+    } catch (error) {
+      outcome = Promise.resolve({ kind: 'threw', message: errorMessageOf(error) })
+    }
+    running.set(task.id, { taskId: task.id, task, outcome })
+  }
+
+  const waitForNextSettled = (): Promise<RunningTask> => {
+    const racers = [...running.values()].map((entry) =>
+      entry.outcome.then(() => entry)
+    )
+    return Promise.race(racers)
+  }
+
+  const reap = (entry: RunningTask): void => {
+    running.delete(entry.taskId)
+    ctx.onTaskFinished?.(entry.taskId)
+  }
+
+  /** 暂停路径：在跑的全部等结束，不处理结果、不发卡。 */
+  const drainRunning = async (): Promise<void> => {
+    while (running.size > 0) {
+      const entry = await waitForNextSettled()
+      reap(entry)
+    }
+  }
+
+  const noteProjectLevelFailure = (kind: 'runtime_unavailable' | 'budget' | 'consecutive_failures', detail?: string): void => {
+    if (stopDispatchReason !== null) return
+    if (kind === 'runtime_unavailable') {
+      stopDispatchReason = `Runtime 不可用：${detail ?? ''}`
+      stoppedEarlyReason = `Runtime 不可用，已停止派发新任务：${detail ?? ''}`
+    } else if (kind === 'budget') {
+      stopDispatchReason = `预算类拦截：${detail ?? ''}`
+      stoppedEarlyReason = `预算类拦截，已停止派发新任务：${detail ?? ''}`
+    } else {
+      stopDispatchReason = `连续 ${failedTaskIds.size} 个任务失败`
+      stoppedEarlyReason = `连续 ${failedTaskIds.size} 个任务失败，已停止派发新任务`
+    }
+  }
+
   while (true) {
     if (ctx.isCancelled()) {
+      await drainRunning()
       return { waitingOnHuman: true, completedCount }
     }
 
@@ -217,70 +351,72 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         (t) => t.status === 'review' && !pointedReviews.has(t.id) && !declaresWorkflowExecution(store, t)
       ) ?? null
     if (reviewTask) {
-      const reviewItem = `「${reviewTask.title}」待验收`
-      // Review is a candidate, not an accepted delivery. Downstream stays blocked
-      // until a person accepts this task; having dependents does not auto-approve it.
-      if (!humanCardAllowed(humanItems.length)) {
-        stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
-        waitingOnHuman = true
-        break
-      }
-      pointedReviews.add(reviewTask.id)
-      emitManagerEvent(
-        store,
-        projectId,
-        {
-          eventId: `task_review_ready:${reviewTask.id}:${reviewTask.updatedAt}`,
-          type: 'task_review_ready',
-          ref: reviewTask.id,
-          occurredAt: new Date().toISOString(),
-          stateVersion: managerTaskStateVersion(reviewTask)
-        },
-        { title: reviewTask.title, status: reviewTask.status, candidateRef: reviewCandidateReference(store, reviewTask.id) }
-      )
-      const blocksDownstream = hasActiveDependents(store, projectId, reviewTask.id)
-      appendNeedsYou(store, projectId, {
-        text: blocksDownstream
-          ? `任务「${reviewTask.title}」已生成产物并进入待验收。下游任务会等到你验收通过后才继续，不会提前启动。`
-          : `任务「${reviewTask.title}」已生成产物并进入待验收，没有后续依赖任务，等你验收。`,
-        actions: [openTaskAction(reviewTask.id, '去验收')],
-        taskId: reviewTask.id
-      })
-      humanItems.push(reviewItem)
+      // 蜂群调度 V0.2（包 B §5.2）：卡额度用完只是不再发卡、不再停整轮——待验收指引留到下一轮
       waitingOnHuman = true
+      if (humanCardAllowed(humanItems.length)) {
+        const reviewItem = `「${reviewTask.title}」待验收`
+        // Review is a candidate, not an accepted delivery. Downstream stays blocked
+        // until a person accepts this task; having dependents does not auto-approve it.
+        pointedReviews.add(reviewTask.id)
+        emitManagerEvent(
+          store,
+          projectId,
+          {
+            eventId: `task_review_ready:${reviewTask.id}:${reviewTask.updatedAt}`,
+            type: 'task_review_ready',
+            ref: reviewTask.id,
+            occurredAt: new Date().toISOString(),
+            stateVersion: managerTaskStateVersion(reviewTask)
+          },
+          { title: reviewTask.title, status: reviewTask.status, candidateRef: reviewCandidateReference(store, reviewTask.id) }
+        )
+        const blocksDownstream = hasActiveDependents(store, projectId, reviewTask.id)
+        appendNeedsYou(store, projectId, {
+          text: blocksDownstream
+            ? `任务「${reviewTask.title}」已生成产物并进入待验收。下游任务会等到你验收通过后才继续，不会提前启动。`
+            : `任务「${reviewTask.title}」已生成产物并进入待验收，没有后续依赖任务，等你验收。`,
+          actions: [openTaskAction(reviewTask.id, '去验收')],
+          taskId: reviewTask.id
+        })
+        humanItems.push(reviewItem)
+      }
     }
 
-    const ready = pickReadyTask(store, projectId)
-    if (!ready) {
-      // Keep looping while review tasks still need their pointer card.
-      // 05D D3：工作流任务的待验收卡由运行状态回发，不算「没指引过」的待验收——
-      // 否则它会一直留在这里让循环空转。
-      const hasUnpointedReviews = store
-        .listTasks(projectId)
-        .some(
-          (t) =>
-            t.status === 'review' && !pointedReviews.has(t.id) && !declaresWorkflowExecution(store, t)
-        )
-      if (!hasUnpointedReviews) break
+    // 蜂群调度 V0.2（包 B §5.1）：填窗口——有空位就开下一个就绪任务；项目级停止后不再填
+    if (stopDispatchReason === null) {
+      while (running.size < maxConcurrent) {
+        const excluded = new Set<string>([...attemptedFailures, ...running.keys()])
+        const next = pickNextReadyTask(store, projectId, excluded, runningMutexKeys())
+        if (!next) break
+        launch(next)
+      }
+    }
+
+    if (running.size === 0) {
+      // 没有在跑的：没有「额度内还能指引的待验收」就结束，否则继续下一轮
+      const hasPointableReview =
+        humanCardAllowed(humanItems.length) &&
+        store
+          .listTasks(projectId)
+          .some((t) => t.status === 'review' && !pointedReviews.has(t.id) && !declaresWorkflowExecution(store, t))
+      if (!hasPointableReview) break
       continue
     }
 
-    let task: Task
-    let run: AgentRun
-    try {
-      ctx.onTaskStarted?.(ready.id)
-      const result = await ctx.runTask({
-        store: ctx.store,
-        guardrails: ctx.guardrails,
-        dataDir: ctx.dataDir,
-        taskId: ready.id,
-        triggeredBy: 'bot'
-      })
-      task = result.task
-      run = result.run
-    } catch (err) {
-      ctx.onTaskStarted?.(null)
-      const errMsg = err instanceof Error ? err.message : String(err)
+    // 等在跑里最先结束的一个
+    const entry = await waitForNextSettled()
+    reap(entry)
+    // 项目暂停（取消请求）：在跑的都已/正在被取消，只等它们结束，不再处理结果
+    if (ctx.isCancelled()) {
+      await drainRunning()
+      return { waitingOnHuman: true, completedCount }
+    }
+    const outcome = await entry.outcome
+
+    if (outcome.kind === 'threw') {
+      // 执行异常：任务级——事件 + 卡（额度内），本轮不再挑它；引擎不可用、费用闸预算类拦截是项目级
+      const ready = entry.task
+      const errMsg = outcome.message
       emitManagerEvent(
         store,
         projectId,
@@ -297,22 +433,34 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         ctx.failureCounts.set(ready.id, (ctx.failureCounts.get(ready.id) ?? 0) + 1)
         taskNeedsHumanCard(ctx, ready, errMsg)
         humanItems.push(`「${ready.title}」执行异常：${errMsg}`)
-      } else {
-        stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
       }
       waitingOnHuman = true
-      break
+      attemptedFailures.add(ready.id)
+      failedTaskIds.add(ready.id)
+      if (isRuntimeUnavailableFailure(errMsg)) {
+        noteProjectLevelFailure('runtime_unavailable', errMsg)
+      } else if (isBudgetClassGuardrailBlock({ reason: errMsg })) {
+        noteProjectLevelFailure('budget', errMsg)
+      } else if (isConsecutiveFailureTrip(failedTaskIds)) {
+        noteProjectLevelFailure('consecutive_failures')
+      }
+      continue
     }
 
+    const task = outcome.task
+    const run = outcome.run
+
     if (run.status === 'cancelled') {
-      ctx.onTaskStarted?.(null)
-      return { waitingOnHuman: true, completedCount }
+      // 单个运行被取消（项目没有暂停）：任务级——通知结束，继续派发；不计数。
+      // 本轮不再挑它：运行被取消时任务可能还没流转到终态，避免同一个任务原地打转。
+      attemptedFailures.add(task.id)
+      continue
     }
-    ctx.onTaskStarted?.(null)
 
     if (task.status === 'done') {
       completedCount += 1
       ctx.failureCounts.delete(task.id)
+      failedTaskIds.clear()
       appendBotMessage(store, {
         projectId,
         kind: 'progress',
@@ -348,21 +496,28 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         ctx.failureCounts.set(task.id, failures)
         taskNeedsHumanCard(ctx, task, reason, run.id)
         humanItems.push(`「${task.title}」${task.status === 'failed' ? '执行失败' : '需要处理'}：${reason}`)
-        waitingOnHuman = true
-        if (task.status === 'failed' && failures >= MAX_CONSECUTIVE_FAILURES) {
-          stoppedEarlyReason = `任务「${task.title}」连续失败 ${failures} 次，已停止自动推进`
-          break
-        }
-        break
       }
-      stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
       waitingOnHuman = true
-      break
+      failedTaskIds.add(task.id)
+      const budgetReason =
+        isBudgetClassGuardrailBlock({ reason })
+          ? (latestBudgetClassGuardrailBlock(store, projectId, task.id) ?? reason)
+          : latestBudgetClassGuardrailBlock(store, projectId, task.id)
+      if (budgetReason) {
+        noteProjectLevelFailure('budget', budgetReason)
+      } else if (isConsecutiveFailureTrip(failedTaskIds)) {
+        noteProjectLevelFailure('consecutive_failures')
+      }
+      continue
     }
 
-    // Unexpected outcome (e.g. reverted to running) — stop instead of spinning.
+    // Unexpected outcome (e.g. reverted to running): 本轮不再挑它，不让循环空转
     waitingOnHuman = true
-    break
+    attemptedFailures.add(task.id)
+    failedTaskIds.add(task.id)
+    if (isConsecutiveFailureTrip(failedTaskIds)) {
+      noteProjectLevelFailure('consecutive_failures')
+    }
   }
 
   if (ctx.isCancelled()) {
@@ -518,5 +673,5 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     stoppedEarlyReason
   })
 
-  return { waitingOnHuman, completedCount }
+  return { waitingOnHuman: waitingOnHuman || hasOpenHumanItems(store, projectId), completedCount }
 }

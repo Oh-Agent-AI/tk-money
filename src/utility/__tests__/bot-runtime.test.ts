@@ -861,7 +861,7 @@ describe('workflow loop outcome mapping', () => {
     }
   })
 
-  it('stops with a report when the same task fails twice in a row', async () => {
+  it('counts a repeated failure of the same task as a task-level failure without stopping the round', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
@@ -884,9 +884,14 @@ describe('workflow loop outcome mapping', () => {
       })
 
       expect(result.waitingOnHuman).toBe(true)
+      // 蜂群调度 V0.2（包 B §5.2）：同一任务再次失败仍是任务级结果——发卡、计数，不再停整轮；
+      // 连败熔断只按「连续几个不同的任务失败」算（同一个任务只计一次），下面这条不触发
+      expect(failureCounts.get(a.id)).toBe(2)
       const messages = store.listBotMessages(projectId)
+      expect(messages.some((m) => m.kind === 'needs_you' && m.text.includes('再次失败'))).toBe(true)
       const report = messages.find((m) => m.kind === 'report')
-      expect(report?.text).toContain('连续失败 2 次')
+      expect(report?.text).not.toContain('提前停止')
+      expect(report?.text).not.toContain('连续失败')
     } finally {
       store.close()
     }
@@ -1093,32 +1098,44 @@ describe('workflow loop outcome mapping', () => {
     }
   })
 
-  it('stops after more than three tasks need the human in one run', async () => {
+  it('posts at most three cards per run and leaves the remaining review pointers for the next round', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
+      const reviews: Task[] = []
       for (let i = 0; i < 4; i += 1) {
         const t = createTask(store, projectId, { agentRole: 'creative', title: `末端任务 ${i}` })
         setTaskStatus(store, t.id, 'review')
+        reviews.push(t)
       }
       const { runner } = createFakeRunner()
+      const run = (): ReturnType<typeof runWorkflowLoop> =>
+        runWorkflowLoop({
+          store,
+          guardrails: new GuardrailEngine(store, getToolSpec),
+          dataDir: tempDir,
+          projectId,
+          runTask: runner,
+          isCancelled: () => false,
+          failureCounts: new Map()
+        })
 
-      const result = await runWorkflowLoop({
-        store,
-        guardrails: new GuardrailEngine(store, getToolSpec),
-        dataDir: tempDir,
-        projectId,
-        runTask: runner,
-        isCancelled: () => false,
-        failureCounts: new Map()
-      })
-
+      const result = await run()
       expect(result.waitingOnHuman).toBe(true)
-      const cards = store.listBotMessages(projectId).filter((m) => m.kind === 'needs_you')
-      expect(cards).toHaveLength(3)
+      const firstCards = store.listBotMessages(projectId).filter((m) => m.kind === 'needs_you')
+      expect(firstCards).toHaveLength(3)
+      const withoutCard = reviews.find((t) => !firstCards.some((m) => m.taskId === t.id))
+      expect(withoutCard).toBeDefined()
       const report = lastMessage(store, projectId)
       expect(report.kind).toBe('report')
-      expect(report.text).toContain('暂停自动推进')
+      // 蜂群调度 V0.2（包 B §5.2）：卡额度用完只是不再发卡，不再停整轮
+      expect(report.text).not.toContain('暂停自动推进')
+      expect(report.text).toContain('本轮有 3 项任务需要你处理')
+
+      // 额度用完的那一项这轮不指引、也不空转：循环照常结束，下一轮再来（沿用既有口径，指引卡不跨轮去重）
+      const again = await run()
+      expect(again.waitingOnHuman).toBe(true)
+      expect(again.completedCount).toBe(0)
     } finally {
       store.close()
     }
@@ -1366,7 +1383,7 @@ describe('bot runtime send / act / status / pause', () => {
     const acted = await bot.act(projectId, message.id, message.actions[0].id, '素材已放好')
     expect(acted).toEqual([])
 
-    await waitUntil(() => store.getTask(a.id)?.status === 'done')
+    await waitUntil(() => store.getTask(a.id)?.status === 'done' && bot.status(projectId).state !== 'running')
     expect(bot.status(projectId).state).toBe('idle')
 
     const audit = store.listAuditLogs(projectId, 50)

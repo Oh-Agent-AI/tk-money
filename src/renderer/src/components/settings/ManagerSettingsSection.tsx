@@ -7,6 +7,8 @@ import {
   MANAGER_LIMIT_META,
   MANAGER_POLICY_META,
   describeManagerDraftChanges,
+  effectiveMaxConcurrentTaskRuns,
+  formatManagerConcurrency,
   formatManagerLimit,
   formatManagerTime,
   managerBudgetImpactText,
@@ -24,7 +26,7 @@ const dangerButton =
 const fieldClass =
   'block w-28 rounded-lg border border-border bg-input px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:border-border-hover disabled:opacity-60'
 
-/** 项目设置 → Manager 策略全量配置（UX-05）：所有开关、两个上限、授权摘要与撤销/暂停。 */
+/** 项目设置 → Manager 策略全量配置（UX-05）：所有开关、三个上限（含蜂群调度并发上限）、授权摘要与撤销/暂停。 */
 export function ManagerSettingsSection({ paused }: { paused: boolean }) {
   const view = useManagerSettingsStore((s) => s.view)
   const draft = useManagerSettingsStore((s) => s.managerDraft)
@@ -142,6 +144,26 @@ export function ManagerSettingsSection({ paused }: { paused: boolean }) {
               {formatManagerLimit(draft.maxAdditionalTasks)} · {MANAGER_LIMIT_META.maxAdditionalTasks.impact}
             </span>
           </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-fg-muted">{MANAGER_LIMIT_META.maxConcurrentTaskRuns.label}</span>
+            <input
+              className={fieldClass}
+              data-testid="manager-max-concurrent-runs"
+              type="number"
+              min={1}
+              max={8}
+              step={1}
+              value={draft.maxConcurrentTaskRuns}
+              disabled={saving}
+              onChange={(event) =>
+                updateDraft((current) => ({ ...current, maxConcurrentTaskRuns: event.target.value }))
+              }
+            />
+            <span data-testid="manager-max-concurrent-runs-hint" className="block text-[10px] text-fg-subtle">
+              {formatManagerConcurrency(draft.maxConcurrentTaskRuns)} ·{' '}
+              {MANAGER_LIMIT_META.maxConcurrentTaskRuns.impact}
+            </span>
+          </label>
         </div>
       </div>
 
@@ -155,7 +177,10 @@ export function ManagerSettingsSection({ paused }: { paused: boolean }) {
         </p>
         <p className="text-[11px] text-foreground">
           最大恢复次数：{formatManagerLimit(view.settings.policy.maxRecoveryAttempts)} · 最大新增任务数：
-          {formatManagerLimit(view.settings.policy.maxAdditionalTasks)}
+          {formatManagerLimit(view.settings.policy.maxAdditionalTasks)} · 并发任务上限：
+          {formatManagerConcurrency(
+            effectiveMaxConcurrentTaskRuns(view.settings.policy.maxConcurrentTaskRuns)
+          )}
         </p>
         <p className="text-[11px] text-fg-subtle">
           最后修改时间：{formatManagerTime(view.updatedAt)} · 修改人：{view.lastModifiedBy ?? '尚未修改'}
