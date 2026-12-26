@@ -168,11 +168,12 @@ interface HandoffSnapshotLike {
   nextSteps?: Array<{ label?: unknown }>
 }
 
-/** 交接：宿主渲染快照里的各节标签，不带产物 id（正文取回时按记录整行给） */
-export function renderHandoffIndexText(snapshotJson: string | null): string {
+/** 交接：宿主渲染任务标题加快照各节标签，不带产物 id（正文取回时按记录整行给） */
+export function renderHandoffIndexText(snapshotJson: string | null, taskTitle?: string | null): string {
   const snapshot = parseJsonAllowRaw<HandoffSnapshotLike>(snapshotJson)
   if (!snapshot) return ''
   const lines: string[] = []
+  if (taskTitle && taskTitle.trim()) lines.push(`任务：${taskTitle.trim()}`)
   for (const item of snapshot.completed ?? []) {
     if (typeof item?.label === 'string' && item.label.trim()) lines.push(`已完成：${item.label}`)
   }
@@ -316,7 +317,9 @@ function readIndexableRows(db: DatabaseSync): IndexableRow[] {
   }
 
   const handoffs = db
-    .prepare("SELECT id, project_id, task_id, snapshot_json, created_at FROM task_handoffs WHERE status = 'current'")
+    .prepare(`SELECT h.id, h.project_id, h.task_id, h.snapshot_json, h.created_at, t.title AS task_title
+              FROM task_handoffs h LEFT JOIN tasks t ON t.id = h.task_id
+              WHERE h.status = 'current'`)
     .all() as SqlRow[]
   for (const row of handoffs) {
     rows.push({
@@ -325,7 +328,7 @@ function readIndexableRows(db: DatabaseSync): IndexableRow[] {
       projectId: String(row.project_id),
       audience: 'team',
       at: String(row.created_at),
-      text: renderHandoffIndexText(row.snapshot_json == null ? null : String(row.snapshot_json)),
+      text: renderHandoffIndexText(row.snapshot_json == null ? null : String(row.snapshot_json), row.task_title == null ? null : String(row.task_title)),
       taskId: row.task_id == null ? null : String(row.task_id),
       memberId: null
     })
@@ -484,13 +487,19 @@ export function syncContextIndexForHandoffRow(store: AdeStore, row: SqlRow): voi
     removeContextIndexRow(store, 'handoff', String(row.id))
     return
   }
+  const taskRow = row.task_id == null
+    ? null
+    : (store.db.prepare('SELECT title FROM tasks WHERE id = ?').get(String(row.task_id)) as { title?: unknown } | undefined)
   upsertContextIndexRow(store, {
     kind: 'handoff',
     refId: String(row.id),
     projectId: String(row.project_id),
     audience: 'team',
     at: String(row.created_at),
-    text: renderHandoffIndexText(row.snapshot_json == null ? null : String(row.snapshot_json)),
+    text: renderHandoffIndexText(
+      row.snapshot_json == null ? null : String(row.snapshot_json),
+      taskRow && taskRow.title != null ? String(taskRow.title) : null
+    ),
     taskId: row.task_id == null ? null : String(row.task_id),
     memberId: null
   })
