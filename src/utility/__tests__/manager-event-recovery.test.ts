@@ -861,7 +861,11 @@ describe('INT-15 CEO 请求与后台事件使用同一完成判定', () => {
         leaseExpiresAt: null,
         processedAt: null
       })
-      expect(JSON.parse(failed.payloadJson)).toEqual({ text: '任务为什么失败了？' })
+      // V1.5 包 D §5.6：ceo_request 入队同流程建义务，事件 payload 在 { text } 之外带 obligationId
+      expect(JSON.parse(failed.payloadJson)).toEqual({
+        text: '任务为什么失败了？',
+        obligationId: expect.any(String)
+      })
       expect(Date.parse(failed.nextAttemptAt!) - Date.now()).toBeGreaterThan(30_000)
 
       // 和后台事件同一条路：到期后由事件检查领取，提示里带着原话与重试说明

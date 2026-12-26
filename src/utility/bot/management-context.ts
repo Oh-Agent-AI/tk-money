@@ -43,6 +43,12 @@ import { listProjectTaskCommentRows } from '../db/team-collaboration'
 import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
 import { listOpenMemberWorkTurnsForMember } from '../db/member-work-turns'
+import {
+  listUnfinishedObligationViews,
+  OBLIGATION_PROMPT_LIMIT
+} from '../db/manager-obligations'
+import type { MessageAudience } from '../../shared/orchestrator-audience'
+import { currentTurnAudience } from './turn-audience'
 import type { TeamMemberSummary } from '../../shared/manager-contracts'
 import { listTeamMembersReadOnly } from '../db/team-collaboration'
 import { listTeamMemberDirectoryReadOnly } from '../db/team-member-lifecycle'
@@ -117,6 +123,11 @@ export interface BuildManagementContextOptions {
    * 只由宿主装配时传进来：模型经 reads 再查 get_project_state 时没有它，自然不带代查。
    */
   relatedQuery?: string
+  /**
+   * 本回合受众（V1.5 §5.6）：未完成的 CEO 请求只列该受众可读的来源消息。
+   * 缺省读当前回合受众（currentTurnAudience），没有时按 team 过滤。
+   */
+  turnAudience?: MessageAudience
 }
 
 export interface ManagementLayerBase {
@@ -547,6 +558,18 @@ export interface ConstraintLayer extends ManagementLayerBase {
   pendingApprovals: ManagementIndex<ConstraintApprovalSummary>
 }
 
+/** 未完成的 CEO 请求（宿主记录，V1.5 §5.6）：只列本回合受众可读的来源消息。 */
+export interface ManagementUnfinishedRequestSummary {
+  id: string
+  state: string
+  sourceMessageId: string
+  excerpt: string | null
+  designatedMemberName: string | null
+  tasks: Array<{ id: string; title: string; status: string }>
+  lastFailureReason: string | null
+  updatedAt: string
+}
+
 export interface ManagementContext {
   projectId: string
   generatedAt: string
@@ -560,6 +583,8 @@ export interface ManagementContext {
   growth: GrowthLayer
   learning: LearningLayer
   constraint: ConstraintLayer
+  /** V1.5 §5.6：未完成的 CEO 请求（可选，旧夹具缺省时渲染不输出该节） */
+  unfinishedRequests?: ManagementUnfinishedRequestSummary[]
 }
 
 // ==================== 装配 ====================
@@ -1318,6 +1343,24 @@ export function buildManagementContext(
     pendingApprovals: approvalsIndex
   }
 
+  // ---------- unfinished CEO requests (V1.5 §5.6) ----------
+  const turnAudience = options?.turnAudience ?? currentTurnAudience(projectId) ?? 'team'
+  const unfinishedRequests = listUnfinishedObligationViews(store, projectId, {
+    turnAudience,
+    limit: OBLIGATION_PROMPT_LIMIT
+  }).map(
+    (view): ManagementUnfinishedRequestSummary => ({
+      id: view.obligation.id,
+      state: view.obligation.state,
+      sourceMessageId: view.obligation.sourceMessageId,
+      excerpt: view.excerpt,
+      designatedMemberName: view.designatedMemberName,
+      tasks: view.tasks.map((task) => ({ id: task.id, title: task.title, status: task.status })),
+      lastFailureReason: view.lastFailureReason,
+      updatedAt: view.obligation.updatedAt
+    })
+  )
+
   return {
     projectId,
     generatedAt: new Date().toISOString(),
@@ -1329,7 +1372,8 @@ export function buildManagementContext(
     finance,
     growth,
     learning,
-    constraint
+    constraint,
+    unfinishedRequests
   }
 }
 
@@ -1732,6 +1776,27 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
     }
   } else {
     lines.push('- （暂无）')
+  }
+
+  // 9. unfinished CEO requests (V1.5 §5.6)
+  const unfinishedRequests = ctx.unfinishedRequests ?? []
+  if (unfinishedRequests.length > 0) {
+    lines.push('【未完成的 CEO 请求（宿主记录）】')
+    for (const item of unfinishedRequests) {
+      const excerpt = item.excerpt ?? '（来源消息缺失）'
+      const memberName = item.designatedMemberName ?? '无'
+      const taskText =
+        item.tasks.length > 0
+          ? item.tasks.map((task) => `${task.title}（${task.status}）`).join('、')
+          : '无'
+      const reasonText = item.lastFailureReason ? `；最近失败原因：${item.lastFailureReason}` : ''
+      lines.push(
+        `- [${item.state}] 来源消息 ${item.sourceMessageId}：「${excerpt}」；指定成员：${memberName}；关联任务：${taskText}${reasonText}`
+      )
+    }
+    lines.push(
+      '按管理技能继续跟进：查看 `get_task_briefs` 的简报后恢复、改派、换人或重新委派；确实无可行方案再请求 CEO。'
+    )
   }
 
   return lines.join('\n')

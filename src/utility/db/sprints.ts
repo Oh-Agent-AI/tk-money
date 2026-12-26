@@ -9,6 +9,7 @@ import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { rowToSprint, rowToSprintSnapshot, rowToTask } from './rows'
 import { getLinkedAssetsRaw } from './assets'
 import { teardownWorkflowStateOnTaskCancel } from './task-lifecycle'
+import { syncObligationsForTask } from './manager-obligations'
 import type { AdeStore } from './store'
 
 // ==================== Sprints & Snapshots ====================
@@ -309,6 +310,7 @@ export function closeSprint(
           reason: '任务随周期结算取消，工作流审批自动失效',
           now
         })
+        syncObligationsForTask(store, sprint.projectId, task.id)
         store.recordActivity({
           projectId: sprint.projectId,
           accountTrackId: task.accountTrackId,

@@ -530,7 +530,10 @@ describe('D 真实委派', () => {
         .map((link) => link.linkKind)
         .sort()
     ).toEqual(['delegation_message', 'member_turn'])
-    expect(getObligationById(store, data.obligationId)?.state).toBe('in_progress')
+    // V1.5 包 D（§5.6）：问询回合 succeeded 且无其它未结束关联 → 义务 satisfied
+    const satisfied = getObligationById(store, data.obligationId)
+    expect(satisfied?.state).toBe('satisfied')
+    expect(satisfied?.satisfiedAt).not.toBeNull()
   })
 
   it('D3 校验失败：回执 rejected，team_messages / member_work_turns / 义务与链接都不新增', async () => {

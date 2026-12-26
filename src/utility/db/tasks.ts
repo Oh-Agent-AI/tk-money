@@ -6,6 +6,7 @@ import {
 } from '../executor/artifact-binding-resolution'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import { emitTaskAcceptedEvent } from './manager-event-emit'
+import { syncObligationsForTask } from './manager-obligations'
 import { parseTaskExecution } from '../../shared/execution'
 import { parseReviewTarget, withReviewReportExecution } from '../../shared/review-quality'
 import { bindTaskReviewCandidates, taskQualityAcceptanceBlockers } from './task-quality'
@@ -639,6 +640,17 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
       const accepted = getTask(store, taskId)
       if (accepted) emitTaskAcceptedEvent(store, accepted)
     }
-    return getTask(store, taskId)!
+    const finalTask = getTask(store, taskId)!
+    // V1.5 §5.6 写入点第 4 条：原始状态入口同样同步关联义务
+    if (
+      finalTask.status === 'done' ||
+      finalTask.status === 'failed' ||
+      finalTask.status === 'cancelled' ||
+      finalTask.status === 'needs_you' ||
+      finalTask.status === 'review'
+    ) {
+      syncObligationsForTask(store, finalTask.projectId, finalTask.id)
+    }
+    return finalTask
   })
 }

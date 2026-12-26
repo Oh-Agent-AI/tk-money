@@ -6,6 +6,11 @@
  * 管家回合完成写 replied_at、任务签收 / 完成判定 satisfied、提示词注入）由包 D 接着做。
  */
 import { randomUUID } from 'node:crypto'
+import {
+  audienceReadableInTurn,
+  parseMessageAudience,
+  type MessageAudience
+} from '../../shared/orchestrator-audience'
 import type { AdeStore } from './store'
 import { nowIso, type SqlRow } from './store-shared'
 
@@ -270,4 +275,505 @@ export function markObligationNeedsFollowup(
       .run(at, obligationId)
   }
   return getObligationById(store, obligationId)
+}
+
+/** 宿主按事实确认满足（关联任务签收 / 完成，或问询回合成功）：写 satisfied_at；终态不覆盖。 */
+export function markObligationSatisfied(
+  store: AdeStore,
+  obligationId: string,
+  at: string = nowIso()
+): ManagerRequestObligation | null {
+  const current = getObligationById(store, obligationId)
+  if (!current) return null
+  if (TERMINAL_STATES.has(current.state)) return current
+  store.db
+    .prepare(
+      `UPDATE manager_request_obligations
+          SET state = 'satisfied', satisfied_at = ?, updated_at = ?
+        WHERE id = ?`
+    )
+    .run(at, at, obligationId)
+  return getObligationById(store, obligationId)
+}
+
+// ==================== 包 D：请求义务状态机（规格 §5.6 / §5.7） ====================
+
+/** 展示为「待跟进」的状态（answered 的纯回复不展示，规格 §5.6）。 */
+export const UNFINISHED_OBLIGATION_STATES: readonly ManagerRequestObligationState[] = [
+  'in_progress',
+  'needs_followup',
+  'waiting_ceo'
+]
+/** 管家提示词 / 开场简报最多列出的未完成请求条数 */
+export const OBLIGATION_PROMPT_LIMIT = 5
+/** 来源消息摘录上限（按字，省略号算在内） */
+export const OBLIGATION_EXCERPT_MAX_CHARS = 200
+/** 失败原因 / 备注类文本上限 */
+const OBLIGATION_REASON_MAX_CHARS = 300
+
+const OPEN_TASK_STATUSES: ReadonlySet<string> = new Set(['todo', 'running', 'review'])
+const OPEN_TURN_STATUSES: ReadonlySet<string> = new Set(['queued', 'running'])
+
+function clampObligationText(text: string, limit: number): string {
+  const normalized = text.trim().replace(/\s+/g, ' ')
+  const chars = [...normalized]
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : normalized
+}
+
+function teamMessageExists(store: AdeStore, projectId: string, messageId: string): boolean {
+  return Boolean(
+    store.db.prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?').get(messageId, projectId)
+  )
+}
+
+/**
+ * ceo_request 的来源团队消息 id（与 manager-executor 的 resolveDelegateSourceMessageId 同口径）：
+ * 1) 团队群聊触发时宿主已知占位团队消息 id（teamSourceMessageId，source_id 在发送完成后才回填）；
+ * 2) team_messages.id = ref；
+ * 3) team_messages(source_kind='message', source_id = ref)；
+ * 4) 都没有时退回 ref（bot 用户消息 id）。
+ */
+export function resolveCeoRequestSourceMessageId(
+  store: AdeStore,
+  projectId: string,
+  ref: string,
+  teamSourceMessageId?: string | null
+): string {
+  const trimmedRef = ref.trim()
+  if (teamSourceMessageId?.trim() && teamMessageExists(store, projectId, teamSourceMessageId.trim())) {
+    return teamSourceMessageId.trim()
+  }
+  if (trimmedRef && teamMessageExists(store, projectId, trimmedRef)) return trimmedRef
+  if (trimmedRef) {
+    const mapped = store.db
+      .prepare(
+        `SELECT id FROM team_messages
+          WHERE project_id = ? AND source_id = ? AND source_kind = 'message'
+          ORDER BY seq ASC LIMIT 1`
+      )
+      .get(projectId, trimmedRef) as { id?: string } | undefined
+    if (mapped?.id) return String(mapped.id)
+    // 私聊/直接发送的 bot 用户消息会投影成 source_kind='bot_message' 的团队消息行；
+    // 它同样是团队消息 id（正文在 bot_messages），作为同口径映射的补充。
+    const projected = store.db
+      .prepare(
+        `SELECT id FROM team_messages
+          WHERE project_id = ? AND source_id = ? AND source_kind = 'bot_message'
+          ORDER BY seq ASC LIMIT 1`
+      )
+      .get(projectId, trimmedRef) as { id?: string } | undefined
+    if (projected?.id) return String(projected.id)
+  }
+  return trimmedRef
+}
+
+/** 按 ceo_request 事件找义务：先看 payload.obligationId，再按来源消息映射反查。 */
+export function findObligationForCeoEvent(
+  store: AdeStore,
+  projectId: string,
+  event: { ref?: string | null; payloadJson?: string | null },
+  options: { teamSourceMessageId?: string | null } = {}
+): ManagerRequestObligation | null {
+  if (event.payloadJson) {
+    try {
+      const payload = JSON.parse(event.payloadJson) as { obligationId?: unknown }
+      if (typeof payload.obligationId === 'string' && payload.obligationId.trim()) {
+        const byId = getObligationById(store, payload.obligationId.trim())
+        if (byId && byId.projectId === projectId) return byId
+      }
+    } catch {
+      // payload 损坏时继续按来源消息反查
+    }
+  }
+  const ref = event.ref?.trim() ?? ''
+  if (!ref) return null
+  const sourceMessageId = resolveCeoRequestSourceMessageId(
+    store,
+    projectId,
+    ref,
+    options.teamSourceMessageId ?? null
+  )
+  return getObligationBySourceMessage(store, projectId, sourceMessageId)
+}
+
+export interface RecordObligationReplyInput {
+  obligationId: string
+  projectId?: string
+  /** 本回合 id：用于查 manager_action_ledger 里本回合已生效的动作（request_approval） */
+  turnId?: string | null
+  /** 模型本回合提出、需要 CEO 补充的问题 */
+  questions?: readonly string[]
+  at?: string
+}
+
+/**
+ * 管家回合以 completed 收尾（规格 §5.6 写入点第 2 条）：
+ * - 写 replied_at（不覆盖 satisfied / closed 终态）；
+ * - 有 links（来自真实委派）→ in_progress（不降回 answered）；
+ * - 无 links 且有 applied 的 request_approval 或 questions → waiting_ceo；
+ * - 否则 → answered。
+ */
+export function recordObligationReply(
+  store: AdeStore,
+  input: RecordObligationReplyInput
+): ManagerRequestObligation | null {
+  const current = getObligationById(store, input.obligationId)
+  if (!current) return null
+  if (input.projectId && current.projectId !== input.projectId) return null
+  const at = input.at ?? nowIso()
+  const repliedAt = current.repliedAt ?? at
+  if (TERMINAL_STATES.has(current.state)) {
+    if (current.repliedAt == null) {
+      store.db
+        .prepare('UPDATE manager_request_obligations SET replied_at = ?, updated_at = ? WHERE id = ?')
+        .run(repliedAt, at, current.id)
+    }
+    return getObligationById(store, current.id)
+  }
+  const links = listObligationLinks(store, current.id)
+  let appliedApproval = false
+  if (input.turnId) {
+    const rows = store.db
+      .prepare(
+        `SELECT DISTINCT action_kind FROM manager_action_ledger
+          WHERE project_id = ? AND turn_id = ? AND action_kind = 'request_approval'`
+      )
+      .all(current.projectId, input.turnId) as SqlRow[]
+    appliedApproval = rows.length > 0
+  }
+  const waitingCeo = appliedApproval || (input.questions?.length ?? 0) > 0
+  let nextState: ManagerRequestObligationState
+  if (links.length > 0) {
+    nextState = 'in_progress'
+  } else if (waitingCeo) {
+    nextState = 'waiting_ceo'
+  } else if (current.state === 'in_progress') {
+    // 不把 in_progress 降回 answered
+    nextState = 'in_progress'
+  } else {
+    nextState = 'answered'
+  }
+  store.db
+    .prepare(
+      `UPDATE manager_request_obligations
+          SET state = ?, replied_at = ?, updated_at = ?
+        WHERE id = ?`
+    )
+    .run(nextState, repliedAt, at, current.id)
+  return getObligationById(store, current.id)
+}
+
+/** 该义务是否还有未结束的关联工作：任务 todo / running / review，或未结束的成员回合。 */
+function obligationHasOpenWork(
+  store: AdeStore,
+  projectId: string,
+  obligationId: string,
+  excludeTurnId?: string
+): boolean {
+  for (const link of listObligationLinks(store, obligationId)) {
+    if (link.linkKind === 'task') {
+      const row = store.db
+        .prepare('SELECT status FROM tasks WHERE id = ? AND project_id = ?')
+        .get(link.linkRef, projectId) as { status?: string } | undefined
+      if (row?.status && OPEN_TASK_STATUSES.has(String(row.status))) return true
+      continue
+    }
+    if (link.linkKind === 'member_turn') {
+      if (excludeTurnId && link.linkRef === excludeTurnId) continue
+      const row = store.db
+        .prepare('SELECT status, task_id FROM member_work_turns WHERE id = ? AND project_id = ?')
+        .get(link.linkRef, projectId) as { status?: string; task_id?: string | null } | undefined
+      if (!row?.status || !OPEN_TURN_STATUSES.has(String(row.status))) continue
+      // 任务型回合所属任务已到终态时，回合不再算未结束（任务状态事实优先）
+      if (row.task_id) {
+        const taskRow = store.db
+          .prepare('SELECT status FROM tasks WHERE id = ? AND project_id = ?')
+          .get(String(row.task_id), projectId) as { status?: string } | undefined
+        if (taskRow?.status && !OPEN_TASK_STATUSES.has(String(taskRow.status))) continue
+      }
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 任务状态到达 done / failed / cancelled / needs_you / review 时同步关联义务（规格 §5.6 写入点第 4 条）：
+ * - review：保持 in_progress（等待验收）；
+ * - done 且没有其它未结束关联 → satisfied（写 satisfied_at）；
+ * - failed / cancelled / needs_you 且没有其它未结束关联 → needs_followup；
+ * - 有其它未结束关联 → 保持现状；终态（satisfied / closed）不覆盖。
+ */
+export function syncObligationsForTask(
+  store: AdeStore,
+  projectId: string,
+  taskId: string,
+  at: string = nowIso()
+): ManagerRequestObligation[] {
+  const task = store.getTask(taskId)
+  if (!task || task.projectId !== projectId) return []
+  const rows = store.db
+    .prepare(
+      `SELECT DISTINCT obligation_id FROM manager_obligation_links
+        WHERE project_id = ? AND link_kind = 'task' AND link_ref = ?`
+    )
+    .all(projectId, taskId) as Array<{ obligation_id?: string }>
+  const touched: ManagerRequestObligation[] = []
+  for (const row of rows) {
+    const obligationId = row.obligation_id ? String(row.obligation_id) : ''
+    if (!obligationId) continue
+    const current = getObligationById(store, obligationId)
+    if (!current || current.projectId !== projectId || TERMINAL_STATES.has(current.state)) continue
+    const status = String(task.status)
+    if (status === 'review') {
+      const updated = markObligationInProgress(store, current.id, at)
+      if (updated) touched.push(updated)
+      continue
+    }
+    if (status !== 'done' && status !== 'failed' && status !== 'cancelled' && status !== 'needs_you') continue
+    if (obligationHasOpenWork(store, projectId, current.id)) continue
+    const updated =
+      status === 'done'
+        ? markObligationSatisfied(store, current.id, at)
+        : markObligationNeedsFollowup(store, current.id, at)
+    if (updated) touched.push(updated)
+  }
+  return touched
+}
+
+export interface ObligationTurnSyncInput {
+  id: string
+  projectId: string
+  kind: 'task' | 'inquiry'
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
+  obligationId: string | null
+  taskId?: string | null
+}
+
+/**
+ * 成员回合收口时推进义务：
+ * - kind = inquiry 且 succeeded，且没有其它未结束关联 → satisfied（satisfied_at）；
+ * - failed / cancelled / uncertain，且没有其它未结束关联 → needs_followup；
+ * - 任务型回合 succeeded 不在这里判定（由任务状态同步决定，review 时保持 in_progress）；
+ * - 终态不覆盖。
+ */
+export function syncObligationsForTurn(
+  store: AdeStore,
+  turn: ObligationTurnSyncInput,
+  at: string = nowIso()
+): ManagerRequestObligation | null {
+  if (!turn.obligationId) return null
+  const current = getObligationById(store, turn.obligationId)
+  if (!current || current.projectId !== turn.projectId || TERMINAL_STATES.has(current.state)) return current
+  if (turn.status === 'succeeded') {
+    if (turn.kind !== 'inquiry') return current
+    if (obligationHasOpenWork(store, current.projectId, current.id, turn.id)) return current
+    return markObligationSatisfied(store, current.id, at)
+  }
+  if (turn.status === 'failed' || turn.status === 'cancelled' || turn.status === 'uncertain') {
+    if (obligationHasOpenWork(store, current.projectId, current.id, turn.id)) return current
+    return markObligationNeedsFollowup(store, current.id, at)
+  }
+  return current
+}
+
+// ==================== 读侧：来源摘录、可见性与提示词视图 ====================
+
+function obligationSourceExcerptText(
+  store: AdeStore,
+  projectId: string,
+  sourceMessageId: string
+): string | null {
+  const teamRow = store.db
+    .prepare('SELECT body, source_id FROM team_messages WHERE id = ? AND project_id = ?')
+    .get(sourceMessageId, projectId) as { body?: string | null; source_id?: string | null } | undefined
+  let body = teamRow?.body == null ? '' : String(teamRow.body).trim()
+  if (!body && teamRow?.source_id) {
+    const bot = store.db
+      .prepare('SELECT text FROM bot_messages WHERE id = ? AND project_id = ?')
+      .get(String(teamRow.source_id), projectId) as { text?: string } | undefined
+    body = bot?.text?.trim() ?? ''
+  }
+  if (!body) {
+    const bot = store.db
+      .prepare('SELECT text FROM bot_messages WHERE id = ? AND project_id = ?')
+      .get(sourceMessageId, projectId) as { text?: string } | undefined
+    body = bot?.text?.trim() ?? ''
+  }
+  if (!body) return null
+  return clampObligationText(body, OBLIGATION_EXCERPT_MAX_CHARS)
+}
+
+/** 来源消息在当前回合受众下是否可读（沿用 botMessageReadableInTurn 的 readableAudiences 口径）。 */
+export function isObligationSourceReadableInTurn(
+  store: AdeStore,
+  projectId: string,
+  sourceMessageId: string,
+  turnAudience: MessageAudience
+): boolean {
+  const teamRow = store.db
+    .prepare('SELECT audience FROM team_messages WHERE id = ? AND project_id = ?')
+    .get(sourceMessageId, projectId) as { audience?: string | null } | undefined
+  if (teamRow) {
+    return audienceReadableInTurn(parseMessageAudience(teamRow.audience, 'team'), turnAudience)
+  }
+  const botRow = store.db
+    .prepare('SELECT audience FROM bot_messages WHERE id = ? AND project_id = ?')
+    .get(sourceMessageId, projectId) as { audience?: string | null } | undefined
+  if (botRow) {
+    return audienceReadableInTurn(parseMessageAudience(botRow.audience, 'private'), turnAudience)
+  }
+  // 找不到来源消息时不展示（无法证明受众可读）
+  return false
+}
+
+export interface ObligationTaskView {
+  id: string
+  title: string
+  status: string
+}
+
+export interface ObligationView {
+  obligation: ManagerRequestObligation
+  excerpt: string | null
+  designatedMemberName: string | null
+  tasks: ObligationTaskView[]
+  /** 已尝试的成员回合数（member_turn 关联数） */
+  attemptCount: number
+  lastFailureReason: string | null
+}
+
+/** 组装展示用视图：来源摘录、指定成员名、关联任务、最近失败原因。只读。 */
+export function buildObligationView(store: AdeStore, obligation: ManagerRequestObligation): ObligationView {
+  const excerpt = obligationSourceExcerptText(store, obligation.projectId, obligation.sourceMessageId)
+  let designatedMemberName: string | null = null
+  if (obligation.designatedMemberId) {
+    const member = store.db
+      .prepare('SELECT display_name FROM team_members WHERE id = ? AND project_id = ?')
+      .get(obligation.designatedMemberId, obligation.projectId) as { display_name?: string } | undefined
+    designatedMemberName = member?.display_name?.trim() || null
+  }
+  const links = listObligationLinks(store, obligation.id)
+  const tasks: ObligationTaskView[] = []
+  for (const link of links) {
+    if (link.linkKind !== 'task') continue
+    const task = store.getTask(link.linkRef)
+    if (!task || task.projectId !== obligation.projectId) continue
+    tasks.push({ id: task.id, title: task.title, status: task.status })
+  }
+  const attemptCount = links.filter((link) => link.linkKind === 'member_turn').length
+
+  let lastFailureReason: string | null = null
+  const turnRows = store.db
+    .prepare(
+      `SELECT mwt.blocker_text, mwt.result_summary, mwt.status
+         FROM manager_obligation_links l
+         JOIN member_work_turns mwt ON mwt.id = l.link_ref AND mwt.project_id = l.project_id
+        WHERE l.obligation_id = ? AND l.link_kind = 'member_turn'
+        ORDER BY mwt.updated_at DESC, mwt.rowid DESC`
+    )
+    .all(obligation.id) as Array<{ blocker_text?: string | null; result_summary?: string | null; status?: string }>
+  for (const row of turnRows) {
+    const blocker = row.blocker_text == null ? '' : String(row.blocker_text).trim()
+    if (blocker) {
+      lastFailureReason = blocker
+      break
+    }
+  }
+  if (!lastFailureReason) {
+    for (const row of turnRows) {
+      const status = String(row.status ?? '')
+      const summary = row.result_summary == null ? '' : String(row.result_summary).trim()
+      if (summary && (status === 'failed' || status === 'cancelled' || status === 'uncertain')) {
+        lastFailureReason = summary
+        break
+      }
+    }
+  }
+  if (!lastFailureReason) {
+    for (const link of links) {
+      if (link.linkKind !== 'task') continue
+      const task = store.getTask(link.linkRef)
+      if (!task || task.projectId !== obligation.projectId) continue
+      if (task.status === 'failed' || task.status === 'needs_you') {
+        const reason = (task.blockedReason ?? task.errorMessage ?? '').trim()
+        if (reason) {
+          lastFailureReason = reason
+          break
+        }
+      }
+    }
+  }
+  if (lastFailureReason) {
+    lastFailureReason = clampObligationText(lastFailureReason, OBLIGATION_REASON_MAX_CHARS)
+  }
+
+  return {
+    obligation,
+    excerpt,
+    designatedMemberName,
+    tasks,
+    attemptCount,
+    lastFailureReason
+  }
+}
+
+export interface ListObligationViewsOptions {
+  turnAudience: MessageAudience
+  limit?: number
+}
+
+/**
+ * 本回合受众可读的未完成 CEO 请求（in_progress / needs_followup / waiting_ceo），
+ * 按 updated_at 倒序，最多 limit 条（默认 OBLIGATION_PROMPT_LIMIT）。
+ */
+export function listUnfinishedObligationViews(
+  store: AdeStore,
+  projectId: string,
+  options: ListObligationViewsOptions
+): ObligationView[] {
+  const limit = Math.max(1, Math.floor(options.limit ?? OBLIGATION_PROMPT_LIMIT))
+  const placeholders = UNFINISHED_OBLIGATION_STATES.map(() => '?').join(', ')
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM manager_request_obligations
+        WHERE project_id = ? AND state IN (${placeholders})
+        ORDER BY updated_at DESC, rowid DESC`
+    )
+    .all(projectId, ...UNFINISHED_OBLIGATION_STATES) as SqlRow[]
+  const views: ObligationView[] = []
+  for (const row of rows) {
+    const obligation = rowToObligation(row)
+    if (
+      !isObligationSourceReadableInTurn(
+        store,
+        projectId,
+        obligation.sourceMessageId,
+        options.turnAudience
+      )
+    ) {
+      continue
+    }
+    views.push(buildObligationView(store, obligation))
+    if (views.length >= limit) break
+  }
+  return views
+}
+
+/** 按关联（task / member_turn 等）找义务（事件文本附【原 CEO 请求】用）。 */
+export function listObligationsForLink(
+  store: AdeStore,
+  projectId: string,
+  linkKind: ManagerObligationLinkKind,
+  linkRef: string
+): ManagerRequestObligation[] {
+  const rows = store.db
+    .prepare(
+      `SELECT o.* FROM manager_obligation_links l
+         JOIN manager_request_obligations o ON o.id = l.obligation_id
+        WHERE l.project_id = ? AND l.link_kind = ? AND l.link_ref = ?
+        ORDER BY l.created_at ASC, l.rowid ASC`
+    )
+    .all(projectId, linkKind, linkRef) as SqlRow[]
+  return rows.map(rowToObligation)
 }
