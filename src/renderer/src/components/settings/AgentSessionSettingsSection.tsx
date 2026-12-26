@@ -13,21 +13,15 @@ const AGENT_SESSION_TOGGLES: {
   key: AgentSessionSettingsKey
   testId: string
   label: string
-}[] = [
-  { key: 'agentAutoName', testId: 'setting-agent-auto-name', label: '让 Agent 给新会话起标题' },
-  {
-    key: 'botSummarize',
-    testId: 'setting-bot-summarize',
-    label: '换会话前让 Agent 整理这段对话'
-  }
-]
+}[] = [{ key: 'agentAutoName', testId: 'setting-agent-auto-name', label: '让 Agent 给新会话起标题' }]
 
 /**
- * 设置 → 执行引擎 → 「Agent 会话」一节（spec §6.5 / §8.2 / §5.4）：
- * 两个开关，默认都开；打开设置时用 settings.get 读，切换时 settings.update。
+ * 设置 → 执行引擎 → 「Agent 会话」一节（spec §6.5 / §8.2）：
+ * 一个开关（换会话前整理摘要的开关随模型摘要一起退役，规格 §6.7），默认开；
+ * 打开设置时用 settings.get 读，切换时 settings.update。
  */
 export function AgentSessionSettingsSection() {
-  // 读取完成前按默认值显示（两个开关默认都开）
+  // 读取完成前按默认值显示（开关默认开）
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS)
   const [error, setError] = useState<string | null>(null)
 
@@ -50,10 +44,8 @@ export function AgentSessionSettingsSection() {
     setError(null)
     // 先按预期值显示，保存成功后以服务端返回为准；失败时读回真实值
     setSettings((prev) => ({ ...prev, [key]: checked }))
-    const patch: Partial<AppSettings> =
-      key === 'agentAutoName' ? { agentAutoName: checked } : { botSummarize: checked }
     try {
-      const next = await window.ade.settings.update(patch)
+      const next = await window.ade.settings.update({ [key]: checked })
       setSettings(next)
     } catch (err) {
       setError(extractErrorMessage(err))
@@ -74,7 +66,7 @@ export function AgentSessionSettingsSection() {
         </h3>
         <p className="text-[11px] text-fg-muted mt-0.5">
           引擎自带标题就用引擎的（如 MiniMax Code，只读一次接口），其余会话用第一条消息当标题，
-          不再单独问一次模型。换会话前的整理只在真的走到换会话线时做，只对常驻会话生效。两个开关默认都开。
+          不再单独问一次模型。新会话的开场简报由宿主从项目记录现取，不再调用模型整理。开关默认开。
         </p>
       </div>
       <div className="rounded-xl bg-surface border border-border p-3.5 space-y-2.5">

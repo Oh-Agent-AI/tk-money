@@ -1872,9 +1872,6 @@ export function createUtilityRuntime(options?: {
         if (typeof rec.agentAutoName === 'boolean') {
           patch.agentAutoName = rec.agentAutoName
         }
-        if (typeof rec.botSummarize === 'boolean') {
-          patch.botSummarize = rec.botSummarize
-        }
         return store.updateAppSettings(patch)
       }
 
