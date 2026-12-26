@@ -48,7 +48,12 @@ function normalizeForMatch(text: string): string {
 }
 
 function matchesAny(normalized: string, keywords: readonly string[]): boolean {
-  return keywords.some((keyword) => normalized.includes(normalizeForMatch(keyword)))
+  return keywords.some((keyword) => {
+    const needle = normalizeForMatch(keyword)
+    // 状态码只在作为独立数字出现时才算：「HTTP 401」是登录问题，「14290 tokens」「request 14031」不是
+    if (/^\d+$/.test(needle)) return new RegExp(`(^|[^0-9])${needle}([^0-9]|$)`).test(normalized)
+    return normalized.includes(needle)
+  })
 }
 
 const AUTH_KEYWORDS = [

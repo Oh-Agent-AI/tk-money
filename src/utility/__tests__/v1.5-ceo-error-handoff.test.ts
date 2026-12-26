@@ -244,6 +244,19 @@ describe('V1.5 CEO 错误解释器', () => {
       expect(JSON.stringify(explainManagerError(raw))).toBe(JSON.stringify(explainManagerError(raw)))
     }
   })
+
+  it('A14 状态码只在作为独立数字出现时才算：长数字里的 401 / 403 / 429 不触发翻译', () => {
+    for (const raw of ['prompt used 14290 tokens', 'request id 14031 rejected by upstream', 'trace 94011']) {
+      const explained = explainManagerError(raw)
+      expect(explained.summary).toBe('自动处理失败（引擎返回了无法识别的错误）')
+      expect(explained.hint).toBeNull()
+      expect(explained.detail).toBe(raw)
+    }
+    // 独立出现的状态码仍然算：前后不是数字即可（斜杠、冒号、空格都行）
+    expect(explainManagerError('HTTP/401').summary).toBe('管家引擎缺少登录授权或密钥')
+    expect(explainManagerError('upstream returned 403: forbidden').summary).toBe('管家引擎缺少登录授权或密钥')
+    expect(explainManagerError('status 429, retry later').summary).toBe('管家引擎的额度用完了')
+  })
 })
 
 // ==================== B. 暂停卡 ====================

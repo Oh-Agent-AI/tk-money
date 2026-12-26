@@ -168,7 +168,7 @@ pnpm run typecheck
 pnpm test v1.5-ceo-error-handoff
 pnpm test bot-manager-events manager-event-recovery manager-cost-gate
 pnpm test task-handoff task-discussion
-pnpm test v15-d5e-a08-a10-artifact-handoff v15-05d-d5-b01-b05-manager-loop
+pnpm test v15-05d-d5-a08-a10-artifact-handoff v15-05d-d5-b01-b05-manager-loop
 pnpm run build
 git diff --check
 ```
