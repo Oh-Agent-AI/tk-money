@@ -74,7 +74,7 @@
 
 ## 4. 实跑命令与结果
 
-所有命令在 worktree `/Users/em/project/tk-money/.worktrees/mao-c`，PATH 前缀：
+所有命令在 worktree `.worktrees/mao-c`，PATH 前缀：
 `export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"`
 
 | 命令 | 结果 |

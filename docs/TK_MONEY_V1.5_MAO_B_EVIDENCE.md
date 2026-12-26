@@ -133,7 +133,7 @@
 
 ## 3. 实际运行的命令与结果
 
-环境：`export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"`（所有命令均在 worktree `/Users/em/project/tk-money/.worktrees/mao-b` 中运行）。
+环境：`export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"`（所有命令均在 worktree `.worktrees/mao-b` 中运行）。
 
 | 命令 | 结果 |
 |---|---|

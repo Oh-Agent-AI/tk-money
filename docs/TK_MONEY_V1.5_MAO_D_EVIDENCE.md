@@ -34,7 +34,7 @@
 
 ## 三、实际运行的命令与结果
 
-（PATH 均先 `export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"`，在 `/Users/em/project/tk-money/.worktrees/mao-d` 执行。）
+（PATH 均先 `export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"`，在 `.worktrees/mao-d` 执行。）
 
 | 命令 | 结果 |
 |---|---|
