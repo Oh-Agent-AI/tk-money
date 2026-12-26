@@ -44,7 +44,9 @@ export const managerSettingsPolicyPatchSchema = z
     autoConfirmPlan: booleanPatch,
     autoReassignTasks: booleanPatch,
     autoCancelTasks: booleanPatch,
-    autoWriteMemory: booleanPatch
+    autoWriteMemory: booleanPatch,
+    // 蜂群调度包 B：并发上限 1–8；超出范围不在这里拒绝，读取方按夹取规则收进边界
+    maxConcurrentTaskRuns: limitPatch
   })
   .strict()
 

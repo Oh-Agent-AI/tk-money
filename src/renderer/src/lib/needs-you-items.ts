@@ -9,6 +9,10 @@ import type {
   Task,
   WorkbenchSummary
 } from '@shared/contracts'
+import {
+  MANAGER_DECISION_APPROVAL_KIND,
+  parseManagerDecisionApprovalPayload
+} from '@shared/manager-decision-contracts'
 
 export type NeedsYouKind = 'approval' | 'blocked' | 'failed' | 'review'
 
@@ -56,7 +60,8 @@ const APPROVAL_KIND_LABEL: Record<ApprovalKind, string> = {
   budget_override: '预算超限放行',
   captcha_or_2fa: '验证码 / 二次验证',
   first_spend: '首次投流放行',
-  workflow_decision: '工作流审批'
+  workflow_decision: '工作流审批',
+  manager_decision: '管家决策'
 }
 
 const AGENT_ROLE_LABEL: Record<AgentRole, string> = {
@@ -76,8 +81,10 @@ const FOOTAGE_PATTERN = /素材|实拍|footage|槽位/i
 export interface NeedsYouStoreActions {
   resolveApproval: (
     id: string,
-    decision: 'approved' | 'rejected',
-    note?: string
+    decision: 'approved' | 'rejected' | 'invalidated' | 'resolved',
+    note?: string,
+    /** 管家决策卡：选中的选项 key；其它审批卡不传 */
+    action?: string
   ) => Promise<void>
   selectTask: (taskId: string | null) => void
   runTaskExecutor: (
@@ -137,6 +144,43 @@ function approvalToItem(
   accountLabelById: Map<string, string>,
   actions: NeedsYouStoreActions
 ): NeedsYouItem {
+  if (appr.kind === MANAGER_DECISION_APPROVAL_KIND) {
+    const decision = parseManagerDecisionApprovalPayload(appr.payloadJson)
+    const itemActions: NeedsYouAction[] = (decision?.options ?? []).map((option) => ({
+      label: option.label,
+      variant: option.recommended ? 'primary' : 'default',
+      recommended: option.recommended === true,
+      act: (note) => actions.resolveApproval(appr.id, 'resolved', note, option.key)
+    }))
+    if (appr.taskId) {
+      const taskId = appr.taskId
+      itemActions.push({
+        label: '查看关联任务',
+        variant: 'default',
+        recommended: false,
+        act: () => actions.selectTask(taskId)
+      })
+    }
+    return {
+      id: `approval:${appr.id}`,
+      kind: 'approval',
+      urgency: 'normal',
+      title: appr.title,
+      summary: trimmedOr(decision?.detail ?? appr.detail, '请选择一项'),
+      createdAt: appr.createdAt,
+      taskId: appr.taskId,
+      accountLabel: appr.accountTrackId
+        ? accountLabelById.get(appr.accountTrackId) ?? null
+        : null,
+      skuLabel: null,
+      badges: [APPROVAL_KIND_LABEL[appr.kind]],
+      waitingOn: null,
+      artifactId: appr.artifactId,
+      screenshotPath: appr.screenshotPath,
+      keyResultImpact: null,
+      actions: itemActions
+    }
+  }
   const itemActions: NeedsYouAction[] = [
     {
       label: '批准放行',

@@ -10,7 +10,7 @@ import {
 } from './bot-sync'
 
 function status(state: BotStatus['state'], lastMessageId: string | null = null): BotStatus {
-  return { projectId: 'p1', state, activeTaskId: null, pendingPlanPreviewToken: null, lastMessageId }
+  return { projectId: 'p1', state, activeTaskId: null, activeTaskIds: [], pendingPlanPreviewToken: null, lastMessageId }
 }
 
 function message(id: string): BotMessage {

@@ -22,7 +22,7 @@ import {
   type ManagerErrorCode,
   type ManagerPolicy
 } from '../../shared/manager-contracts'
-import { defaultManagerPolicy } from '../db/manager-policy'
+import { defaultManagerPolicy, normalizeMaxConcurrentTaskRuns } from '../db/manager-policy'
 import type { AdeStore } from '../db/store'
 
 // ==================== 受保护操作（永远不自动授权） ====================
@@ -92,7 +92,12 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
     autoWriteMemory:
       override?.autoWriteMemory === undefined
         ? defaults.autoWriteMemory
-        : override.autoWriteMemory === true
+        : override.autoWriteMemory === true,
+    // 蜂群调度包 B：输出形状与持久化读取一致；override 的取值按同一夹取规则清洗
+    maxConcurrentTaskRuns:
+      override?.maxConcurrentTaskRuns === undefined
+        ? defaults.maxConcurrentTaskRuns
+        : normalizeMaxConcurrentTaskRuns(override.maxConcurrentTaskRuns)
   }
 }
 
@@ -295,9 +300,13 @@ export function authorizeManagerActionForTier(
     }
   }
 
-  // 受保护操作永远不自动/预授权；request_approval 只是登记审批请求，不是执行受保护操作本身
+  // 受保护操作永远不自动/预授权；request_approval / request_decision 只是登记待 CEO 裁决的请求，不是执行受保护操作本身
   const protectedOps = collectProtectedOperations(ctx)
-  if (protectedOps.length > 0 && envelope.action.kind !== 'request_approval') {
+  if (
+    protectedOps.length > 0 &&
+    envelope.action.kind !== 'request_approval' &&
+    envelope.action.kind !== 'request_decision'
+  ) {
     return {
       tier,
       allowed: false,

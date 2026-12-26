@@ -114,6 +114,10 @@ import {
   type ExecutorWorkerCollaboration
 } from '../db/worker-collaboration-wiring'
 
+/** 所选 Runtime 不可用或缺登录授权时，执行器在抛错与任务原因里用的原因前缀（项目级失败，蜂群调度包 B §5.2）。 */
+export const RUNTIME_UNAVAILABLE_ERROR_PREFIX = 'RUNTIME_UNAVAILABLE'
+
+
 /** 续跑闸门需要的输入（新增进展 / 对账 / 外部回执）；省略时只按原检查点确定性判定。 */
 export interface WorkerCheckpointResumeOptions {
   nowMs?: number
@@ -894,7 +898,7 @@ export async function runTaskExecutor(
     taskRuntimeResolution.priority <= 3 &&
     !taskRuntimeResolution.available
   ) {
-    const reason = `RUNTIME_UNAVAILABLE：${taskRuntimeResolution.reason ?? `所选 Runtime ${binding.runtimeId} 当前不可用`}（来源 ${taskRuntimeResolution.source}，拒绝静默降级到其他引擎）`
+    const reason = `${RUNTIME_UNAVAILABLE_ERROR_PREFIX}：${taskRuntimeResolution.reason ?? `所选 Runtime ${binding.runtimeId} 当前不可用`}（来源 ${taskRuntimeResolution.source}，拒绝静默降级到其他引擎）`
     store.transitionTask({
       taskId: task.id,
       toStatus: 'needs_you',

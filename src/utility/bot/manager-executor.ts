@@ -52,6 +52,8 @@ import {
   type PlanIssue
 } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
+import { createManagerDecisionCard, describeRoleBindingProposal } from './manager-decisions'
+import type { ManagerDecisionOption } from '../../shared/manager-decision-contracts'
 import { confirmPlan } from '../coordinator/planner'
 import type { ConfirmPlanResult } from '../../shared/contracts'
 import { planConfirmIssuesFromError, recordFailedConfirmAttempt } from './actions'
@@ -134,6 +136,7 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'review_delivery',
   'resolve_blocker',
   'request_approval',
+  'request_decision',
   'propose_memory',
   'team_member_invite',
   'team_member_deactivate',
@@ -536,6 +539,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return resolveTask(action.payload.taskId)?.projectId ?? null
         }
         case 'request_approval':
+        case 'request_decision':
         case 'propose_memory': {
           if (targetRef === projectId) return projectId
           return resolveTask(targetRef)?.projectId ?? null
@@ -592,6 +596,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return task ? managerTaskStateVersion(task) : null
         }
         case 'request_approval':
+        case 'request_decision':
         case 'propose_memory': {
           if (targetRef === projectId) return 0
           const task = resolveTask(targetRef)
@@ -2118,12 +2123,77 @@ function performManagerAction(
     }
 
     case 'request_approval': {
+      // 兼容旧动作：二选一审批收敛成同一套决策记录与决策卡。
       const taskId = findLastTaskId(store, projectId, envelope.targetRef)
-      appendNeedsYou(store, projectId, {
-        text: `Manager 请求 CEO 审批：${action.payload.subject}\n${action.payload.detail}\n理由：${envelope.reason}`,
-        ...(taskId ? { actions: [openTaskAction(taskId)], taskId } : {})
+      const proposal = action.payload.proposal ?? null
+      const approveOption: ManagerDecisionOption = {
+        key: 'approve',
+        label: proposal ? '批准并切换' : '批准',
+        detail: proposal
+          ? describeRoleBindingProposal(proposal)
+          : '同意这个请求，管家会按该请求继续。',
+        recommended: true,
+        ...(proposal ? { proposal } : {})
+      }
+      const rejectOption: ManagerDecisionOption = {
+        key: 'reject',
+        label: '驳回',
+        detail: '不采纳这个请求；可填写补充说明告诉管家原因。'
+      }
+      const decision = createManagerDecisionCard({
+        store,
+        projectId,
+        taskId,
+        decisionKind: 'request_approval',
+        subject: action.payload.subject,
+        detail: action.payload.detail,
+        reason: envelope.reason,
+        options: [approveOption, rejectOption],
+        managerActionId: envelope.actionId
       })
-      return applied(`已向 CEO 提交审批请求：${action.payload.subject}`)
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已向 CEO 提交审批请求：${action.payload.subject}`,
+          data: {
+            kind: 'decision_request',
+            decisionKind: 'request_approval',
+            approvalId: decision.approval.id,
+            messageId: decision.message.id
+          }
+        },
+        wakeWorkflow: false
+      }
+    }
+
+    case 'request_decision': {
+      const taskId = findLastTaskId(store, projectId, envelope.targetRef)
+      const decision = createManagerDecisionCard({
+        store,
+        projectId,
+        taskId,
+        decisionKind: 'request_decision',
+        subject: action.payload.subject,
+        detail: action.payload.detail,
+        reason: envelope.reason,
+        options: action.payload.options,
+        managerActionId: envelope.actionId
+      })
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已向 CEO 提交决策请求：${action.payload.subject}`,
+          data: {
+            kind: 'decision_request',
+            decisionKind: 'request_decision',
+            approvalId: decision.approval.id,
+            messageId: decision.message.id
+          }
+        },
+        wakeWorkflow: false
+      }
     }
 
     case 'propose_memory': {

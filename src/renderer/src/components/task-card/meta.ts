@@ -157,6 +157,10 @@ export const APPROVAL_STATUS_META: Record<ApprovalStatus, { label: string; class
   invalidated: {
     label: '已失效（需重新审批）',
     className: 'bg-danger-surface text-danger-fg border-danger-fg/30'
+  },
+  resolved: {
+    label: '已裁决',
+    className: 'bg-success-surface text-success-fg border-success-fg/30'
   }
 }
 

@@ -6,6 +6,7 @@ import type {
   BotPreFlightIssue,
   PlanPreview
 } from '../../shared/contracts'
+import type { ManagerDecisionOption } from '../../shared/manager-decision-contracts'
 import {
   audienceAtLeast,
   parseMessageAudience,
@@ -25,6 +26,8 @@ export interface BuildActionInput {
   taskId?: string | null
   approvalId?: string | null
   orderId?: string | null
+  decisionKey?: string | null
+  decisionDetail?: string | null
 }
 
 export function buildAction(input: BuildActionInput): BotAction {
@@ -35,7 +38,9 @@ export function buildAction(input: BuildActionInput): BotAction {
     type: input.type,
     taskId: input.taskId ?? null,
     approvalId: input.approvalId ?? null,
-    ...(input.orderId ? { orderId: input.orderId } : {})
+    ...(input.orderId ? { orderId: input.orderId } : {}),
+    ...(input.decisionKey ? { decisionKey: input.decisionKey } : {}),
+    ...(input.decisionDetail ? { decisionDetail: input.decisionDetail } : {})
   }
 }
 
@@ -82,6 +87,22 @@ export function approveRetroAction(): BotAction {
 
 export function rejectRetroAction(): BotAction {
   return buildAction({ type: 'reject_retro', label: '需要修改' })
+}
+
+/** 管家决策卡的选项动作：选择写到 approvalId 对应的决策记录上，由宿主统一裁决。 */
+export function chooseDecisionAction(
+  approvalId: string,
+  option: ManagerDecisionOption,
+  recommended = option.recommended === true
+): BotAction {
+  return buildAction({
+    type: 'choose_decision',
+    label: option.label,
+    recommended,
+    approvalId,
+    decisionKey: option.key,
+    decisionDetail: option.detail ?? null
+  })
 }
 
 export interface AppendBotMessageInput {

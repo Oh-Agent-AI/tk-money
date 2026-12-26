@@ -59,7 +59,8 @@ function installBotWindow(options: {
   const listMock = vi.fn(options.listImpl)
   const statusMock = vi.fn(async () => ({
     state: options.statusState ?? 'idle',
-    activeTaskId: null
+    activeTaskId: null,
+    activeTaskIds: []
   }))
   vi.stubGlobal('window', {
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },

@@ -265,7 +265,7 @@ export interface AdeWorkflowItemView {
     /** 05D D4 复审修正 D4-01：这次停靠点的确认卡；null = 宿主还没有为这次停靠补卡。 */
     readonly approvalId: string | null
     /** 确认卡的状态：pending = 等人裁决；approved / rejected = 人已裁决；null = 没有卡。 */
-    readonly approvalStatus: 'pending' | 'approved' | 'rejected' | 'invalidated' | null
+    readonly approvalStatus: 'pending' | 'approved' | 'rejected' | 'invalidated' | 'resolved' | null
   }
 }
 

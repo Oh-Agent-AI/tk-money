@@ -16,6 +16,23 @@ export const DEFAULT_MANAGER_ENABLED = true
 export const DEFAULT_MAX_RECOVERY_ATTEMPTS = 3
 /** 产品默认的计划补丁累计新增任务数上限：防失控护栏，CEO 调成 0 即不能新增任务 */
 export const DEFAULT_MAX_ADDITIONAL_TASKS = 20
+/** 产品默认的 Project Loop 并发上限（蜂群调度包 B）：同时执行的正式任务数，默认 2，真机实测后再调 */
+export const DEFAULT_MAX_CONCURRENT_TASK_RUNS = 2
+/** 并发上限的合法范围：超出夹到边界（0 → 1、10 → 8），不回默认值 */
+export const MIN_MAX_CONCURRENT_TASK_RUNS = 1
+export const MAX_MAX_CONCURRENT_TASK_RUNS = 8
+
+/**
+ * 并发上限的读取规则（蜂群调度包 B）：取整；不是有限数（含 NaN、Infinity、缺键）按产品默认；
+ * 超出 1–8 夹到边界。最小权限回落不是在这里给 1，而是 minimalPermissionSettings 显式带 1。
+ */
+export function normalizeMaxConcurrentTaskRuns(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_MAX_CONCURRENT_TASK_RUNS
+  const floored = Math.floor(value)
+  if (floored < MIN_MAX_CONCURRENT_TASK_RUNS) return MIN_MAX_CONCURRENT_TASK_RUNS
+  if (floored > MAX_MAX_CONCURRENT_TASK_RUNS) return MAX_MAX_CONCURRENT_TASK_RUNS
+  return floored
+}
 
 export interface ManagerSettings {
   /** 是否让对话回合走 Manager 路径；关闭时保持既有意图分类路径 */
@@ -33,7 +50,7 @@ export function managerSettingsKey(projectId: string): string {
   return `${KEY_PREFIX}${projectId.trim()}`
 }
 
-/** 产品默认策略：自动动作开关全开（含计划自动确认与任务级改派/取消），两个上限取正数（规格 §2.1） */
+/** 产品默认策略：自动动作开关全开（含计划自动确认与任务级改派/取消），上限取正数（规格 §2.1；并发上限默认 2 见蜂群调度包 B） */
 export function defaultManagerPolicy(): ManagerPolicy {
   return {
     autoDispatchApprovedTasks: true,
@@ -46,7 +63,8 @@ export function defaultManagerPolicy(): ManagerPolicy {
     autoConfirmPlan: true,
     autoReassignTasks: true,
     autoCancelTasks: true,
-    autoWriteMemory: true
+    autoWriteMemory: true,
+    maxConcurrentTaskRuns: DEFAULT_MAX_CONCURRENT_TASK_RUNS
   }
 }
 
@@ -67,7 +85,9 @@ function minimalPermissionSettings(): ManagerSettings {
       autoConfirmPlan: false,
       autoReassignTasks: false,
       autoCancelTasks: false,
-      autoWriteMemory: false
+      autoWriteMemory: false,
+      // 蜂群调度包 B：记录损坏、项目归属无效时并发上限回到今天的逐个执行（基底缺键由这里显式给 1）
+      maxConcurrentTaskRuns: 1
     },
     revision: 0,
     updatedAt: ''
@@ -137,7 +157,12 @@ function parseSettings(raw: unknown): ManagerSettings {
         policyRaw.autoCancelTasks === undefined ? true : asBoolean(policyRaw.autoCancelTasks),
       // 管家写记忆（V1.5）：同理，旧记录缺这个键读作默认开启
       autoWriteMemory:
-        policyRaw.autoWriteMemory === undefined ? true : asBoolean(policyRaw.autoWriteMemory)
+        policyRaw.autoWriteMemory === undefined ? true : asBoolean(policyRaw.autoWriteMemory),
+      // 蜂群调度包 B：同理，旧记录缺这个键读作产品默认 2；存值按夹取规则收进 1–8
+      maxConcurrentTaskRuns:
+        policyRaw.maxConcurrentTaskRuns === undefined
+          ? DEFAULT_MAX_CONCURRENT_TASK_RUNS
+          : normalizeMaxConcurrentTaskRuns(policyRaw.maxConcurrentTaskRuns)
     }
   }
 }
@@ -191,7 +216,8 @@ export function updateManagerSettings(
       autoConfirmPlan: mergedPolicy.autoConfirmPlan === true,
       autoReassignTasks: mergedPolicy.autoReassignTasks === true,
       autoCancelTasks: mergedPolicy.autoCancelTasks === true,
-      autoWriteMemory: mergedPolicy.autoWriteMemory === true
+      autoWriteMemory: mergedPolicy.autoWriteMemory === true,
+      maxConcurrentTaskRuns: normalizeMaxConcurrentTaskRuns(mergedPolicy.maxConcurrentTaskRuns)
     }
   }
 

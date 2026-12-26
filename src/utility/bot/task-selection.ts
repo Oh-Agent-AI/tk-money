@@ -25,35 +25,6 @@ export function dependencySatisfied(store: AdeStore, task: Task): boolean {
   return evaluateDependency(store, task).satisfied
 }
 
-export function skipCancelledBranches(store: AdeStore, projectId: string): Task[] {
-  const skipped: Task[] = []
-  let changed = true
-  while (changed) {
-    changed = false
-    const tasks = store.listTasks(projectId)
-    const byId = new Map(tasks.map((t) => [t.id, t]))
-    for (const task of tasks) {
-      if (task.status !== 'todo') continue
-      const dependencies = resolveTaskDependencies(store, task)
-      if (dependencies.length !== 1) continue
-      const parent = byId.get(dependencies[0].upstreamTaskId)
-      if (parent && parent.status === 'cancelled') {
-        store.transitionTask({
-          taskId: task.id,
-          toStatus: 'cancelled',
-          actor: 'bot',
-          reason: `上游任务「${parent.title}」已取消，跳过该任务`
-        })
-        const cancelled = store.getTask(task.id)
-        if (cancelled) skipped.push(cancelled)
-        changed = true
-        break
-      }
-    }
-  }
-  return skipped
-}
-
 /** Role dispatch can run, and a generic text task has a usable agent binding. */
 export function automaticRunAllowed(store: AdeStore, task: Task): boolean {
   if (!canAutoExecute(task)) return false

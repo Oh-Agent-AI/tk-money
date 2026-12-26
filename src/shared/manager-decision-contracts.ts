@@ -1,0 +1,189 @@
+/**
+ * 管家决策卡（ZCode 式 pending interaction）的共享契约。
+ *
+ * 一次决策是一等持久化记录（approvals 表 kind = manager_decision）：
+ * - 请求带结构化选项（key / label / detail / recommended / 可选宿主执行 proposal）；
+ * - 消息卡片锚定到一条 needs_you 消息，动作只是选项的投影（approvalId + decisionKey）；
+ * - 第一次裁决为准；宿主把选择、备注与执行结果写回 payload_json.response，并唤醒管家。
+ */
+import type { AgentRole } from './contracts'
+import type { RuntimeProviderId } from './runtime-descriptors'
+
+export const MANAGER_DECISION_APPROVAL_KIND = 'manager_decision' as const
+
+/** 选项可携带的结构化变更：CEO 选中该项后由宿主执行。当前只支持角色执行引擎绑定。 */
+export type ManagerApprovalProposal = {
+  kind: 'role_binding'
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+}
+
+export interface ManagerDecisionOption {
+  /** 选项稳定 key（同一决策内唯一） */
+  key: string
+  /** 按钮上的动作名称（中文，写清动作与对象） */
+  label: string
+  /** 选项说明：影响、代价、后果（界面显示在选项下方） */
+  detail?: string
+  /** 推荐项（界面主按钮样式） */
+  recommended?: boolean
+  /** 选中该选项后由宿主执行的结构化变更；只记录选择时省略 */
+  proposal?: ManagerApprovalProposal
+}
+
+export interface RequestDecisionPayload {
+  subject: string
+  detail: string
+  options: ManagerDecisionOption[]
+}
+
+export interface RequestApprovalPayload {
+  subject: string
+  detail: string
+  proposal?: ManagerApprovalProposal
+}
+
+export type ManagerDecisionKind = 'request_decision' | 'request_approval'
+
+export interface ManagerDecisionEffect {
+  kind: 'role_binding'
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+  from: string
+  to: string
+}
+
+export interface ManagerDecisionResponse {
+  optionKey: string
+  optionLabel: string
+  optionDetail?: string
+  note: string | null
+  decidedAt: string
+  actor: string
+  effect: ManagerDecisionEffect | null
+}
+
+export interface ManagerDecisionApprovalPayload {
+  v: 1
+  decisionKind: ManagerDecisionKind
+  managerActionId: string
+  reason: string
+  subject: string
+  detail: string
+  options: ManagerDecisionOption[]
+  messageId?: string | null
+  response?: ManagerDecisionResponse
+  /** 选中选项的 proposal 在执行前缓存，便于对账时还原原始请求（不来自模型） */
+  selectedProposal?: ManagerApprovalProposal | null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function parseProposal(raw: unknown): ManagerApprovalProposal | undefined | null {
+  if (raw == null) return undefined
+  if (!isRecord(raw) || raw.kind !== 'role_binding') return null
+  if (typeof raw.agentRole !== 'string' || typeof raw.runtimeId !== 'string') return null
+  return {
+    kind: 'role_binding',
+    agentRole: raw.agentRole as AgentRole,
+    runtimeId: raw.runtimeId as RuntimeProviderId
+  }
+}
+
+/** 解析决策卡审批记录的负载；形状不完整返回 null（不当作可执行决策）。 */
+export function parseManagerDecisionApprovalPayload(
+  payloadJson: string | null | undefined
+): ManagerDecisionApprovalPayload | null {
+  if (!payloadJson) return null
+  let raw: unknown
+  try {
+    raw = JSON.parse(payloadJson) as unknown
+  } catch {
+    return null
+  }
+  if (!isRecord(raw) || raw.v !== 1) return null
+  if (raw.decisionKind !== 'request_decision' && raw.decisionKind !== 'request_approval') return null
+  if (typeof raw.subject !== 'string' || typeof raw.detail !== 'string') return null
+  if (typeof raw.managerActionId !== 'string') return null
+  if (typeof raw.reason !== 'string') return null
+  if (!Array.isArray(raw.options)) return null
+  const options: ManagerDecisionOption[] = []
+  const seen = new Set<string>()
+  for (const item of raw.options) {
+    if (!isRecord(item)) return null
+    if (typeof item.key !== 'string' || !item.key.trim()) return null
+    if (typeof item.label !== 'string' || !item.label.trim()) return null
+    if (seen.has(item.key)) return null
+    seen.add(item.key)
+    if (item.detail !== undefined && typeof item.detail !== 'string') return null
+    if (item.recommended !== undefined && typeof item.recommended !== 'boolean') return null
+    const proposal = parseProposal(item.proposal)
+    if (proposal === null) return null
+    options.push({
+      key: item.key,
+      label: item.label,
+      ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
+      ...(typeof item.recommended === 'boolean' ? { recommended: item.recommended } : {}),
+      ...(proposal ? { proposal } : {})
+    })
+  }
+  if (options.length === 0) return null
+
+  let response: ManagerDecisionResponse | undefined
+  if (raw.response !== undefined) {
+    if (!isRecord(raw.response)) return null
+    const r = raw.response
+    if (typeof r.optionKey !== 'string' || typeof r.optionLabel !== 'string') return null
+    if (typeof r.decidedAt !== 'string' || typeof r.actor !== 'string') return null
+    const effectRaw = r.effect
+    let effect: ManagerDecisionEffect | null = null
+    if (effectRaw != null) {
+      if (!isRecord(effectRaw)) return null
+      if (
+        effectRaw.kind !== 'role_binding' ||
+        typeof effectRaw.agentRole !== 'string' ||
+        typeof effectRaw.runtimeId !== 'string' ||
+        typeof effectRaw.from !== 'string' ||
+        typeof effectRaw.to !== 'string'
+      ) {
+        return null
+      }
+      effect = {
+        kind: 'role_binding',
+        agentRole: effectRaw.agentRole as AgentRole,
+        runtimeId: effectRaw.runtimeId as RuntimeProviderId,
+        from: effectRaw.from,
+        to: effectRaw.to
+      }
+    }
+    response = {
+      optionKey: r.optionKey,
+      optionLabel: r.optionLabel,
+      ...(typeof r.optionDetail === 'string' ? { optionDetail: r.optionDetail } : {}),
+      note: typeof r.note === 'string' ? r.note : null,
+      decidedAt: r.decidedAt,
+      actor: r.actor,
+      effect
+    }
+  }
+
+  const selectedProposal = parseProposal(raw.selectedProposal)
+  if (selectedProposal === null) return null
+
+  return {
+    v: 1,
+    decisionKind: raw.decisionKind,
+    managerActionId: raw.managerActionId,
+    reason: raw.reason,
+    subject: raw.subject,
+    detail: raw.detail,
+    options,
+    ...(typeof raw.messageId === 'string' || raw.messageId === null
+      ? { messageId: raw.messageId }
+      : {}),
+    ...(response ? { response } : {}),
+    ...(selectedProposal ? { selectedProposal } : {})
+  }
+}

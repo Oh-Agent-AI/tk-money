@@ -568,6 +568,55 @@ describe('Main Security & Browser Regression Suite', () => {
         warnSpy.mockRestore()
       }
     })
+
+    it('caches decrypted plaintext in memory so repeated reads hit safeStorage once per process', () => {
+      const dir = createTempDir()
+      const secretsFile = join(dir, 'secrets.json')
+      mockState.safeStorage.isEncryptionAvailable.mockReturnValue(true)
+      const writer = new SecretsStore(secretsFile)
+      writer.set('DEEPSEEK_API_KEY', 'sk-test')
+      mockState.safeStorage.decryptString.mockClear()
+
+      // set() already has the plaintext in hand; reading back must not ask the keychain.
+      expect(writer.getPlaintext('DEEPSEEK_API_KEY')).toBe('sk-test')
+      expect(mockState.safeStorage.decryptString).not.toHaveBeenCalled()
+
+      // A fresh instance simulates the next app run: the first read goes through
+      // safeStorage once, later reads reuse the in-memory cache.
+      const store = new SecretsStore(secretsFile)
+      expect(store.getPlaintext('DEEPSEEK_API_KEY')).toBe('sk-test')
+      expect(store.getPlaintext('DEEPSEEK_API_KEY')).toBe('sk-test')
+      expect(store.getPlaintext('DEEPSEEK_API_KEY')).toBe('sk-test')
+      expect(mockState.safeStorage.decryptString).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps the memory cache coherent across set/delete and does not cache decrypt failures', () => {
+      const dir = createTempDir()
+      const secretsFile = join(dir, 'secrets.json')
+      mockState.safeStorage.isEncryptionAvailable.mockReturnValue(true)
+      const store = new SecretsStore(secretsFile)
+      store.set('DEEPSEEK_API_KEY', 'first')
+      mockState.safeStorage.decryptString.mockClear()
+
+      store.set('DEEPSEEK_API_KEY', 'second')
+      expect(store.getPlaintext('DEEPSEEK_API_KEY')).toBe('second')
+      expect(mockState.safeStorage.decryptString).not.toHaveBeenCalled()
+
+      store.delete('DEEPSEEK_API_KEY')
+      expect(store.getPlaintext('DEEPSEEK_API_KEY')).toBeNull()
+
+      const seeded = new SecretsStore(secretsFile)
+      seeded.set('OTHER_KEY', 'value')
+
+      const reader = new SecretsStore(secretsFile)
+      mockState.safeStorage.decryptString.mockClear()
+      mockState.safeStorage.decryptString.mockImplementationOnce(() => {
+        throw new Error('keychain prompt denied')
+      })
+      expect(() => reader.getPlaintext('OTHER_KEY')).toThrow('keychain prompt denied')
+      expect(reader.getPlaintext('OTHER_KEY')).toBe('value')
+      expect(mockState.safeStorage.decryptString).toHaveBeenCalledTimes(2)
+    })
   })
 
   describe('Bug 5: AccountBrowserManager async attach() race condition', () => {

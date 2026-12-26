@@ -20,6 +20,10 @@ import {
   resolveApproval
 } from '../db/approvals'
 import type { AdeStore } from '../db/store'
+import {
+  MANAGER_DECISION_APPROVAL_KIND,
+  respondManagerDecision
+} from './manager-decisions'
 import type { PendingReview } from '../workflow/run'
 
 export const WORKFLOW_DECISION_APPROVAL_KIND = 'workflow_decision' as const
@@ -378,7 +382,7 @@ export interface ApprovalResolveDeps {
 
 export interface ApprovalResolveInput {
   readonly approvalId: string
-  readonly status: 'approved' | 'rejected' | 'invalidated'
+  readonly status: 'approved' | 'rejected' | 'invalidated' | 'resolved'
   readonly note?: string
   /** 工作流审批：人选的动作，必须是停靠点给出的动作之一。 */
   readonly action?: string
@@ -394,6 +398,24 @@ export async function resolveApprovalRequest(deps: ApprovalResolveDeps, input: A
   const { store } = deps
   const existing = getApproval(store, input.approvalId)
   if (!existing) throw new Error(`Approval not found: ${input.approvalId}`)
+  if (existing.kind === MANAGER_DECISION_APPROVAL_KIND) {
+    if (input.status === 'invalidated') {
+      throw new Error('管家决策不能撤销：请直接选择一个选项')
+    }
+    const optionKey = input.action?.trim()
+    if (!optionKey) {
+      throw new Error('管家决策必须指定要选择的选项（action），不能只传批准或驳回')
+    }
+    return respondManagerDecision(store, {
+      approvalId: existing.id,
+      optionKey,
+      note: input.note,
+      actor: 'ceo'
+    }).approval
+  }
+  if (input.status === 'resolved') {
+    throw new Error('只有管家决策卡可以使用 resolved 裁决')
+  }
   const payload = parseWorkflowDecisionApproval(existing)
   if (!payload) return resolveApproval(store, input.approvalId, input.status, input.note)
   if (input.status === 'invalidated') {

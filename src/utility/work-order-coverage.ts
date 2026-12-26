@@ -842,6 +842,7 @@ export function simulateWorkOrderPatch(
   const criterionIdSet = new Set(input.criteria.map((criterion) => criterion.id))
   const taskChanges: WorkOrderPatchTaskChange[] = []
   const linkChanges: WorkOrderPatchLinkChange[] = []
+  // 蜂群调度 V0.2 起不再产生级联取消；保留空数组以维持契约与旧审计记录的读取口径（见 shared/work-order-coverage-contracts.ts）
   const cascadedTaskIds: string[] = []
   let linkSeq = 0
   let currentOperationIndex = -1
@@ -852,7 +853,12 @@ export function simulateWorkOrderPatch(
     return task
   }
 
-  const cancelTree = (taskId: string, kind: 'cancelled' | 'skipped' | 'replaced', reason: string): void => {
+  /**
+   * 蜂群调度 V0.2：取消一个任务只取消它自己，不再级联取消待开始的后代。
+   * 下游留在待办，由依赖闸挡住并在看板上显示「上游已取消」；改依赖、补任务还是明确取消，
+   * 交给管家（或人）决定。`cascadedTaskIds` 恒为空数组（字段保留，用来读旧审计记录）。
+   */
+  const cancelOne = (taskId: string, kind: 'cancelled' | 'skipped' | 'replaced', reason: string): void => {
     const task = requireTask(taskId)
     if (task.status === 'done' || task.status === 'cancelled') {
       failCoverage(C.PATCH_TASK_STATE_INVALID, '任务 ' + taskId + ' 当前状态为 ' + task.status + '，不能通过覆盖补丁取消', {
@@ -863,30 +869,6 @@ export function simulateWorkOrderPatch(
     const fromStatus = task.status
     task.status = 'cancelled'
     taskChanges.push({ operationIndex: currentOperationIndex, taskId, title: task.title, kind, fromStatus, toStatus: 'cancelled', reason })
-    const queue: string[] = [taskId]
-    while (queue.length > 0) {
-      const parentId = queue.shift() as string
-      for (const child of simTasks.values()) {
-        const childDependencies = dependencyTaskIdsOf(child)
-        if (!childDependencies.includes(parentId)) continue
-        if (childDependencies.length > 1) continue
-        if (child.status !== 'todo') continue
-        const childFrom = child.status
-        child.status = 'cancelled'
-        cascadedTaskIds.push(child.id)
-        taskChanges.push({
-          operationIndex: currentOperationIndex,
-          taskId: child.id,
-          title: child.title,
-          kind: 'cascaded_cancelled',
-          fromStatus: childFrom,
-          toStatus: 'cancelled',
-          causedByTaskId: parentId,
-          reason: '上游任务已取消，隐式取消待开始后代'
-        })
-        queue.push(child.id)
-      }
-    }
   }
 
   for (let operationIndex = 0; operationIndex < patch.operations.length; operationIndex += 1) {
@@ -896,7 +878,7 @@ export function simulateWorkOrderPatch(
       case 'cancel_task':
       case 'skip_task': {
         const reason = operation.reason?.trim() || patch.reason
-        cancelTree(operation.taskId, operation.type === 'skip_task' ? 'skipped' : 'cancelled', reason)
+        cancelOne(operation.taskId, operation.type === 'skip_task' ? 'skipped' : 'cancelled', reason)
         break
       }
       case 'replace_task': {
@@ -918,10 +900,10 @@ export function simulateWorkOrderPatch(
           failCoverage(C.PATCH_TASK_ALREADY_LINKED, '替代任务已经有 TaskLink: ' + replacement.id)
         }
         if (isAncestorOf(simTasks, replacement.id, operation.taskId)) {
-          failCoverage(C.PATCH_REPLACEMENT_INVALID, '替代任务是原任务的后代，会被级联取消')
+          failCoverage(C.PATCH_REPLACEMENT_INVALID, '替代任务是原任务的后代，依赖已取消的原任务，无法执行')
         }
         const reason = operation.reason?.trim() || patch.reason
-        cancelTree(operation.taskId, 'replaced', reason)
+        cancelOne(operation.taskId, 'replaced', reason)
         const oldLink = linkByTask.get(operation.taskId)
         if (oldLink) {
           linkByTask.delete(operation.taskId)

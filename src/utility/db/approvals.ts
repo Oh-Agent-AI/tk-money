@@ -111,6 +111,12 @@ export function resolveApproval(
   if (!existing) {
     throw new Error(`Approval not found: ${approvalId}`)
   }
+  if (existing.kind === 'manager_decision' && status !== 'resolved' && status !== 'invalidated') {
+    throw new Error('管家决策请通过选项裁决（状态 resolved + 选项 key），不能直接批准或驳回')
+  }
+  if (status === 'resolved' && existing.kind !== 'manager_decision') {
+    throw new Error('只有管家决策卡可以使用 resolved 状态')
+  }
   if (existing.status === 'invalidated' && status === 'approved') {
     // 工作流审批卡（05D D4）：新的停靠有自己的卡，人到任务详情里对当前的待审内容重新确认
     const next =
@@ -181,10 +187,18 @@ export function resolveApproval(
       actor: 'user',
       action: `approval.${status}`,
       eventType: `approval_${status}`,
-      decision: status === 'approved' ? 'allowed' : 'blocked',
+      decision: status === 'approved' || status === 'resolved' ? 'allowed' : 'blocked',
       reason:
         note ??
-        `审批${status === 'approved' ? '通过' : status === 'invalidated' ? '失效' : '驳回'}: ${existing.title}`,
+        `审批${
+          status === 'approved'
+            ? '通过'
+            : status === 'invalidated'
+              ? '失效'
+              : status === 'resolved'
+                ? '已裁决'
+                : '驳回'
+        }: ${existing.title}`,
       before: { status: existing.status },
       after: { status },
       metadata: {

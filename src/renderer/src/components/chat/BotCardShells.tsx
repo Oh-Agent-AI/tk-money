@@ -29,6 +29,9 @@ export function BotCardActions({
     (action) => action.type === 'reject_publish' || action.type === 'reject_retro'
   )
   const hasRejectRetro = message.actions.some((action) => action.type === 'reject_retro')
+  const decisionActions = message.actions.filter((action) => action.type === 'choose_decision')
+  const otherActions = message.actions.filter((action) => action.type !== 'choose_decision')
+  const hasDecision = decisionActions.length > 0
 
   const runAction = (action: BotAction) => {
     if (action.type === 'open_task') {
@@ -51,30 +54,65 @@ export function BotCardActions({
 
   return (
     <div data-testid="bot-card-actions" className="space-y-1.5 pt-1.5">
-      {hasRejectAction && (
+      {(hasDecision || hasRejectAction) && (
         <input
           type="text"
           value={note}
           onChange={(e) => setNote(e.target.value)}
           placeholder={
-            hasRejectRetro
-              ? '修改备注（必填，说明需要修改什么）...'
-              : '驳回备注（选填，建议写明原因）...'
+            hasDecision
+              ? '补充说明（选填，会随你的选择一起记录）...'
+              : hasRejectRetro
+                ? '修改备注（必填，说明需要修改什么）...'
+                : '驳回备注（选填，建议写明原因）...'
           }
           className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
         />
       )}
       {noteError && <p className="text-[11px] text-danger-fg">{noteError}</p>}
-      <div className="flex items-center justify-end gap-1.5 flex-wrap">
-        {message.actions.map((action) => (
-          <BotActionButton
-            key={action.id}
-            action={action}
-            disabled={acted || acting}
-            onClick={() => runAction(action)}
-          />
-        ))}
-      </div>
+      {hasDecision && (
+        <div className="space-y-1.5" data-testid="decision-options">
+          {decisionActions.map((action) => (
+            <button
+              key={action.id}
+              type="button"
+              disabled={acted || acting}
+              onClick={() => runAction(action)}
+              data-bot-action={action.type}
+              data-decision-key={action.decisionKey ?? undefined}
+              className={`w-full text-left rounded-lg border p-2.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                action.recommended
+                  ? 'border-primary/50 bg-primary/5 hover:bg-primary/10'
+                  : 'border-border bg-surface/60 hover:bg-hover'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">{action.label}</span>
+                {action.recommended && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md border border-border bg-selected text-fg-subtle shrink-0">
+                    推荐
+                  </span>
+                )}
+              </div>
+              {action.decisionDetail && (
+                <p className="mt-1 text-[11px] text-fg-subtle leading-snug">{action.decisionDetail}</p>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+      {otherActions.length > 0 && (
+        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+          {otherActions.map((action) => (
+            <BotActionButton
+              key={action.id}
+              action={action}
+              disabled={acted || acting}
+              onClick={() => runAction(action)}
+            />
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -90,6 +128,10 @@ export function BusinessApprovalCard({
   acting: boolean
   onOpenTask?: OpenTaskHandler
 }) {
+  const isDecision = message.actions.some((action) => action.type === 'choose_decision')
+  const decisionLines = isDecision ? message.text.split('\n') : []
+  const decisionTitle = isDecision ? (decisionLines[0] ?? '').trim() : ''
+  const decisionBody = isDecision ? decisionLines.slice(1).join('\n').trim() : ''
   return (
     <WithAttribution note={message.generatedBy}>
       <article
@@ -99,10 +141,20 @@ export function BusinessApprovalCard({
         <ChatCardAccent tone="warning" />
         <div className="flex items-center gap-2 flex-wrap">
           <KindChip label="需要你决策" />
+          {acted && <span className="text-[11px] text-fg-muted">已处理</span>}
         </div>
-        <div className="text-sm text-foreground leading-relaxed">
-          <ChatMarkdown text={message.text} />
-        </div>
+        {isDecision && decisionTitle ? (
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-foreground leading-snug">{decisionTitle}</h3>
+            {decisionBody && (
+              <ChatMarkdown text={decisionBody} className="text-xs text-fg-subtle leading-relaxed" />
+            )}
+          </div>
+        ) : (
+          <div className="text-sm text-foreground leading-relaxed">
+            <ChatMarkdown text={message.text} />
+          </div>
+        )}
         <BotCardActions message={message} acted={acted} acting={acting} onOpenTask={onOpenTask} />
       </article>
     </WithAttribution>

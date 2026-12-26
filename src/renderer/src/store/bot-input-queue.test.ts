@@ -42,7 +42,7 @@ function emptyView(): InputQueueView {
 interface BotWindowOptions {
   sendImpl?: (projectId: string, text: string, clientRequestId: string) => Promise<unknown>
   listImpl?: (projectId: string) => Promise<BotMessage[]>
-  statusImpl?: () => Promise<{ state: string; activeTaskId: null }>
+  statusImpl?: () => Promise<{ state: string; activeTaskId: null; activeTaskIds: string[] }>
   queueListImpl?: (projectId: string) => Promise<InputQueueView>
   queueCancelImpl?: (projectId: string, queueItemId: string) => Promise<boolean>
 }
@@ -53,7 +53,7 @@ function installBotWindow(options: BotWindowOptions = {}) {
     messages: [] as BotMessage[]
   })
   const defaultList = async (_projectId: string): Promise<BotMessage[]> => []
-  const defaultStatus = async () => ({ state: 'idle', activeTaskId: null })
+  const defaultStatus = async () => ({ state: 'idle', activeTaskId: null, activeTaskIds: [] })
   const defaultQueueList = async (_projectId: string): Promise<InputQueueView> => emptyView()
   const defaultQueueCancel = async (_projectId: string, _queueItemId: string): Promise<boolean> => false
   const sendMock = vi.fn(options.sendImpl ?? defaultSend)

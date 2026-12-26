@@ -13,6 +13,7 @@
  */
 import { z } from 'zod'
 import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
+import { RUNTIME_PROVIDER_IDS, type RuntimeProviderId } from '../../shared/runtime-descriptors'
 import { proposedExecutionZod } from '../contract-zod'
 import {
   MANAGER_ACTION_TIER,
@@ -33,6 +34,44 @@ import type { ManagerAuthorizationDecision } from './manager-policy'
 
 const TaskPrioritySchema = z.enum(TASK_PRIORITIES)
 const AgentRoleSchema = z.enum(AGENT_ROLES)
+const RuntimeProviderIdSchema = z.custom<RuntimeProviderId>(
+  (value) => typeof value === 'string' && (RUNTIME_PROVIDER_IDS as readonly string[]).includes(value),
+  { message: '未知的执行引擎' }
+)
+const ManagerApprovalProposalSchema = z
+  .object({
+    kind: z.literal('role_binding'),
+    agentRole: AgentRoleSchema,
+    runtimeId: RuntimeProviderIdSchema
+  })
+  .strict()
+const ManagerDecisionOptionSchema = z
+  .object({
+    key: z.string().trim().min(1).max(64),
+    label: z.string().trim().min(1).max(80),
+    detail: z.string().max(1000).optional(),
+    recommended: z.boolean().optional(),
+    proposal: ManagerApprovalProposalSchema.optional()
+  })
+  .strict()
+
+const ManagerDecisionOptionsSchema = z
+  .array(ManagerDecisionOptionSchema)
+  .min(2)
+  .max(4)
+  .superRefine((options, ctx) => {
+    const seen = new Set<string>()
+    for (const [index, option] of options.entries()) {
+      if (seen.has(option.key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [index, 'key'],
+          message: `决策选项 key 重复：${option.key}`
+        })
+      }
+      seen.add(option.key)
+    }
+  })
 const TaskTypeSchema = z.enum(TASK_TYPES)
 const AccountStageSchema = z.enum(ACCOUNT_STAGES)
 const KrMetricKindSchema = z.enum([
@@ -308,7 +347,25 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
   z
     .object({
       kind: z.literal('request_approval'),
-      payload: z.object({ subject: z.string().min(1), detail: z.string() }).strict()
+      payload: z
+        .object({
+          subject: z.string().min(1),
+          detail: z.string(),
+          proposal: ManagerApprovalProposalSchema.optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('request_decision'),
+      payload: z
+        .object({
+          subject: z.string().trim().min(1).max(200),
+          detail: z.string().trim().min(1).max(2000),
+          options: ManagerDecisionOptionsSchema
+        })
+        .strict()
     })
     .strict(),
   z
