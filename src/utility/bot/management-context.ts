@@ -54,7 +54,8 @@ import {
 import { plannerExecutionCapabilities, type PlannerExecutionCapability } from '../coordinator/planner'
 import { workflowKitCatalogListing, type WorkflowKitListing } from '../executor/workflow-kit-service'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
-import { selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
+import { countMemoryChars, selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
+import { contextQueryTerms, tokenize } from '../search/tokenize'
 import { scoreKeyResults } from '../okr/scoring'
 import { listBuiltinTools } from '../tools/tool-registry'
 import {
@@ -88,6 +89,17 @@ export const MANAGEMENT_CONTEXT_LIMITS = {
   members: 50
 } as const
 
+/**
+ * 记忆代查的上限（V1.5 会话上下文期二 §6.6）：被条数上限挡在外面的「已批准经验」里，
+ * 按触发文字的查询词命中数最多附 3 条；每条内容按码点计不超过 200 字（截断补的省略号算在内），
+ * 合计不超过 800 字符。
+ */
+export const RELATED_MEMORY_LIMITS = {
+  count: 3,
+  entryChars: 200,
+  totalChars: 800
+} as const
+
 export interface BuildManagementContextOptions {
   accountLimit?: number
   skuLimit?: number
@@ -100,6 +112,11 @@ export interface BuildManagementContextOptions {
   approvalLimit?: number
   sprintLimit?: number
   memberLimit?: number
+  /**
+   * 本回合的触发文字（CEO 消息或事件说明，规格 V1.5 会话上下文期二 §6.6）。
+   * 只由宿主装配时传进来：模型经 reads 再查 get_project_state 时没有它，自然不带代查。
+   */
+  relatedQuery?: string
 }
 
 export interface ManagementLayerBase {
@@ -484,8 +501,20 @@ export interface ManagementMemorySummary {
   approvedContentHash: string | null
 }
 
+/**
+ * 记忆代查结果（V1.5 会话上下文期二 §6.6）：从被条数上限挡在外面的「已批准经验」里挑出的、
+ * 与触发文字最相关的几条。没有触发文字、没超窗或一条都不命中时 items 是空数组。
+ */
+export interface ManagementRelatedMemories {
+  items: ManagementMemorySummary[]
+  /** 附上代查之后仍未带出的条数 */
+  remainingCount: number
+}
+
 export interface LearningLayer extends ManagementLayerBase {
   memories: ManagementIndex<ManagementMemorySummary>
+  /** 代查只增不改：已列出的不重复出现，选取与渲染都不动 memories 本身 */
+  relatedMemories: ManagementRelatedMemories
 }
 
 export interface ConstraintAccountCapability {
@@ -867,6 +896,54 @@ export function buildManagementTeamRoster(store: AdeStore, projectId: string, li
   }
 }
 
+/** 按码点截断到 maxChars；需要截断时补省略号，省略号算在 maxChars 里 */
+function takeWithinChars(text: string, maxChars: number): string {
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  return chars.slice(0, maxChars - 1).join('') + '…'
+}
+
+/**
+ * 记忆代查（V1.5 会话上下文期二 §6.6）：只在「已批准经验」真的有记忆被条数上限挡在外面时才查。
+ * 查询端与检索层用同一个切词（contextQueryTerms）；记忆侧用入库端同一切词（tokenize）后按空格
+ * 切成集合，数命中查询词的个数。命中多的在前，一样多时新的在前；没有触发文字或一条都不命中时
+ * 不附（空数组），上下文其余部分一概不动。
+ */
+function selectRelatedMemories(
+  heldOut: readonly ManagementMemorySummary[],
+  relatedQuery: string | undefined
+): ManagementRelatedMemories {
+  const notCarried: ManagementRelatedMemories = { items: [], remainingCount: heldOut.length }
+  const query = relatedQuery?.trim()
+  if (!query || heldOut.length === 0) return notCarried
+  const terms = contextQueryTerms(query)
+  if (terms.length === 0) return notCarried
+  const ranked = heldOut
+    .map((memory) => {
+      const tokens = new Set(tokenize(memory.content).split(/\s+/).filter(Boolean))
+      return { memory, hits: terms.filter((term) => tokens.has(term)).length }
+    })
+    .filter((entry) => entry.hits > 0)
+    .sort((a, b) => {
+      if (a.hits !== b.hits) return b.hits - a.hits
+      return compareIsoDesc(a.memory.createdAt, b.memory.createdAt)
+    })
+  const items: ManagementMemorySummary[] = []
+  let usedChars = 0
+  for (const { memory } of ranked) {
+    if (items.length >= RELATED_MEMORY_LIMITS.count) break
+    const allowance = Math.min(
+      RELATED_MEMORY_LIMITS.entryChars,
+      RELATED_MEMORY_LIMITS.totalChars - usedChars
+    )
+    if (allowance <= 0) break
+    const content = takeWithinChars(memory.content, allowance)
+    usedChars += countMemoryChars(content)
+    items.push({ ...memory, content })
+  }
+  return { items, remainingCount: heldOut.length - items.length }
+}
+
 export function buildManagementContext(
   store: AdeStore,
   projectId: string,
@@ -1186,9 +1263,12 @@ export function buildManagementContext(
       approvedContentHash: entry.approvedContentHash ?? null
     }))
   const memoriesIndex = buildIndex('已批准经验', approvedMemories, limits.memories)
+  // 代查只从被条数上限挡在外面的那部分选；selectMemoryForPrompt 没选进来的那一层是既有行为，不在这里补
+  const heldOutMemories = approvedMemories.slice(memoriesIndex.items.length)
   const learning: LearningLayer = {
     ...layerMeta([memoriesIndex]),
-    memories: memoriesIndex
+    memories: memoriesIndex,
+    relatedMemories: selectRelatedMemories(heldOutMemories, options?.relatedQuery)
   }
 
   // ---------- constraint ----------
@@ -1603,6 +1683,20 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
     }
   } else {
     lines.push('- （暂无）')
+  }
+  // 记忆代查（V1.5 会话上下文期二 §6.6）：只在真的有记忆被挡在外面且命中触发文字时才附这一段。
+  // 还有没带出来的就写明剩几条；被挡在外面的全部附上了就不写「另有 0 条」。
+  const related = ctx.learning.relatedMemories
+  if (related.items.length > 0) {
+    lines.push(
+      related.remainingCount > 0
+        ? `另有 ${related.remainingCount} 条更早的记忆没有带，与这条消息最相关的 ${related.items.length} 条如下：`
+        : `更早的记忆共 ${related.items.length} 条，都与这条消息相关，一并列在下面：`
+    )
+    for (const memory of related.items) {
+      const label = memory.kind === 'ceo_instruction' ? 'CEO 交代' : '复盘经验'
+      lines.push(`- （${label}，${memory.createdAt}）${memory.content}`)
+    }
   }
 
   // 8. constraint

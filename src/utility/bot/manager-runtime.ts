@@ -343,7 +343,8 @@ export function buildManagerPrompt(input: {
   const budget = createManagementToolBudget(
     input.maxToolActions ?? DEFAULT_MANAGER_TURN_BUDGET.maxToolActions
   )
-  const ctx = { store: input.store, projectId: input.projectId, budget }
+  // 触发文字只进工具上下文（不走工具入参）：记忆超窗时由宿主代查最相关的几条（§6.6）
+  const ctx = { store: input.store, projectId: input.projectId, budget, relatedQuery: input.text }
   const receipts: ManagementToolReceipt[] = []
   const sections: string[] = []
 
