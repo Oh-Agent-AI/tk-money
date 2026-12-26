@@ -1053,6 +1053,9 @@ export interface MemberEngineDeliveryVerification {
   resolution: string | null
 }
 
+/** 非推理引擎（没有模型可跑的引擎）不是成员执行引擎，不适用交付实测绑定门（V1.5 §5.3 的豁免口径）。 */
+const NON_REASONING_MEMBER_RUNTIMES: ReadonlySet<string> = new Set(['local_builtin', 'cli_mmx'])
+
 /** 该引擎在当前引擎身份与 MEMBER_DELIVERY_CONTRACT_VERSION 下是否有 passed 的交付实测（只读）。 */
 export function evaluateMemberEngineDeliveryVerification(
   store: AdeStore,
@@ -1060,7 +1063,10 @@ export function evaluateMemberEngineDeliveryVerification(
 ): MemberEngineDeliveryVerification {
   const profile = buildRuntimeCapabilityProfile(store, runtimeId)
   const liveTestStatus = profile.liveTest.status
-  const verified = liveTestStatus === 'passed'
+  // local_builtin / cli_mmx 不是成员推理引擎：手工邀请时仍可作为「待配置引擎」的成员创建（既有行为）；
+  // 真正委派时由 memberEngineWorkReadiness / delegateRuntimeGate 的 verdict=unavailable 拒绝。
+  const nonReasoningExempt = NON_REASONING_MEMBER_RUNTIMES.has(runtimeId)
+  const verified = nonReasoningExempt || liveTestStatus === 'passed'
   const liveTestDetail = profile.liveTest.detail
   let reason: string | null = null
   if (!verified) {

@@ -339,7 +339,7 @@ describe('Runtime CLI lifecycle', () => {
     writeFakeCli(defaultCliDir(home, 'cli_agy'), 'agy', '2.0.0')
     state = (await service.listStates({ refresh: true })).find((item) => item.runtimeId === 'cli_agy')!
     expect(state.protocol.status).toBe('unverified')
-    expect(state.protocol.detail).toContain('路径或版本已变化')
+    expect(state.protocol.detail).toContain('引擎身份已变化')
   }, 20_000)
 
   it('reports missing CLI auth and keeps login cancellation token-free', async () => {
