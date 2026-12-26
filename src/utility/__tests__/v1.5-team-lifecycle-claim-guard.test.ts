@@ -250,7 +250,10 @@ describe('C Manager 路径核对', () => {
 
     // 邀请确实没有生效：库里 Agent 成员行数不变
     expect(agentMemberCount()).toBe(before)
-    expect(message.text).toBe(`${claimed}\n\n${MEMBER_CLAIM_HOST_NOTE}`)
+    // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段；
+    // 门禁挡下的邀请回执是 approval_required，事实行写「等你确认」加宿主原因，核对说明仍在整段之后
+    expect(message.text.startsWith(`${claimed}\n\n【本回合宿主记录】\n- team_member_invite → ${projectId}：等你确认（Manager 已关闭`)).toBe(true)
+    expect(message.text.endsWith(`\n\n${MEMBER_CLAIM_HOST_NOTE}`)).toBe(true)
     const rows = claimAuditRows(store, projectId)
     expect(rows).toHaveLength(1)
     // 本回合出现过 team_member_invite 回执（被挡下），审计要如实记 true
