@@ -2,7 +2,7 @@
 
 规格：`docs/TK_MONEY_V1.5_MANAGER_AUTONOMOUS_OPERATIONS_SPEC_V0.1.md`。
 基线：`dev` `25666e8`；集成分支 `feat/v1.5-manager-autonomous-operations`（worktree `.worktrees/mao-spec`），规格提交 `27acb00`。
-最终冻结树：`2343db1`（全量回归在其上 0 失败，见 §四；证据文档提交是全量之后的 docs-only 提交，不改代码树）。
+最终代码冻结树：`21054b3`（集成分支合并 `dev` `d1e830f` 之后的合并提交；全量回归在其上 0 失败，见 §四。`2343db1` 是合并 dev 之前的冻结树，其上全量也 0 失败；最后的证据文档提交是 docs-only，不改代码树）。
 
 四个工作包各自的证据文档（独立文件，保留原样）：
 
@@ -29,6 +29,8 @@
 | 12 | `3616881` | 集成修正：`delegate_member_work` 缺省来源消息改走 `ceo_request` 事件 payload 的 `obligationId` → 义务来源（补用例 D4b） |
 | 13 | `1c54e91` | 集成修正：B2 测试在并行负载下超默认 5 秒，显式 20 秒超时 |
 | 14 | `2343db1` | 集成修正：非推理引擎（`local_builtin`/`cli_mmx`）豁免交付实测绑定门；更新两处全量里暴露的旧断言/漏钉子（`runtime-cli-lifecycle` 文案、`runtime-executor-integration` 迁移列表补 61） |
+| 15 | `74f9a4c` | 集成证据文档（`2343db1` 全量结果） |
+| 16 | `21054b3` | 合并 `dev` `d1e830f`（蜂群调度 A/B、zcode 风格管家决策卡、secrets 缓存共 15 个提交）；冲突手工解（`manager-events.ts`、`manager-runtime.ts`，见 §二.9）；**最终代码冻结树** |
 
 ## 二、集成的决定与解释
 
@@ -46,6 +48,7 @@
    - 待确认 4（`MANAGER_DUTY` 第六个带键块）：`duty` 为带键块，`LEDGER_BLOCK_KEYS` 加入；会话上下文台账相关断言从五个说明块更新为六个。
    - 待确认 5–9：交付实测取代最小 JSON 推理成为 `runRealProbe` 默认 runner（`testRuntimeConnectivity` 保留）；引擎身份 `engineIdentityKey`（内置 DSH 用版本 + 入口/清单内容哈希，外部 CLI 用路径 + 版本；旧记录无身份按过期）；绑定门与去重收紧；`sourceMessageId` 可省略（宿主从 `ceo_request` 事件兜底，见 §二.3）；「已满足」只由宿主事实写入（`satisfied` 只由关联任务 `done` / 被签收或问询回合 `succeeded` 写入，管家回复自称不算）。
    - 待确认 10（MAO-11）：只出审计清单（包 D 证据文档），未改任何确认门槛。
+9. **合并 dev `d1e830f` 的冲突与合并后验证**（`21054b3`）：准备合 dev 时发现 `dev = origin/dev = d1e830f`，比分支基线 `25666e8` 多 15 个提交（蜂群调度 A/B、zcode 风格管家决策卡 `request_decision` / `decision_resolved`、secrets 缓存等）。`git merge dev` 后两处冲突手工解：`bot/manager-events.ts` 保留我们的「继续解决」块并加上 dev 的 `decision_resolved`、`task_blocked` 两段；`bot/manager-runtime.ts` 的 `OUTPUT_CONTRACT` kind 清单合并为同时含 `request_decision` 与 `delegate_member_work`，expectedVersion 行同样合并（`request_decision` 的 `ACTION_PAYLOAD_GUIDE` 条目自动并入）。合并后 `pnpm run typecheck` 通过；定向 42 文件 641 条全过（我们的 24 个测试文件 + dev 改过的 19 个测试文件，含 `v1.5-manager-decision-card`、`v1.5-swarm-*` 等）；随后在冻结的合并树 `21054b3` 上跑全量，0 失败（见 §四）。
 
 ## 三、验证记录（集成方实际运行）
 
@@ -62,21 +65,21 @@
 | 集成 A+B+C+D | `2343db1` 前 | 定向 24 文件 | 418 条中 1 条失败（B2 超时）；加超时后连同交付门测试 4 文件 48 条全过 |
 | 全量第一轮（发现问题） | `1c54e91`（冻结） | `node node_modules/vitest/vitest.mjs run`（带磁盘守护，日志 `/tmp/mao-full-regression.log`） | 396 文件 3865 条：**3 失败 / 3855 通过 / 7 跳过**（1144.52 秒；最低磁盘余量约 6.7GiB，守护未触发）— 三条见 §二.3–7 |
 | 全量最终轮 | `2343db1`（冻结） | 同上 | **392 文件通过 / 4 跳过（396）；3858 条通过 / 7 跳过 / 0 失败（3865）；1485.31 秒；磁盘最低约 6.4 GiB；EXIT_CODE=0** |
+| 合并 dev 后定向 | `21054b3` | `pnpm run typecheck`；定向 42 文件（我们的 24 + dev 改过的 19，去重后 42） | typecheck 通过；641 条全过 |
+| 合并树全量（最终） | `21054b3`（冻结） | `node node_modules/vitest/vitest.mjs run`（带磁盘守护，日志 `/tmp/mao-full-regression.log`） | **397 文件通过 / 4 跳过（401）；3917 条通过 / 7 跳过 / 0 失败（3924）；1058.63 秒；磁盘最低约 4.95 GiB；EXIT_CODE=0** |
 
 各包的变异检查结果见各自证据文档（A：M1–M4；B：M5–M12；C：M13–M16、M20–M21；D：M17a/M17b/M18/M19a/M19b + 自定 3 项；全部 KILLED）。
 
 ## 四、最终全量回归
 
-冻结树 `2343db1`，命令 `node node_modules/vitest/vitest.mjs run`（带磁盘守护，日志 `/tmp/mao-full-regression.log`，`EXIT_CODE=0`）：
+两次全量（命令均为 `node node_modules/vitest/vitest.mjs run`，带磁盘守护，`EXIT_CODE=0`）：
 
-| 项 | 值 |
-|---|---|
-| 文件 | 392 通过 / 4 跳过（共 396） |
-| 用例 | 3858 通过 / 7 跳过 / 0 失败（共 3865） |
-| 耗时 | 1485.31 秒（transform 15.19s、collect 300.36s、tests 999.71s） |
-| 磁盘 | 全程余量充足，最低约 6.4 GiB（守护未触发） |
+| 树 | 说明 | 文件 | 用例 | 耗时 | 磁盘最低余量 |
+|---|---|---|---|---|---|
+| `2343db1` | 合并 dev 之前（A+B+C+D + 集成修正） | 392 通过 / 4 跳过（396） | 3858 通过 / 7 跳过 / 0 失败（3865） | 1485.31 秒 | 约 6.4 GiB |
+| `21054b3` | **合并 dev `d1e830f` 之后（最终代码冻结树）** | 397 通过 / 4 跳过（401） | 3917 通过 / 7 跳过 / 0 失败（3924） | 1058.63 秒 | 约 4.95 GiB |
 
-第一轮（`1c54e91`）的 3 条失败已修在 `2343db1`（见 §二.3–7）；本轮的 4 个跳过文件与之前全量一致（环境门控）。这份文档的提交是全量之后的 docs-only 提交，不改代码树。
+说明：第一轮（`1c54e91`）的 3 条失败已修在 `2343db1`（见 §二.3–7）；合并 dev 后多出的 5 个测试文件、52 条用例来自 dev 的蜂群调度与决策卡提交，全部通过（见 §二.9）。两次全量的 4 个跳过文件一致（环境门控：真实机器 / 真实模型类用例）。最后一笔证据文档提交是 docs-only 提交，不改代码树。
 
 ## 五、未验证范围
 
@@ -84,4 +87,4 @@
 - 真实模型是否按技能与提示词稳定选择策略未验证。
 - 自动重握手在真实启动时的耗时与竞争、交付实测的真实花费与时长未验证。
 - 新 `source_kind`（`manager_delegation`、`member_reply`、`delegation_failed`、`team_member_joined`、`team_member_deactivated`）的渲染层展示未做桌面点验。
-- 合并 dev、推送、清理旧 worktree 均未做（等用户发话）。
+- 推送到 `origin/dev`、清理旧 worktree 未做（合入 dev 按用户「可以合」执行；推送等用户发话）。
