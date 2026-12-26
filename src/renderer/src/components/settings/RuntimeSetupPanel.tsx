@@ -189,9 +189,23 @@ function RuntimeCard({
             <span className={view.realRun.ok ? 'text-success-fg block' : 'text-danger-fg block'}>
               实测：{view.realRun.ok ? '通过' : view.realRun.error ?? '失败'}
             </span>
-          ) : (
-            <span className="text-fg-muted block">真实实测：未执行</span>
-          )}
+          ) : null}
+          <span
+            className={`block ${
+              view.liveTest.status === 'passed'
+                ? 'text-success-fg'
+                : view.liveTest.status === 'failed'
+                  ? 'text-danger-fg'
+                  : 'text-fg-muted'
+            }`}
+          >
+            真实实测：
+            {view.liveTest.status === 'passed'
+              ? `通过（${view.liveTest.at}）`
+              : view.liveTest.status === 'failed'
+                ? `失败：${view.liveTest.detail ?? '未知原因'}`
+                : '未执行'}
+          </span>
         </div>
       </div>
 

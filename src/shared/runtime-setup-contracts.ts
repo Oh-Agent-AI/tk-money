@@ -44,6 +44,16 @@ export interface RuntimeSetupProtocolState {
   version?: string | null
 }
 
+/**
+ * 「实测一次」的落库结果（V1.5 运行时能力档案 §2.4）。记录里存的二进制路径或版本
+ * 与当前对不上时返回 not_run（旧结果随版本作废），at/detail 一并置空。
+ */
+export interface RuntimeSetupLiveTestState {
+  status: 'passed' | 'failed' | 'not_run'
+  at: string | null
+  detail: string | null
+}
+
 export interface RuntimeSetupView {
   runtimeId: Exclude<RuntimeProviderId, 'local_builtin'>
   label: string
@@ -55,6 +65,8 @@ export interface RuntimeSetupView {
   protocol: RuntimeSetupProtocolState
   status: RuntimeSetupStatus
   realRun: { ok: boolean; at: string; error: string | null } | null
+  /** 落库的「实测一次」结果；从没跑过或已随版本作废时是 not_run */
+  liveTest: RuntimeSetupLiveTestState
   install: {
     available: boolean
     sourceUrl: string | null

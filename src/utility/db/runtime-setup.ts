@@ -12,6 +12,16 @@ export const RUNTIME_CLI_OVERRIDES_KEY = 'runtime_cli_overrides_v1'
 export const RUNTIME_ONBOARDING_KEY = 'runtime_onboarding_v1'
 export const RUNTIME_INSTALL_OPERATIONS_KEY = 'runtime_install_operations_v1'
 export const RUNTIME_PROTOCOL_OBSERVATIONS_KEY = 'runtime_protocol_observations_v1'
+export const RUNTIME_LIVE_TEST_OBSERVATIONS_KEY = 'runtime_live_test_observations_v1'
+
+/** 「实测一次」的落库记录（V1.5 运行时能力档案 §2.4）：引擎换了路径或版本后由读取方作废。 */
+export interface RuntimeLiveTestObservation {
+  status: 'passed' | 'failed'
+  at: string
+  detail: string | null
+  binaryPath: string | null
+  version: string | null
+}
 
 const RuntimeCliIdSchema = z.enum(RUNTIME_CLI_IDS as [RuntimeCliId, ...RuntimeCliId[]])
 
@@ -50,6 +60,21 @@ const ProtocolObservationsSchema = z.object({
       verifiedAt: z.string().nullable(),
       binaryPath: z.string().nullable().optional(),
       version: z.string().nullable().optional()
+    })
+  ),
+  updatedAt: z.string()
+})
+
+const LiveTestObservationsSchema = z.object({
+  schemaVersion: z.literal(1),
+  values: z.record(
+    RuntimeCliIdSchema,
+    z.object({
+      status: z.enum(['passed', 'failed']),
+      at: z.string(),
+      detail: z.string().nullable(),
+      binaryPath: z.string().nullable(),
+      version: z.string().nullable()
     })
   ),
   updatedAt: z.string()
@@ -188,6 +213,28 @@ export function clearRuntimeProtocolObservation(store: AdeStore, runtimeId: Runt
   const values = { ...listRuntimeProtocolObservations(store) }
   delete values[runtimeId]
   writeJson(store, RUNTIME_PROTOCOL_OBSERVATIONS_KEY, {
+    schemaVersion: 1,
+    values,
+    updatedAt: nowIso()
+  })
+}
+
+export function listRuntimeLiveTestObservations(
+  store: AdeStore
+): Partial<Record<RuntimeCliId, RuntimeLiveTestObservation>> {
+  const parsed = LiveTestObservationsSchema.safeParse(
+    readJson(store, RUNTIME_LIVE_TEST_OBSERVATIONS_KEY)
+  )
+  return parsed.success ? parsed.data.values : {}
+}
+
+export function saveRuntimeLiveTestObservation(
+  store: AdeStore,
+  runtimeId: RuntimeCliId,
+  observation: RuntimeLiveTestObservation
+): void {
+  const values = { ...listRuntimeLiveTestObservations(store), [runtimeId]: observation }
+  writeJson(store, RUNTIME_LIVE_TEST_OBSERVATIONS_KEY, {
     schemaVersion: 1,
     values,
     updatedAt: nowIso()
