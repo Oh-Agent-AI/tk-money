@@ -54,11 +54,11 @@ import {
   detectInstalledRuntimes,
   refreshRuntimeSearchEnvironment,
   resolveRuntimeCliDetailed,
-  testRuntimeConnectivity,
   updateRuntimeCliOverrides
 } from './cli-detector'
 import { protocolRequired, resolveRuntimeProtocolState, runtimeEngineIdentityChanged } from './runtime-protocol-state'
 import { computeEngineIdentityKey } from './runtime-engine-identity'
+import { runMemberDeliveryLiveTest } from './member-delivery-live-test'
 import { killProcessTree } from './run-controller'
 import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
 
@@ -304,7 +304,8 @@ export class RuntimeSetupService {
     this.dataDir = options.dataDir
     this.installRunner = options.installRunner ?? defaultInstallRunner
     this.verifyProtocol = options.verifyProtocol
-    this.realProbeRunner = options.realProbeRunner ?? ((runtimeId) => testRuntimeConnectivity(runtimeId))
+    // 默认真实实测是「最小成员式交付」（§5.3）；testRuntimeConnectivity 保留供连接性检查
+    this.realProbeRunner = options.realProbeRunner ?? ((runtimeId) => runMemberDeliveryLiveTest(this.store, runtimeId))
     this.homeDir = options.homeDir ?? homedir()
     this.now = options.now ?? (() => new Date())
     let reconciled = false
