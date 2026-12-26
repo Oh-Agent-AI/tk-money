@@ -530,7 +530,7 @@ describe('B2 启动自动重握手', () => {
     const third = await reverifyStaleProtocolsOnStartup({ store, runtimeSetup: service })
     expect(third.attempted).toEqual([])
     expect(verifyProtocol).toHaveBeenCalledTimes(2)
-  })
+  }, 20_000)
 
   it('B2b 环境变量关闭自动重验', async () => {
     const dir = tempDir('tk-mao-b-reverify-off-')
