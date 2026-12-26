@@ -2,12 +2,22 @@ import { z } from 'zod'
 import { ADE_MCP_ACTIONS } from '../../shared/execution-authorization'
 import type { AdeMcpToolDefinition, AdeMcpToolName } from './ade-mcp-credentials'
 import type { ItemRunState, RunStatus, WorkflowBatchStatus } from '../executor/workflow-host'
+import {
+  AdeContextReadArgsSchema,
+  AdeContextSearchArgsSchema,
+  ADE_CONTEXT_TOOL_DEFINITIONS,
+  validateAdeContextToolArgs,
+  type AdeContextReadOutcome,
+  type AdeContextSearchOutcome
+} from './context-tools'
 
 // ==================== 管家级工具（spec 管家动作化 §6.1 / §7.1 / §7.4） ====================
 //
 // 第一批管家级工具：定义（给模型看的 description 与 JSON Schema）、参数 zod schema
 // 和执行器接口。工具调用是「模型提出动作」：定目标只出计划预览（CEO 确认之后才创建
 // 任务），暂停 / 继续 / 进展报告沿用宿主现有路径；本文件不含任何业务状态判断。
+// V1.5 会话上下文期二（§6.4）起并入 ade_context_search / ade_context_read 两个只读工具，
+// 定义在 mcp/context-tools.ts，这里保持工具名单、工具面与指纹同源。
 
 export const ADE_BOT_TOOL_NAMES = [
   'ade_goal_propose',
@@ -16,7 +26,9 @@ export const ADE_BOT_TOOL_NAMES = [
   'ade_execution_resume',
   'ade_project_read',
   'ade_work_order_propose',
-  'ade_metrics_record'
+  'ade_metrics_record',
+  'ade_context_search',
+  'ade_context_read'
 ] as const
 
 export type AdeBotToolName = (typeof ADE_BOT_TOOL_NAMES)[number]
@@ -404,7 +416,9 @@ const ADE_BOT_TOOL_ARGS_SCHEMAS: Record<AdeBotToolName, z.ZodType<unknown>> = {
   ade_execution_resume: AdeNoArgsSchema,
   ade_project_read: AdeProjectReadArgsSchema,
   ade_work_order_propose: AdeWorkOrderProposeArgsSchema,
-  ade_metrics_record: AdeMetricsRecordArgsSchema
+  ade_metrics_record: AdeMetricsRecordArgsSchema,
+  ade_context_search: AdeContextSearchArgsSchema,
+  ade_context_read: AdeContextReadArgsSchema
 }
 
 const ADE_BOT_TOOL_ARGS_HINTS: Record<AdeBotToolName, string> = {
@@ -421,7 +435,11 @@ const ADE_BOT_TOOL_ARGS_HINTS: Record<AdeBotToolName, string> = {
   ade_work_order_propose:
     '提交工单提案内容：可传 content 对象，或直接传 title / originalRef / intent / criteria 等字段。不要传 confirm。工单会停在待确认，必须由人点确认。',
   ade_metrics_record:
-    'csvText、observation、rows 三选一。不要传 source。空字段保持未知，不要写成 0。内容级指标需要已登记发布。'
+    'csvText、observation、rows 三选一。不要传 source。空字段保持未知，不要写成 0。内容级指标需要已登记发布。',
+  ade_context_search:
+    'query 必填（1–200 字）；kinds/since/until/taskId/memberId/approvedOnly/sort/limit/offset 都可省略。按 problems 修正后重新调用即可。',
+  ade_context_read:
+    '必须带 kind（六个种类之一）与 refId（ade_context_search 结果里的记录 id）；offset 省略从头读。按 problems 修正后重新调用即可。'
 }
 
 export interface AdeBotToolArgsProblem {
@@ -444,6 +462,10 @@ export function validateAdeBotToolArgs(
   if (!isAdeBotToolName(name)) {
     return { ok: false, problems: [{ path: '', message: '不是管家级工具：' + name }], hint: '请改为调用 tools/list 里列出的工具。' }
   }
+  // 检索工具的校验在 context-tools.ts（同一份函数也服务宿主 MCP 的独立校验路径）
+  if (name === 'ade_context_search' || name === 'ade_context_read') {
+    return validateAdeContextToolArgs(name, args)
+  }
   const parsed = ADE_BOT_TOOL_ARGS_SCHEMAS[name].safeParse(args)
   if (parsed.success) {
     return { ok: true, args: parsed.data as Record<string, unknown> }
@@ -460,7 +482,7 @@ export function validateAdeBotToolArgs(
 
 // ==================== 定义（tools/list 返回给模型） ====================
 
-/** 第一批管家级工具定义；沿用 ade_ 前缀与任务级工具同一张表的结构。 */
+/** 第一批管家级工具定义；沿用 ade_ 前缀与任务级工具同一张表的结构。V1.5 期二并入检索工具（§6.4）。 */
 export const ADE_BOT_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
   {
     name: 'ade_goal_propose',
@@ -547,7 +569,10 @@ export const ADE_BOT_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
       },
       additionalProperties: false
     }
-  }
+  },
+  // 会话上下文检索的两个只读工具（V1.5 期二 §6.4）：定义在 context-tools.ts，工具面、
+  // 提示词里的工具清单与会话适配器指纹都从这份名单同源展开
+  ...ADE_CONTEXT_TOOL_DEFINITIONS
 ]
 
 export function adeBotMcpToolDefinition(name: string): AdeMcpToolDefinition | null {
@@ -640,6 +665,26 @@ export interface AdeBotToolHandlers {
     projectId: string,
     args: { runId: string; itemId: string }
   ): Promise<AdeWorkflowRetryOutcome> | AdeWorkflowRetryOutcome
+  // 会话上下文检索（V1.5 期二 §6.4）：两个只读工具；回合受众由执行器按当前回合取
+  contextSearch(
+    projectId: string,
+    args: {
+      query: string
+      kinds?: readonly string[]
+      since?: string
+      until?: string
+      taskId?: string
+      memberId?: string
+      approvedOnly?: boolean
+      sort?: 'relevance' | 'time'
+      limit?: number
+      offset?: number
+    }
+  ): Promise<AdeContextSearchOutcome> | AdeContextSearchOutcome
+  contextRead(
+    projectId: string,
+    args: { kind: string; refId: string; offset?: number }
+  ): Promise<AdeContextReadOutcome> | AdeContextReadOutcome
 }
 
 /**
@@ -669,6 +714,25 @@ export async function callAdeBotTool(
       return handlers.workOrderPropose(projectId, args)
     case 'ade_metrics_record':
       return handlers.metricsRecord(projectId, args)
+    case 'ade_context_search':
+      return handlers.contextSearch(projectId, {
+        query: String(args.query),
+        ...(Array.isArray(args.kinds) ? { kinds: args.kinds.map(String) } : {}),
+        ...(typeof args.since === 'string' ? { since: args.since } : {}),
+        ...(typeof args.until === 'string' ? { until: args.until } : {}),
+        ...(typeof args.taskId === 'string' && args.taskId ? { taskId: args.taskId } : {}),
+        ...(typeof args.memberId === 'string' && args.memberId ? { memberId: args.memberId } : {}),
+        ...(args.approvedOnly === true ? { approvedOnly: true } : {}),
+        ...(args.sort === 'time' ? { sort: 'time' as const } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+        ...(typeof args.offset === 'number' ? { offset: args.offset } : {})
+      })
+    case 'ade_context_read':
+      return handlers.contextRead(projectId, {
+        kind: String(args.kind),
+        refId: String(args.refId),
+        ...(typeof args.offset === 'number' ? { offset: args.offset } : {})
+      })
   }
 }
 

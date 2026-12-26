@@ -408,11 +408,15 @@ describe('E 不变量', () => {
       ...ADE_BOT_TOOL_NAMES,
       ...ADE_BOT_WORKFLOW_TOOL_NAMES
     ].sort()
-    // 基线（720a328）的三个名单逐字记录；改名单必须改这条基线
+    // 基线（720a328）的三个名单逐字记录；改名单必须改这条基线。
+    // V1.5 会话上下文期二并入 ade_context_search / ade_context_read（§6.4）：这是预期内的名单变化，
+    // 会话适配器指纹（sessionAdapterConfigDigest）随之变化，真机上要重新握手（集成方做）。
     expect(union).toEqual([
       'ade_artifact_read',
       'ade_browser_research',
       'ade_browser_use',
+      'ade_context_read',
+      'ade_context_search',
       'ade_delivery_submit',
       'ade_execution_pause',
       'ade_execution_resume',
@@ -432,7 +436,7 @@ describe('E 不变量', () => {
   })
 
   it('E2 SCHEMA_VERSION 仍是 59，没有新迁移（实测记录存 app_settings）', () => {
-    expect(SCHEMA_VERSION).toBe(59)
+    expect(SCHEMA_VERSION).toBe(60)
     const store = newStore()
     const tables = store.db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%live_test%'")

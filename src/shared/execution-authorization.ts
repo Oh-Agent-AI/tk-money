@@ -129,7 +129,11 @@ export const ADE_MCP_ACTIONS = {
   botWorkflowStatus: 'mcp.ade.bot.workflow.status',
   botWorkflowCancel: 'mcp.ade.bot.workflow.cancel',
   botWorkflowDecision: 'mcp.ade.bot.workflow.decision',
-  botWorkflowRetry: 'mcp.ade.bot.workflow.retry'
+  botWorkflowRetry: 'mcp.ade.bot.workflow.retry',
+  // 会话上下文检索（V1.5 会话上下文期二 §6.4）：两个只读工具，走管家级工具的同一套边界
+  // （交互式会话授权；会话绑定的项目；可见面只对 surface=bot 的管家对话开放）。
+  botContextSearch: 'mcp.ade.bot.context.search',
+  botContextRead: 'mcp.ade.bot.context.read'
 } as const
 
 export type ExecutionActionKind = 'workspace_tool' | 'driver_permission' | 'legacy_tool' | 'mcp_tool'
@@ -711,6 +715,9 @@ export function createInteractiveSessionGrant(input: {
       { action: ADE_MCP_ACTIONS.botWorkflowCancel, decision: 'allow' },
       { action: ADE_MCP_ACTIONS.botWorkflowDecision, decision: 'allow' },
       { action: ADE_MCP_ACTIONS.botWorkflowRetry, decision: 'allow' },
+      // 会话上下文检索（期二 §6.4/§6.5）：只读，项目范围与受众在查询层再过一道闸
+      { action: ADE_MCP_ACTIONS.botContextSearch, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botContextRead, decision: 'allow' },
       { action: 'unknown', decision: 'needs_approval' }
     ]
   }

@@ -8,6 +8,8 @@ import {
   type AdeBotToolName,
   type AdeBotWorkflowToolName
 } from './bot-tools'
+// 只引类型：避免 credentials → bot-tools → context-tools → credentials 的运行时环
+import type { AdeContextToolName } from './context-tools'
 
 /**
  * REL-04: host-issued, short-lived ADE MCP credentials.
@@ -28,6 +30,7 @@ export type AdeMcpToolName =
   | 'ade_browser_use'
   | AdeBotToolName
   | AdeBotWorkflowToolName
+  | AdeContextToolName
   | TeamMcpToolName
 
 export interface AdeMcpToolDefinition {

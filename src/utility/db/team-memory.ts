@@ -51,6 +51,7 @@ import {
 import { readTeamMemoryAppJson, writeTeamMemoryAppJson } from './team-memory-settings'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { syncContextIndexForDigestById, syncContextIndexForDigestRow } from '../search/context-index'
 
 export class TeamMemoryError extends Error {
   constructor(readonly code: string, message: string) {
@@ -813,6 +814,17 @@ export function saveTeamDigest(
     const idExists = store.db.prepare('SELECT 1 FROM team_memory_digests WHERE id = ?').get(id)
     if (idExists) fail('TEAM_DIGEST_ID_CONFLICT', `摘要 id 已存在：${id}`)
 
+    const supersededRows =
+      normalized.state === 'current'
+        ? (store.db
+            .prepare("SELECT id, project_id, topic, payload_json, audience_ref, state, updated_at FROM team_memory_digests WHERE logical_key = ? AND state = 'current'")
+            .all(logicalKey) as SqlRow[])
+        : normalized.state === 'proposed'
+          ? (store.db
+              .prepare("SELECT id, project_id, topic, payload_json, audience_ref, state, updated_at FROM team_memory_digests WHERE logical_key = ? AND state = 'proposed'")
+              .all(logicalKey) as SqlRow[])
+          : []
+
     if (normalized.state === 'current') {
       store.db
         .prepare("UPDATE team_memory_digests SET state = 'superseded', updated_at = ? WHERE logical_key = ? AND state = 'current'")
@@ -857,6 +869,11 @@ export function saveTeamDigest(
       now
     )
     const row = store.db.prepare('SELECT * FROM team_memory_digests WHERE id = ?').get(id) as SqlRow
+    // 摘要与检索索引同事务写入（规格 §6.8）：新行进索引（只索引 current），被取代的旧行撤出
+    for (const superseded of supersededRows) {
+      syncContextIndexForDigestRow(store, { ...superseded, state: 'superseded', updated_at: now })
+    }
+    syncContextIndexForDigestRow(store, row)
     clearTeamMemoryCache(store, normalized.projectId)
     return { record: recordFromRow(row), replayed: false }
   })
@@ -886,6 +903,12 @@ export function transitionTeamDigestState(
       const next = store.db.prepare('SELECT * FROM team_memory_digests WHERE id = ?').get(input.id) as SqlRow
       return recordFromRow(next)
     }
+    const supersededRows =
+      input.state === 'current'
+        ? (store.db
+            .prepare("SELECT id, project_id, topic, payload_json, audience_ref, state, updated_at FROM team_memory_digests WHERE logical_key = ? AND state = 'current' AND id <> ?")
+            .all(String(row.logical_key), input.id) as SqlRow[])
+        : []
     if (input.state === 'current') {
       store.db
         .prepare("UPDATE team_memory_digests SET state = 'superseded', updated_at = ? WHERE logical_key = ? AND state = 'current' AND id <> ?")
@@ -895,6 +918,11 @@ export function transitionTeamDigestState(
       .prepare('UPDATE team_memory_digests SET state = ?, payload_json = ?, updated_at = ? WHERE id = ?')
       .run(input.state, String(row.payload_json), now, input.id)
     const next = store.db.prepare('SELECT * FROM team_memory_digests WHERE id = ?').get(input.id) as SqlRow
+    // 状态变化与检索索引同事务写入（规格 §6.8）：离开 current 的行撤出索引
+    for (const superseded of supersededRows) {
+      syncContextIndexForDigestRow(store, { ...superseded, state: 'superseded', updated_at: now })
+    }
+    syncContextIndexForDigestRow(store, next)
     clearTeamMemoryCache(store, input.projectId)
     return recordFromRow(next)
   })
@@ -1281,6 +1309,8 @@ function applyForgetToLogicalKeys(
       store.db
         .prepare('UPDATE team_contexts SET summary_ref = NULL, updated_at = ? WHERE project_id = ? AND summary_ref = ?')
         .run(now, projectId, id)
+      // 忘记与索引同事务（规格 §6.8）：离开 current 的摘要行撤出检索索引
+      syncContextIndexForDigestById(store, projectId, id)
     }
     const prev = tombstones[logicalKey]
     tombstones[logicalKey] = {
@@ -1820,9 +1850,17 @@ export function markTeamDigestsStale(
       }
     }
     if (planStale || sourceStale) {
-      store.db
-        .prepare('UPDATE team_memory_digests SET state = ?, updated_at = ? WHERE id = ?')
-        .run(input.planVersion !== undefined && planStale && String(row.state) === 'current' ? 'superseded' : 'stale', now, String(row.id))
+      const nextState = input.planVersion !== undefined && planStale && String(row.state) === 'current' ? 'superseded' : 'stale'
+      // 状态更新与索引撤出在同一个保存点里（规格 §6.8）：这个函数本身没有外层事务
+      withTransaction(store, () => {
+        store.db
+          .prepare('UPDATE team_memory_digests SET state = ?, updated_at = ? WHERE id = ?')
+          .run(nextState, now, String(row.id))
+        // 离开 current 的摘要行撤出检索索引（规格 §6.8）
+        if (String(row.state) === 'current') {
+          syncContextIndexForDigestRow(store, { ...row, state: nextState, updated_at: now })
+        }
+      })
       staleIds.push(String(row.id))
     }
   }

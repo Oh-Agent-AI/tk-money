@@ -45,6 +45,7 @@ import {
 } from './team-deliveries'
 import { getWorkerArtifactShare, getWorkerScope, listWorkerArtifactShares, listWorkerScopes } from './worker-collaboration'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { syncContextIndexForTeamMessageRow } from '../search/context-index'
 import {
   isQueuedSendReceipt,
   isUncertainSendReceipt,
@@ -1032,7 +1033,11 @@ function insertTeamMessage(
         input.now,
         input.now
       )
-      return store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(input.id) as SqlRow
+      const inserted = store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(input.id) as SqlRow
+      // 消息与检索索引同事务写入（规格 §6.8）：调用方已在发送事务里，这里只补索引行。
+      // body 不会就地改写，之后 visibility / revision 的变化不影响索引。
+      syncContextIndexForTeamMessageRow(store, inserted)
+      return inserted
     } catch (error) {
       lastError = error
       const message = error instanceof Error ? error.message : String(error)

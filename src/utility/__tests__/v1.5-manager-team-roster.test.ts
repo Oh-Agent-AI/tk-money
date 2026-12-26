@@ -556,6 +556,6 @@ describe('D 不变量', () => {
   })
 
   it('D2 不升 schema：SCHEMA_VERSION 仍是 59，本包没有新迁移', () => {
-    expect(SCHEMA_VERSION).toBe(59)
+    expect(SCHEMA_VERSION).toBe(60)
   })
 })

@@ -32,13 +32,13 @@ describe('数据库迁移 v56 成员工作回合', () => {
     `)
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(59)
+    expect(SCHEMA_VERSION).toBe(60)
     const backupPath = `${dbPath}.before-member-work-turns-v56.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 59 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 60 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 56').get()).toEqual({
           name: 'member_work_turns_v56'
         })
