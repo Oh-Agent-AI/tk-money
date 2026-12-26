@@ -321,6 +321,8 @@ function restoreStartEnv(previous: string | undefined): void {
 function setupStoppingScenario(options: { keepStopBlock?: boolean } = {}) {
   const store = new AdeStore(':memory:')
   const projectId = makeProject(store, 'D5-B 停止与恢复')
+  // 蜂群调度 V0.2（包 B §5.9）：这个场景钉的是暂停/恢复/停止阻断的状态机，断言只在逐个执行下成立
+  updateManagerSettings(store, projectId, { policy: { maxConcurrentTaskRuns: 1 } })
   const first = agentTask(store, projectId, '正在执行的任务', { priority: 'P0' })
   const second = agentTask(store, projectId, '就绪的后续任务', { priority: 'P1' })
   let releaseFirst!: () => void

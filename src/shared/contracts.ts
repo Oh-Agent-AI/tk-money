@@ -1708,7 +1708,10 @@ export interface BotMessage {
 export interface BotStatus {
   projectId: string
   state: BotWorkflowState
+  /** 兼容字段：并发窗口里最早开始的那个在跑任务；完整集合看 activeTaskIds。 */
   activeTaskId: string | null
+  /** 蜂群调度 V0.2（包 B §5.4）：当前在跑的全部任务（保持启动顺序）；不在运行时为空数组。 */
+  activeTaskIds: string[]
   pendingPlanPreviewToken: string | null
   lastMessageId: string | null
 }

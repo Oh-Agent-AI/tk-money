@@ -122,6 +122,7 @@ function minimalPolicy(): ManagerPolicy {
     autoReassignTasks: false,
     autoCancelTasks: false,
     autoWriteMemory: false
+    // maxConcurrentTaskRuns 随基底为 1（蜂群调度包 B）
   }
 }
 
@@ -445,14 +446,15 @@ describe('B 最小权限回落', () => {
     }
   })
 
-  it('B4 DEFAULT_MANAGER_POLICY 仍是全关与 0；resolveManagerPolicy 对不存在的项目返回最小权限', () => {
+  it('B4 DEFAULT_MANAGER_POLICY 仍是全关与 0（并发上限为 1）；resolveManagerPolicy 对不存在的项目返回最小权限', () => {
     expect(DEFAULT_MANAGER_POLICY).toEqual({
       autoDispatchApprovedTasks: false,
       autoReprioritizePendingTasks: false,
       autoReviewInternalDeliveries: false,
       autoRecoverFailedTasks: false,
       maxRecoveryAttempts: 0,
-      maxAdditionalTasks: 0
+      maxAdditionalTasks: 0,
+      maxConcurrentTaskRuns: 1
     })
     const store = track(new AdeStore(':memory:'))
     const policy = resolveManagerPolicy(store, 'missing-project')

@@ -90,19 +90,45 @@ export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact:
 export const MANAGER_LIMIT_META = {
   maxRecoveryAttempts: {
     label: '最大恢复次数',
-    impact: '跨回合累计的自动恢复次数上限；0 表示不可自动增加恢复尝试。已用次数来自持久账本。'
+    impact: '跨回合累计的自动恢复次数上限；0 表示不可自动增加。已用次数来自持久账本。'
   },
   maxAdditionalTasks: {
     label: '最大新增任务数',
-    impact: '计划补丁可累计新增的任务数上限；0 表示不可自动增加任务。'
+    impact: '计划补丁可累计新增的任务数上限；0 表示不可自动增加。'
+  },
+  maxConcurrentTaskRuns: {
+    label: '并发任务上限',
+    impact: '同时执行的正式任务数；1 表示逐个执行。范围 1–8，超出按边界执行。'
   }
 } as const
+
+/** 蜂群调度包 B：并发上限的界面读取规则与宿主一致（缺键/非有限数按默认 2，取整并夹到 1–8）。 */
+export function effectiveMaxConcurrentTaskRuns(value: number | undefined): number {
+  const fallback = 2
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const floored = Math.floor(value)
+  if (floored < 1) return 1
+  if (floored > 8) return 8
+  return floored
+}
+
+/** 并发上限的量词与恢复/新增不同（没有 0 = 不可增加 的语义），单独给出展示文案；超出 1–8 按边界显示。 */
+export function formatManagerConcurrency(value: number | string): string {
+  const parsed = typeof value === 'string' ? parseManagerLimit(value) : value
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+    return typeof value === 'string' ? `无效输入「${value}」` : '无效取值'
+  }
+  const effective = effectiveMaxConcurrentTaskRuns(parsed)
+  if (parsed !== effective) return `按边界执行：${effective === 1 ? '逐个执行' : `同时执行 ${effective} 个`}`
+  return effective === 1 ? '逐个执行' : `同时执行 ${effective} 个`
+}
 
 export interface ManagerSettingsDraft {
   enabled: boolean
   policy: Record<AutoPolicyKey, boolean>
   maxRecoveryAttempts: string
   maxAdditionalTasks: string
+  maxConcurrentTaskRuns: string
 }
 
 export function managerDraftFromSettings(settings: ManagerSettingsState): ManagerSettingsDraft {
@@ -124,7 +150,9 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       autoWriteMemory: settings.policy.autoWriteMemory === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
-    maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)
+    maxAdditionalTasks: String(settings.policy.maxAdditionalTasks),
+    // 蜂群调度包 B：旧快照缺键按宿主读取口径显示产品默认 2
+    maxConcurrentTaskRuns: String(effectiveMaxConcurrentTaskRuns(settings.policy.maxConcurrentTaskRuns))
   }
 }
 
@@ -153,6 +181,15 @@ export function buildManagerSettingsPatch(
   if (!Object.is(recovery, settings.policy.maxRecoveryAttempts)) policy.maxRecoveryAttempts = recovery
   const additional = parseManagerLimit(draft.maxAdditionalTasks)
   if (!Object.is(additional, settings.policy.maxAdditionalTasks)) policy.maxAdditionalTasks = additional
+  // 蜂群调度包 B：与服务器快照比较用同一读取口径（缺键/越界先夹取），避免把等值当作修改；
+  // 有限数按宿主规则取整并夹到 1–8，非有限数（非法输入）原样交给宿主 zod 拒绝
+  const concurrencyRaw = parseManagerLimit(draft.maxConcurrentTaskRuns)
+  const concurrency = Number.isFinite(concurrencyRaw)
+    ? effectiveMaxConcurrentTaskRuns(concurrencyRaw)
+    : concurrencyRaw
+  if (!Object.is(concurrency, effectiveMaxConcurrentTaskRuns(settings.policy.maxConcurrentTaskRuns))) {
+    policy.maxConcurrentTaskRuns = concurrency
+  }
   if (Object.keys(policy).length > 0) patch.policy = policy
   return patch
 }
@@ -220,6 +257,21 @@ export function describeManagerDraftChanges(
         before: formatManagerLimit(beforeValue),
         after: formatManagerLimit(draft[key]),
         impact: MANAGER_LIMIT_META[key].impact
+      })
+    }
+  }
+  // 蜂群调度包 B：并发上限按宿主读取口径（缺键/越界夹取）比较
+  {
+    const beforeValue = effectiveMaxConcurrentTaskRuns(settings.policy.maxConcurrentTaskRuns)
+    const afterRaw = parseManagerLimit(draft.maxConcurrentTaskRuns)
+    const afterValue = Number.isFinite(afterRaw) ? effectiveMaxConcurrentTaskRuns(afterRaw) : afterRaw
+    if (!Object.is(beforeValue, afterValue)) {
+      rows.push({
+        field: 'maxConcurrentTaskRuns',
+        label: MANAGER_LIMIT_META.maxConcurrentTaskRuns.label,
+        before: formatManagerConcurrency(beforeValue),
+        after: formatManagerConcurrency(draft.maxConcurrentTaskRuns),
+        impact: MANAGER_LIMIT_META.maxConcurrentTaskRuns.impact
       })
     }
   }
@@ -613,7 +665,8 @@ export const MANAGER_EVENT_TYPE_LABEL: Record<ManagerEventType, string> = {
   scheduled_check: '定时检查',
   member_turn_finished: '成员回合结束',
   task_comment_added: '任务卡新评论',
-  decision_resolved: '决策裁决'
+  decision_resolved: '决策裁决',
+  task_blocked: '上游取消待处理'
 }
 
 /** 费用门禁导致的事件失败（按宿主的稳定错误码判断，不解析自然语言）。 */

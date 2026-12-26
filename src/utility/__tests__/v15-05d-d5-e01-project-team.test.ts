@@ -437,6 +437,10 @@ describe('D5-E E1 · T02 旧库对话/待确认/已裁决升级两次', () => {
         expect(storeCountConfirmation(upgraded, pendingPreview.previewToken)).toBe(1)
         const actedAtAfterConfirm = upgraded.getBotMessage(pendingCard.id)!.actedAt
         expect(actedAtAfterConfirm).not.toBeNull()
+        // 蜂群调度 V0.2：确认后的执行循环在后台收尾比上一版多几个微任务；先等它结束再记消息数
+        await vi.waitFor(() => {
+          expect(bot.status(pid).state).not.toBe('running')
+        })
         const botMessagesAfterConfirm = tableCount(upgraded, 'bot_messages', pid)
         await expect(bot.act(pid, pendingCard.id, pendingCard.actions[0]!.id)).rejects.toThrow(/已执行过/)
         await expect(bot.act(pid, actedCard.id, actedCard.actions[0]!.id)).rejects.toThrow(/已执行过/)

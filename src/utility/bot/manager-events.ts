@@ -495,6 +495,9 @@ export function renderManagerEventBatch(
   if (events.some((event) => event.type === 'decision_resolved')) {
     lines.push('CEO 已对你提交的决策卡作出选择（decision_resolved，payload 里有 decisionId、optionKey、optionLabel、note 与宿主执行结果 effect）。按选中的选项继续完成被阻塞的步骤；选项带宿主执行结果时以 effect 为准，不要重复提交同一决策请求。')
   }
+  if (events.some((event) => event.type === 'task_blocked')) {
+    lines.push('有任务因为上游被取消而在等待，宿主不会自动取消它。请决定：用 propose_plan_patch 的 update_dependencies 改依赖、用 add_task 补一个替代任务并把下游接上去，或用 cancel_pending_task 明确取消；超出授权、预算或需要 CEO 决定时用 resolve_blocker（strategy=escalate）或 request_approval 升级；不需要处理就说明理由。')
+  }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
 }

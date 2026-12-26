@@ -22,7 +22,7 @@ import {
   type ManagerErrorCode,
   type ManagerPolicy
 } from '../../shared/manager-contracts'
-import { defaultManagerPolicy } from '../db/manager-policy'
+import { defaultManagerPolicy, normalizeMaxConcurrentTaskRuns } from '../db/manager-policy'
 import type { AdeStore } from '../db/store'
 
 // ==================== 受保护操作（永远不自动授权） ====================
@@ -92,7 +92,12 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
     autoWriteMemory:
       override?.autoWriteMemory === undefined
         ? defaults.autoWriteMemory
-        : override.autoWriteMemory === true
+        : override.autoWriteMemory === true,
+    // 蜂群调度包 B：输出形状与持久化读取一致；override 的取值按同一夹取规则清洗
+    maxConcurrentTaskRuns:
+      override?.maxConcurrentTaskRuns === undefined
+        ? defaults.maxConcurrentTaskRuns
+        : normalizeMaxConcurrentTaskRuns(override.maxConcurrentTaskRuns)
   }
 }
 

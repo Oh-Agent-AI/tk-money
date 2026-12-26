@@ -623,6 +623,10 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     }
 
     // 3) 基于原需求重新生成 -> 思考消息与新计划卡也投影到群
+    // 蜂群调度 V0.2：确认后的执行循环在后台收尾比上一版多几个微任务；重新规划要求当前没有执行中的计划，先等它结束
+    await vi.waitFor(() => {
+      expect(bot.status(pid).state).not.toBe('running')
+    })
     const countBeforeRegen = listProjectMessages(store, pid).items.filter((m) => m.botKind === 'plan').length
     const thinking = bot.regeneratePlan(pid, '制定增长计划')
     expect(listProjectMessages(store, pid).items.some((m) => m.sourceId === thinking[0]!.id)).toBe(true)

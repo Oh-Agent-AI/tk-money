@@ -20,7 +20,6 @@ import { approveRetroById, createObjectiveFromDraft, rejectRetroById } from '../
 import { appendBotText, appendNeedsYou, openTaskAction, resumeAction } from './messages'
 import { confirmProposedWorkOrder } from './operating-tools'
 import { formatDecisionEffectText, respondManagerDecision } from './manager-decisions'
-import { resolveTaskDependencies } from './dependency-gate'
 import type { BotTaskRunner } from './workflow'
 
 export interface BotActionContext {
@@ -58,43 +57,21 @@ function getTaskOrThrow(store: AdeStore, taskId: string | null): Task {
   return task
 }
 
-
-function cancelTaskBranch(ctx: BotActionContext, rootTaskId: string, note?: string): string[] {
-  const project = ctx.store.getTask(rootTaskId)?.projectId ?? ''
-  const allTasks = project ? ctx.store.listTasks(project) : []
-  const childrenByParent = new Map<string, string[]>()
-  for (const task of allTasks) {
-    const dependencies = resolveTaskDependencies(ctx.store, task)
-    if (dependencies.length !== 1) continue
-    const parentId = dependencies[0].upstreamTaskId
-    const siblings = childrenByParent.get(parentId) ?? []
-    siblings.push(task.id)
-    childrenByParent.set(parentId, siblings)
-  }
-
-  const cancelled: string[] = []
-  const queue = [rootTaskId]
-  const visited = new Set<string>()
-  while (queue.length > 0) {
-    const taskId = queue.shift()!
-    if (visited.has(taskId)) continue
-    visited.add(taskId)
-
-    const task = ctx.store.getTask(taskId)
-    if (task && task.status !== 'cancelled' && task.status !== 'done') {
-      ctx.store.transitionTask({
-        taskId: task.id,
-        toStatus: 'cancelled',
-        actor: 'bot',
-        reason: `CEO 指示取消${note ? `：${note}` : ''}`
-      })
-      cancelled.push(task.id)
-    }
-    for (const childId of childrenByParent.get(taskId) ?? []) {
-      queue.push(childId)
-    }
-  }
-  return cancelled
+/**
+ * 蜂群调度 V0.2：CEO 卡上的「取消任务」只取消点名的这一个任务。
+ * 单依赖链上的后代不再被连带取消——下游留在待办，由依赖闸挡住并在看板上显示「上游已取消」，
+ * 改依赖、补任务还是明确取消，交给管家（或人）决定。
+ */
+function cancelTaskOnly(ctx: BotActionContext, taskId: string, note?: string): string | null {
+  const task = ctx.store.getTask(taskId)
+  if (!task || task.status === 'cancelled' || task.status === 'done') return null
+  ctx.store.transitionTask({
+    taskId: task.id,
+    toStatus: 'cancelled',
+    actor: 'bot',
+    reason: `CEO 指示取消${note ? `：${note}` : ''}`
+  })
+  return task.id
 }
 
 function clearPendingPlanTokenIfMatches(store: AdeStore, projectId: string, token: string): void {
@@ -428,7 +405,7 @@ export async function applyBotAction(
 
     case 'cancel_task': {
       const task = getTaskOrThrow(store, action.taskId)
-      cancelTaskBranch(ctx, task.id, note)
+      cancelTaskOnly(ctx, task.id, note)
       ctx.startWorkflow(projectId)
       return []
     }

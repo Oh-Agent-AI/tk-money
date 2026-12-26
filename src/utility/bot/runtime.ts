@@ -110,6 +110,7 @@ import {
   managerEventClaimsStillHeld,
   type ManagerEventDrainResult
 } from './manager-events'
+import { reviewUpstreamCancelledAfterEvents } from './upstream-cancelled'
 import { createManagerTurnRunner } from './manager-runtime'
 import {
   detectMemberLifecycleClaim,
@@ -149,7 +150,8 @@ interface ProjectWorkflowState {
   rescanRequested: boolean
   /** 停止尚未确认时用户点击恢复：等当前循环退出并确认停止后重新调度一次。 */
   resumeRequested: boolean
-  activeTaskId: string | null
+  /** 蜂群调度 V0.2（包 B §5.4）：窗口里正在跑的任务集合，保持启动顺序（最早开始的最先）。 */
+  activeTaskIds: Set<string>
   failureCounts: Map<string, number>
   /** 05D D2：循环在跑的时候有工作流运行停靠了；这一轮结束后接着再跑一轮。 */
 }
@@ -279,7 +281,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         cancelRequested: false,
         rescanRequested: false,
         resumeRequested: false,
-        activeTaskId: null,
+        activeTaskIds: new Set(),
         failureCounts: new Map()
       }
       workflows.set(projectId, wf)
@@ -411,7 +413,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     wf.waiting = false
     wf.rescanRequested = false
     wf.resumeRequested = false
-    wf.activeTaskId = null
+    wf.activeTaskIds.clear()
     // 项目恢复后继续被暂停在步骤边界的 Workflow 条目：从检查点继续，不重放已成功步骤
     if (workflowHostDeps) {
       try {
@@ -433,7 +435,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       isCancelled: () => wf.cancelRequested,
       failureCounts: wf.failureCounts,
       onTaskStarted: (taskId) => {
-        wf.activeTaskId = taskId
+        wf.activeTaskIds.add(taskId)
+      },
+      onTaskFinished: (taskId) => {
+        wf.activeTaskIds.delete(taskId)
       },
       // 05D D2：宿主装配了 Workflow 依赖才启动工作流任务（与手动启动同一个入口）
       startWorkflow: workflowHostDeps ? startWorkflowOnHost : undefined,
@@ -449,12 +454,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       .then((result) => {
         wf.running = false
         wf.waiting = result.waitingOnHuman
-        wf.activeTaskId = null
+        wf.activeTaskIds.clear()
       })
       .catch((err) => {
         wf.running = false
         wf.waiting = true
-        wf.activeTaskId = null
+        wf.activeTaskIds.clear()
         const errMsg = err instanceof Error ? err.message : String(err)
         console.error(`[workflow] 执行循环异常终止：${errMsg}`)
         try {
@@ -599,7 +604,22 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         error: '项目已暂停，Manager 的自动处理已暂停'
       }
     }
-    return managerEventDispatcher.drain(projectId, drainOptions)
+    const result = await managerEventDispatcher.drain(projectId, drainOptions)
+    // 蜂群调度 V0.2（包 A）：管家处理完 task_blocked 事件后复核——下游仍被同一个已取消的上游挡着、
+    // 且没有未处理的同类卡时才给 CEO 发卡；管家已经改依赖、补任务、取消或升级的这里都不发。
+    if (result.status === 'processed') {
+      const processedIds = new Set(result.eventIds)
+      try {
+        reviewUpstreamCancelledAfterEvents(
+          store,
+          projectId,
+          (result.events ?? []).filter((event) => processedIds.has(event.eventId))
+        )
+      } catch {
+        // 兜底复核是管理增强，失败不影响事件处理结果。
+      }
+    }
+    return result
   }
 
   async function processManagerEventsForAllProjects(): Promise<
@@ -653,9 +673,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     wf.resumeRequested = false
     if (wf.running) {
       wf.cancelRequested = true
-      if (wf.activeTaskId) {
+      // 蜂群调度 V0.2：并发窗口里在跑的可能不止一个，全部取消（只取消属于自己的 Run）
+      for (const taskId of [...wf.activeTaskIds]) {
         const activeRun = store
-          .listAgentRuns(wf.activeTaskId)
+          .listAgentRuns(taskId)
           .find((r) => r.status === 'running')
         if (activeRun) {
           cancelTaskRun(store, activeRun.id)
@@ -1560,32 +1581,37 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   function resolveWorkflowState(projectId: string): {
     state: BotWorkflowState
+    /** 兼容字段：并发窗口里最早开始的那个在跑任务（渲染层只读单个字段）。 */
     activeTaskId: string | null
+    /** 蜂群调度 V0.2（包 B §5.4）：全部在跑任务，保持启动顺序。 */
+    activeTaskIds: string[]
   } {
     const state = store.ensureBotState(projectId)
     if (state.paused) {
-      return { state: 'paused', activeTaskId: null }
+      return { state: 'paused', activeTaskId: null, activeTaskIds: [] }
     }
     const wf = workflows.get(projectId)
     if (wf?.running) {
-      return { state: 'running', activeTaskId: wf.activeTaskId }
+      const activeTaskIds = [...wf.activeTaskIds]
+      return { state: 'running', activeTaskId: activeTaskIds[0] ?? null, activeTaskIds }
     }
     if (wf?.planning) {
-      return { state: 'planning', activeTaskId: null }
+      return { state: 'planning', activeTaskId: null, activeTaskIds: [] }
     }
     if (wf?.waiting || hasOpenHumanItems(store, projectId)) {
-      return { state: 'waiting', activeTaskId: null }
+      return { state: 'waiting', activeTaskId: null, activeTaskIds: [] }
     }
-    return { state: 'idle', activeTaskId: null }
+    return { state: 'idle', activeTaskId: null, activeTaskIds: [] }
   }
 
   function status(projectId: string): BotStatus {
-    const { state, activeTaskId } = resolveWorkflowState(projectId)
+    const { state, activeTaskId, activeTaskIds } = resolveWorkflowState(projectId)
     const last = store.getLatestBotMessage(projectId)
     return {
       projectId,
       state,
       activeTaskId,
+      activeTaskIds,
       pendingPlanPreviewToken: store.getBotState(projectId)?.pendingPlanToken ?? null,
       lastMessageId: last?.id ?? null
     }

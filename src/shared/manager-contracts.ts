@@ -462,6 +462,13 @@ export interface ManagerPolicy {
    * 管家仍然没有修改或删除记忆的动作。
    */
   autoWriteMemory?: boolean
+  /**
+   * V1.5 蜂群调度（包 B）：Project Loop 同时执行的正式任务数上限。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（2），
+   * 记录损坏、项目归属无效按最小权限回落（1）。读取时取整并夹到 1–8，
+   * 夹取规则见 db/manager-policy.ts 的 normalizeMaxConcurrentTaskRuns。
+   */
+  maxConcurrentTaskRuns?: number
 }
 
 /**
@@ -475,7 +482,9 @@ export const DEFAULT_MANAGER_POLICY: ManagerPolicy = {
   autoReviewInternalDeliveries: false,
   autoRecoverFailedTasks: false,
   maxRecoveryAttempts: 0,
-  maxAdditionalTasks: 0
+  maxAdditionalTasks: 0,
+  // 蜂群调度包 B：最小权限基底按今天的逐个执行回落（产品默认 2 在 db/manager-policy.ts 的 defaultManagerPolicy）
+  maxConcurrentTaskRuns: 1
 }
 
 export type ManagerAuthorizationTier = 'auto' | 'pre_authorized' | 'ceo_confirm' | 'host_gate'
@@ -668,6 +677,8 @@ export type ManagerEventType =
   | 'task_comment_added'
   /** 管家决策卡/审批请求被 CEO 选择后，把选择与宿主执行结果交还管家 */
   | 'decision_resolved'
+  /** V1.5 蜂群调度 §4.4：上游被取消，下游留在待办等着管家改依赖、补任务或明确取消（ref 是下游任务） */
+  | 'task_blocked'
 
 export interface ManagerEvent {
   eventId: string
