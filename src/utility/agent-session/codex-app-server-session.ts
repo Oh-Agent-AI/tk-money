@@ -1,3 +1,4 @@
+import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from '../runtime/codex-version'
 export { parseCodexVersionFromUserAgent } from '../runtime/codex-version'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -487,9 +488,11 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   /** turn/start 的参数：稳定字段只有这些；可选字段有值才带 */
   private turnStartParams(text: string, options: AgentPromptOptions): Record<string, unknown> {
+    const schema = options.outputSchema
+    const promptSchema = schema && requiresPromptSchema(schema)
     const params: Record<string, unknown> = {
       threadId: this.sessionIdValue,
-      input: [{ type: 'text', text, text_elements: [] }],
+      input: [{ type: 'text', text: promptSchema ? codexContractPrompt(text, schema) : text, text_elements: [] }],
       cwd: this.opts.workDir,
       summary: 'auto'
     }
@@ -497,7 +500,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     if (model) params.model = model
     const effort = this.opts.effort?.trim()
     if (effort) params.effort = effort
-    if (options.outputSchema) params.outputSchema = options.outputSchema
+    if (schema && !promptSchema) params.outputSchema = schema
     return params
   }
 

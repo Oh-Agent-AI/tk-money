@@ -1,3 +1,4 @@
+import { requiresPromptSchema } from '../runtime/codex-output'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -112,6 +113,24 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
       expect(inv.args).not.toContain('--print')
       expect(inv.args).not.toContain('--yolo')
       expect(inv.args).not.toContain('--dangerously-skip-permissions')
+    })
+
+    it('Codex 开放对象及嵌套可选字段走提示词契约，保留只读沙箱和输出文件', () => {
+      const schema = { type: 'object', additionalProperties: false, required: ['actions'],
+        properties: { actions: { type: 'array', items: { type: 'object' } } } }
+      expect(requiresPromptSchema(schema)).toBe(true)
+      const nested = { type: 'object', additionalProperties: false, properties: { key: { type: 'string' } }, required: [] }
+      const items = { type: 'array', items: nested }
+      expect(requiresPromptSchema(items)).toBe(true)
+      expect(requiresPromptSchema({ ...nested, required: ['key'] })).toBe(false)
+      const inv = buildCliInvocation({
+        runtimeId: 'cli_codex', resolved: { executable: 'codex', prefixArgs: [], resolvedPath: '/bin/codex' },
+        schemaFilePath: baseSchemaPath, schemaJsonCompact: JSON.stringify(schema),
+        codexPromptSchema: requiresPromptSchema(schema), outputFilePath: baseOutputPath,
+        workDir: baseWorkDir, timeoutSec: 120
+      })
+      expect(inv.args).not.toContain('--output-schema')
+      expect(inv.args).toEqual(expect.arrayContaining(['--sandbox', 'read-only', '-o', baseOutputPath, '--json']))
     })
 
     it('builds cli_codex invocation with --sandbox read-only, --output-schema, -o, -i images, and stdin dash', () => {
@@ -564,6 +583,7 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
 
     const OutputJsonSchema = {
       type: 'object',
+      additionalProperties: false,
       properties: {
         hook: { type: 'string' },
         score: { type: 'integer' },
@@ -1127,6 +1147,38 @@ process.stdin.on('end', () => {
         toolNames: ['command_execution']
       })
       expect(readRunLogTail(join(eventWorkDir, 'run.log'))).toContain('[tool-isolation-blocked]')
+    })
+
+    it('Codex 额度错误优先于 stderr 中的启动警告', async () => {
+      const script = join(tempRoot, 'codex-quota.cjs')
+      writeFileSync(script, `
+        process.stdin.resume()
+        console.error("WARNING: approval policy")
+        console.log(JSON.stringify({type:'turn.failed',error:{message:"You’ve hit your usage limit. Try again later."}}))
+        process.exitCode = 1
+      `)
+      await expect(runStructuredCli({
+        runtimeId: 'cli_codex', prompt: 'test', jsonSchema: OutputJsonSchema, zodSchema: OutputSchema,
+        commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script },
+        workDir: join(tempRoot, 'quota'), logPath: join(tempRoot, 'quota.log')
+      })).rejects.toThrow('Codex 账号额度已用完')
+    })
+
+    it('旧开关被移除时仅重做隔离探测，仍拒绝可见工具', async () => {
+      const script = join(tempRoot, 'codex-removed-flag.cjs')
+      writeFileSync(script, `
+        if (process.argv.includes('incremental_tools_legacy_gcp')) {
+          console.error('Error: Unknown feature flag: incremental_tools_legacy_gcp')
+          process.exitCode = 1
+        } else {
+          console.log(JSON.stringify([{type:'function',name:'exec'}]))
+        }
+      `)
+      const check = await checkCodexWorkspaceIsolation({
+        commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script },
+        workDir: join(tempRoot, 'probe-removed-flag')
+      })
+      expect(check).toMatchObject({ ok: false, tools: ['function:exec'] })
     })
 
     it('verifies the installed Codex CLI exposes no model-visible tools under the host-only flags', async () => {

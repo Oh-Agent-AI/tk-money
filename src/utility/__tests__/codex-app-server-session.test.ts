@@ -379,7 +379,7 @@ rl.on('line', (line) => {
     startParams = msg.params
     send({ id: msg.id, result: { thread: { id: THREAD_ID }, model: msg.params.model ?? 'cli-default' } })
   } else if (msg.method === 'turn/start') {
-    const turnId = 'turn-p1'
+    const turnId = 'turn-p' + msg.id
     send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
     send({ method: 'item/completed', params: { threadId: THREAD_ID, turnId, item: { type: 'agentMessage', id: 'm1', text: JSON.stringify({ start: startParams, turn: msg.params }) } } })
     send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed', error: null } } })
@@ -419,6 +419,10 @@ rl.on('line', (line) => {
       })
       expect(echoed.start.model).toBeUndefined()
       expect(echoed.turn.outputSchema).toEqual(outputSchema)
+      const optional = { ...outputSchema, required: [] }
+      const flexible = JSON.parse((await ephemeralSession.prompt('允许省略', { timeoutMs: 5000, outputSchema: optional })).text)
+      expect(flexible.turn.outputSchema).toBeUndefined()
+      expect(flexible.turn.input[0].text).toContain(JSON.stringify(optional))
       expect(echoed.turn.summary).toBe('auto')
       expect(echoed.turn.model).toBeUndefined()
     } finally {

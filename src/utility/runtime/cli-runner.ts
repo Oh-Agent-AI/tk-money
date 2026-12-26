@@ -1,3 +1,4 @@
+import { codexContractPrompt, requiresPromptSchema } from './codex-output'
 import { codexAuthFailed, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { spawn } from 'node:child_process'
 import {
@@ -69,6 +70,8 @@ export interface BuildCliInvocationOptions {
   resolved: ResolvedCommand
   schemaFilePath: string
   schemaJsonCompact: string
+  codexPromptSchema?: boolean
+  codexOmitRemovedFlag?: boolean
   outputFilePath: string
   workDir: string
   addDirs?: string[]
@@ -130,16 +133,27 @@ export const CODEX_HOST_TOOL_CONFIG_ARGS = [
   '-c', 'mcp_servers={}'
 ] as const
 
-export const CODEX_HOST_TOOL_EXEC_ARGS = [
-  '--ignore-user-config',
-  '--ignore-rules',
-  '--ephemeral',
-  ...CODEX_HOST_TOOLS_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
-  ...CODEX_HOST_TOOL_CONFIG_ARGS
-] as const
+// Codex 0.180 移除旧 GCP 开关。只有隔离探测明确拒绝该开关且复测通过，才采用兼容参数。
+function codexFeatureArgs(omitRemovedFlag = false): string[] {
+  return CODEX_HOST_TOOLS_DISABLED_FEATURES
+    .filter(feature => !omitRemovedFlag || feature !== 'incremental_tools_legacy_gcp')
+    .flatMap(feature => ['--disable', feature])
+}
+
+function codexHostExecArgs(omitRemovedFlag = false) {
+  return [
+    '--ignore-user-config',
+    '--ignore-rules',
+    '--ephemeral',
+    ...codexFeatureArgs(omitRemovedFlag),
+    ...CODEX_HOST_TOOL_CONFIG_ARGS
+  ] as const
+}
+
+export const CODEX_HOST_TOOL_EXEC_ARGS = codexHostExecArgs()
 
 export const CODEX_HOST_TOOL_PROBE_ARGS = [
-  ...CODEX_HOST_TOOLS_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
+  ...codexFeatureArgs(),
   ...CODEX_HOST_TOOL_CONFIG_ARGS
 ] as const
 
@@ -219,11 +233,10 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--skip-git-repo-check',
         '--sandbox',
         'read-only',
-        ...(opts.hostToolsOnly ? CODEX_HOST_TOOL_EXEC_ARGS : []),
+        ...(opts.hostToolsOnly ? codexHostExecArgs(opts.codexOmitRemovedFlag) : []),
         '-C',
         opts.workDir,
-        '--output-schema',
-        opts.schemaFilePath,
+        ...(opts.codexPromptSchema ? [] : ['--output-schema', opts.schemaFilePath]),
         '-o',
         opts.outputFilePath,
         '--json',
@@ -573,7 +586,20 @@ export async function probeCodexWorkspaceToolIsolation(options: {
   resolved: ResolvedCommand
   workDir: string
   timeoutMs?: number
-}): Promise<{ tools: string[]; rawOutput: string }> {
+}): Promise<{ tools: string[]; rawOutput: string; omitRemovedFlag?: boolean }> {
+  try {
+    return await runIsolationProbe(options, false)
+  } catch (error) {
+    if (!(error instanceof WorkspaceToolIsolationError) ||
+        !/Error: Unknown feature flag: incremental_tools_legacy_gcp\s*$/.test(error.message)) throw error
+    return { ...await runIsolationProbe(options, true), omitRemovedFlag: true }
+  }
+}
+
+async function runIsolationProbe(
+  options: { resolved: ResolvedCommand; workDir: string; timeoutMs?: number },
+  omitRemovedFlag: boolean
+): Promise<{ tools: string[]; rawOutput: string }> {
   mkdirSync(options.workDir, { recursive: true })
   const hostDir = join(options.workDir, '.host')
   mkdirSync(hostDir, { recursive: true, mode: 0o700 })
@@ -583,7 +609,8 @@ export async function probeCodexWorkspaceToolIsolation(options: {
     ...(options.resolved.prefixArgs ?? []),
     'debug',
     'prompt-input',
-    ...CODEX_HOST_TOOL_PROBE_ARGS,
+    ...codexFeatureArgs(omitRemovedFlag),
+    ...CODEX_HOST_TOOL_CONFIG_ARGS,
     'workspace tool isolation probe'
   ]
   const env: NodeJS.ProcessEnv = {
@@ -1167,6 +1194,7 @@ async function executeStructuredCli<T>(
   mkdirSync(req.workDir, { recursive: true })
   mkdirSync(dirname(req.logPath), { recursive: true })
 
+  let codexOmitRemovedFlag = false
   if (req.runtimeId === 'cli_codex' && req.hostToolsOnly) {
     // Capability probe runs BEFORE any user prompt reaches the model. The
     // probe renders Codex's actual model-visible tools under the same feature
@@ -1176,6 +1204,7 @@ async function executeStructuredCli<T>(
       workDir: req.workDir,
       timeoutMs: 15_000
     })
+    codexOmitRemovedFlag = probe.omitRemovedFlag === true
     if (probe.tools.length > 0) {
       throw new WorkspaceToolIsolationError(
         'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE',
@@ -1315,7 +1344,9 @@ async function executeStructuredCli<T>(
   }
 
   const imagePaths = (req.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
-  const effectivePrompt = augmentPromptWithImages(req.runtimeId, req.prompt, imagePaths)
+  const codexPromptSchema = req.runtimeId === 'cli_codex' && requiresPromptSchema(req.jsonSchema)
+  const text = augmentPromptWithImages(req.runtimeId, req.prompt, imagePaths)
+  const effectivePrompt = codexPromptSchema ? codexContractPrompt(text, req.jsonSchema) : text
   if (imagePaths.length > 0 && !runtimeHandlesImagesNatively(req.runtimeId)) {
     safeAppendLog(
       req.logPath,
@@ -1327,6 +1358,8 @@ async function executeStructuredCli<T>(
     resolved,
     schemaFilePath,
     schemaJsonCompact,
+    codexPromptSchema,
+    codexOmitRemovedFlag,
     outputFilePath,
     workDir: req.workDir,
     addDirs: req.addDirs,
@@ -1628,6 +1661,13 @@ async function executeStructuredCli<T>(
     )
     if (req.runtimeId === 'cli_codex' && codexAuthFailed(stdout, stderr)) {
       throw new Error(CODEX_AUTH_REQUIRED)
+    }
+    if (req.runtimeId === 'cli_codex') {
+      const failed = parseNdjsonObjects(stdout).find(event => event.type === 'turn.failed')
+      const message = (failed?.error as { message?: unknown } | undefined)?.message
+      if (typeof message === 'string' && /^You['’]ve hit your usage limit\b/i.test(message)) {
+        throw new Error('Codex 账号额度已用完。请在 ChatGPT 用量设置中查看恢复时间，额度恢复后重试原请求。')
+      }
     }
     const baseMessage = `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
     if (req.runtimeId === 'cli_zcode' && detail.includes('Select a model before sending a message')) {
