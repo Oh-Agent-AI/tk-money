@@ -333,6 +333,8 @@ interface FakePortConfig {
   nativeSessionIds?: Array<string | null>
   /** 每次 send 依次返回的 stopReason；缺省 end_turn */
   stopReasons?: Array<string>
+  /** 每次 send 依次返回的用量；缺省不带用量 */
+  usageByCall?: Array<AgentTurnUsage | null>
   /** 每次 send 原样抛出的错误（按次序，只配一次） */
   sendErrors?: Array<Error>
 }
@@ -388,7 +390,7 @@ function makeLedgerFakePort(projectId: string, config: FakePortConfig = {}): Fak
       return {
         stopReason: config.stopReasons?.[index] ?? 'end_turn',
         text: CHAT_TEXT,
-        usage: null
+        usage: config.usageByCall?.[index] ?? null
       }
     },
     close: async (sessionId) => {
@@ -692,6 +694,87 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
       // 台账仍是这条原生会话的那份记录（省掉的块没有再被记成新送达）
       const entry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[1]!.sessionId, 'native_keep')
       expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+    } finally {
+      store.close()
+    }
+  })
+})
+
+describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
+  let tempDir: string
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'ade-turn-ledger-d-'))
+    resetBotTurnUsageCacheForTests()
+  })
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  function setupStore(): AdeStore {
+    const store = newStore()
+    store.createProject({
+      name: '台账测试项目',
+      category: '解压玩具',
+      budgetDailyUsd: 50,
+      budgetMonthlyUsd: 500
+    })
+    return store
+  }
+
+  it('D3 同一原生会话的占用从高点回落超过 40%：台账清账，待送达不记账，下一回合说明块全量', async () => {
+    const store = setupStore()
+    try {
+      const fake = makeLedgerFakePort('proj_ledger', {
+        usageByCall: [
+          { contextOccupancy: { used: 100_000, size: 1_000_000 } }, // 回合 1：建立高点
+          { contextOccupancy: { used: 50_000, size: 1_000_000 } }, // 回合 2：回落 50%，超过四成
+          null // 回合 3：正常发送
+        ]
+      })
+      const nativeId = () => `native_of_${fake.sends[0]!.sessionId}`
+
+      await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' })))
+      const entryAfterFirst = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[0]!.sessionId, nativeId())
+      expect(Object.keys(entryAfterFirst?.blocks ?? {})).toHaveLength(5)
+
+      // 回合 2：台账还有记录，说明块照旧裁剪；但 send 之后的占用回落清了台账
+      await runBotTurn(
+        makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第二条', changedSkills: true }))
+      )
+      expect(fake.sends[1]!.text).toContain('【常驻说明】')
+      // 清账生效：skills 重发的那一次也不记（下一回合整包重发），回声行补上（输出约定被裁掉了）
+      expect(readSessionLedgerEntry(store, 'proj_ledger', fake.sends[0]!.sessionId, nativeId())).toBeNull()
+
+      // 回合 3：台账空了，说明块全量、没有指引行；发送重新记账
+      await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第三条' })))
+      expect(fake.sends[2]!.text).toContain('【管理技能】')
+      expect(fake.sends[2]!.text).toContain('【输出约定】')
+      expect(fake.sends[2]!.text).not.toContain('【常驻说明】')
+      const entryAfterThird = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[2]!.sessionId, nativeId())
+      expect(Object.keys(entryAfterThird?.blocks ?? {})).toHaveLength(5)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('D3 回落正好四成不算压缩：台账保留，下一回合仍按台账裁剪', async () => {
+    const store = setupStore()
+    try {
+      const fake = makeLedgerFakePort('proj_ledger', {
+        usageByCall: [
+          { contextOccupancy: { used: 100_000, size: 1_000_000 } },
+          { contextOccupancy: { used: 60_000, size: 1_000_000 } } // 恰好 60%：回落正好四成，不算超过
+        ]
+      })
+      await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' })))
+      await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第二条' })))
+
+      const nativeId = `native_of_${fake.sends[0]!.sessionId}`
+      const entry = readSessionLedgerEntry(store, 'proj_ledger', fake.sends[0]!.sessionId, nativeId)
+      expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+      expect(fake.sends[1]!.text).toContain('【常驻说明】')
     } finally {
       store.close()
     }
