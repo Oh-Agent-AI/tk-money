@@ -14,9 +14,10 @@ import { enqueueManagerEvent } from './manager-events'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import { syncContextIndexForBriefRow } from '../search/context-index'
-import { authorInfo, listTaskCommentRowsForMember, recordTeamSystemEvent } from './team-collaboration'
+import { authorInfo, listTaskCommentRowsForMember, recordMemberReplyMessage, recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
+import { markObligationNeedsFollowup } from './manager-obligations'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
@@ -226,6 +227,60 @@ function postTurnNotice(store: AdeStore, turn: MemberWorkTurn, extra: string): v
     revision: 1,
     body
   })
+}
+
+/**
+ * 收口后的群聊可见结果（V1.5 规格 §5.4 末段 / §5.5）：
+ * - reply_to_conversation = 1 且成功：写成员回复（author_kind=agent + memberId），不再发通用系统提示；
+ * - reply_to_conversation = 1 且失败 / 取消 / 结果不明：不发冒充成员的回复，发宿主系统消息 delegation_failed；
+ * - reply_to_conversation = 0：保持既有 postTurnNotice 系统消息，不写成员回复。
+ * 两类写入都按 source_kind + source_id + revision 幂等。
+ */
+function postConversationOutcome(store: AdeStore, turn: MemberWorkTurn, extra = ''): void {
+  if (!turn.replyToConversation) {
+    postTurnNotice(store, turn, extra)
+    return
+  }
+  if (turn.status === 'succeeded') {
+    const summary = (turn.resultSummary ?? '').trim() || turn.status
+    const task = turn.taskId ? store.getTask(turn.taskId) : null
+    const lines = [summary]
+    if (turn.kind === 'task' && task) {
+      lines.push(`任务：${task.title}`)
+    }
+    const extraText = extra.trim()
+    if (extraText) lines.push(extraText)
+    recordMemberReplyMessage(store, {
+      projectId: turn.projectId,
+      memberId: turn.memberId,
+      sourceId: `member_work_turn:${turn.id}:reply`,
+      replyToId: turn.delegationMessageId,
+      taskId: turn.taskId,
+      body: lines.join('\n'),
+      mode: 'discuss'
+    })
+    return
+  }
+  const reasonText =
+    [turn.blockerText?.trim(), extra.trim()].filter(Boolean).join('；') ||
+    (turn.resultSummary ?? '').trim() ||
+    turn.status
+  recordTeamSystemEvent(store, {
+    projectId: turn.projectId,
+    taskId: turn.taskId,
+    sourceKind: 'delegation_failed',
+    sourceId: `member_work_turn:${turn.id}:failed`,
+    revision: 1,
+    body: `「${memberName(store, turn.memberId)}」的委派「${turn.title}」未完成（${turn.status}）：${reasonText}`,
+    replyToId: turn.delegationMessageId
+  })
+}
+
+/** 委派回合失败 / 取消 / 结果不明时，把关联义务推进到 needs_followup（终态不覆盖；satisfied 留给包 D）。 */
+function advanceObligationOnTurnClosure(store: AdeStore, turn: MemberWorkTurn): void {
+  if (!turn.obligationId) return
+  if (turn.status === 'succeeded') return
+  markObligationNeedsFollowup(store, turn.obligationId)
 }
 
 function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
@@ -446,7 +501,8 @@ export function finishMemberWorkTurn(
         ...(conflicted.kind === 'inquiry' ? { selfReportNotApplicable: true } : {})
       })
       const withBrief = getMemberWorkTurn(store, turnId)!
-      postTurnNotice(store, withBrief, '结果不明，先对账')
+      postConversationOutcome(store, withBrief, '结果不明，先对账')
+      advanceObligationOnTurnClosure(store, withBrief)
       if (input.emitInquiryEvent !== false && conflicted.kind === 'inquiry') {
         enqueueTurnFinished(store, conflicted)
       }
@@ -485,7 +541,8 @@ export function finishMemberWorkTurn(
       hostNote: input.hostNote ?? null,
       managerNote: input.managerNote ?? null
     })
-    postTurnNotice(store, finished, finished.blockerText ?? '')
+    postConversationOutcome(store, finished, finished.blockerText ?? '')
+    advanceObligationOnTurnClosure(store, finished)
     const shouldEmit = finished.kind === 'inquiry' || input.emitInquiryEvent === true
     if (shouldEmit) enqueueTurnFinished(store, finished)
     return finished

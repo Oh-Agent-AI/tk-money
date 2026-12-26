@@ -108,7 +108,7 @@ import {
   validateTeamMemberTools,
   type TeamMemberLifecyclePorts
 } from '../db/team-member-lifecycle'
-import { ensureDefaultTeam, recordManagerDelegationMessage } from '../db/team-collaboration'
+import { ensureDefaultTeam, recordManagerDelegationMessage, recordTeamSystemEvent } from '../db/team-collaboration'
 import {
   addObligationLink,
   ensureObligationForSourceMessage,
@@ -635,6 +635,53 @@ function recordTeamActionBlockedAudit(
     metadataJson: JSON.stringify({ actionId: envelope.actionId, targetRef: envelope.targetRef, ...data })
   })
   return receipt
+}
+
+/**
+ * V1.5 群聊动态（规格 §5.5）：团队成员真实生效后在群聊写系统消息，正文由宿主渲染、不取模型自由文本。
+ * 只在回执 applied 之后调用；失败不影响已生效的管理动作回执。
+ */
+function recordMemberLifecycleNotice(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  receipt: ManagerActionReceipt
+): void {
+  if (receipt.status !== 'applied') return
+  const data = receipt.data as
+    | {
+        kind?: unknown
+        memberId?: unknown
+        displayName?: unknown
+        created?: unknown
+        status?: unknown
+      }
+    | undefined
+  if (!data?.memberId) return
+  const memberId = String(data.memberId)
+  const displayName = String(data.displayName ?? '').trim()
+  try {
+    if (envelope.action.kind === 'team_member_invite' && data.created === true) {
+      recordTeamSystemEvent(options.store, {
+        projectId: options.projectId,
+        sourceKind: 'team_member_joined',
+        sourceId: memberId,
+        revision: 1,
+        body: `项目管家邀请了「${displayName || '新成员'}」加入项目`
+      })
+      return
+    }
+    if (envelope.action.kind === 'team_member_deactivate' && data.status === 'inactive') {
+      recordTeamSystemEvent(options.store, {
+        projectId: options.projectId,
+        sourceKind: 'team_member_deactivated',
+        sourceId: memberId,
+        revision: 1,
+        body: `「${displayName || '成员'}」已停用`
+      })
+    }
+  } catch {
+    // 群动态写入失败不回滚已生效的成员动作，也不改变动作回执
+  }
 }
 
 function performTeamMemberInvite(
@@ -2332,6 +2379,13 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
           (safeEnvelope.action.kind === 'delegate_member_work' && !safeEnvelope.action.payload.taskId)
         if (receipt.status === 'applied' && inquiryAction) {
           await pumpMemberWorkInquiries(store, projectId)
+        }
+        if (
+          receipt.status === 'applied' &&
+          (safeEnvelope.action.kind === 'team_member_invite' ||
+            safeEnvelope.action.kind === 'team_member_deactivate')
+        ) {
+          recordMemberLifecycleNotice(options, safeEnvelope, receipt)
         }
         // 管家写入成功后重新导出记忆文件，与 CEO 手动添加走同一条路径（规格 §2.2）；
         // 事务已提交，导出在事务外执行；writeMemoryFile 写失败不抛错、不挡保存。

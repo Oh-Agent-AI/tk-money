@@ -1661,6 +1661,8 @@ export function recordTeamSystemEvent(store: AdeStore, input: {
   sourceId: string
   revision: number
   body: string
+  /** 可选：指向被回复的群消息（如委派失败时指向委派消息）；缺省 null，与既有系统事件形状一致 */
+  replyToId?: string | null
   at?: string
 }): TeamMessageView {
   const projectId = cleanString(input.projectId, 'projectId')
@@ -1674,6 +1676,13 @@ export function recordTeamSystemEvent(store: AdeStore, input: {
   if (taskId) {
     const task = store.getTask(taskId)
     if (!task || task.projectId !== projectId) fail('TEAM_TASK_INVALID', `任务不存在或不属于当前项目：${taskId}`)
+  }
+  const replyToId = input.replyToId ? cleanString(input.replyToId, 'replyToId') : null
+  if (replyToId) {
+    const parent = store.db
+      .prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(replyToId, projectId) as { id?: string } | undefined
+    if (!parent?.id) fail('TEAM_REPLY_INVALID', `回复目标消息不存在或不属于当前项目：${replyToId}`)
   }
   return withTransaction(store, () => {
     const existing = store.db.prepare(`
@@ -1698,7 +1707,7 @@ export function recordTeamSystemEvent(store: AdeStore, input: {
       mode: 'notice',
       visibility,
       body,
-      replyToId: null,
+      replyToId,
       mentionIds: [],
       taskId,
       runId: null,
@@ -1711,6 +1720,87 @@ export function recordTeamSystemEvent(store: AdeStore, input: {
       now
     })
     appendTeamChange(store, { projectId, messageId: id, revision, op: 'upsert', taskId })
+    return rowToMessageView(store, inserted)
+  })
+}
+
+export interface RecordMemberReplyInput {
+  projectId: string
+  memberId: string
+  sourceId: string
+  body: string
+  replyToId?: string | null
+  taskId?: string | null
+  mode?: TeamMode
+  at?: string
+}
+
+/**
+ * V1.5 管家自主运营（规格 §5.4 末段）：成员回合成功后由宿主写回群聊的成员回复。
+ * 作者固定为真实成员（agent + memberId），正文来自回合结果；幂等键 source_kind + source_id + revision。
+ */
+export function recordMemberReplyMessage(store: AdeStore, input: RecordMemberReplyInput): TeamMessageView {
+  const projectId = cleanString(input.projectId, 'projectId')
+  requireProject(store, projectId)
+  const memberId = cleanString(input.memberId, 'memberId')
+  const sourceId = cleanString(input.sourceId, 'sourceId', 256)
+  const body = cleanString(input.body, 'body', TEAM_TEXT_MAX_CHARS)
+  const replyToId = input.replyToId ? cleanString(input.replyToId, 'replyToId') : null
+  const taskId = input.taskId ? cleanString(input.taskId, 'taskId') : null
+  if (taskId) {
+    const task = store.getTask(taskId)
+    if (!task || task.projectId !== projectId) fail('TEAM_TASK_INVALID', `任务不存在或不属于当前项目：${taskId}`)
+  }
+  if (replyToId) {
+    const parent = store.db
+      .prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(replyToId, projectId) as { id?: string } | undefined
+    if (!parent?.id) fail('TEAM_REPLY_INVALID', `回复目标消息不存在或不属于当前项目：${replyToId}`)
+  }
+  const member = store.db
+    .prepare('SELECT id, kind, project_id FROM team_members WHERE id = ? AND project_id = ?')
+    .get(memberId, projectId) as { id?: string; kind?: string } | undefined
+  if (!member || String(member.kind) !== 'agent') {
+    fail('TEAM_AUTHOR_INVALID', '成员回复的作者必须是本项目的 Agent 成员')
+  }
+  return withTransaction(store, () => {
+    const existing = store.db
+      .prepare(
+        `SELECT * FROM team_messages
+          WHERE project_id = ? AND source_kind = 'member_reply' AND source_id = ? AND revision = 1`
+      )
+      .get(projectId, sourceId) as SqlRow | undefined
+    if (existing) return rowToMessageView(store, existing)
+    const restricted = isRestrictedTask(store, taskId)
+    const syncEnabled = isTeamSyncEnabled(store, projectId)
+    const visibility: TeamVisibility = restricted ? 'restricted' : syncEnabled ? 'project' : 'task'
+    const now = input.at ?? nowIso()
+    const id = newId('tmsg')
+    const inserted = insertTeamMessage(store, {
+      id,
+      projectId,
+      authorMemberId: memberId,
+      principalId: memberId,
+      originSurface: 'project',
+      sourceKind: 'member_reply',
+      sourceId,
+      revision: 1,
+      mode: input.mode ?? 'discuss',
+      visibility,
+      body,
+      replyToId,
+      mentionIds: [],
+      taskId,
+      runId: null,
+      artifactRefs: [],
+      publishedToProjectAt: visibility === 'project' ? now : null,
+      clientRequestId: null,
+      operationKind: 'message',
+      payloadHash: null,
+      requestReply: false,
+      now
+    })
+    appendTeamChange(store, { projectId, messageId: id, revision: 1, op: 'upsert', taskId })
     return rowToMessageView(store, inserted)
   })
 }
