@@ -15,6 +15,9 @@
  *   - 只允许 macOS x64（darwin-x64）；其它平台需先固定来源并单独验收（D-08）。
  *   - 仅 ad-hoc 签名（codesign -），无 Developer ID 签名/公证/自动更新/卸载器；
  *     本机构建运行不受 Gatekeeper 拦截，分发给他人时需右键打开或 `xattr -cr`。
+ *     主可执行文件的指定要求（DR）固定为 identifier "ai.ohagent.work"（不随 cdhash 变化），
+ *     这样钥匙串「始终允许」授权可跨重打包保留；代价是 ACL 只按 bundle id 认程序，
+ *     本机同标识的 ad-hoc 程序可无提示读取该条目（无 Developer ID 时的折中）。
  *   - 缺构建产物 out/、Electron.app、共享 Node 或 未通过校验的内置 DSH 时一律失败，不生成半成品。
  *     shared 模式下 BUILD-INFO 只对共享 Node（Contents/Resources/node/bin/node）求哈希，绝不对 dsh-runtime/node 求哈希；
  *     旧私有 Node runtime（无 nodeSource=shared）仍按旧路径兼容校验与打包。
@@ -47,7 +50,8 @@ const SCRIPT = 'package-darwin.mjs'
 const EXE_NAME = 'TK-Money-ADE'
 const APP_NAME = 'TK-Money-ADE.app'
 const DISPLAY_NAME = 'TK-Money ADE'
-const BUNDLE_ID = 'com.tkmoney.ade'
+// 产品签名标识（反向域名，对应产品网站 work.ohagent.ai，品牌 Oh Agent Work）
+const BUNDLE_ID = 'ai.ohagent.work'
 const PLIST_BUDDY = '/usr/libexec/PlistBuddy'
 const DITTO = '/usr/bin/ditto'
 const CODESIGN = '/usr/bin/codesign'
@@ -378,8 +382,21 @@ function assemble(options, facts) {
     fail('shared runtime 内出现了私有 node 文件，拒绝打包')
   }
 
-  info('5/6 ad-hoc 签名（codesign -；无 Developer ID 与公证）')
+  info(`5/6 ad-hoc 签名（codesign -；DR 固定为 identifier "${BUNDLE_ID}"；无 Developer ID 与公证）`)
+  // 先递归签嵌套代码（保留各自 identifier），再单独重签主程序并写入稳定 DR：
+  // 默认 ad-hoc 的 DR 是 cdhash，每次重打包都变，钥匙串 item 的「始终允许」
+  // 会随之失效（safeStorage 每次解密弹登录密码）。
   runTool(CODESIGN, ['--force', '--deep', '--sign', '-', appPath])
+  runTool(CODESIGN, [
+    '--force',
+    '--sign',
+    '-',
+    '--identifier',
+    BUNDLE_ID,
+    '--requirements',
+    `=designated => identifier "${BUNDLE_ID}"`,
+    appPath
+  ])
   runTool(CODESIGN, ['--verify', '--deep', '--strict', appPath])
 
   info('6/6 写入 BUILD-INFO.json')
@@ -405,7 +422,12 @@ function assemble(options, facts) {
     executable: APP_NAME,
     bundleIdentifier: BUNDLE_ID,
     electronVersion: facts.electronVersion,
-    signing: { strategy: 'ad-hoc', identity: '-', notarized: false },
+    signing: {
+      strategy: 'ad-hoc',
+      identity: '-',
+      designatedRequirement: `identifier "${BUNDLE_ID}"`,
+      notarized: false
+    },
     buildInputs: {
       outFiles: facts.buildFiles.map((rel) => ({
         path: rel,

@@ -23,6 +23,11 @@ function createEntryMap(): Record<string, StoredSecretEntry> {
 export class SecretsStore {
   private readonly filePath: string
   private entries: Record<string, StoredSecretEntry> = createEntryMap()
+  // 进程内明文缓存：每次 safeStorage.decryptString 都会走系统钥匙串。
+  // 本地构建是 ad-hoc 签名，每次重打包 cdhash 都会变，钥匙串 ACL 不认新二
+  // 进制时每次解密都弹登录密码授权；而使用方（每个 DSH 会话启动、设置读取）
+  // 会反复读同一个键。缓存只驻留主进程内存，不改变落盘密文与 IPC 边界。
+  private plaintextCache = new Map<string, string>()
   private fallbackWarned = false
   private persistLocked = false
 
@@ -53,6 +58,7 @@ export class SecretsStore {
     }
 
     this.persist()
+    this.plaintextCache.set(normalizedKey, plaintext)
   }
 
   has(key: string): boolean {
@@ -70,6 +76,7 @@ export class SecretsStore {
     }
     delete this.entries[normalizedKey]
     this.persist()
+    this.plaintextCache.delete(normalizedKey)
   }
 
   listKeys(): string[] {
@@ -86,11 +93,18 @@ export class SecretsStore {
       return null
     }
 
+    const cached = this.plaintextCache.get(normalizedKey)
+    if (cached !== undefined) {
+      return cached
+    }
+
     const entry = this.entries[normalizedKey]
     const rawBuf = Buffer.from(entry.value, 'base64')
 
     if (!entry.encrypted) {
-      return rawBuf.toString('utf8')
+      const plaintext = rawBuf.toString('utf8')
+      this.plaintextCache.set(normalizedKey, plaintext)
+      return plaintext
     }
 
     if (!safeStorage.isEncryptionAvailable()) {
@@ -99,7 +113,9 @@ export class SecretsStore {
       )
     }
 
-    return safeStorage.decryptString(rawBuf)
+    const plaintext = safeStorage.decryptString(rawBuf)
+    this.plaintextCache.set(normalizedKey, plaintext)
+    return plaintext
   }
 
   private normalizeKey(key: string): string {
