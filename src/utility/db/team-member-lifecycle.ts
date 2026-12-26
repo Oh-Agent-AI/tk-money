@@ -1011,15 +1011,6 @@ function evaluateRuntimeAvailability(
   return defaultRuntimeAvailability(store, runtimeId)
 }
 
-export function resolveTeamMemberInviteRuntimeId(
-  store: AdeStore,
-  projectId: string,
-  role: string,
-  explicitRuntimeId?: string | null
-): string {
-  return pickTeamMemberRuntime(store, projectId, role || 'general', explicitRuntimeId).runtimeId
-}
-
 export function evaluateTeamMemberRuntimeAvailability(
   store: AdeStore,
   runtimeId: string,

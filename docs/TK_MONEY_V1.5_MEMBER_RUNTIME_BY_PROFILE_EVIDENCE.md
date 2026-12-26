@@ -35,7 +35,7 @@ E1 不变量：`git diff 9ac0c88 --stat -- src/utility/coordinator/plan-validati
 | §2.1 `TeamMemberRuntimePickSource` | `src/shared/manager-contracts.ts`（`TeamMemberInviteResult` 所在的共享层；规格原文写在 lifecycle 模块，因共享层不能依赖 utility 层，类型放在 shared、lifecycle 引用，见「解读与待确认」1） |
 | §2.1 `TeamMemberRuntimePick` / `pickTeamMemberRuntime` | `src/utility/db/team-member-lifecycle.ts`（`defaultRuntimeForRole` 之后新增；候选排序 `compareRuntimeCandidates` 同文件） |
 | §2.1 调用点 1 | `inviteTeamMember`：`runtimePick = pickTeamMemberRuntime(...)` 在事务内、requestId 重放分支之前计算，`requestedRuntime = runtimePick.runtimeId`；复用匹配照旧按选出来的比 |
-| §2.1 调用点 2 | `resolveTeamMemberInviteRuntimeId`：返回 `pickTeamMemberRuntime(...).runtimeId`，签名不变 |
+| §2.1 调用点 2 | 管家执行器 `performTeamMemberInvite` 改调 `pickTeamMemberRuntime`（规格写的是换 `resolveTeamMemberInviteRuntimeId` 的内部实现；执行器要拿完整的来源与说明，所以直接调新函数。`resolveTeamMemberInviteRuntimeId` 因此没有调用方，复核时已删除，见「复核记录」） |
 | §2.1 不动的 | `memberRuntimeId` 与停用成员两处兜底（wait 分支与正式停用分支）仍走 `memberRuntimeId → defaultRuntimeForRole`，E4 有用例钉住 |
 | §2.2 `TeamMemberRuntimeAvailability` | 加可选 `notes?: string[]` |
 | §2.2 `defaultRuntimeAvailability` | 改为读 `buildRuntimeCapabilityProfile(store, runtimeId).verdict`：unavailable → `{available:false, reason: reasons.join('；'), notes:[]}`；degraded → `{available:true, reason:null, notes: reasons}`；ready → `{available:true, reason:null, notes:[]}` |
