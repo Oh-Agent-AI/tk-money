@@ -1851,13 +1851,16 @@ export function markTeamDigestsStale(
     }
     if (planStale || sourceStale) {
       const nextState = input.planVersion !== undefined && planStale && String(row.state) === 'current' ? 'superseded' : 'stale'
-      store.db
-        .prepare('UPDATE team_memory_digests SET state = ?, updated_at = ? WHERE id = ?')
-        .run(nextState, now, String(row.id))
-      // 离开 current 的摘要行撤出检索索引（规格 §6.8）
-      if (String(row.state) === 'current') {
-        syncContextIndexForDigestRow(store, { ...row, state: nextState, updated_at: now })
-      }
+      // 状态更新与索引撤出在同一个保存点里（规格 §6.8）：这个函数本身没有外层事务
+      withTransaction(store, () => {
+        store.db
+          .prepare('UPDATE team_memory_digests SET state = ?, updated_at = ? WHERE id = ?')
+          .run(nextState, now, String(row.id))
+        // 离开 current 的摘要行撤出检索索引（规格 §6.8）
+        if (String(row.state) === 'current') {
+          syncContextIndexForDigestRow(store, { ...row, state: nextState, updated_at: now })
+        }
+      })
       staleIds.push(String(row.id))
     }
   }

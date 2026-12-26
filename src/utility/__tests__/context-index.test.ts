@@ -8,7 +8,7 @@ import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, sendTeamMessage } from '../db/team-collaboration'
 import { createMemberWorkTurn, finishMemberWorkTurn } from '../db/member-work-turns'
 import { recordTaskHandoff } from '../db/task-handoffs'
-import { saveTeamDigest } from '../db/team-memory'
+import { markTeamDigestsStale, saveTeamDigest } from '../db/team-memory'
 import { inviteTeamMember } from '../db/team-member-lifecycle'
 import { createProjectMemory } from '../db/okr'
 import { withTransaction } from '../db/store-shared'
@@ -459,6 +459,41 @@ describe('索引行的定位（复核补充）', () => {
       expect(ftsStatements.length).toBeGreaterThan(0)
       expect(ftsStatements.filter((sql) => /WHERE (kind|ref_id)/.test(sql))).toEqual([])
       expect(ftsStatements.every((sql) => !/WHERE/.test(sql) || /WHERE rowid = \?/.test(sql))).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+})
+
+describe('摘要标记过期时的索引撤出（复核补充）', () => {
+  it('I7 来源变化的摘要标记过期后撤出索引；撤出中途失败时状态更新一并回滚，重试后两者一致', () => {
+    const { store, project } = setup()
+    try {
+      const messageId = sendIndexedMessage(store, project.id, 'i7-digest-source', '供货商说周五之前能到货')
+      saveTeamDigest(store, digestInput(project.id, messageId, '到货主题', '周五之前能到货'))
+      const digestRow = () => indexRows(store, project.id).find((row) => row.kind === 'digest')
+      const digestId = String(digestRow()!.ref_id)
+      const digestState = () =>
+        String((store.db.prepare('SELECT state FROM team_memory_digests WHERE id = ?').get(digestId) as { state: string }).state)
+      expect(digestState()).toBe('current')
+
+      // 撤出中途失败：索引行删掉之后、映射表删除时中止
+      store.db.exec(
+        "CREATE TRIGGER i7_fail_withdraw BEFORE DELETE ON context_index_keys BEGIN SELECT RAISE(ABORT, '模拟撤出失败'); END"
+      )
+      store.db.prepare("UPDATE team_messages SET body = body || '（已修改）' WHERE id = ?").run(messageId)
+      expect(() => markTeamDigestsStale(store, { projectId: project.id })).toThrow('模拟撤出失败')
+      // 状态更新没有单独生效：摘要仍是 current，索引行与映射行都还在
+      expect(digestState()).toBe('current')
+      expect(digestRow()).toBeDefined()
+      expect(readContextIndexKey(store.db, 'digest', digestId)).toBeDefined()
+
+      store.db.exec('DROP TRIGGER i7_fail_withdraw')
+      const staleIds = markTeamDigestsStale(store, { projectId: project.id })
+      expect(staleIds).toEqual([digestId])
+      expect(digestState()).toBe('stale')
+      expect(digestRow()).toBeUndefined()
+      expect(readContextIndexKey(store.db, 'digest', digestId)).toBeUndefined()
     } finally {
       store.close()
     }
