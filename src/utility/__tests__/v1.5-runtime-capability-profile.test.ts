@@ -11,9 +11,22 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RuntimeInfo, RuntimeTestResult } from '../../shared/contracts'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
+import type { ManagerReadToolId } from '../../shared/manager-contracts'
+import { MANAGER_READ_TOOL_IDS } from '../../shared/manager-contracts'
 import { seedVerifiedSessionObservation } from './helpers/session-adapter-observation-fixtures'
 import { buildManagementContext, renderManagementContextAsText } from '../bot/management-context'
+import {
+  createManagementToolBudget,
+  executeManagementTool,
+  getManagementTool,
+  MANAGEMENT_TOOL_ERROR_CODES,
+  type GetRuntimeCapabilitiesResult,
+  type ManagementToolContext
+} from '../bot/management-tools'
+import { buildManagerPrompt, MANAGER_TURN_JSON_SCHEMA } from '../bot/manager-runtime'
+import { executeManagerReadCall } from '../bot/manager-read-tools'
 import { AdeStore } from '../db/store'
+import { SCHEMA_VERSION } from '../db/schema'
 import {
   listRuntimeLiveTestObservations,
   saveRuntimeLiveTestObservation,
@@ -234,6 +247,252 @@ describe('D 真实实测落库', () => {
       expect('liveTest' in state).toBe(true)
       expect(state.liveTest.status).toBe(state.runtimeId === 'cli_claude' ? 'passed' : 'not_run')
     }
+  })
+})
+
+// ==================== B. get_runtime_capabilities（§2.3） ====================
+
+describe('B get_runtime_capabilities', () => {
+  function toolContext(store: AdeStore, projectId: string): ManagementToolContext {
+    return { store, projectId }
+  }
+
+  function setupProject(store: AdeStore): string {
+    return store.createProject({ name: '能力工具项目', category: 'SaaS' }).id
+  }
+
+  it('B1 省略 runtimeId → 返回全部引擎，每个都有 verdict 与 liveTest；不可用引擎照常返回档案', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const info = cacheInfo({ id: 'cli_codex' })
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [info] }
+    saveRuntimeProtocolObservation(store, 'cli_codex', {
+      status: 'verified',
+      detail: '零提示词协议握手通过。',
+      verifiedAt: '2026-12-24T00:00:00.000Z',
+      binaryPath: info.resolvedPath,
+      version: info.version
+    })
+    const result = executeManagementTool('get_runtime_capabilities', {}, toolContext(store, projectId))
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const data = result.result as GetRuntimeCapabilitiesResult
+    expect(data.note).toContain('宿主按规则算出')
+    expect(data.note).toContain('not_run')
+    expect(data.runtimes.map((item) => item.runtimeId)).toEqual([...RUNTIME_PROVIDER_IDS])
+    for (const profile of data.runtimes) {
+      expect(['ready', 'degraded', 'unavailable']).toContain(profile.verdict.manager)
+      expect(['passed', 'failed', 'not_run']).toContain(profile.liveTest.status)
+    }
+    const builtin = data.runtimes.find((item) => item.runtimeId === 'local_builtin')
+    expect(builtin!.verdict.manager).toBe('unavailable')
+    expect(builtin!.verdict.reasons).toContain('不是可用的推理引擎')
+    const codex = data.runtimes.find((item) => item.runtimeId === 'cli_codex')
+    expect(codex!.verdict.manager).toBe('ready')
+  })
+
+  it('B2 给了 runtimeId → 只返回这一个', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    cacheStub.snapshot = { probedAt: '2026-12-25T08:00:00.000Z', runtimes: [cacheInfo({ id: 'cli_codex' })] }
+    const result = executeManagementTool(
+      'get_runtime_capabilities',
+      { runtimeId: 'cli_codex' },
+      toolContext(store, projectId)
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const data = result.result as GetRuntimeCapabilitiesResult
+    expect(data.runtimes).toHaveLength(1)
+    expect(data.runtimes[0]!.runtimeId).toBe('cli_codex')
+    expect(data.runtimes[0]!.displayName).toBe('Codex CLI (codex)')
+  })
+
+  it('B3 未知 id → MANAGEMENT_RUNTIME_NOT_FOUND，不出数据；多传一个键被拒（strict）', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const unknown = executeManagementTool(
+      'get_runtime_capabilities',
+      { runtimeId: 'cli_not_a_runtime' },
+      toolContext(store, projectId)
+    )
+    expect(unknown.ok).toBe(false)
+    if (!unknown.ok) {
+      expect(unknown.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.RUNTIME_NOT_FOUND)
+      expect(unknown.error).toContain('未知的运行时')
+      expect('result' in unknown).toBe(false)
+    }
+    const extra = executeManagementTool(
+      'get_runtime_capabilities',
+      { runtimeId: 'cli_codex', force: true },
+      toolContext(store, projectId)
+    )
+    expect(extra.ok).toBe(false)
+    if (!extra.ok) expect(extra.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT)
+  })
+
+  it('B4 同源登记：MANAGER_READ_TOOL_IDS 的每一项都在注册表、提示词、输出 Schema、输出约定与只读工具说明里', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const bundle = buildManagerPrompt({ store, projectId, text: 'B4 检查登记' })
+    const readsProperties = (
+      ((MANAGER_TURN_JSON_SCHEMA.properties as Record<string, unknown>).reads as Record<string, unknown>)
+        .items as Record<string, unknown>
+    ).properties as Record<string, unknown>
+    const enumValues = (readsProperties.tool as { enum: string[] }).enum
+    const contractSentence = bundle.prompt.match(/tool 只能是 [^。\n]+/)?.[0] ?? ''
+    expect(contractSentence).not.toBe('')
+    for (const toolId of MANAGER_READ_TOOL_IDS) {
+      expect(getManagementTool(toolId)?.risk).toBe('read')
+      expect(bundle.prompt).toContain(toolId)
+      expect(enumValues).toContain(toolId)
+      expect(contractSentence).toContain(toolId)
+      expect(bundle.prompt).toContain(`- ${toolId}:`)
+    }
+    expect(MANAGER_READ_TOOL_IDS).toContain('get_runtime_capabilities')
+  })
+
+  it('B5 不在预取里：buildManagerPrompt 返回的 toolReceipts 仍是三个', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const bundle = buildManagerPrompt({ store, projectId, text: 'B5 预取不变' })
+    expect(bundle.toolReceipts.map((receipt) => receipt.toolId)).toEqual([
+      'get_project_state',
+      'query_metrics',
+      'search_resources'
+    ])
+  })
+
+  it('B6 调用计入 toolActions 预算，与其它只读工具一致', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const budget = createManagementToolBudget(1)
+    const first = executeManagementTool('get_runtime_capabilities', {}, toolContext(store, projectId))
+    expect(first.ok).toBe(true)
+    expect(first.receipt.actionCount).toBe(1)
+    const budgeted = createManagementToolBudget(1)
+    const ctx = { store, projectId, budget: budgeted }
+    const okCall = executeManagementTool('get_runtime_capabilities', {}, ctx)
+    expect(okCall.ok).toBe(true)
+    expect(budgeted.toolActions).toBe(1)
+    const exhausted = executeManagementTool('get_runtime_capabilities', {}, ctx)
+    expect(exhausted.ok).toBe(false)
+    if (!exhausted.ok) expect(exhausted.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.BUDGET_EXHAUSTED)
+  })
+
+  it('B7 工具说明与 READ_TOOL_GUIDE 里有指引（选引擎、不要派给它新工作、not_run）', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const tool = getManagementTool('get_runtime_capabilities')
+    expect(tool).not.toBeNull()
+    expect(tool!.description).toContain('选引擎')
+    expect(tool!.description).toContain('不要派给它新工作')
+    expect(tool!.description).toContain('not_run')
+    const bundle = buildManagerPrompt({ store, projectId, text: 'B7 指引' })
+    const guideLine = bundle.prompt.split('\n').find((line) => line.startsWith('- get_runtime_capabilities:'))
+    expect(guideLine).not.toBeUndefined()
+    expect(guideLine!).toContain('选引擎')
+    expect(guideLine!).toContain('不要派给它新工作')
+    expect(guideLine!).toContain('not_run')
+  })
+})
+
+// ==================== E. 不变量（§2.5） ====================
+
+describe('E 不变量', () => {
+  it('E1 指纹输入名单不变：三个名单的并集与基线相同（本包不碰名单）', async () => {
+    const { ADE_MCP_TOOL_DEFINITIONS } = await import('../mcp/ade-mcp-credentials')
+    const { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES } = await import('../mcp/bot-tools')
+    const union = [
+      ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+      ...ADE_BOT_TOOL_NAMES,
+      ...ADE_BOT_WORKFLOW_TOOL_NAMES
+    ].sort()
+    // 基线（720a328）的三个名单逐字记录；改名单必须改这条基线
+    expect(union).toEqual([
+      'ade_artifact_read',
+      'ade_browser_research',
+      'ade_browser_use',
+      'ade_delivery_submit',
+      'ade_execution_pause',
+      'ade_execution_resume',
+      'ade_goal_propose',
+      'ade_metrics_record',
+      'ade_project_read',
+      'ade_status_report',
+      'ade_work_order_propose',
+      'ade_work_order_read',
+      'ade_workflow_cancel',
+      'ade_workflow_decision',
+      'ade_workflow_retry',
+      'ade_workflow_status',
+      'ade_workspace_read',
+      'ade_workspace_write'
+    ])
+  })
+
+  it('E2 SCHEMA_VERSION 仍是 59，没有新迁移（实测记录存 app_settings）', () => {
+    expect(SCHEMA_VERSION).toBe(59)
+    const store = newStore()
+    const tables = store.db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%live_test%'")
+      .all()
+    expect(tables).toEqual([])
+    // 不需要迁移就能存取：实测记录走 app_settings 的一个 JSON 键
+    saveRuntimeLiveTestObservation(store, 'cli_codex', {
+      status: 'passed',
+      at: '2026-12-25T08:00:00.000Z',
+      detail: null,
+      binaryPath: '/tmp/fake-codex',
+      version: '1.0.0'
+    })
+    expect(listRuntimeLiveTestObservations(store).cli_codex!.status).toBe('passed')
+  })
+
+  it('E3 defaultRuntimeForRole / evaluateTeamMemberRuntimeAvailability / executionRuntimeGapReason 行为不变', async () => {
+    const store = newStore()
+    const projectId = store.createProject({ name: '不变量项目', category: 'SaaS' }).id
+    const { evaluateTeamMemberRuntimeAvailability } = await import('../db/team-member-lifecycle')
+    const { executionRuntimeGapReason, genericDocumentExecution } = await import('../../shared/execution')
+
+    // 成员可用性判定依旧只看二进制与登录态（缓存为空 → 视为可用；不在名单 → 不可用）
+    expect(evaluateTeamMemberRuntimeAvailability('cli_codex', projectId)).toEqual({
+      available: true,
+      reason: null
+    })
+    expect(evaluateTeamMemberRuntimeAvailability('local_builtin', projectId).available).toBe(false)
+
+    // 执行缺口判定不变：generic_agent 绑 local_builtin 依旧给同一条原因
+    const gapFor = (runtimeId: string): string | null =>
+      executionRuntimeGapReason(
+        { execution: genericDocumentExecution(), executionContractError: null, agentRole: 'research' },
+        runtimeId
+      )
+    expect(gapFor('cli_codex')).toBeNull()
+    expect(gapFor('local_builtin')).toContain('没有可用的 Agent')
+  })
+
+  it('E4 既有行为不变：绑定行前缀逐字保留只追加结论；只读工具白名单全部可走宿主通道', () => {
+    const store = newStore()
+    const projectId = store.createProject({ name: '默认绑定项目', category: 'SaaS' }).id
+    cacheStub.snapshot = null
+    const text = renderManagementContextAsText(buildManagementContext(store, projectId))
+    const line = text.split('\n').find((item) => item.includes('→ local_builtin'))
+    expect(line).not.toBeUndefined()
+    // 改动前的绑定行原文（前缀逐字一致），结论只追加在后面
+    expect(line!.startsWith(
+      '- coordinator → local_builtin（模型：默认，媒体运行时：无，启用 AI 媒体生成 否，来源 global）'
+    )).toBe(true)
+    expect(line!.endsWith('；结论：管家不可用、成员不可用（不是可用的推理引擎；本进程尚未探测这个引擎）')).toBe(true)
+
+    // 新工具经既有的宿主只读通道执行（manager-read-tools 白名单）
+    const receipt = executeManagerReadCall(store, projectId, {
+      callId: 'e4-runtime',
+      tool: 'get_runtime_capabilities',
+      input: {}
+    })
+    expect(receipt.status).toBe('ok')
+    expect((receipt.result as GetRuntimeCapabilitiesResult).runtimes.length).toBe(RUNTIME_PROVIDER_IDS.length)
   })
 })
 

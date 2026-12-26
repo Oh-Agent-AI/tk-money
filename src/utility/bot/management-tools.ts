@@ -3,6 +3,7 @@ import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
 import type { AccountTrack, Asset, TaskStatus } from '../../shared/contracts'
+import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import { DEFAULT_MANAGER_TURN_BUDGET, type ManagerPlanProposal } from '../../shared/manager-contracts'
 import {
   parseWorkBrief,
@@ -13,6 +14,11 @@ import { plannerExecutionCapabilities } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { countBriefRowsForTask, listBriefRowsForTask } from '../db/work-brief'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
+import {
+  buildRuntimeCapabilityProfile,
+  listRuntimeCapabilityProfiles,
+  type RuntimeCapabilityProfile
+} from '../runtime/runtime-capability-profile'
 import { listBuiltinTools } from '../tools/tool-registry'
 import {
   buildManagementContext,
@@ -33,6 +39,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'search_resources',
   'read_artifact',
   'get_task_briefs',
+  'get_runtime_capabilities',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -53,6 +60,7 @@ export const MANAGEMENT_TOOL_ERROR_CODES = {
   SKU_NOT_FOUND: 'MANAGEMENT_SKU_NOT_FOUND',
   CONTENT_METRIC_UNPUBLISHED: 'MANAGEMENT_CONTENT_METRIC_UNPUBLISHED',
   TASK_NOT_FOUND: 'MANAGEMENT_TASK_NOT_FOUND',
+  RUNTIME_NOT_FOUND: 'MANAGEMENT_RUNTIME_NOT_FOUND',
   EXECUTION_FAILED: 'MANAGEMENT_TOOL_EXECUTION_FAILED'
 } as const
 
@@ -313,6 +321,24 @@ export interface GetTaskBriefsResult {
   /** 完整简报（事实段与成员自述，形状与第一包的 WorkBrief 相同），从新到旧 */
   briefs: WorkBrief[]
 }
+
+// ==================== get_runtime_capabilities（V1.5 运行时能力档案 §2.3） ====================
+
+const GET_RUNTIME_CAPABILITIES_SCHEMA = z
+  .object({
+    runtimeId: z.string().trim().min(1).max(64).optional()
+  })
+  .strict()
+
+export interface GetRuntimeCapabilitiesResult {
+  generatedAt: string
+  runtimes: RuntimeCapabilityProfile[]
+  note: string
+}
+
+/** 工具出参固定附带的说明：结论是宿主算的信息，不是授权。 */
+const GET_RUNTIME_CAPABILITIES_NOTE =
+  '结论由宿主按规则算出；降级与不可用的原因见 reasons。真实实测未做时 liveTest 为 not_run。'
 
 function readTextRange(
   filePath: string,
@@ -914,6 +940,33 @@ const GET_TASK_BRIEFS_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
+  id: 'get_runtime_capabilities',
+  description:
+    '查看每个推理引擎的安装、登录、协议握手、真实实测与最近运行成败，以及宿主按规则算出的「管家/成员」可用结论，只读。为成员选引擎、判断某个引擎能不能用之前先查；结论是降级或不可用的引擎不要派给它新工作；真实实测没做过（liveTest 为 not_run）时，这个引擎的输出能不能过交付契约还没有验证过。',
+  risk: 'read',
+  inputSchema: GET_RUNTIME_CAPABILITIES_SCHEMA,
+  execute: (input: z.infer<typeof GET_RUNTIME_CAPABILITIES_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    // 只读：档案只读缓存、观测与验证记录，不触发探测、不写库
+    if (input.runtimeId !== undefined && !(RUNTIME_PROVIDER_IDS as readonly string[]).includes(input.runtimeId)) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.RUNTIME_NOT_FOUND, `未知的运行时: ${input.runtimeId}`, {
+        runtimeId: input.runtimeId
+      })
+    }
+    const runtimes = input.runtimeId
+      ? [buildRuntimeCapabilityProfile(ctx.store, input.runtimeId)]
+      : listRuntimeCapabilityProfiles(ctx.store)
+    const result: GetRuntimeCapabilitiesResult = {
+      generatedAt: nowIso(ctx),
+      runtimes,
+      note: GET_RUNTIME_CAPABILITIES_NOTE
+    }
+    return ok(result)
+  }
+}
+
 const PROPOSE_PLAN_TOOL: ManagementToolDefinition = {
   id: 'propose_plan',
   description: '生成计划提案记录；只产出提案，不创建目标、KR、计划或任务。',
@@ -992,6 +1045,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   SEARCH_RESOURCES_TOOL,
   READ_ARTIFACT_TOOL,
   GET_TASK_BRIEFS_TOOL,
+  GET_RUNTIME_CAPABILITIES_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

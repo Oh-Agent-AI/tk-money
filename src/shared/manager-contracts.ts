@@ -364,7 +364,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'query_metrics',
   'search_resources',
   'read_artifact',
-  'get_task_briefs'
+  'get_task_briefs',
+  'get_runtime_capabilities'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
