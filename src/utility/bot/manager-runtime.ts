@@ -194,8 +194,7 @@ const OUTPUT_CONTRACT = [
   // V1.5 回执事实栏 §2.3：宿主会把真实结果附在回复后面，模型只写叙述、不自己罗列回执
   '- 宿主会把本回合每个动作的真实结果附在你的回复后面，CEO 看得到。不要自己罗列回执；写你做了什么、为什么、接下来等什么。',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_runtime_capabilities。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
