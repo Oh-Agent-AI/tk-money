@@ -39,6 +39,7 @@ import { getManagerAuthorityBotProfile } from '../members/identity'
 import type { AdeStore } from '../db/store'
 import { getLatestPlanConfirmation } from '../db/analytics'
 import type { PlanConfirmationRecord } from '../db/store-shared'
+import { listTaskCommentRows } from '../db/team-collaboration'
 import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
 import {
@@ -226,6 +227,10 @@ export interface ManagementTaskSummary {
   assigneeMemberId: string | null
   /** 这个任务最新一条工作简报的摘要（V1.5 第二包 §2.2）；没有简报为 null */
   latestBrief: WorkBriefSummary | null
+  /** 任务卡上的评论数（用户与成员的 message 行，不含 bot 投影与系统行；V1.5 任务卡评论可达性 §2.3） */
+  commentCount: number
+  /** seq 最大的一条评论摘录；没有评论为 null。text 截到 120 字 */
+  latestComment: { text: string; createdAt: string; synced: boolean } | null
   createdAt: string
   updatedAt: string
   completedAt: string | null
@@ -258,6 +263,8 @@ export interface WorkBriefSummary {
 const WORK_BRIEF_SUMMARY_TEXT_LIMIT = 120
 /** 简报摘要的问题条数上限（规格 §2.2：最多 3 条） */
 const WORK_BRIEF_SUMMARY_ISSUE_LIMIT = 3
+/** 任务摘要里最近一条评论的摘录上限（V1.5 任务卡评论可达性 §2.3：截到 120 字） */
+const TASK_COMMENT_SUMMARY_TEXT_LIMIT = 120
 
 export interface ManagementBlockerSummary {
   taskId: string
@@ -602,7 +609,32 @@ function latestBriefSummaries(store: AdeStore, taskIds: readonly string[]): Map<
   return map
 }
 
-function summarizeTask(task: Task, latestBrief: WorkBriefSummary | null = null): ManagementTaskSummary {
+/**
+ * 任务卡评论的摘要（V1.5 任务卡评论可达性 §2.3）：行来自 listTaskCommentRows（三处共用的同一份查询）。
+ * 摘要每回合预取进管家的提示词，所以只带条数与最近一条的 120 字摘录；要看全用 get_task_discussion。
+ */
+function summarizeTaskComments(store: AdeStore, task: Task): { commentCount: number; latestComment: ManagementTaskSummary['latestComment'] } {
+  const rows = listTaskCommentRows(store, task.projectId, task.id)
+  if (rows.length === 0) return { commentCount: 0, latestComment: null }
+  const latest = rows[rows.length - 1]!
+  const body = String(latest.body ?? '').trim()
+  return {
+    commentCount: rows.length,
+    latestComment: {
+      text: body.length > TASK_COMMENT_SUMMARY_TEXT_LIMIT
+        ? body.slice(0, TASK_COMMENT_SUMMARY_TEXT_LIMIT)
+        : body,
+      createdAt: String(latest.created_at),
+      synced: latest.published_to_project_at != null
+    }
+  }
+}
+
+function summarizeTask(
+  task: Task,
+  latestBrief: WorkBriefSummary | null = null,
+  comments: { commentCount: number; latestComment: ManagementTaskSummary['latestComment'] } = { commentCount: 0, latestComment: null }
+): ManagementTaskSummary {
   return {
     id: task.id,
     stateVersion: managerTaskStateVersion(task),
@@ -623,6 +655,8 @@ function summarizeTask(task: Task, latestBrief: WorkBriefSummary | null = null):
     targetArtifactId: task.targetArtifactId,
     assigneeMemberId: task.assigneeMemberId ?? null,
     latestBrief,
+    commentCount: comments.commentCount,
+    latestComment: comments.latestComment,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     completedAt: task.completedAt
@@ -808,7 +842,7 @@ export function buildManagementContext(
   const briefSummaries = latestBriefSummaries(store, tasks.map((task) => task.id))
   const tasksIndex = buildIndex(
     '任务',
-    tasks.map((task) => summarizeTask(task, briefSummaries.get(task.id) ?? null)),
+    tasks.map((task) => summarizeTask(task, briefSummaries.get(task.id) ?? null, summarizeTaskComments(store, task))),
     limits.tasks
   )
   const blockers = tasks.filter(isBlockedTask)
@@ -1202,7 +1236,11 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
         `重试 ${task.retryCount}`,
         `预估费用 ${fmtMoney(task.estimatedCostUsd)}`,
         `实际费用 ${fmtMoney(task.actualCostUsd)}`,
-        task.latestBrief ? renderTaskBriefInline(task.latestBrief) : ''
+        task.latestBrief ? renderTaskBriefInline(task.latestBrief) : '',
+        // V1.5 任务卡评论可达性 §2.3：没有评论时这一项为空，任务行与改动前逐字一致
+        task.commentCount > 0 && task.latestComment
+          ? `评论 ${task.commentCount} 条，最近：${task.latestComment.text}`
+          : ''
       ].filter(Boolean)
       lines.push(
         `- [${task.status}] ${task.title}（id=${task.id}，stateVersion=${task.stateVersion}，${task.priority}，${task.taskType}，角色 ${task.agentRole}，${extra.join('，')}）`
