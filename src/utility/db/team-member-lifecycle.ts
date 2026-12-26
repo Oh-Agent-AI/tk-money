@@ -15,7 +15,6 @@ import {
   COST_GATE_CODES,
   decideAutomationCost
 } from '../../shared/cost-authorization'
-import { isUsableAgentRuntime } from '../../shared/execution'
 import {
   MANAGER_READ_TOOL_IDS,
   type TeamMemberDeactivationResult,
@@ -44,7 +43,6 @@ import {
   listWorkerResourceLeases,
   listWorkerScopes
 } from './worker-collaboration'
-import { getCachedRuntimeDetection } from '../runtime/cli-detector'
 import {
   buildRuntimeCapabilityProfile,
   listRuntimeCapabilityProfiles,
@@ -77,6 +75,8 @@ function fail(code: string, message: string): never {
 export interface TeamMemberRuntimeAvailability {
   available: boolean
   reason?: string | null
+  /** 档案判为降级时的原因列表（放行但要让管家知道）；可用不降级或不可用时为空（§2.2） */
+  notes?: string[]
 }
 
 export interface TeamMemberBudgetAvailability {
@@ -528,22 +528,19 @@ export function buildTeamMemberManualRoutes(input: {
   return routes
 }
 
-function defaultRuntimeAvailability(runtimeId: string): TeamMemberRuntimeAvailability {
-  if (!(RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId) || !isUsableAgentRuntime(runtimeId)) {
-    return {
-      available: false,
-      reason: `Runtime ${runtimeId} 未配置可用的推理 Agent（当前为内置占位或未知运行时，未启动任何进程）`
-    }
+/**
+ * 可用性判定读能力档案（§2.2）。放行口径不变：不可用才挡，降级只把原因放进 notes 说明；
+ * 探测缓存里没有这一项，档案判为降级（不是不可用），仍然放行——与改动前一致。
+ */
+function defaultRuntimeAvailability(store: AdeStore, runtimeId: string): TeamMemberRuntimeAvailability {
+  const verdict = buildRuntimeCapabilityProfile(store, runtimeId).verdict
+  if (verdict.member === 'unavailable') {
+    return { available: false, reason: verdict.reasons.join('；'), notes: [] }
   }
-  const cached = getCachedRuntimeDetection()
-  const probe = cached?.runtimes.find((item) => item.id === runtimeId)
-  if (probe && (!probe.available || probe.authStatus === 'missing_auth')) {
-    return {
-      available: false,
-      reason: `Runtime ${runtimeId} 当前不可用：${probe.note || (probe.authStatus === 'missing_auth' ? '缺少登录授权' : '未检测到已安装可执行程序')}`
-    }
+  if (verdict.member === 'degraded') {
+    return { available: true, reason: null, notes: verdict.reasons }
   }
-  return { available: true, reason: null }
+  return { available: true, reason: null, notes: [] }
 }
 
 function readAutomationSpendSummaryReadOnly(store: AdeStore, projectId: string): {
@@ -999,9 +996,8 @@ function evaluateRuntimeAvailability(
   projectId: string,
   ports?: TeamMemberLifecyclePorts
 ): TeamMemberRuntimeAvailability {
-  void store
   if (ports?.runtimeAvailability) return ports.runtimeAvailability(runtimeId, projectId)
-  return defaultRuntimeAvailability(runtimeId)
+  return defaultRuntimeAvailability(store, runtimeId)
 }
 
 export function resolveTeamMemberInviteRuntimeId(
@@ -1014,12 +1010,13 @@ export function resolveTeamMemberInviteRuntimeId(
 }
 
 export function evaluateTeamMemberRuntimeAvailability(
+  store: AdeStore,
   runtimeId: string,
   projectId: string,
   ports?: TeamMemberLifecyclePorts
 ): TeamMemberRuntimeAvailability {
   if (ports?.runtimeAvailability) return ports.runtimeAvailability(runtimeId, projectId)
-  return defaultRuntimeAvailability(runtimeId)
+  return defaultRuntimeAvailability(store, runtimeId)
 }
 
 export function evaluateTeamMemberBudgetAvailability(

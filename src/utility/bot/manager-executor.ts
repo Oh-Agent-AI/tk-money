@@ -628,7 +628,7 @@ function performTeamMemberInvite(
   const { store, projectId } = options
   const ports = options.teamMemberLifecyclePorts
   const runtimeId = resolveTeamMemberInviteRuntimeId(store, projectId, payload.role ?? 'general', payload.runtimeId)
-  const runtimeCheck = evaluateTeamMemberRuntimeAvailability(runtimeId, projectId, ports)
+  const runtimeCheck = evaluateTeamMemberRuntimeAvailability(store, runtimeId, projectId, ports)
   const budget = evaluateTeamMemberBudgetAvailability(store, projectId, runtimeId, payload.estimatedCostUsd ?? 0, ports)
   const managerEnabled = getManagerSettings(store, projectId).enabled
   const manualRoutes = buildTeamMemberManualRoutes({

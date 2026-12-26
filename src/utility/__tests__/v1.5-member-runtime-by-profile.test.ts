@@ -15,7 +15,7 @@ import {
   invalidateRuntimeDetectionCache,
   resetRuntimeCliResolverForTests
 } from '../runtime/cli-detector'
-import { pickTeamMemberRuntime } from '../db/team-member-lifecycle'
+import { evaluateTeamMemberRuntimeAvailability, pickTeamMemberRuntime } from '../db/team-member-lifecycle'
 
 // 探测缓存替身：档案只 peek 这份快照；谁真去探测（detectInstalledRuntimes）就计数。
 const cacheStub: { snapshot: { probedAt: string; runtimes: RuntimeInfo[] } | null } = {
@@ -309,5 +309,92 @@ describe('A 选引擎', () => {
     const second = JSON.stringify(pickTeamMemberRuntime(store, projectId, 'coordinator', null))
     expect(second).toBe(first)
     expect(JSON.parse(first).source).toBe('profile_pick')
+  })
+})
+
+// ==================== B. 可用性判定（§2.2） ====================
+
+describe('B 可用性判定', () => {
+  it('B1 不可用的三种（不是推理引擎、没检测到可执行程序、缺登录）→ available false，reason 含档案的原因', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    // 不是推理引擎（V1）：没有缓存条目时 V4 的降级原因一并按「；」连接进 reason
+    const builtin = evaluateTeamMemberRuntimeAvailability(store, 'local_builtin', projectId)
+    expect(builtin.available).toBe(false)
+    expect(builtin.reason).toContain('不是可用的推理引擎')
+    expect(builtin.reason).toContain('；')
+
+    // 没检测到可执行程序（V2）
+    seedCache(cacheInfo({ id: 'cli_codex', available: false, note: '未检测到 codex CLI' }))
+    const missing = evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId)
+    expect(missing.available).toBe(false)
+    expect(missing.reason).toContain('未检测到可执行程序')
+    expect(missing.reason).toContain('未检测到 codex CLI')
+
+    // 缺登录（V3）
+    seedCache(cacheInfo({ id: 'cli_codex', authStatus: 'missing_auth', note: '未登录 Codex CLI' }))
+    const noAuth = evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId)
+    expect(noAuth.available).toBe(false)
+    expect(noAuth.reason).toContain('缺少登录授权')
+    expect(noAuth.reason).toContain('未登录 Codex CLI')
+  })
+
+  it('B2 降级（握手未验证）→ available true，notes 含原因，reason 为 null', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const info = cacheInfo({ id: 'cli_codex' })
+    seedCache(info)
+    seedProtocol(store, info, { status: 'unverified' })
+    const availability = evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId)
+    expect(availability.available).toBe(true)
+    expect(availability.reason).toBeNull()
+    expect(availability.notes).toEqual(['协议握手未验证或已失效'])
+  })
+
+  it('B3 可用 → available true，notes 为空', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const info = cacheInfo({ id: 'cli_claude' })
+    seedCache(info)
+    const availability = evaluateTeamMemberRuntimeAvailability(store, 'cli_claude', projectId)
+    expect(availability).toEqual({ available: true, reason: null, notes: [] })
+  })
+
+  it('B4 探测缓存里没有这一项 → available true（放行口径与改动前一致），原因进 notes', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    seedCache(cacheInfo({ id: 'cli_codex' }))
+    // 缓存里只有 cli_codex 一项，问 cli_gemini：档案判降级（尚未探测），但不挡
+    const availability = evaluateTeamMemberRuntimeAvailability(store, 'cli_gemini', projectId)
+    expect(availability.available).toBe(true)
+    expect(availability.reason).toBeNull()
+    expect(availability.notes).toContain('本进程尚未探测这个引擎')
+
+    // 整个缓存为空也一样放行
+    cacheStub.snapshot = null
+    expect(evaluateTeamMemberRuntimeAvailability(store, 'cli_gemini', projectId).available).toBe(true)
+    expect(evaluateTeamMemberRuntimeAvailability(store, 'cli_gemini', projectId).reason).toBeNull()
+  })
+
+  it('B5 注入的 ports.runtimeAvailability 仍然优先，档案不参与', () => {
+    const store = newStore()
+    const projectId = setupProject(store)
+    const info = cacheInfo({ id: 'cli_codex' })
+    seedCache(info)
+    seedProtocol(store, info)
+    // 档案判可用，注入判不可用 → 注入赢
+    const blocked = evaluateTeamMemberRuntimeAvailability(store, 'cli_codex', projectId, {
+      runtimeAvailability: () => ({ available: false, reason: '注入的不可用观测' })
+    })
+    expect(blocked.available).toBe(false)
+    expect(blocked.reason).toBe('注入的不可用观测')
+
+    // 档案判不可用（缺登录），注入判可用 → 注入也赢
+    seedCache(cacheInfo({ id: 'cli_claude', authStatus: 'missing_auth' }))
+    const allowed = evaluateTeamMemberRuntimeAvailability(store, 'cli_claude', projectId, {
+      runtimeAvailability: () => ({ available: true, reason: null })
+    })
+    expect(allowed.available).toBe(true)
+    expect(allowed.reason).toBeNull()
   })
 })
