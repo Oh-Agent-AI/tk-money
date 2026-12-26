@@ -16,6 +16,7 @@ import {
   runBotTurn,
   resetBotTurnUsageCacheForTests,
   type BotTurnInput,
+  type BotTurnSegmentsInfo,
   type BotTurnSendOptions,
   type BotTurnSessionPort
 } from '../bot/turn'
@@ -415,8 +416,6 @@ describe('runBotTurn（假会话端口）', () => {
   it('closes and reopens before sending when the last turn used over half of the context window', async () => {
     const store = newStore()
     try {
-      // 只验证换会话机制：摘要关掉，send 次序里不出现 summarize 请求
-      store.updateAppSettings({ botSummarize: false })
       // 第一回合记录用量（60000 / 100000 > 一半），第二回合先 close 再 open 新会话
       const { port, opens, sends, closes } = makeFakePort({
         text: CHAT_TEXT,
@@ -479,8 +478,6 @@ describe('runBotTurn（假会话端口）', () => {
   it('rotates by accumulated prompt size when the agent never reports usage', async () => {
     const store = newStore()
     try {
-      // 只验证换会话机制：摘要关掉，send 次序里不出现 summarize 请求
-      store.updateAppSettings({ botSummarize: false })
       // 不报用量（usage 一直是 null）：按累计发进去的提示词字符估，超过 15 万才换
       const longPrompt = '字'.repeat(80_000)
       const { port, opens, sends, closes } = makeFakePort({ text: CHAT_TEXT })
@@ -507,8 +504,6 @@ describe('runBotTurn（假会话端口）', () => {
   it('D2 只有 contextOccupancy 时：used 超过 min(窗口一半, 20 万) 就换会话，不超过不换（§5.5）', async () => {
     const store = newStore()
     try {
-      // 只验证换会话机制：摘要关掉，send 次序里不出现 summarize 请求
-      store.updateAppSettings({ botSummarize: false })
       // DSH 一百万 token 窗口报占用：26 万 > min(50 万, 20 万)，到 20 万就换，不等 50 万
       const over = makeFakePort({
         text: CHAT_TEXT,
@@ -796,8 +791,6 @@ describe('第一回合按原生会话 id 判（spec 5.1）', () => {
   it('计划回合走现成 prompt，不破坏缓存：原生会话 id 和占用照常更新', async () => {
     const store = newStore()
     try {
-      // 只验证缓存机制：摘要关掉，send 次序里不出现 summarize 请求
-      store.updateAppSettings({ botSummarize: false })
       const { port, sends, closes } = makeFakePort({
         text: CHAT_TEXT,
         nativeSessionIds: ['native_p', 'native_p', 'native_p'],
@@ -824,91 +817,108 @@ describe('第一回合按原生会话 id 判（spec 5.1）', () => {
   })
 })
 
-describe('换会话前让 Agent 写摘要（spec 5.4）', () => {
-  const SUMMARY_TEXT = JSON.stringify({ summary: '上一段的摘要：定了预算，还在等素材。' })
+describe('开场简报按台账判定（会话上下文注入规格 §6.7 → L4/L5/L11）', () => {
+  /** 带 segments 装配的回合输入：记下每次的 info，并把简报接进发送供断言 */
+  function segmentsRecordingInput(
+    store: AdeStore,
+    port: BotTurnSessionPort,
+    overrides?: Partial<BotTurnInput<TurnParsed>>
+  ): { input: BotTurnInput<TurnParsed>; infos: BotTurnSegmentsInfo[] } {
+    const infos: BotTurnSegmentsInfo[] = []
+    const input = makeTurnInput(store, port, {
+      segments: (info) => {
+        infos.push(info)
+        return [
+          // 带说明块键：首回合的说明块在 end_turn 后记进台账，下一回合才有记录（§6.7 按台账判定）
+          { key: 'skills', text: '【回合提示词】' },
+          ...(info.openingBrief ? [{ text: info.openingBrief.text }] : [])
+        ]
+      },
+      ...overrides
+    })
+    return { input, infos }
+  }
 
-  it('成功：换会话前先发一次只做总结的请求，摘要存库，新会话按第一回合装配', async () => {
+  it('L4 首回合带简报；同一原生会话的第 2 回合不带；重启后续接（isFirstTurn 为真、台账有记录）也不带', async () => {
     const store = newStore()
     try {
       const projectId = setupProject(store)
-      const { port, sends, closes } = makeFakePort({
-        textByCall: [CHAT_TEXT, SUMMARY_TEXT, CHAT_TEXT],
-        nativeSessionIds: ['n1', 'n1', 'n2'],
-        usageByCall: [{ contextWindow: 100_000, inputTokens: 90_000 }],
-        modelUsed: 'gpt-5.5'
-      })
-      const { input, flags } = recordingInput(store, port, { projectId })
-      await runBotTurn(input) // 第 1 回合，报告超窗口一半的用量
-      await runBotTurn(input) // 触发换会话：先 summarize，再 close、open
-
-      // 摘要请求在换会话之前发给旧会话：超时 30 秒、要 JSON
-      expect(sends).toHaveLength(3)
-      expect(sends[1].options?.phase).toBe('summarize')
-      expect(sends[1].options?.timeoutMs).toBe(30_000)
-      expect(sends[1].options?.outputSchema).toBeDefined()
-      expect(sends[1].sessionId).toBe(sends[0].sessionId)
-      expect(closes[0]).toBe(sends[0].sessionId)
-      expect(sends[2].sessionId).not.toBe(sends[0].sessionId)
-      // 新会话从第一回合的上下文规则重新开始
-      expect(flags).toEqual([true, true])
-
-      // 摘要存库：kind = 'summary'，generatedBy 记「Agent · 模型」
-      const summaries = store.listBotMessages(projectId).filter((m) => m.kind === 'summary')
-      expect(summaries).toHaveLength(1)
-      expect(summaries[0].text).toContain('上一段的摘要')
-      expect(summaries[0].generatedBy).toBe('Codex · gpt-5.5')
-    } finally {
-      store.close()
-    }
-  })
-
-  it('失败：不重试、不换方式，照常换会话并写一行如实的记录', async () => {
-    const store = newStore()
-    try {
-      const projectId = setupProject(store)
-      const { port, sends, closes } = makeFakePort({
+      const { port, sends } = makeFakePort({
         text: CHAT_TEXT,
-        nativeSessionIds: ['n1', 'n1', 'n2'],
-        usageByCall: [{ contextWindow: 100_000, inputTokens: 90_000 }],
-        errorPhases: ['summarize']
+        nativeSessionIds: ['n1', 'n1', 'n1']
       })
-      const { input } = recordingInput(store, port, { projectId })
+      const { input, infos } = segmentsRecordingInput(store, port, { projectId })
       await runBotTurn(input)
-      // summarize 阶段超时也不会让回合失败：照常换会话
-      await expect(runBotTurn(input)).resolves.toMatchObject({ data: { intent: 'chat' } })
+      // 第 1 回合：台账里没有这条原生会话的记录，简报在
+      expect(infos[0]!.openingBrief).not.toBeNull()
+      expect(infos[0]!.openingBrief!.text).toContain('【开场简报】')
+      expect(infos[0]!.openingBrief!.hasToolChannel).toBe(false)
+      expect(sends[0].text).toContain('【开场简报】')
 
-      expect(closes).toHaveLength(1)
-      expect(sends).toHaveLength(3)
-      expect(sends[1].options?.phase).toBe('summarize')
-      expect(sends[2].sessionId).not.toBe(sends[0].sessionId)
+      // 第 2 回合：首回合的说明块已 end_turn 记进台账，简报不再带
+      await runBotTurn(input)
+      expect(infos[1]!.openingBrief).toBeNull()
+      expect(sends[1].text).not.toContain('【开场简报】')
 
-      const summaries = store.listBotMessages(projectId).filter((m) => m.kind === 'summary')
-      expect(summaries).toHaveLength(1)
-      expect(summaries[0].generatedBy).toBeNull()
-      expect(summaries[0].text).toBe('这一段没有生成摘要（超时 30 秒）')
+      // 模拟应用重启：进程内的占用与原生会话缓存清掉，isFirstTurn 变回真，但台账在库里
+      resetBotTurnUsageCacheForTests()
+      await runBotTurn(input)
+      expect(infos[2]!.isFirstTurn).toBe(true)
+      expect(infos[2]!.openingBrief).toBeNull()
+      expect(sends[2].text).not.toContain('【开场简报】')
     } finally {
       store.close()
     }
   })
 
-  it('设置关闭：跳过摘要，直接换会话', async () => {
+  it('L5 疑似压缩清账之后的下一回合重新带简报', async () => {
     const store = newStore()
     try {
       const projectId = setupProject(store)
-      store.updateAppSettings({ botSummarize: false })
+      // 第 1 回合占用记到 10 万，第 2 回合回落到 5 万（低于高点的 60%）→ 清账
+      const { port } = makeFakePort({
+        text: CHAT_TEXT,
+        nativeSessionIds: ['n1', 'n1', 'n1'],
+        usageByCall: [
+          { contextOccupancy: { used: 100_000, size: 1_000_000 } },
+          { contextOccupancy: { used: 50_000, size: 1_000_000 } }
+        ]
+      })
+      const { input, infos } = segmentsRecordingInput(store, port, { projectId })
+      await runBotTurn(input)
+      await runBotTurn(input)
+      expect(infos[1]!.openingBrief).toBeNull()
+
+      await runBotTurn(input)
+      // 台账已清：第 3 回合说明块全量，简报重新带上
+      expect(infos[2]!.openingBrief).not.toBeNull()
+      expect(infos[2]!.openingBrief!.text).toContain('【开场简报】')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('L11 换会话：不再向旧会话发摘要请求，新会话首回合带简报', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store)
       const { port, sends, closes } = makeFakePort({
         text: CHAT_TEXT,
         nativeSessionIds: ['n1', 'n1', 'n2'],
         usageByCall: [{ contextWindow: 100_000, inputTokens: 90_000 }]
       })
-      const { input } = recordingInput(store, port, { projectId })
-      await runBotTurn(input)
-      await runBotTurn(input)
+      const { input, infos } = segmentsRecordingInput(store, port, { projectId })
+      await runBotTurn(input) // 第 1 回合，报告超窗口一半的用量
+      await runBotTurn(input) // 触发换会话：close、open（不再有 summarize）
 
-      // 没有 summarize 请求，换会话照常
-      expect(sends).toHaveLength(2)
+      // 换会话照常：close 一次，新会话发第一条；send 里没有摘要请求
       expect(closes).toHaveLength(1)
+      expect(sends).toHaveLength(2)
+      expect(sends.every((send) => send.options?.phase !== 'summarize')).toBe(true)
       expect(sends[1].sessionId).not.toBe(sends[0].sessionId)
+      // 新原生会话在台账上没有记录：换会话后的首回合带简报
+      expect(infos[1]!.openingBrief).not.toBeNull()
+      expect(infos[1]!.openingBrief!.text).toContain('【开场简报】')
       expect(store.listBotMessages(projectId).filter((m) => m.kind === 'summary')).toHaveLength(0)
     } finally {
       store.close()
