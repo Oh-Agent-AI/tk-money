@@ -13,6 +13,7 @@ import { createWorkerScope, revokeWorkerArtifactShare, shareWorkerArtifact } fro
 import { confirmOrder, createWorkOrderProposal, linkTask, submitWorkOrderProposal } from '../db/work-orders'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const tempDirs: string[] = []
 const stores: AdeStore[] = []
@@ -36,6 +37,7 @@ function setup() {
   const store = new AdeStore(join(dir, 'ade.sqlite'))
   stores.push(store)
   const project = store.createProject({ name: '群上下文测试项目', category: 'SaaS' })
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
   // 经典对话路径用例：默认解锁后需显式关闭 Manager（§2.6）
   updateManagerSettings(store, project.id, { enabled: false })
   const team = ensureDefaultTeam(store, project.id)

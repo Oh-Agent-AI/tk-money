@@ -159,6 +159,11 @@ export interface RuntimeInfo {
   /** 来源（可选，兼容旧 fixture）；cli_dsh 会尽量填写，其他运行时通常缺省。 */
   source?: RuntimeSource
   /**
+   * 内置引擎打包内容哈希（V1.5 引擎身份 §5.2）：只对随包分发的内置引擎填写
+   * （manifest + 入口文件内容哈希）；不含应用包绝对路径。
+   */
+  engineContentHash?: string
+  /**
    * 最近一次真实调用（完整跑了一次推理或生成）的结果；从没跑过为 null 或缺省。
    * 探测到已安装只说明命令存在，不等于能用，所以和 available 分开记录。
    */

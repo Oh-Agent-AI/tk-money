@@ -54,11 +54,13 @@ import {
   detectInstalledRuntimes,
   refreshRuntimeSearchEnvironment,
   resolveRuntimeCliDetailed,
-  testRuntimeConnectivity,
   updateRuntimeCliOverrides
 } from './cli-detector'
-import { protocolRequired, resolveRuntimeProtocolState, runtimeBinaryIdentityChanged } from './runtime-protocol-state'
+import { protocolRequired, resolveRuntimeProtocolState, runtimeEngineIdentityChanged } from './runtime-protocol-state'
+import { computeEngineIdentityKey } from './runtime-engine-identity'
+import { runMemberDeliveryLiveTest } from './member-delivery-live-test'
 import { killProcessTree } from './run-controller'
+import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
 
 const PLAN_TTL_MS = 10 * 60_000
 const INSTALL_TIMEOUT_MS = 15 * 60_000
@@ -302,7 +304,8 @@ export class RuntimeSetupService {
     this.dataDir = options.dataDir
     this.installRunner = options.installRunner ?? defaultInstallRunner
     this.verifyProtocol = options.verifyProtocol
-    this.realProbeRunner = options.realProbeRunner ?? ((runtimeId) => testRuntimeConnectivity(runtimeId))
+    // 默认真实实测是「最小成员式交付」（§5.3）；testRuntimeConnectivity 保留供连接性检查
+    this.realProbeRunner = options.realProbeRunner ?? ((runtimeId) => runMemberDeliveryLiveTest(this.store, runtimeId))
     this.homeDir = options.homeDir ?? homedir()
     this.now = options.now ?? (() => new Date())
     let reconciled = false
@@ -404,6 +407,14 @@ export class RuntimeSetupService {
     const version = info?.version ?? null
     const minimumVersion = descriptor.version.minimum ?? null
     const source = info?.source ?? (command ? 'external' : null)
+    const resolvedPath = resolution.command?.resolvedPath ?? info?.resolvedPath ?? null
+    const engineIdentityKey = computeEngineIdentityKey({
+      runtimeId,
+      source,
+      resolvedPath,
+      version,
+      contentHash: info?.engineContentHash ?? null
+    })
 
     if (!command) {
       return {
@@ -413,38 +424,42 @@ export class RuntimeSetupService {
         minimumVersion,
         overridePath,
         source,
+        engineIdentityKey,
         reason: resolution.error ?? info?.note ?? '未找到可执行文件'
       }
     }
     if (isVersionBelow(version, minimumVersion)) {
       return {
         status: 'unsupported',
-        resolvedPath: resolution.command?.resolvedPath ?? info?.resolvedPath ?? null,
+        resolvedPath,
         version,
         minimumVersion,
         overridePath,
         source,
+        engineIdentityKey,
         reason: `版本低于最低要求 ${minimumVersion}`
       }
     }
     if (!version) {
       return {
         status: 'version_unknown',
-        resolvedPath: resolution.command?.resolvedPath ?? info?.resolvedPath ?? null,
+        resolvedPath,
         version: null,
         minimumVersion,
         overridePath,
         source,
+        engineIdentityKey,
         reason: info?.note ?? '可执行文件存在，但未能解析版本'
       }
     }
     return {
       status: 'installed',
-      resolvedPath: resolution.command?.resolvedPath ?? info?.resolvedPath ?? null,
+      resolvedPath,
       version,
       minimumVersion,
       overridePath,
       source,
+      engineIdentityKey,
       reason: null
     }
   }
@@ -471,13 +486,17 @@ export class RuntimeSetupService {
     })
   }
 
-  /** 落库的实测记录；路径或版本对不上按 not_run 返回（旧结果随版本作废）。 */
+  /** 落库的实测记录；引擎身份或交付契约版本对不上按 not_run 返回（旧结果作废）。 */
   private liveTestState(
     runtimeId: RuntimeCliId,
     binary: RuntimeSetupBinaryState
   ): RuntimeSetupLiveTestState {
     const stored = listRuntimeLiveTestObservations(this.store)[runtimeId]
-    if (!stored || runtimeBinaryIdentityChanged(stored, binary)) {
+    if (
+      !stored ||
+      runtimeEngineIdentityChanged(stored, binary.engineIdentityKey ?? null) ||
+      stored.contractVersion !== MEMBER_DELIVERY_CONTRACT_VERSION
+    ) {
       return { status: 'not_run', at: null, detail: null }
     }
     return { status: stored.status, at: stored.at, detail: stored.detail }
@@ -851,7 +870,8 @@ export class RuntimeSetupService {
         detail: '该 Runtime 不通过常驻会话协议运行，无需 ACP/app-server 握手。',
         verifiedAt: this.isoNow(),
         binaryPath: binary.resolvedPath,
-        version: binary.version
+        version: binary.version,
+        engineIdentityKey: binary.engineIdentityKey ?? null
       })
       return this.getState(id)
     }
@@ -861,7 +881,8 @@ export class RuntimeSetupService {
         detail: '宿主未配置协议验证器。',
         verifiedAt: this.isoNow(),
         binaryPath: binary.resolvedPath,
-        version: binary.version
+        version: binary.version,
+        engineIdentityKey: binary.engineIdentityKey ?? null
       })
       return this.getState(id)
     }
@@ -874,7 +895,8 @@ export class RuntimeSetupService {
       detail: result.detail,
       verifiedAt: this.isoNow(),
       binaryPath: binary.resolvedPath,
-      version: binary.version
+      version: binary.version,
+      engineIdentityKey: binary.engineIdentityKey ?? null
     })
     this.audit(
       result.ok ? 'runtime.protocol_verified' : 'runtime.protocol_verification_failed',
@@ -898,7 +920,9 @@ export class RuntimeSetupService {
       at: this.isoNow(),
       detail: result.ok ? null : truncateDetail(result.error ?? result.output ?? '', 300),
       binaryPath: before.binary.resolvedPath,
-      version: before.binary.version
+      version: before.binary.version,
+      engineIdentityKey: before.binary.engineIdentityKey ?? null,
+      contractVersion: MEMBER_DELIVERY_CONTRACT_VERSION
     })
     return this.getState(id)
   }

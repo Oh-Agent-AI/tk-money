@@ -30,6 +30,7 @@ import {
   resolveMemberPresence,
   teamMemberMentionLabel
 } from '../db/team-member-lifecycle'
+import { evaluateMemberEngineDeliveryVerification } from '../db/team-member-lifecycle'
 import { getMemberPromptIdentity } from './identity'
 import {
   defaultShortIdForMember,
@@ -479,6 +480,16 @@ export function createMemberProfileRepository(
             actualRevision: version
           })
         }
+        // V1.5 绑定门：Manager 也是成员（kind=manager），改绑引擎同样要求有效交付实测。
+        if (input.runtimeId !== null && typeof input.runtimeId === 'string') {
+          const verification = evaluateMemberEngineDeliveryVerification(store, input.runtimeId)
+          if (!verification.verified) {
+            failMember(
+              'MEMBER_RUNTIME_NOT_VERIFIED',
+              `${verification.reason ?? `引擎 ${input.runtimeId} 未通过交付实测`}；${verification.resolution ?? ''}`
+            )
+          }
+        }
         const result = updateOrchestratorConfig(store, {
           projectId: input.projectId,
           expectedConfigVersion: input.expectedRevision,
@@ -501,6 +512,17 @@ export function createMemberProfileRepository(
       const endpointId = cleanRuntimeText(input.endpointId ?? null, 'endpointId', 128)
       ensureRowsForMember(member)
       const rev = assertExpectedRevision(input.projectId, input.memberId, input.expectedRevision)
+      // V1.5 管家自主运营 §5.3 绑定门：成员设置里改绑引擎同样要求当前身份与交付契约版本的
+      // passed 交付实测。
+      if (input.runtimeId !== null) {
+        const verification = evaluateMemberEngineDeliveryVerification(store, input.runtimeId)
+        if (!verification.verified) {
+          failMember(
+            'MEMBER_RUNTIME_NOT_VERIFIED',
+            `${verification.reason ?? `引擎 ${input.runtimeId} 未通过交付实测`}；${verification.resolution ?? ''}`
+          )
+        }
+      }
       const now = nowIso()
 
       upsertMemberRuntimePrefFields(store, {

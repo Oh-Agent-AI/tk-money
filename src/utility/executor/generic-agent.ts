@@ -173,6 +173,16 @@ export interface GenericPromptContext {
 }
 
 /**
+ * 单项推理交付的唯一提示词协议句（V1.5 §5.3）：真实任务推理与成员交付实测共用同一句，
+ * 交付实测才能证明「引擎能按成员交付契约交付」。
+ */
+export function genericSingleDeliveryPromptInstruction(
+  outputs: ReadonlyArray<{ key: string }>
+): string {
+  return `请只输出一个 JSON 对象，字段为 summary 和 body：summary 是一句结果说明，body 是完整交付正文（不能为空）。交付键：${outputs.map(({ key }) => key).join('、')}；契约数据：${JSON.stringify(outputs)}。不要在这个 JSON 结构之外另写正文。`
+}
+
+/**
  * Build one output instruction for exactly the mode that will execute the task.
  * Inference mode gets the summary/body JSON protocol; workspace mode gets only
  * a pointer to the host-tool action protocol appended by workspace-agent.ts.
@@ -215,7 +225,7 @@ export function buildGenericAgentPrompt(input: GenericPromptContext): string {
       ? '输出方式：只按下方【受控工作区协议】逐轮返回动作 JSON，并用其中列出的宿主工具完成交付；不要用普通文本或 Markdown 直接作为交付。'
       : multi
         ? `请只输出一个 JSON 对象，字段为 summary 和 deliveries：summary 是一句结果说明；deliveries 是数组，每项包含契约中的 key 和非空 body，全部必需项必须交付。不要在这个 JSON 结构之外另写正文。契约数据：${JSON.stringify(outputs)}`
-        : `请只输出一个 JSON 对象，字段为 summary 和 body：summary 是一句结果说明，body 是完整交付正文（不能为空）。交付键：${outputs.map(({ key }) => key).join('、')}；契约数据：${JSON.stringify(outputs)}。不要在这个 JSON 结构之外另写正文。`,
+        : genericSingleDeliveryPromptInstruction(outputs),
     // V1.5 工作简报：推理模式在「输出方式」补一句自述采集说明；工作区模式对应的那句在 workspace-agent 的协议里
     !workspace
       ? '结束时在同一个 JSON 的 brief 字段里如实写：做成了什么（done）、还剩什么没做（remaining）、遇到的问题（issues，每条一个 type：blocked/missing_input/tool_failure/quality/scope_change/other 加一句说明）、需要谁决定（needsDecision）、建议下一步（nextStep）；没有的项留空；只写和这次交付有关的事。不填 brief 不影响交付。'
@@ -325,6 +335,40 @@ function parseGenericDeliveryPayload(input: {
     deliveries: [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries>,
     brief: parsed.success ? parsed.data.brief ?? null : null
   }
+}
+
+/**
+ * 成员交付实测的解析（V1.5 §5.3）：与真实成员交付同一套 GenericDeliverySchema 与路径安全规则；
+ * 只额外给出可按字段定位的失败原因（例如「交付缺 summary」）。
+ */
+export function parseMemberDeliveryLiveTestPayload(
+  data: unknown,
+  runWorkDir: string
+): { summary: string; body: string } {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('交付不是合法的 JSON 对象')
+  }
+  const record = data as Record<string, unknown>
+  const missing: string[] = []
+  if (typeof record.summary !== 'string' || record.summary.trim().length === 0) missing.push('summary')
+  if (typeof record.body !== 'string' || record.body.trim().length === 0) missing.push('body')
+  if (missing.length > 0) throw new Error(`交付缺 ${missing.join('、')}`)
+  const parsed = GenericDeliverySchema.safeParse(data)
+  if (!parsed.success) {
+    const fields = [...new Set(
+      parsed.error.issues
+        .map((issue) => (typeof issue.path[0] === 'string' ? issue.path[0] : ''))
+        .filter((field) => field.length > 0)
+    )]
+    throw new Error(`交付不符合 {summary, body} 契约${fields.length > 0 ? `（${fields.join('、')}）` : ''}`)
+  }
+  for (const output of parsed.data.outputs ?? []) {
+    const claimed = output.path?.trim()
+    if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
+      throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
+    }
+  }
+  return { summary: parsed.data.summary.trim(), body: parsed.data.body.trim() }
 }
 
 /** CLEANUP-03：一次性 structured CLI 的交付请求；multi 与单项只差这对交付 schema。 */

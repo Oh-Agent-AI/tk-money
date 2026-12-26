@@ -14,13 +14,17 @@ export const RUNTIME_INSTALL_OPERATIONS_KEY = 'runtime_install_operations_v1'
 export const RUNTIME_PROTOCOL_OBSERVATIONS_KEY = 'runtime_protocol_observations_v1'
 export const RUNTIME_LIVE_TEST_OBSERVATIONS_KEY = 'runtime_live_test_observations_v1'
 
-/** 「实测一次」的落库记录（V1.5 运行时能力档案 §2.4）：引擎换了路径或版本后由读取方作废。 */
+/** 「实测一次」的落库记录（V1.5 运行时能力档案 §2.4 / 管家自主运营 §5.2）：引擎身份或交付契约版本变了由读取方作废。 */
 export interface RuntimeLiveTestObservation {
   status: 'passed' | 'failed'
   at: string
   detail: string | null
   binaryPath: string | null
   version: string | null
+  /** 写记录时的引擎身份（不含应用包路径）；旧记录没有该字段按过期处理 */
+  engineIdentityKey?: string | null
+  /** 写记录时的成员交付契约版本（MEMBER_DELIVERY_CONTRACT_VERSION） */
+  contractVersion?: number
 }
 
 const RuntimeCliIdSchema = z.enum(RUNTIME_CLI_IDS as [RuntimeCliId, ...RuntimeCliId[]])
@@ -59,7 +63,8 @@ const ProtocolObservationsSchema = z.object({
       detail: z.string().nullable(),
       verifiedAt: z.string().nullable(),
       binaryPath: z.string().nullable().optional(),
-      version: z.string().nullable().optional()
+      version: z.string().nullable().optional(),
+      engineIdentityKey: z.string().nullable().optional()
     })
   ),
   updatedAt: z.string()
@@ -74,7 +79,9 @@ const LiveTestObservationsSchema = z.object({
       at: z.string(),
       detail: z.string().nullable(),
       binaryPath: z.string().nullable(),
-      version: z.string().nullable()
+      version: z.string().nullable(),
+      engineIdentityKey: z.string().nullable().optional(),
+      contractVersion: z.number().int().optional()
     })
   ),
   updatedAt: z.string()

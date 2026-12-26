@@ -21,6 +21,7 @@ import {
   resolveMemberRuntime,
   resolveMemberRuntimeForMember
 } from '../members/runtime-resolver'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const tempDirs: string[] = []
 const cleanups: Array<() => void> = []
@@ -53,6 +54,9 @@ function makeStore(prefix = 'd5e-b2-rt-'): { store: AdeStore; projectId: string;
   const projectDir = join(dir, 'project')
   mkdirSync(projectDir, { recursive: true })
   const projectId = store.createProject({ name: 'Batch2 Runtime 项目', category: '玩具', projectDir }).id
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
+  seedPassedMemberDeliveryTest(store, 'cli_claude')
+  seedPassedMemberDeliveryTest(store, 'cli_dsh')
   ensureDefaultTeam(store, projectId)
   return { store, projectId, dir }
 }

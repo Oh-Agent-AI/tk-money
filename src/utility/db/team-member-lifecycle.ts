@@ -46,7 +46,8 @@ import {
 import {
   buildRuntimeCapabilityProfile,
   listRuntimeCapabilityProfiles,
-  type RuntimeCapabilityProfile
+  type RuntimeCapabilityProfile,
+  type RuntimeCapabilityVerdict
 } from '../runtime/runtime-capability-profile'
 import { getManagerAuthorityBotProfile, getMemberPromptIdentity } from '../members/identity'
 import {
@@ -529,15 +530,15 @@ export function buildTeamMemberManualRoutes(input: {
 }
 
 /**
- * 可用性判定读能力档案（§2.2）。放行口径不变：不可用才挡，降级只把原因放进 notes 说明；
- * 探测缓存里没有这一项，档案判为降级（不是不可用），仍然放行——与改动前一致。
+ * 可用性判定读能力档案（§2.2 / 自主运营 §5.2）。放行口径不变：不可用才挡，降级与记录过期
+ * 只把原因放进 notes 说明；探测缓存里没有这一项，档案判为降级（不是不可用），仍然放行。
  */
 function defaultRuntimeAvailability(store: AdeStore, runtimeId: string): TeamMemberRuntimeAvailability {
   const verdict = buildRuntimeCapabilityProfile(store, runtimeId).verdict
   if (verdict.member === 'unavailable') {
     return { available: false, reason: verdict.reasons.join('；'), notes: [] }
   }
-  if (verdict.member === 'degraded') {
+  if (verdict.member === 'degraded' || verdict.member === 'stale') {
     return { available: true, reason: null, notes: verdict.reasons }
   }
   return { available: true, reason: null, notes: [] }
@@ -768,6 +769,12 @@ export function inviteTeamMember(
           pick: runtimePick
         }, options.ports)
       }
+    }
+
+    // V1.5 管家自主运营 §5.3 绑定门：所有真实入口（manual / manager_action）把引擎绑给成员
+    // （新建或复用）之前都要求该引擎在当前引擎身份与交付契约版本下有 passed 的交付实测。
+    if (options.origin === 'manual' || options.origin === 'manager_action') {
+      assertMemberEngineDeliveryVerified(store, requestedRuntime)
     }
 
     // 没指定引擎时按能力档案选（§2.1）；给了就按给的。复用匹配照旧按选出来的比。
@@ -1029,6 +1036,140 @@ export function evaluateTeamMemberBudgetAvailability(
   ports?: TeamMemberLifecyclePorts
 ): { status: 'ok' | 'unconfirmed' | 'insufficient'; reasonCode: string | null; reason: string | null; billingMode: 'free' | 'subscription' | 'pay_as_you_go' | null } {
   return evaluateBudgetAvailability(store, projectId, runtimeId, estimatedCostUsd, ports)
+}
+
+// ==================== V1.5 成员引擎交付实测判定（§5.3） ====================
+
+export const MEMBER_RUNTIME_NOT_VERIFIED_CODE = 'MEMBER_RUNTIME_NOT_VERIFIED'
+export const MEMBER_RUNTIME_UNAVAILABLE_CODE = 'MEMBER_RUNTIME_UNAVAILABLE'
+
+export interface MemberEngineDeliveryVerification {
+  verified: boolean
+  runtimeId: string
+  verdict: RuntimeCapabilityVerdict
+  liveTestStatus: 'passed' | 'failed' | 'not_run'
+  liveTestDetail: string | null
+  reason: string | null
+  resolution: string | null
+}
+
+/** 该引擎在当前引擎身份与 MEMBER_DELIVERY_CONTRACT_VERSION 下是否有 passed 的交付实测（只读）。 */
+export function evaluateMemberEngineDeliveryVerification(
+  store: AdeStore,
+  runtimeId: string
+): MemberEngineDeliveryVerification {
+  const profile = buildRuntimeCapabilityProfile(store, runtimeId)
+  const liveTestStatus = profile.liveTest.status
+  const verified = liveTestStatus === 'passed'
+  const liveTestDetail = profile.liveTest.detail
+  let reason: string | null = null
+  if (!verified) {
+    if (liveTestStatus === 'failed') {
+      reason = liveTestDetail
+        ? `引擎 ${runtimeId} 最近一次交付实测失败：${liveTestDetail}`
+        : `引擎 ${runtimeId} 最近一次交付实测失败`
+    } else if (profile.verdict.reasons.includes('记录过期')) {
+      reason = `引擎 ${runtimeId} 的交付实测记录已过期（引擎身份或交付契约版本已变化），需要重新实测`
+    } else {
+      reason = `引擎 ${runtimeId} 尚未通过成员交付实测`
+    }
+  }
+  return {
+    verified,
+    runtimeId,
+    verdict: profile.verdict.member,
+    liveTestStatus,
+    liveTestDetail,
+    reason,
+    resolution: verified
+      ? null
+      : '先完成该引擎的成员交付实测（设置页「实测一次」或由宿主在授权预算内自动实测），或换用已通过实测的引擎'
+  }
+}
+
+/** 绑定门前置断言：不通过时抛 TeamMemberLifecycleError（MEMBER_RUNTIME_NOT_VERIFIED）。 */
+export function assertMemberEngineDeliveryVerified(store: AdeStore, runtimeId: string): void {
+  const verification = evaluateMemberEngineDeliveryVerification(store, runtimeId)
+  if (!verification.verified) {
+    fail(
+      MEMBER_RUNTIME_NOT_VERIFIED_CODE,
+      `${verification.reason ?? `引擎 ${runtimeId} 未通过交付实测`}；${verification.resolution ?? ''}`
+    )
+  }
+}
+
+export interface MemberEngineWorkReadiness {
+  ready: boolean
+  memberId: string
+  runtimeId: string | null
+  verdict: RuntimeCapabilityVerdict | 'unknown'
+  liveTestStatus: 'passed' | 'failed' | 'not_run'
+  code: 'MEMBER_RUNTIME_NOT_VERIFIED' | 'MEMBER_RUNTIME_UNAVAILABLE' | null
+  reason: string | null
+  resolution: string | null
+}
+
+/**
+ * 可复用的成员委派预检（V1.5 管家自主运营 §5.2 / §5.3）：供包 C 的 delegate_member_work
+ * 在建回合前调用。成员不存在 / 停用 → ready false；引擎不可用 → MEMBER_RUNTIME_UNAVAILABLE；
+ * 引擎没有当前身份的 passed 交付实测 → MEMBER_RUNTIME_NOT_VERIFIED。
+ */
+export function memberEngineWorkReadiness(
+  store: AdeStore,
+  projectId: string,
+  memberId: string
+): MemberEngineWorkReadiness {
+  const member = getTeamMemberRow(store, projectId, memberId)
+  if (!member || member.kind !== 'agent' || member.status !== 'active') {
+    return {
+      ready: false,
+      memberId,
+      runtimeId: null,
+      verdict: 'unknown',
+      liveTestStatus: 'not_run',
+      code: null,
+      reason: '目标成员不存在、已停用或不是本项目的 Agent 成员',
+      resolution: '确认成员属于本项目且状态为 active'
+    }
+  }
+  const profile = readProfile(store, projectId, member.id)
+  const runtimeId = memberRuntimeId(store, projectId, member, profile)
+  const capability = buildRuntimeCapabilityProfile(store, runtimeId)
+  const verification = evaluateMemberEngineDeliveryVerification(store, runtimeId)
+  if (verification.verdict === 'unavailable') {
+    return {
+      ready: false,
+      memberId,
+      runtimeId,
+      verdict: verification.verdict,
+      liveTestStatus: verification.liveTestStatus,
+      code: MEMBER_RUNTIME_UNAVAILABLE_CODE,
+      reason: `成员「${member.displayName}」的引擎 ${runtimeId} 不可用：${capability.verdict.reasons.join('；')}`,
+      resolution: '先修复引擎（安装 / 登录 / 改绑可用引擎），或换一个可用成员'
+    }
+  }
+  if (!verification.verified) {
+    return {
+      ready: false,
+      memberId,
+      runtimeId,
+      verdict: verification.verdict,
+      liveTestStatus: verification.liveTestStatus,
+      code: MEMBER_RUNTIME_NOT_VERIFIED_CODE,
+      reason: verification.reason,
+      resolution: verification.resolution
+    }
+  }
+  return {
+    ready: true,
+    memberId,
+    runtimeId,
+    verdict: verification.verdict,
+    liveTestStatus: 'passed',
+    code: null,
+    reason: null,
+    resolution: null
+  }
 }
 
 export interface TeamMemberTaskAssignmentInput {

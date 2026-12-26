@@ -56,6 +56,7 @@ import {
   listTeamMemberDirectory
 } from '../db/team-member-lifecycle'
 import { revokeCostAuthorization } from '../db/cost-authorization'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const dirs: string[] = []
 const stores: AdeStore[] = []
@@ -80,6 +81,8 @@ function setup(options: { runtimeAvailable?: boolean; managerEnabled?: boolean; 
     budgetDailyUsd: 50,
     budgetMonthlyUsd: 1500
   })
+  // V1.5 绑定门：引擎需有当前身份与契约版本的 passed 交付实测（夹具种子）
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
   const runtimeState = { available: options.runtimeAvailable ?? true }
   const ports = {
     runtimeAvailability: () =>
@@ -716,7 +719,9 @@ describe('T12 Manager 关闭 / Runtime 缺 / 预算不足：零自动推理并�
     const proposal = inviteProposal(projectId, 'act-runtime-missing', {
       displayName: '缺运行时成员',
       runtimeId: 'cli_codex',
-      responsibility: '脚本测试'
+      responsibility: '脚本测试',
+      // V1.5 去重：已有同名 active 成员时必须显式声明复用（重试路径复用刚才手工创建的成员）
+      reuseExisting: true
     })
     const envelope = envelopeOf(projectId, proposal)
 

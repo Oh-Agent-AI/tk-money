@@ -49,6 +49,12 @@ export type OutputKind = (typeof OUTPUT_KINDS)[number]
 export const OUTPUT_FORMATS = ['csv'] as const
 export type OutputFormat = (typeof OUTPUT_FORMATS)[number]
 
+/**
+ * 成员交付实测契约版本（V1.5 管家自主运营 §5.3）：交付输出解析 / 契约变化时递增。
+ * 交付实测记录带这个版本；与当前版本不一致的记录按过期处理，需要重新实测。
+ */
+export const MEMBER_DELIVERY_CONTRACT_VERSION = 1
+
 export const RUNTIME_MODES = ['inference', 'workspace'] as const
 export type RuntimeMode = (typeof RUNTIME_MODES)[number]
 

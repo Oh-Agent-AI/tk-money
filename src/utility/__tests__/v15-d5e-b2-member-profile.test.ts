@@ -21,6 +21,7 @@ import {
   getMemberPromptIdentity
 } from '../members/member-profile-repository'
 import { createUtilityRuntime } from '../index'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const tempDirs: string[] = []
 const cleanups: Array<() => void> = []
@@ -46,6 +47,8 @@ function makeStore(): { store: AdeStore; projectId: string } {
   const store = new AdeStore(join(dir, 'store.sqlite'))
   cleanups.push(() => { try { store.close() } catch { /* ignore */ } })
   const projectId = store.createProject({ name: 'Batch2 成员项目', category: '玩具' }).id
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
+  seedPassedMemberDeliveryTest(store, 'cli_dsh')
   ensureDefaultTeam(store, projectId)
   return { store, projectId }
 }
@@ -416,6 +419,7 @@ describe('Batch2 · 统一成员 IPC 链路', () => {
     const dbPath = join(dir, 'ipc.sqlite')
     const seed = new AdeStore(dbPath)
     const projectId = seed.createProject({ name: 'IPC 成员项目', category: '玩具' }).id
+    seedPassedMemberDeliveryTest(seed, 'cli_dsh')
     const agentId = inviteAgent(seed, projectId, 'IPC 成员')
     seed.close()
 

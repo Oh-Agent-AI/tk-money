@@ -22,6 +22,7 @@ import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
 import { runWithTurnId } from '../bot/turn-audience'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 function seedManagerTurn(store: AdeStore, projectId: string, turnId: string): void {
   const eventId = `seed:${turnId}`
@@ -47,6 +48,8 @@ function setup() {
   const projectDir = join(dir, 'project')
   const projectId = store.createProject({ name: 'D 集成验收', category: '玩具', projectDir }).id
   const team = ensureDefaultTeam(store, projectId)
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
+  seedPassedMemberDeliveryTest(store, 'cli_dsh')
   initializeTeamProject(store, projectId)
   const memberId = inviteTeamMember(store, {
     projectId, displayName: '执行成员', role: 'research', runtimeId: 'cli_codex', separateIdentity: true

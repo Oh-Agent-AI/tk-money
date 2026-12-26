@@ -23,6 +23,7 @@ import { createMemberProfileRepository } from '../members/member-profile-reposit
 import { listMemberRouteReceipts } from '../members/group-receipts'
 import { getToolSpec } from '../tools/tool-registry'
 import type { StructuredCliResult, runStructuredCli } from '../runtime/cli-runner'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const tempDirs: string[] = []
 const cleanups: Array<() => void | Promise<void>> = []
@@ -50,6 +51,9 @@ function makeStore(prefix: string) {
   const store = new AdeStore(join(dir, 'store.sqlite'), join(dir, 'data'))
   cleanups.push(() => { try { store.close() } catch { /* ignore */ } })
   const projectId = store.createProject({ name: '最终复审回归', category: '玩具', projectDir }).id
+  seedPassedMemberDeliveryTest(store, 'cli_codex')
+  seedPassedMemberDeliveryTest(store, 'cli_claude')
+  seedPassedMemberDeliveryTest(store, 'cli_dsh')
   const team = ensureDefaultTeam(store, projectId)
   return { store, projectId, dir, managerId: team.manager.id, userId: team.user.id }
 }

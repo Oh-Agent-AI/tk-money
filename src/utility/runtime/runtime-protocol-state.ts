@@ -1,9 +1,12 @@
 /**
  * 协议握手状态的共用判定（V1.5 运行时能力档案 §2.1 抽出的纯函数）。
  *
- * 「路径或版本变了按未验证处理」的判法原来写死在 RuntimeSetupService.protocolState 里，
+ * 「引擎身份变了按记录过期处理」的判法原来写死在 RuntimeSetupService.protocolState 里，
  * 现在抽到这里让设置服务与能力档案用同一份，不要抄第二份。「这个引擎需不需要握手」
  * 与服务在用的 protocolRequired(descriptor.driverKind) 同源。
+ *
+ * V1.5 管家自主运营 §5.2：身份改用 engineIdentityKey（不含应用包路径）；旧记录没有该字段、
+ * 或当前身份解析不出来时一律按记录过期（fail-closed）。
  */
 import type { RuntimeSetupBinaryState, RuntimeSetupProtocolState } from '../../shared/runtime-setup-contracts'
 
@@ -12,25 +15,22 @@ export function protocolRequired(driverKind: string): boolean {
 }
 
 /**
- * 记录里存的二进制身份（握手或实测记录的 binaryPath/version）与当前解析到的身份
- * 是否已经对不上：路径或版本任一变化都算对不上，旧记录按失效处理。undefined 与
- * null 不相等——老记录没存身份字段时也算对不上（fail-closed）。
+ * 记录里存的引擎身份（engineIdentityKey）与当前身份是否已经对不上。
+ * 旧记录没有该字段（undefined）或当前身份缺失时也算对不上（fail-closed）。
  */
-export function runtimeBinaryIdentityChanged(
-  stored: { binaryPath?: string | null; version?: string | null } | null | undefined,
-  current: Pick<RuntimeSetupBinaryState, 'resolvedPath' | 'version'>
+export function runtimeEngineIdentityChanged(
+  stored: { engineIdentityKey?: string | null } | null | undefined,
+  currentIdentityKey: string | null | undefined
 ): boolean {
   if (!stored) return false
-  return (
-    stored.binaryPath !== (current.resolvedPath ?? null) ||
-    stored.version !== current.version
-  )
+  if (typeof currentIdentityKey !== 'string' || currentIdentityKey.length === 0) return true
+  return stored.engineIdentityKey !== currentIdentityKey
 }
 
-/** 服务与档案共用的握手状态判法；stored 是已读出的观测（可能没有），二进制身份由调用方解析。 */
+/** 服务与档案共用的握手状态判法；stored 是已读出的观测（可能没有），引擎身份由调用方解析。 */
 export function resolveRuntimeProtocolState(input: {
   driverKind: string
-  binary: Pick<RuntimeSetupBinaryState, 'resolvedPath' | 'version'>
+  binary: Pick<RuntimeSetupBinaryState, 'resolvedPath' | 'version' | 'engineIdentityKey'>
   stored: RuntimeSetupProtocolState | undefined
 }): RuntimeSetupProtocolState {
   const { driverKind, binary, stored } = input
@@ -41,10 +41,10 @@ export function resolveRuntimeProtocolState(input: {
       verifiedAt: null
     }
   }
-  if (runtimeBinaryIdentityChanged(stored, binary)) {
+  if (runtimeEngineIdentityChanged(stored, binary.engineIdentityKey ?? null)) {
     return {
       status: 'unverified',
-      detail: 'Runtime 路径或版本已变化，需要重新握手验证。',
+      detail: '引擎身份已变化，记录过期，需要重新握手验证。',
       verifiedAt: null
     }
   }

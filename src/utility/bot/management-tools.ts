@@ -18,7 +18,8 @@ import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import {
   buildRuntimeCapabilityProfile,
   listRuntimeCapabilityProfiles,
-  type RuntimeCapabilityProfile
+  type RuntimeCapabilityProfile,
+  type RuntimeCapabilityVerdict
 } from '../runtime/runtime-capability-profile'
 import { listBuiltinTools } from '../tools/tool-registry'
 import {
@@ -345,9 +346,23 @@ const GET_TEAM_SCHEMA = z
   })
   .strict()
 
+/** 成员引擎的交付实测状态（V1.5 管家自主运营 §5.3：存量成员也要能看出引擎没实测通过）。 */
+export interface GetTeamEngineLiveTest {
+  runtimeId: string | null
+  status: 'passed' | 'failed' | 'not_run'
+  verified: boolean
+  at: string | null
+  detail: string | null
+  verdict: RuntimeCapabilityVerdict | null
+}
+
+export type GetTeamMemberItem = ManagementMemberSummary & {
+  engineLiveTest: GetTeamEngineLiveTest
+}
+
 export interface GetTeamResult {
-  /** 与团队层同一份摘要（同一装配路径、同一默认上限） */
-  members: ManagementMemberSummary[]
+  /** 与团队层同一份摘要（同一装配路径、同一默认上限），带引擎实测状态 */
+  members: GetTeamMemberItem[]
   total: number
   truncated: boolean
   truncationNote: string | null
@@ -361,7 +376,7 @@ export interface GetTeamMemberTaskRef {
 }
 
 export interface GetTeamMemberResult {
-  member: ManagementMemberSummary
+  member: GetTeamMemberItem
   /** 这个成员的在办任务清单（按状态版本从新到旧），最多 20 条 */
   openTasks: GetTeamMemberTaskRef[]
   total: number
@@ -424,7 +439,7 @@ export interface GetRuntimeCapabilitiesResult {
 
 /** 工具出参固定附带的说明：结论是宿主算的信息，不是授权。 */
 const GET_RUNTIME_CAPABILITIES_NOTE =
-  '结论由宿主按规则算出；降级与不可用的原因见 reasons。真实实测未做时 liveTest 为 not_run。'
+  '结论由宿主按规则算出；记录过期、降级与不可用的原因见 reasons。真实实测未做时 liveTest 为 not_run。'
 
 function readTextRange(
   filePath: string,
@@ -1041,10 +1056,37 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
     if (missing) return missing
     // 与团队层同一条装配路径、同一个默认上限；all 是未截断的全量名册，单成员查找不受上限影响
     const roster = buildManagementTeamRoster(ctx.store, ctx.projectId, MANAGEMENT_CONTEXT_LIMITS.members)
+    const withEngineLiveTest = (member: ManagementMemberSummary): GetTeamMemberItem => {
+      if (!member.runtimeId) {
+        return {
+          ...member,
+          engineLiveTest: {
+            runtimeId: null,
+            status: 'not_run',
+            verified: false,
+            at: null,
+            detail: null,
+            verdict: null
+          }
+        }
+      }
+      const profile = buildRuntimeCapabilityProfile(ctx.store, member.runtimeId)
+      return {
+        ...member,
+        engineLiveTest: {
+          runtimeId: member.runtimeId,
+          status: profile.liveTest.status,
+          verified: profile.liveTest.status === 'passed',
+          at: profile.liveTest.at,
+          detail: profile.liveTest.detail,
+          verdict: profile.verdict.member
+        }
+      }
+    }
     if (!input.memberId) {
       const { members } = roster
       const result: GetTeamResult = {
-        members: members.items,
+        members: members.items.map(withEngineLiveTest),
         total: members.total,
         truncated: members.truncated,
         truncationNote: members.truncationNote
@@ -1073,7 +1115,7 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
       )
     const truncated = memberOpenTasks.length > GET_TEAM_OPEN_TASK_LIMIT
     const result: GetTeamMemberResult = {
-      member,
+      member: withEngineLiveTest(member),
       openTasks: memberOpenTasks.slice(0, GET_TEAM_OPEN_TASK_LIMIT).map((task) => ({
         taskId: task.id,
         title: task.title,

@@ -33,6 +33,7 @@ import { getManagerSettings, managerSettingsKey, updateManagerSettings } from '.
 import { listTeamMembers } from '../db/team-collaboration'
 import { AdeStore } from '../db/store'
 import { createUtilityRuntime } from '../index'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 
 const dirs: string[] = []
 const stores: AdeStore[] = []
@@ -185,6 +186,7 @@ describe('B3/B4/B5 执行器端到端', () => {
       budgetDailyUsd: 50,
       budgetMonthlyUsd: 1500
     }).id
+    seedPassedMemberDeliveryTest(store, 'cli_codex')
     // 与 v15-05d-d5-e03 相同的费用前提：订阅授权覆盖 cli_codex
     confirmCostAuthorization(store, {
       projectId,

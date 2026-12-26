@@ -27,6 +27,8 @@ export interface RuntimeSetupBinaryState {
   overridePath: string | null
   source: RuntimeSource | null
   reason: string | null
+  /** 当前解析出的引擎身份（V1.5 §5.2，不含应用包绝对路径）；解析不出时为 null。 */
+  engineIdentityKey?: string | null
 }
 
 export interface RuntimeSetupAuthState {
@@ -42,16 +44,25 @@ export interface RuntimeSetupProtocolState {
   verifiedAt: string | null
   binaryPath?: string | null
   version?: string | null
+  /**
+   * 引擎身份（V1.5 §5.2）：内置引擎为「版本 + 内容哈希」，外部 CLI 为「解析路径 + 版本」；
+   * 不含应用包绝对路径。旧记录没有该字段时按过期处理。
+   */
+  engineIdentityKey?: string | null
 }
 
 /**
- * 「实测一次」的落库结果（V1.5 运行时能力档案 §2.4）。记录里存的二进制路径或版本
- * 与当前对不上时返回 not_run（旧结果随版本作废），at/detail 一并置空。
+ * 「实测一次」的落库结果（V1.5 运行时能力档案 §2.4）。记录的身份（引擎身份 + 交付契约版本）
+ * 与当前对不上时返回 not_run（旧结果作废），at/detail 一并置空。
  */
 export interface RuntimeSetupLiveTestState {
   status: 'passed' | 'failed' | 'not_run'
   at: string | null
   detail: string | null
+  /** 写记录时的引擎身份；与当前身份不一致按过期处理 */
+  engineIdentityKey?: string | null
+  /** 写记录时的成员交付契约版本（MEMBER_DELIVERY_CONTRACT_VERSION） */
+  contractVersion?: number
 }
 
 export interface RuntimeSetupView {
