@@ -47,6 +47,9 @@ describe('A 提示词登记与同源（V1.5 §3.A）', () => {
     expect(kinds).toContain('team_member_deactivate')
     // 两行 payload 说明（§2.1 的字段清单，取值以执行器预检为准）
     expect(prompt).toContain('- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }')
+    // V1.5 按档案给成员选引擎（§2.4）追加在邀请行末尾的两句：省略 runtimeId 按档案选、任务按角色绑定执行
+    expect(prompt).toContain('省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。')
+    expect(prompt).toContain('任务执行用的是角色绑定的引擎；角色绑定的引擎对成员不可用时，规划出来的任务会被拒——先请 CEO 改角色绑定，或改派给绑定了可用引擎的角色。')
     expect(prompt).toContain('- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }')
     // 硬规则一句（§2.1 末尾）
     expect(prompt).toContain('创建与停用执行成员只有这两个动作。')
