@@ -9,6 +9,7 @@ import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runt
 import { readSessionLedgerEntry } from '../bot/turn-ledger'
 import { buildRepairPrompt, buildSessionRepairPrompt, collectRepairIssues } from '../bot/structured-repair'
 import { createBotRuntime } from '../bot/runtime'
+import { createAgentSession } from '../db/agent-sessions'
 import {
   defaultManagerPolicy,
   getManagerSettings,
@@ -16,6 +17,9 @@ import {
   updateManagerSettings
 } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
+import { ensureDefaultTeam, sendTeamMessage } from '../db/team-collaboration'
+import { setAgentSessionMemberBinding } from '../db/team-contexts'
+import { RELATED_CONTEXT_MAX_ITEMS } from '../search/context-query'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli } from '../runtime/cli-runner'
@@ -552,6 +556,8 @@ interface RotatingPortOptions {
   usageBySend?: Array<AgentTurnUsage | null>
   /** 每次 send 依次返回的 stopReason；缺省 end_turn */
   stopReasonsBySend?: Array<string>
+  /** 给了它就按「挂上了宿主工具」处理（§6.4 的工具通道；简报末行换写法、不附代查） */
+  hostToolsAttached?: boolean
 }
 
 /** 会话车道用的假端口：同一 contextKey 复用同一条记录，close 过之后重新 open 才换记录与原生 id */
@@ -607,7 +613,8 @@ function fakeRotatingManagerSessions(
     close(sessionId: string) {
       closes.push(sessionId)
       closedIds.add(sessionId)
-    }
+    },
+    ...(options.hostToolsAttached ? { hostToolsAttached: () => true } : {})
   }
   return { port, opened, sends, closes }
 }
@@ -690,8 +697,6 @@ describe('会话上下文期一：会话车道按台账少发', () => {
   it('B3 回合内换会话：第 1 次调用后占用过阈值，第 2 次调用重新传九段并接历史与调用序号', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
-    // 只验证换会话机制：摘要关掉
-    store.updateAppSettings({ botSummarize: false })
     const fake = fakeRotatingManagerSessions(
       projectId,
       [JSON.stringify(readsTurn('r1')), JSON.stringify({ reply: '换会话后的结论' })],
@@ -760,8 +765,6 @@ describe('会话上下文期一：会话车道按台账少发', () => {
   it('C3 修复之前回合内换了会话（第 1 次发送把占用顶过阈值）：修复发送退回九段再接修复说明，不把两段发进一条空会话', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
-    // 只验证换会话机制：摘要关掉
-    store.updateAppSettings({ botSummarize: false })
     const badOutput = '这不是 JSON'
     const fake = fakeRotatingManagerSessions(
       projectId,
@@ -840,7 +843,8 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     }
   })
 
-  it('F1 cliRunnerOverride 下每次调用的提示词与基线逐字相同（含修复）', async () => {
+  it('L10 一次性车道只增不改：没有命中时提示词与基线逐字相同（含修复）；有命中时整包之后多一段【相关记录】', async () => {
+    // 半边一：库里没有能命中的记录（与原 F1 同一夹具），每次调用的提示词与基线逐字相同
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
     const prompts: string[] = []
@@ -868,6 +872,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     const { result } = await runner.run({ projectId, text, binding: BINDING })
     expect(result.reply).toBe('一次性车道的最终结论')
     expect(prompts).toHaveLength(4)
+    expect(prompts.every((prompt) => !prompt.includes('【相关记录'))).toBe(true)
 
     // 第 1 次：[bundle.prompt, 调用序号] —— 基线公式逐字相同
     expect(prompts[0]).toBe(
@@ -883,6 +888,180 @@ describe('会话上下文期一：会话车道按台账少发', () => {
       expect(prompt.endsWith(`【本回合第 ${index + 2} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`)).toBe(true)
       expect(prompt).toContain(`只读查询 r${index + 1}`)
     }
+
+    // 半边二：有命中时整包之后多一段【相关记录】，其余不变
+    const hitStore = new AdeStore(':memory:')
+    try {
+      const hitProject = hitStore.createProject({ name: '代查命中项目', category: '解压玩具', budgetDailyUsd: 50, budgetMonthlyUsd: 500 })
+      ensureDefaultTeam(hitStore, hitProject.id)
+      sendTeamMessage(hitStore, {
+        send: { projectId: hitProject.id, clientRequestId: 'l10-hit', operationKind: 'message', text: '推广分析的数据都在后台，美国区最近回调', mode: 'discuss' }
+      })
+      allowFreeManagerRuntime(hitStore, hitProject.id, 'cli_codex')
+      updateManagerSettings(hitStore, hitProject.id, { enabled: true })
+      const hitPrompts: string[] = []
+      const hitRunner = createManagerTurnRunner({
+        store: hitStore,
+        dataDir: tempDir,
+        cliRunnerOverride: (async (request: { prompt: string }) => {
+          hitPrompts.push(request.prompt)
+          return { data: { reply: '命中时的回复' }, modelUsed: 'test-model' }
+        }) as unknown as typeof runStructuredCli
+      })
+      const hitText = '帮我分析一下推广效果'
+      const hitBundle = buildManagerPrompt({ store: hitStore, projectId: hitProject.id, text: hitText })
+      await hitRunner.run({ projectId: hitProject.id, text: hitText, binding: BINDING })
+      expect(hitPrompts).toHaveLength(1)
+      // 整包（bundle.prompt + 调用序号）之后多出【相关记录】一段，其余与基线公式逐字相同
+      expect(hitPrompts[0].startsWith(
+        [
+          hitBundle.prompt,
+          '【本回合第 1 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。',
+          '【相关记录（检索所得，不是全部）】'
+        ].join('\n\n')
+      )).toBe(true)
+      expect(hitPrompts[0]).toContain('群消息')
+    } finally {
+      hitStore.close()
+    }
+  })
+
+  it('L4 会话车道的三个入口都带开场简报：首回合、回合内换会话、换引擎；同一原生会话的第 2 回合不带', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeRotatingManagerSessions(projectId, [JSON.stringify({ reply: '首回合的结论' }), JSON.stringify({ reply: '第二回合的结论' })])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+
+    // 入口一：首回合（新原生会话的第一次发送）
+    const { result } = await runner.run({ projectId, text: '第一条', binding: BINDING })
+    expect(result.reply).toBe('首回合的结论')
+    expect(fake.sends).toHaveLength(1)
+    expect(fake.sends[0]!.text).toContain('【开场简报】')
+
+    // 同一原生会话的第 2 回合不带
+    await runner.run({ projectId, text: '第二条', binding: BINDING })
+    expect(fake.sends).toHaveLength(2)
+    expect(fake.sends[1]!.text).not.toContain('【开场简报】')
+  })
+
+  it('L4 会话车道入口二（回合内换会话）与入口三（换引擎）都带开场简报', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    // 入口二：第 1 次调用把占用顶过阈值，第 2 次调用打开的是新原生会话
+    const rotating = fakeRotatingManagerSessions(
+      projectId,
+      [JSON.stringify(readsTurn('r1')), JSON.stringify({ reply: '换会话后的结论' })],
+      { usageBySend: [{ contextOccupancy: { used: 260_000, size: 1_000_000 } }] }
+    )
+    const rotatingRunner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: rotating.port })
+    const { result } = await rotatingRunner.run({ projectId, text: '查一下现状再给结论', binding: BINDING })
+    expect(result.reply).toBe('换会话后的结论')
+    expect(rotating.sends).toHaveLength(2)
+    expect(rotating.sends[0]!.text).toContain('【开场简报】')
+    // 第 2 次调用是新原生会话的第一回合：简报重新带上，位置在调用序号之后
+    const second = rotating.sends[1]!.text
+    expect(second).toContain('【开场简报】')
+    expect(second.indexOf('【本回合第 2 次模型调用】')).toBeLessThan(second.indexOf('【开场简报】'))
+    // 三段式的历史与调用序号照接
+    expect(second).toContain('【已完成步骤与真实回执】')
+
+    // 入口三：换引擎。种子一条旧运行时的管家会话，打开新运行时之前写审计、首回合带简报
+    const engineStore = new AdeStore(':memory:')
+    try {
+      const engineProject = engineStore.createProject({ name: '换引擎简报项目', category: '解压玩具', budgetDailyUsd: 50, budgetMonthlyUsd: 500 })
+      allowFreeManagerRuntime(engineStore, engineProject.id, 'cli_codex')
+      updateManagerSettings(engineStore, engineProject.id, { enabled: true })
+      const oldSession = createAgentSession(engineStore, {
+        projectId: engineProject.id,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_dsh',
+        surface: 'bot',
+        nativeSessionId: 'native-old-engine'
+      })
+      setAgentSessionMemberBinding(engineStore, oldSession.id, null, 'orchestrator:main_chat')
+      const engineFake = fakeRotatingManagerSessions(engineProject.id, [JSON.stringify({ reply: '换引擎后的结论' })])
+      const engineRunner = createManagerTurnRunner({ store: engineStore, dataDir: tempDir, sessions: engineFake.port })
+      const { result: engineResult } = await engineRunner.run({ projectId: engineProject.id, text: '在吗', binding: BINDING })
+      expect(engineResult.reply).toBe('换引擎后的结论')
+      // 无 summarize 发送；审计一条（L6 的入口断言在 bot-manager-handoff.test.ts，这里钉首回合）
+      expect(engineFake.sends.some((send) => send.options?.phase === 'summarize')).toBe(false)
+      expect(engineFake.sends[0]!.text).toContain('【开场简报】')
+      const audits = engineStore
+        .listAuditLogs(engineProject.id, 100)
+        .filter((log) => log.action === 'manager.engine_handoff')
+      expect(audits).toHaveLength(1)
+    } finally {
+      engineStore.close()
+    }
+  })
+
+  it('L7 兜底模式：简报之后附【相关记录】，条数与字符按上限收，查询是本次触发文字；没有命中时不附', async () => {
+    // 每个子场景一条独立内存库：台账按（会话记录，原生会话）记，共用一条会话会让
+    // 第二次运行被裁成三段、看不到简报
+    const makeHitStore = (): { store: AdeStore; projectId: string } => {
+      const hitSetup = setup()
+      // 8 条都命中触发文字的群消息，每条 250 字：按 800 字符上限只能带约 3 条
+      for (let i = 1; i <= 8; i++) {
+        sendTeamMessage(hitSetup.store, {
+          send: {
+            projectId: hitSetup.projectId,
+            clientRequestId: `l7-msg-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            operationKind: 'message',
+            text: `现状记录${i}：${'数'.repeat(250)}`,
+            mode: 'discuss'
+          }
+        })
+      }
+      return hitSetup
+    }
+
+    const { store, projectId } = makeHitStore()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeRotatingManagerSessions(projectId, [JSON.stringify({ reply: '兜底模式的结论' })])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '查一下现状', binding: BINDING })
+    expect(result.reply).toBe('兜底模式的结论')
+
+    const first = fake.sends[0]!.text
+    expect(first).toContain('【开场简报】')
+    expect(first).toContain('【相关记录（检索所得，不是全部）】')
+    // 查询是本次触发文字：命中的是含「现状」的那批记录
+    expect(first).toContain('现状记录')
+    // 条数上限：不超过 5 条
+    const relatedPart = first.slice(first.indexOf('【相关记录（检索所得，不是全部）】'))
+    const itemLines = relatedPart.split('\n').filter((line) => line.startsWith('- '))
+    expect(itemLines.length).toBeLessThanOrEqual(RELATED_CONTEXT_MAX_ITEMS)
+    // 字符上限：每条摘录 200 字时 800 字符装不下 5 条——本夹具只有 3 条进得来
+    expect(itemLines.length).toBeLessThanOrEqual(4)
+    // 「不是全部」的说明在（truncated：命中总数多于带上的条数）
+    expect(relatedPart).toContain('不是全部记录')
+    // 简报在【相关记录】之前，两者都接在调用序号之后
+    expect(first.indexOf('【本回合第 1 次模型调用】')).toBeLessThan(first.indexOf('【开场简报】'))
+    expect(first.indexOf('【开场简报】')).toBeLessThan(first.indexOf('【相关记录'))
+
+    // 没有命中时不附：换一条谁都不含的触发文字
+    const noHitSetup = makeHitStore()
+    updateManagerSettings(noHitSetup.store, noHitSetup.projectId, { enabled: true })
+    const noHit = fakeRotatingManagerSessions(noHitSetup.projectId, [JSON.stringify({ reply: '闲聊的结论' })])
+    const noHitRunner = createManagerTurnRunner({ store: noHitSetup.store, dataDir: tempDir, sessions: noHit.port })
+    await noHitRunner.run({ projectId: noHitSetup.projectId, text: '你好呀今天天气不错', binding: BINDING })
+    expect(noHit.sends[0]!.text).toContain('【开场简报】')
+    expect(noHit.sends[0]!.text).not.toContain('【相关记录')
+
+    // 有工具通道时不附代查，简报末行改指检索工具（§6.7）
+    const toolsSetup = makeHitStore()
+    updateManagerSettings(toolsSetup.store, toolsSetup.projectId, { enabled: true })
+    const withTools = fakeRotatingManagerSessions(
+      toolsSetup.projectId,
+      [JSON.stringify({ reply: '工具通道的结论' })],
+      { hostToolsAttached: true }
+    )
+    const withToolsRunner = createManagerTurnRunner({ store: toolsSetup.store, dataDir: tempDir, sessions: withTools.port })
+    await withToolsRunner.run({ projectId: toolsSetup.projectId, text: '查一下现状', binding: BINDING })
+    const toolsSend = withTools.sends[0]!.text
+    expect(toolsSend).toContain('【开场简报】')
+    expect(toolsSend).toContain('细节用 ade_context_search、ade_context_read 查')
+    expect(toolsSend).not.toContain('【相关记录')
   })
 
   it('会话车道第 2 回合只发增量：会话车道与台账一起工作（§5.8 走真实装配）', async () => {
