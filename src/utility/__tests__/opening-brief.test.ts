@@ -472,6 +472,21 @@ describe('开场简报与相关记录的受众（§6.5/§6.7 → L8）', () => {
     expect(teamRelated).toContain('RELATED-TEAM-MARKER')
     // 每条带种类、时间、记录 id
     expect(teamRelated).toMatch(/- 群消息 [a-z0-9_]+（2026-12-2/)
+
+    // 相关记录的受众闸（M31 针这里）：team 回合查不到 private 消息，private 回合查得到
+    const teamPrivateHit = collectRelatedContext(store, {
+      projectId,
+      query: 'PRIVATE-QUOTE-MARKER',
+      audience: 'team'
+    })
+    expect(teamPrivateHit.items).toHaveLength(0)
+    const privateHit = collectRelatedContext(store, {
+      projectId,
+      query: 'PRIVATE-QUOTE-MARKER',
+      audience: 'private'
+    })
+    expect(privateHit.items).toHaveLength(1)
+
     // 渲染层：相关记录空时不给空标题
     expect(
       renderRelatedContextSection({ matched: 'none', items: [], totalChars: 0, truncated: false })
