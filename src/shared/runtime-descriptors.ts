@@ -80,6 +80,24 @@ export const RUNTIME_DESCRIPTORS = Object.freeze({
 
 export type RuntimeProviderId = keyof typeof RUNTIME_DESCRIPTORS
 
+/** CEO 界面显示的引擎名称（宿主生成的决策卡/回执共用，避免直接暴露内部 id）。 */
+export const RUNTIME_PROVIDER_LABELS: Record<RuntimeProviderId, string> = {
+  cli_agy: 'Antigravity agy',
+  cli_codex: 'Codex CLI',
+  cli_claude: 'Claude Code',
+  cli_gemini: 'Gemini CLI',
+  cli_dsh: 'DeepSeek Harness',
+  cli_mcode: 'MiniMax Code',
+  cli_zcode: 'ZCode CLI',
+  cli_kimi: 'Kimi Code CLI',
+  cli_mmx: 'MiniMax mmx',
+  local_builtin: '内置本地引擎'
+}
+
+export function runtimeProviderLabel(runtimeId: string): string {
+  return (RUNTIME_PROVIDER_LABELS as Record<string, string>)[runtimeId] ?? runtimeId
+}
+
 export const RUNTIME_PROVIDER_IDS: readonly RuntimeProviderId[] = Object.freeze(
   Object.keys(RUNTIME_DESCRIPTORS) as RuntimeProviderId[]
 )

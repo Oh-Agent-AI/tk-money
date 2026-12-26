@@ -19,6 +19,7 @@ import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { approveRetroById, createObjectiveFromDraft, rejectRetroById } from '../okr/service'
 import { appendBotText, appendNeedsYou, openTaskAction, resumeAction } from './messages'
 import { confirmProposedWorkOrder } from './operating-tools'
+import { formatDecisionEffectText, respondManagerDecision } from './manager-decisions'
 import { resolveTaskDependencies } from './dependency-gate'
 import type { BotTaskRunner } from './workflow'
 
@@ -56,6 +57,7 @@ function getTaskOrThrow(store: AdeStore, taskId: string | null): Task {
   }
   return task
 }
+
 
 function cancelTaskBranch(ctx: BotActionContext, rootTaskId: string, note?: string): string[] {
   const project = ctx.store.getTask(rootTaskId)?.projectId ?? ''
@@ -506,6 +508,47 @@ export async function applyBotAction(
           store,
           projectId,
           `工单基线已确认，当前状态 ${result.state}。`
+        )
+      ]
+    }
+
+    case 'choose_decision': {
+      if (message.kind !== 'needs_you') {
+        throw new Error('该操作只能用于需要你决策的决策卡')
+      }
+      const approvalId = action.approvalId?.trim()
+      const optionKey = action.decisionKey?.trim()
+      if (!approvalId) throw new Error('决策卡缺少决策记录 id，无法裁决')
+      if (!optionKey) throw new Error('决策卡缺少选项 key，无法裁决')
+      const approval = store.getApproval(approvalId)
+      if (!approval || approval.projectId !== projectId) {
+        throw new Error('决策记录不存在或不属于当前项目，无法裁决')
+      }
+      const result = respondManagerDecision(store, {
+        approvalId,
+        optionKey,
+        note,
+        actor: 'ceo'
+      })
+      const effectText = formatDecisionEffectText(result.response.effect)
+      const trimmedNote = note?.trim() ?? ''
+      const outcome = `已选择「${result.response.optionLabel}」：${result.subject}${
+        effectText ? `（${effectText}）` : ''
+      }${trimmedNote ? `；补充说明：${trimmedNote}` : ''}。`
+      const text = result.alreadyDecided
+        ? `该决策已记录为「${result.response.optionLabel}」：${result.subject}${
+            effectText ? `（${effectText}）` : ''
+          }。`
+        : outcome
+      const taskId = result.approval.taskId ?? message.taskId
+      return [
+        appendBotText(
+          store,
+          projectId,
+          text,
+          taskId ? [openTaskAction(taskId)] : undefined,
+          undefined,
+          'control'
         )
       ]
     }

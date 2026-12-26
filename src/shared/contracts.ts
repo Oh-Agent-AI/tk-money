@@ -95,8 +95,10 @@ export type ApprovalKind =
   | 'first_spend'
   /** 05D D4 复审修正 D4-01：工作流审批停靠点的人工确认卡（负载绑定运行、条目、停靠点与候选摘要）。 */
   | 'workflow_decision'
+  /** 管家决策卡：一问多选的 pending interaction，负载见 shared/manager-decision-contracts。 */
+  | 'manager_decision'
 
-export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated'
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated' | 'resolved'
 
 export const TASK_TYPES = ['content', 'publish', 'research', 'compliance', 'general'] as const
 export type TaskType = (typeof TASK_TYPES)[number]
@@ -1662,6 +1664,7 @@ export type BotActionType =
   | 'reject_retro'
   | 'regenerate_plan'
   | 'confirm_work_order'
+  | 'choose_decision'
 
 export interface BotAction {
   id: string
@@ -1674,6 +1677,9 @@ export interface BotAction {
   prompt?: string
   /** confirm_work_order 指向待确认工单；其它动作省略。 */
   orderId?: string | null
+  /** choose_decision：选择的是决策卡上的哪个选项（key）与选项说明；其它动作省略。 */
+  decisionKey?: string | null
+  decisionDetail?: string | null
 }
 
 export interface BotMessage {

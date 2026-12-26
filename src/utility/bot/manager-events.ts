@@ -492,6 +492,9 @@ export function renderManagerEventBatch(
   if (events.some((event) => event.type === 'task_comment_added')) {
     lines.push('CEO 在任务卡上留了评论。先读评论和任务现状再决定：需要返工就退回或改派，需要回答就回答并说明你做了什么，不需要处理就说明理由。评论没有同步到项目聊天时，不要把原文复述到项目聊天里。')
   }
+  if (events.some((event) => event.type === 'decision_resolved')) {
+    lines.push('CEO 已对你提交的决策卡作出选择（decision_resolved，payload 里有 decisionId、optionKey、optionLabel、note 与宿主执行结果 effect）。按选中的选项继续完成被阻塞的步骤；选项带宿主执行结果时以 effect 为准，不要重复提交同一决策请求。')
+  }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
 }

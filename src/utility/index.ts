@@ -1995,10 +1995,21 @@ export function createUtilityRuntime(options?: {
         // Runtime-validate the decision value; a bare cast would let any
         // string (e.g. 'pending') corrupt the approval timeline.
         const resolveStatus = Array.isArray(params) ? params[1] : asRecord(params)?.status
-        if (resolveStatus !== 'approved' && resolveStatus !== 'rejected' && resolveStatus !== 'invalidated') {
-          throw new Error(`非法审批裁决: ${String(resolveStatus)}，仅允许 approved/rejected/invalidated`)
+        if (
+          resolveStatus !== 'approved' &&
+          resolveStatus !== 'rejected' &&
+          resolveStatus !== 'invalidated' &&
+          resolveStatus !== 'resolved'
+        ) {
+          throw new Error(
+            `非法审批裁决: ${String(resolveStatus)}，仅允许 approved/rejected/invalidated/resolved`
+          )
         }
         if (Array.isArray(params)) {
+          const target = store.getApproval(String(params[0]))
+          if (target?.kind === 'manager_decision') {
+            throw new Error('管家决策必须指定选项（action），不能直接改审批状态')
+          }
           return store.resolveApproval(
             String(params[0]),
             resolveStatus,
@@ -2007,8 +2018,9 @@ export function createUtilityRuntime(options?: {
         }
         const rec = asRecord(params)
         // 05D D4 复审修正 D4-01：工作流审批卡（kind = workflow_decision）裁决后立刻把人的决定应用到运行；
+        // 管家决策卡（kind = manager_decision）按选项执行并投递 decision_resolved 事件；
         // 其它种类走原路径。动作与候选摘要由宿主从卡上取，界面只给 approvalId、裁决与可选的动作。
-        return resolveApprovalRequest(
+        const resolved = await resolveApprovalRequest(
           { store, workflowHandlers: workflowHostDeps ? bot.toolHandlers : null },
           {
             approvalId: String(rec.approvalId),
@@ -2017,6 +2029,12 @@ export function createUtilityRuntime(options?: {
             ...(typeof rec.action === 'string' && rec.action.trim() ? { action: rec.action.trim() } : {})
           }
         )
+        if (resolved.kind === 'manager_decision') {
+          void bot.processManagerEvents(resolved.projectId, { force: true }).catch((err: unknown) => {
+            console.error('[manager] 决策裁决后的唤醒失败', err)
+          })
+        }
+        return resolved
       }
 
       case IPC_CHANNELS.GUARDRAILS_CHECK:
@@ -2177,12 +2195,23 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.BOT_ACT: {
         const rec = asRecord(params)
-        return await bot.act(
-          String(rec.projectId ?? ''),
-          String(rec.messageId ?? ''),
-          String(rec.actionId ?? ''),
+        const projectId = String(rec.projectId ?? '')
+        const messageId = String(rec.messageId ?? '')
+        const actionId = String(rec.actionId ?? '')
+        const targetAction = store.getBotMessage(messageId)?.actions.find((item) => item.id === actionId)
+        const created = await bot.act(
+          projectId,
+          messageId,
+          actionId,
           rec.note != null ? String(rec.note) : undefined
         )
+        // 决策卡选完后把结果交还管家：立即唤醒（与 CEO 消息同一人工触发口径），不阻塞本次返回。
+        if (targetAction?.type === 'choose_decision') {
+          void bot.processManagerEvents(projectId, { force: true }).catch((err: unknown) => {
+            console.error('[manager] 决策裁决后的唤醒失败', err)
+          })
+        }
+        return created
       }
 
       case IPC_CHANNELS.BOT_REGENERATE_PLAN: {

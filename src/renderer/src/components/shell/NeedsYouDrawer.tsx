@@ -220,7 +220,9 @@ function DrawerRow({
             onChange={(e) => onDraftChange(entryKey, e.target.value)}
             placeholder={
               item.kind === 'approval'
-                ? '可选审批备注（驳回建议填写理由）...'
+                ? item.badges.includes('管家决策')
+                  ? '补充说明（选填，会随你的选择一起记录）...'
+                  : '可选审批备注（驳回建议填写理由）...'
                 : '退回理由（退回时必填）...'
             }
             className="flex-1 min-w-[170px] bg-input border border-border focus:border-border-hover rounded-lg px-2.5 py-1 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
@@ -326,8 +328,8 @@ export function NeedsYouDrawer() {
         executorCapabilities,
         runningTaskIds,
         actions: {
-          resolveApproval: async (id, decision, note) => {
-            await resolveApproval(id, decision, note)
+          resolveApproval: async (id, decision, note, action) => {
+            await resolveApproval(id, decision, note, action)
             await useGlobalPortfolioStore.getState().refreshAll()
           },
           runTaskExecutor: async (taskId, options) => {

@@ -10,6 +10,13 @@
 import type { OkrDraftKr, PlanLearning, PlanPreviewItem, TaskPriority } from './contracts'
 import type { AgentRole, RuntimeBinding, RuntimeInfo } from './contracts'
 import type { CostAuthorization, CostBillingMode } from './cost-authorization'
+import type { RequestApprovalPayload, RequestDecisionPayload } from './manager-decision-contracts'
+export type {
+  ManagerApprovalProposal,
+  ManagerDecisionOption,
+  RequestApprovalPayload,
+  RequestDecisionPayload
+} from './manager-decision-contracts'
 
 // ==================== §7.1 数字分类 ====================
 
@@ -112,7 +119,8 @@ export type ManagerAction =
       kind: 'resolve_blocker'
       payload: { taskId: string; strategy: 'retry' | 'replan' | 'escalate' }
     }
-  | { kind: 'request_approval'; payload: { subject: string; detail: string } }
+  | { kind: 'request_approval'; payload: RequestApprovalPayload }
+  | { kind: 'request_decision'; payload: RequestDecisionPayload }
   | { kind: 'propose_memory'; payload: { content: string; rationale: string } }
   | { kind: 'team_member_invite'; payload: TeamMemberInvitePayload }
   | { kind: 'team_member_deactivate'; payload: TeamMemberDeactivatePayload }
@@ -483,6 +491,7 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   review_delivery: 'pre_authorized',
   resolve_blocker: 'pre_authorized',
   request_approval: 'auto',
+  request_decision: 'auto',
   propose_memory: 'auto',
   team_member_invite: 'pre_authorized',
   team_member_deactivate: 'pre_authorized',
@@ -657,6 +666,8 @@ export type ManagerEventType =
   | 'member_turn_finished'
   /** V1.5 任务卡评论可达性 §2.2：用户在任务卡上发评论后唤醒管家（成员留言与投影行不产生） */
   | 'task_comment_added'
+  /** 管家决策卡/审批请求被 CEO 选择后，把选择与宿主执行结果交还管家 */
+  | 'decision_resolved'
 
 export interface ManagerEvent {
   eventId: string

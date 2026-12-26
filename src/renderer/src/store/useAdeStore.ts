@@ -42,6 +42,7 @@ import type {
   WorkbenchSummary
 } from '@shared/contracts'
 import { REVIEW_CANDIDATE_CHANGED_PREFIX, isWorkflowAcceptedResult } from '@shared/contracts'
+import { parseManagerDecisionApprovalPayload } from '@shared/manager-decision-contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
 import type {
   PlanPatchHistoryEntryView,
@@ -247,8 +248,9 @@ interface AdeState {
   ) => Promise<{ record: PublishRecord; deduplicated: boolean } | null>
   resolveApproval: (
     id: string,
-    status: 'approved' | 'rejected' | 'invalidated',
-    note?: string
+    status: 'approved' | 'rejected' | 'invalidated' | 'resolved',
+    note?: string,
+    action?: string
   ) => Promise<void>
 
   // Refresh & feedback actions
@@ -1438,22 +1440,29 @@ export const useAdeStore = create<AdeState>((set, get) => {
 
     resolveApproval: async (
       id: string,
-      status: 'approved' | 'rejected' | 'invalidated',
-      note?: string
+      status: 'approved' | 'rejected' | 'invalidated' | 'resolved',
+      note?: string,
+      action?: string
     ) => {
       set({ error: null })
       try {
-        const updated = await window.ade.approvals.resolve(id, status, note)
+        const updated = await window.ade.approvals.resolve(id, status, note, action)
         await syncProjectOperationalData(updated.projectId)
         // 05D D4 复审修正 D4-01：工作流审批卡裁决后宿主立刻把人的决定应用到运行，提示里如实说应用结果
         const relayNote = workflowDecisionRelayNote(updated)
+        const decision =
+          updated.kind === 'manager_decision'
+            ? parseManagerDecisionApprovalPayload(updated.payloadJson)
+            : null
         set({
           notice:
             (updated.kind === 'workflow_decision' && relayNote
               ? `审批「${updated.title}」：${relayNote.text}`
-              : status === 'approved'
-                ? `审批「${updated.title}」已批准放行`
-                : status === 'invalidated' ? `审批「${updated.title}」已撤销` : `审批「${updated.title}」已驳回`)
+              : updated.kind === 'manager_decision' && updated.status === 'resolved'
+                ? `决策「${updated.title}」：已选择「${decision?.response?.optionLabel ?? '选项'}」`
+                : status === 'approved'
+                  ? `审批「${updated.title}」已批准放行`
+                  : status === 'invalidated' ? `审批「${updated.title}」已撤销` : `审批「${updated.title}」已驳回`)
         })
         if (updated.kind === 'workflow_decision' && updated.taskId) {
           await get().loadWorkflowStatus(updated.taskId)
