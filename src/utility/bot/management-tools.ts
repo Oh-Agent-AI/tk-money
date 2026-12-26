@@ -91,6 +91,12 @@ export interface ManagementToolContext {
   /** 传同一个对象即可跨多次调用累计动作预算；不传时按默认上限单次计数 */
   budget?: ManagementToolBudget
   now?: () => Date
+  /**
+   * 本回合的触发文字（CEO 消息或事件说明）：记忆超窗时由宿主代查最相关的几条
+   * （V1.5 会话上下文期二 §6.6）。只由宿主装配时传入，不进工具入参；
+   * 模型经 reads 自己再查时没有它，自然不带代查。
+   */
+  relatedQuery?: string
 }
 
 export interface ManagementToolReceipt {
@@ -653,7 +659,11 @@ const GET_PROJECT_STATE_TOOL: ManagementToolDefinition = {
   execute: (input: z.infer<typeof GET_PROJECT_STATE_SCHEMA>, ctx) => {
     const missing = requireProject(ctx.store, ctx.projectId)
     if (missing) return missing
-    const context = buildManagementContext(ctx.store, ctx.projectId, input.options)
+    // 触发文字只走宿主上下文（§6.6）：上下文里的优先，模型给的 options 里没有这个字段
+    const context = buildManagementContext(ctx.store, ctx.projectId, {
+      ...input.options,
+      relatedQuery: ctx.relatedQuery
+    })
     const result: GetProjectStateResult = {
       context,
       text: input.includeText ? renderManagementContextAsText(context) : null
