@@ -90,7 +90,7 @@ M7 按规格要求三处各试一次（JSON Schema 枚举、输出约定句、RE
 
 ## 解读与待确认
 
-1. **「只读」的口径**（读代码得出）：`listTeamMemberDirectory` / `listTeamMembers` 内部会 `ensureDefaultTeam`（幂等补建默认负责人与管家两行）——这是既有目录读取的既有行为，团队层沿用规格指定的这个数据源，没有绕开它另写查询。因此 C5 采用「先调用一次预热、再对账」的口径：预热后（默认行已补齐）调用前后库逐字节不变。若要求严格意义上的「首次调用也零写入」，需要给名册换一条无副作用的读路径，请集成方确认是否要做。
+1. **「只读」的口径**（复核后已改，见文末「复核记录」）：工人交付的版本里名册取自 `listTeamMemberDirectory` / `listTeamMembers`，这两个函数内部会 `ensureDefaultTeam`（开写事务、缺行时补建默认两行），所以当时的 C5 是「先预热、再对账」。复核把它换成了不带补建的只读路径，并新增 C5b。项目状态的**首次装配**仍会写一次——写的是管家的成员画像（业务层 `getManagerAuthorityBotProfile` 的既有行为，A2 之前就在），不在本包范围。
 2. **B5 改成了「类型上必须有」**（规格允许的备选口径）：`ManagementContext.team` 是必需属性，测试里用 `@ts-expect-error` 钉住「缺层对象过不了类型检查」；同时渲染端留了运行时兜底（`if (ctx.team)`），缺层旧形状不抛错也不出【团队】段——两条都实测。
 3. **M10 的种子口径**：`get_team` 的入参只有 `memberId`（strict，规格 §2.3），没有把 `memberLimit` 传进工具的通道，「memberLimit 为 2 的种子」无法让工具感知到 2。改为让上限在 get_team 路径上真实生效：C1b 铺 52 个名册条目（51 个执行成员 + 自动负责人行），超过默认上限 50，断言截断到 50、total 52、truncated——M10 变异（上限传 MAX_SAFE_INTEGER）被它抓到。意图（上限对 get_team 生效）不变，手段与规格表格的字面描述不同。
 4. **get_team 的上限取值**：工具内部用 `MANAGEMENT_CONTEXT_LIMITS.members`（50），与团队层默认一致；`get_project_state` 的 zod options 未加 `memberLimit`（规格未要求，按最小工具面处理）。若集成方希望预取/工具也能自定义成员上限，需要另开小包。
@@ -99,3 +99,27 @@ M7 按规格要求三处各试一次（JSON Schema 枚举、输出约定句、RE
 7. **空字段归一**：`TeamMemberSummary` 的 role/responsibility/runtimeId 是非空字符串，摘要层把空串归一为 null（渲染「为空的字段不写那一项」）；成员行里「状态」「在办任务」「进行中回合」「最近简报」四项恒在。
 8. **任务行执行人名字的来源**：`assigneeName` 来自装配时的名册映射（`assigneeMemberId` → displayName）；找不到（成员被删、跨项目 id）时任务行退回只写 id——与改动前逐字一致（既有用例实测）。
 9. **渲染里【团队】段没有条数头行**：规格 §2.2 的模板只有标题与成员行（B3「只有一行 - （暂无）」也印证），未仿照其他层加「共 N 个」头行；截断时经既有 `pushTruncation` 输出【已截断】行。
+
+## 复核记录（集成方，2026-12-26）
+
+对 `da8da44` + `1c08525` 复核后追加一笔修正。以下是复核方实际运行与实际测得的。
+
+**复核项与结果**
+
+- 在交付的头上重跑：`pnpm run typecheck` 通过；11 个定向文件 181 个用例全绿（与工人所报一致）。
+- 三处既有用例的改动逐条看过：标题清单补【团队】、「五个」改「六个」、B4 的执行人断言——都是形状随宿主读出形状变化，没有放宽（B4 仍断言成员 id，且比原来多断言了显示名）。
+- 独立重跑两个工人报的变异：M1（名册不排除管家那一行）7 个用例失败，含 C3；M6（任务行只写 id）B2 失败。两次都从备份拷回并比对 md5。
+- 交付的改动里没有本机绝对路径、真实项目 / 成员 id。
+
+**发现并修掉的一处**
+
+- 规格 §2.4 的不变量写的是「团队层与工具都不写库」，交付版本里名册取自 `listTeamMembers` / `listTeamMemberDirectory`，两者都会调 `ensureDefaultTeam`——每次调用开一个写事务，缺默认团队行时插入两行。`get_project_state` 是每回合预取的只读工具（`risk: 'read'`），它的调用图里不该有补建。
+- 改法：`team-collaboration.ts` 新增 `listTeamMembersReadOnly`，`team-member-lifecycle.ts` 新增 `listTeamMemberDirectoryReadOnly`（摘要的取法与原目录相同），`buildManagementTeamRoster` 改用这两个。
+- 用例：新增 C5b——只拿掉负责人那一行（管家那一行留给业务层），团队层与 `get_team` 都不会把它建出来，调用前后库逐字节不变。C5 去掉了对名册的预热依赖，只保留业务层画像的那一次预热，注释写明原因。文件头与 B3 的注释同步改准。
+- 变异：把两个只读函数改回委托给带补建的版本 → 只有 C5b 失败（实测）。还原后 md5 一致。
+- 修正后的验证：`pnpm run typecheck` 通过；同一组 11 个文件 182 个用例全绿（多出的 1 条是 C5b）。
+
+**用探针查清、没有改的一处**
+
+- 新建项目时 `createProject` 就自带默认团队两行，所以补建在正常库上是空操作。
+- 项目状态的首次装配确实会写库：`team_member_lifecycle` 与 `team_member_profiles` 各多一行（管家的成员画像，`reason: "manager profile"`）。这是业务层 `getManagerAuthorityBotProfile` 的既有行为，与团队层无关，本包不动它；要让「只读工具」做到严格意义上的首次调用零写入，得单独处理这一处。

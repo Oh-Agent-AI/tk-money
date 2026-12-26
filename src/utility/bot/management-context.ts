@@ -43,8 +43,8 @@ import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
 import { listOpenMemberWorkTurnsForMember } from '../db/member-work-turns'
 import type { TeamMemberSummary } from '../../shared/manager-contracts'
-import { listTeamMembers } from '../db/team-collaboration'
-import { listTeamMemberDirectory } from '../db/team-member-lifecycle'
+import { listTeamMembersReadOnly } from '../db/team-collaboration'
+import { listTeamMemberDirectoryReadOnly } from '../db/team-member-lifecycle'
 import {
   acceptedArtifactRejectionReason,
   isAcceptedArtifact,
@@ -780,11 +780,12 @@ function summarizeRosterMember(
 
 /**
  * 团队名册的唯一装配路径（团队层与 get_team 共用）：数据只来自既有函数，不在这里算新事实。
- * 名册来自既有目录，去掉管家那一行（管家是读这份状态的人）；负责人排最前，其余按显示名。
+ * 名册来自只读目录（不补建默认团队——这条路径每回合都被预取，读路径不能写库），
+ * 去掉管家那一行（管家是读这份状态的人）；负责人排最前，其余按显示名。
  */
 export function buildManagementTeamRoster(store: AdeStore, projectId: string, limit: number): ManagementTeamRoster {
-  const views = listTeamMembers(store, projectId)
-  const directory = listTeamMemberDirectory(store, projectId)
+  const views = listTeamMembersReadOnly(store, projectId)
+  const directory = listTeamMemberDirectoryReadOnly(store, projectId)
   // 目录摘要不带 kind，用同一名册的成员视图对齐
   const kindById = new Map(views.map((view) => [view.id, view.kind]))
   const tasks = store.listTasks(projectId)

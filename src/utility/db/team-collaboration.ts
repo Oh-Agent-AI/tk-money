@@ -286,6 +286,15 @@ export function listTeamMembers(store: AdeStore, projectId: string): TeamMemberV
   return listTeamMembersRaw(store, projectId)
 }
 
+/**
+ * 只读名册：不补建默认团队、不写库。管家每回合预取的项目状态与只读工具走这里——
+ * 读路径不能顺手开写事务；需要保证默认团队存在的路径仍用 listTeamMembers。
+ */
+export function listTeamMembersReadOnly(store: AdeStore, projectId: string): TeamMemberView[] {
+  requireProject(store, projectId)
+  return listTeamMembersRaw(store, projectId)
+}
+
 export function getDefaultTeamPrincipal(store: AdeStore, projectId: string): TeamMemberView {
   return ensureDefaultTeam(store, projectId).user
 }

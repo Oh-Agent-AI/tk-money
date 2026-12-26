@@ -1,7 +1,8 @@
 /**
  * V1.5 管家团队名册 §3 用例：A 团队层、B 渲染、C get_team、D 不变量。
  *
- * 团队层与 get_team 都只读：C 组在预热后断言调用前后库逐字节不变。
+ * 团队层与 get_team 都只读（名册走不补建默认团队的只读路径）：C5 断言调用前后库逐字节不变，
+ * C5b 断言成员行缺失时也不会被读路径补建。项目状态首次装配会建管家的成员画像，是业务层既有行为。
  * 数据只来自既有函数（inviteTeamMember / listTeamMemberDirectory / createMemberWorkTurn /
  * finishMemberWorkTurn / latestBriefSummaries），不在测试里另造事实。
  * D3（既有管理上下文与只读工具用例仍通过）由验证命令覆盖，见证据文档。
@@ -296,7 +297,7 @@ describe('B 渲染', () => {
   it('B3 没有成员时【团队】下只有「- （暂无）」；角色、职责、引擎为空的那一项不出现', () => {
     const { store, projectId } = makeStore('B3 项目')
     const ctx = buildManagementContext(store, projectId)
-    // 名册为空的渲染分支（默认团队保证至少有负责人一行；这里直接构造空名册的上下文形状）
+    // 新建的项目自带默认团队两行，负责人那一行会进名册；这里直接构造空名册的上下文形状来测渲染分支
     ctx.team.members.items = []
     const emptyText = renderManagementContextAsText(ctx)
     const emptySection = emptyText.slice(emptyText.indexOf('【团队】'), emptyText.indexOf('【财务】')).replace(/\n$/, '')
@@ -353,7 +354,7 @@ describe('B 渲染', () => {
 
 // ==================== C. get_team ====================
 
-/** 库快照：调用前后必须逐字节一致（团队层与 get_team 都只读；先预热再对账，见证据文档）。 */
+/** 库快照：调用前后必须逐字节一致（团队层与 get_team 都只读，名册走不补建默认团队的路径）。 */
 function dbSnapshot(store: AdeStore): string {
   const tables = [
     'team_members',
@@ -464,17 +465,40 @@ describe('C get_team', () => {
     if (!result.ok) expect(result.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT)
   })
 
-  it('C5 调用前后库不变（先预热再对账，两支路径都跑一遍）', () => {
+  it('C5 调用前后库不变（两支路径都跑一遍）', () => {
     const { store, projectId } = makeStore('C5 项目')
     const memberId = addAgentMember(store, projectId, '成员A')
     const taskId = addTask(store, projectId, 'C5 任务', memberId)
     addTurn(store, projectId, memberId, { taskId })
-    // 预热：默认团队两行的补建发生在首次读取目录时（既有行为），对账从预热之后开始
-    executeManagementTool('get_team', {}, { store, projectId })
+    // 预热：项目状态的首次装配会建好管家的成员画像（业务层既有行为，不是团队层写的），对账从预热之后开始
+    buildManagementContext(store, projectId)
     const before = dbSnapshot(store)
     executeManagementTool('get_team', {}, { store, projectId })
     executeManagementTool('get_team', { memberId }, { store, projectId })
     executeManagerReadCall(store, projectId, { callId: 'c5-team', tool: 'get_team', input: { memberId } })
+    buildManagementContext(store, projectId)
+    expect(dbSnapshot(store)).toBe(before)
+  })
+
+  it('C5b 名册不补建默认团队：负责人那一行缺失时，团队层与 get_team 都不会把它建出来', () => {
+    const { store, projectId } = makeStore('C5b 项目')
+    // 先让业务层把管家的成员画像建好（那是它的既有行为），再只拿掉负责人那一行——管家那一行要留着
+    buildManagementContext(store, projectId)
+    const userId = ensureDefaultTeam(store, projectId).user.id
+    store.db.prepare('DELETE FROM team_member_lifecycle WHERE member_id = ?').run(userId)
+    store.db.prepare('DELETE FROM team_member_profiles WHERE member_id = ?').run(userId)
+    store.db.prepare('DELETE FROM team_members WHERE id = ?').run(userId)
+    const countMembers = () =>
+      (store.db.prepare('SELECT COUNT(*) AS n FROM team_members').get() as { n: number }).n
+    expect(countMembers()).toBe(1)
+    const before = dbSnapshot(store)
+    const ctx = buildManagementContext(store, projectId)
+    expect(ctx.team.members.items).toEqual([])
+    const result = executeManagementTool('get_team', {}, { store, projectId })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect((result.result as GetTeamResult).members).toEqual([])
+    expect(countMembers()).toBe(1)
     expect(dbSnapshot(store)).toBe(before)
   })
 

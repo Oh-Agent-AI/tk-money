@@ -61,7 +61,7 @@ export interface ManagementTeamLayer extends ManagementLayerBase {
 ```
 
 - 在 `buildManagementContext`（`:691-1041`）里装配，位置在资源层之后。数据只来自既有函数，不在这里算新事实：
-  - 名册：`listTeamMemberDirectory(store, projectId)`，去掉 `kind` 为 `manager` 的那一行（管家是读这份状态的人）。
+  - 名册：`listTeamMemberDirectoryReadOnly(store, projectId)` 加 `listTeamMembersReadOnly(store, projectId)`（不带默认团队补建的只读目录；原 `listTeamMemberDirectory` 每次调用都会开写事务，读路径不用它），去掉 `kind` 为 `manager` 的那一行（管家是读这份状态的人）。
   - 在办任务：项目里 `assigneeMemberId` 等于这个成员、且状态是 `todo`、`running`、`needs_you`、`review` 的任务数。
   - 进行中的回合：`listOpenMemberWorkTurnsForMember(store, projectId, memberId)`（`src/utility/db/member-work-turns.ts:154`）的条数。
   - 最近简报：复用同文件里给任务摘要用的 `latestBriefSummaries`（`:574-603`，现在不导出，同文件内直接用），取这个成员在办任务里最新的一条。
@@ -195,6 +195,7 @@ git diff --check
    3. 事件叫醒管家的一轮里，任务行看得出执行人名字。
 
    截图与记录放 `artifacts/`，不入库。
+7. **「只读」的边界**（复核时查明）：团队层与 `get_team` 自身不写库；项目状态的首次装配仍会写一次管家的成员画像，是业务层 `getManagerAuthorityBotProfile` 的既有行为，不在本包范围。
 
 ## 7. 与其它包的关系
 
