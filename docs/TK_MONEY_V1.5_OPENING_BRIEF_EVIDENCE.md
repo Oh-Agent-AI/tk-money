@@ -272,3 +272,22 @@ pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager
 2. **标题 80 字、执行人 40 字**与工人的 80 / 60 / 120 一样是规格没定的数值，待确认。
 3. ~~**动作回合不带开场简报。**~~ **这句写错了，已更正（见 12.7）。** 复核时我只看了 `runActionTurn` 用的是 `action.buildPrompt(isFirstTurn)`，没有往下看装配函数渲染了什么，就写了「动作回合不带开场简报」。实际上动作回合的首回合提示词带【对话摘录（只读）】，简报就在这一段里，一直带着；真正的缺口是末行——这条路径取简报时把「有没有工具通道」写死成 false，末行指了这条车道上并不存在的只读查询 `reads`。CEO 回「可以带」之后写了用例：修正前简报在场、末行是兜底写法（红），修正后末行指检索工具（见 12.7）。
 4. 工人 §11 的解读 1–11 都看过：第 3 条（80 / 60 / 120）、第 4 条（末行文案，已改）仍待确认；第 6 条（尾段用 `\n\n` 连接）与第 8 条（一次性车道的位置，规格已对齐）认可；其余认可。
+
+### 12.7 跟进：动作回合的简报末行（`90d288c`）
+
+CEO 对 12.6 第 3 条回「可以带」之后做的。先写用例再改代码，命令都实际运行过。
+
+- **修正前（红，实测）**：`bot-action-mode.test.ts` 的新用例里，简报在场的三条断言（在【对话摘录（只读）】里、排在【CEO 这条消息】之前）都通过，只有末行那条失败——动作回合首回合的提示词里简报一直在，末行是兜底写法「细节用只读查询 reads 查…」。对照用例（工具没挂上、走信封模式）末行指 `reads`，通过。也就是说 12.6 第 3 条原先写的「不带」是错的，错在只看了 `runActionTurn` 的入口、没看 `action.buildPrompt` 里 `renderRecentAsText` 渲染了什么。
+- **改法**：`BuildConversationContextOptions` 加 `openingBriefToolChannel`，`buildConversationContext` 取简报时按它选末行；`conversation.ts` 里动作模式的装配传 `true`（动作回合只在挂上了宿主工具时才走），信封模式不传、沿用缺省。
+- **末行点名的工具在这条车道上确实有**（读代码得出）：`ade_context_search`、`ade_context_read` 在 `ADE_BOT_TOOL_NAMES` 里；`ade_team_read_messages` 是团队工具，宿主 MCP 的 `tools/list` 按 `adeMcpToolVisibility` 给出，管家 bot 会话经 `resolveMcpTeamPrincipal` 解析成默认团队的管理员身份。用例里钉了前两个在工具清单里、第三个在团队工具名单里。
+- **规格**：§6.7 加「动作回合」一条，§11 加 L12 与 M35，§12.1 的定向清单补 `bot-action-mode`。
+- **验证**：类型检查通过；`bot-action-mode`、`bot-context`、`v15-a1-audience-readers`、`bot-turn`、`bot-conversation`、`bot-manager-runtime`、`opening-brief` 七个文件 139 条通过；`git diff --check` 干净。
+- **变异**（流程同 12.4，未变异的树先全绿 36 条）：全部被抓到，还原后工作树干净。
+
+| 编号 | 变异 | 抓到它的用例 |
+|---|---|---|
+| M35 | 动作模式的装配不传工具通道（末行退回指 `reads`） | L12 首回合 |
+| M36 | 对话上下文无视选项，末行恒按没有工具通道写 | L12 首回合；bot-context L9 |
+| M37 | 对话上下文无视选项，末行恒按有工具通道写（信封车道被指去用没有的工具） | L12 对照；bot-context L9 |
+
+没做的：真机上动作回合首回合的简报效果（本节全部是假端口与内存库）；动作回合与信封回合一样按 `isFirstTurn` 判、不走台账（规格 §7.5 留给期三）。
