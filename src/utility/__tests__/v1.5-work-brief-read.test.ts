@@ -440,7 +440,8 @@ describe('B get_project_state 的任务摘要', () => {
     const ctx = buildManagementContext(fx.store, fx.projectId)
     const text = renderManagementContextAsText(ctx)
     const briefedLine = text.split('\n').find((line) => line.includes(fx.taskId))!
-    expect(briefedLine).toContain(`执行人 ${fx.memberId}`)
+    // V1.5 管家团队名册：任务行执行人现在带显示名（形状随宿主读出形状变化，见证据文档）
+    expect(briefedLine).toContain(`执行人 简报成员（${fx.memberId}）`)
     expect(briefedLine).toContain('最新简报（第 1 轮 · 完成）')
     expect(briefedLine).toContain('成员自述：')
     expect(briefedLine).toContain('做成了什么：B4 的自述正文')
