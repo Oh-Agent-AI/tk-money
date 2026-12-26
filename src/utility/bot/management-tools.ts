@@ -12,6 +12,7 @@ import { acceptedArtifactRejectionReason, isImportedArtifact } from '../acceptan
 import { plannerExecutionCapabilities } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { countBriefRowsForTask, listBriefRowsForTask } from '../db/work-brief'
+import { authorInfo, listTaskCommentRows } from '../db/team-collaboration'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { listBuiltinTools } from '../tools/tool-registry'
 import {
@@ -39,6 +40,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'read_artifact',
   'get_task_briefs',
   'get_team',
+  'get_task_discussion',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -355,6 +357,43 @@ export interface GetTeamMemberResult {
 
 /** get_team 单成员分支的在办任务清单上限（规格 §2.3：最多 20 条） */
 const GET_TEAM_OPEN_TASK_LIMIT = 20
+
+// ==================== get_task_discussion（V1.5 任务卡评论可达性 §2.3） ====================
+
+const GET_TASK_DISCUSSION_SCHEMA = z
+  .object({
+    taskId: z.string().trim().min(1).max(256),
+    afterSeq: z.number().int().min(0).optional(),
+    limit: z.number().int().min(1).max(50).optional()
+  })
+  .strict()
+
+export interface GetTaskDiscussionItem {
+  seq: number
+  id: string
+  authorName: string
+  authorKind: string
+  createdAt: string
+  text: string
+  mode: string
+  visibility: string
+  /** 是否已同步到项目聊天（published_to_project_at 非空） */
+  publishedToProject: boolean
+  replyToId: string | null
+}
+
+export interface GetTaskDiscussionResult {
+  taskId: string
+  title: string
+  status: TaskStatus
+  /** 任务名下评论总数（含 afterSeq 之前的） */
+  total: number
+  /** 评论行按 seq 升序；管家视角 team 与 private 受众都算，control 不在行源里 */
+  items: GetTaskDiscussionItem[]
+  /** 续读游标：本页最后一条的 seq；本页为空时等于传入的 afterSeq */
+  nextAfterSeq: number
+  hasMore: boolean
+}
 
 function readTextRange(
   filePath: string,
@@ -1016,6 +1055,54 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_TASK_DISCUSSION_TOOL: ManagementToolDefinition = {
+  id: 'get_task_discussion',
+  description:
+    '按任务读取任务卡评论全文（seq 升序，含没有同步到项目聊天的与 private 受众的行）。任务摘要里已带每个任务的评论数与最近一条；处理任务卡评论（task_comment_added 事件）之前先用这个工具读全，再决定返工、改派或回答。只读。',
+  risk: 'read',
+  inputSchema: GET_TASK_DISCUSSION_SCHEMA,
+  execute: (input: z.infer<typeof GET_TASK_DISCUSSION_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const task = ctx.store.getTask(input.taskId)
+    if (!task || task.projectId !== ctx.projectId) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.TASK_NOT_FOUND, `任务不存在或不属于当前项目: ${input.taskId}`, {
+        taskId: input.taskId
+      })
+    }
+    const rows = listTaskCommentRows(ctx.store, ctx.projectId, task.id)
+    const afterSeq = input.afterSeq ?? 0
+    const limit = input.limit ?? 20
+    const eligible = rows.filter((row) => Number(row.seq) > afterSeq)
+    const page = eligible.slice(0, limit)
+    const items: GetTaskDiscussionItem[] = page.map((row) => {
+      const author = authorInfo(ctx.store, row)
+      return {
+        seq: Number(row.seq),
+        id: String(row.id),
+        authorName: author.name,
+        authorKind: author.kind,
+        createdAt: String(row.created_at),
+        text: row.body == null ? '' : String(row.body),
+        mode: String(row.mode),
+        visibility: String(row.visibility),
+        publishedToProject: row.published_to_project_at != null,
+        replyToId: row.reply_to_id == null ? null : String(row.reply_to_id)
+      }
+    })
+    const result: GetTaskDiscussionResult = {
+      taskId: task.id,
+      title: task.title,
+      status: task.status,
+      total: rows.length,
+      items,
+      nextAfterSeq: page.length > 0 ? Number(page[page.length - 1]!.seq) : afterSeq,
+      hasMore: eligible.length > page.length
+    }
+    return ok(result)
+  }
+}
+
 const PROPOSE_PLAN_TOOL: ManagementToolDefinition = {
   id: 'propose_plan',
   description: '生成计划提案记录；只产出提案，不创建目标、KR、计划或任务。',
@@ -1095,6 +1182,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   READ_ARTIFACT_TOOL,
   GET_TASK_BRIEFS_TOOL,
   GET_TEAM_TOOL,
+  GET_TASK_DISCUSSION_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

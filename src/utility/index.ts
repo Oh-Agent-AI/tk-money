@@ -2,6 +2,7 @@ import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/ma
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
 import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver } from './db/member-work-turns'
+import { wakeManagerForTaskComment } from './bot/task-comment-wake'
 import {
   listActualCosts,
   listProductionReservations,
@@ -1208,6 +1209,7 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.TEAM_SEND: {
         // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
         // 群普通发言由 routeTeamSend 经 bot.send 适配器路由一次；任务评论仍走原 sendTeamMessage。
+        // 任务卡评论的管家唤醒也在接口处理函数里做（routeTeamSend 自身保持零管家调用），见下方 wake。
         const receipt = await routeTeamSend(store, bot, params, {
           beforeBotSend: (messageId, send) => {
             const inspection = inspectTeamTextForExecution(send.text)
@@ -1227,6 +1229,12 @@ export function createUtilityRuntime(options?: {
           } catch {
             // 记忆同步投影失败不回滚群发送
           }
+        }
+        // 任务卡上的用户评论唤醒管家：接口不等管家回合结束，回执照旧立即返回；
+        // wakeManagerForTaskComment 里的判断是第二道防线（作者、来源面与受众）。
+        const commentTaskId = String(asRecord(params).taskId ?? '').trim()
+        if (projectId && commentTaskId && receipt.status !== 'blocked') {
+          void wakeManagerForTaskComment(store, bot, projectId, receipt.messageId).catch(() => undefined)
         }
         if (projectId && receipt.status !== 'blocked') {
           triggerAutoTeamPump(projectId)

@@ -366,7 +366,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'read_artifact',
   'get_task_briefs',
   // V1.5 管家团队名册：按需查询团队名册与成员在办任务（只进信封，不进 MCP 工具面）
-  'get_team'
+  'get_team',
+  'get_task_discussion'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
@@ -635,6 +636,8 @@ export type ManagerEventType =
   | 'work_order_recheck'
   | 'scheduled_check'
   | 'member_turn_finished'
+  /** V1.5 任务卡评论可达性 §2.2：用户在任务卡上发评论后唤醒管家（成员留言与投影行不产生） */
+  | 'task_comment_added'
 
 export interface ManagerEvent {
   eventId: string

@@ -150,7 +150,7 @@ export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
           callId: { type: 'string' },
           tool: {
             type: 'string',
-            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team']
+            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion']
           },
           input: { type: 'object' }
         }
@@ -191,7 +191,7 @@ const OUTPUT_CONTRACT = [
   '- reply 可省略：本轮没有结论时不写这个键；动作参数不合格的只拒绝那一个动作，其余照常生效',
   '- reply 只写给用户看的短结论。不要写入 actionId、任务 id、成员 id、动作 JSON 或【管理动作回执】；这些由宿主另行记账',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
@@ -250,6 +250,7 @@ const READ_TOOL_GUIDE = [
   '- read_artifact: { artifactId: string, offset?: number, maxBytes?: 1..65536 }；结果标明 eof / truncatedByBytes 时，按 nextOffset 继续读取',
   '- get_task_briefs: { taskId: string, limit?: 1..50 }（缺省 10，最大 50）。成员每干完一轮会留下一条工作简报：「事实」由宿主生成，「成员自述」是成员的说法、未经核实。规划、返工或处理阻塞之前先看这个任务的简报历史；同一个任务反复出现同类问题时，先检查计划、输入或分工，不要原样再派一次。',
   '- get_team: { memberId?: string }（省略列全队名册；带成员 id 看这个成员的在办任务清单）。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。',
+  '- get_task_discussion: { taskId: string, afterSeq?: number, limit?: 1..50 }（缺省 20，最大 50）。任务摘要里每个任务都带评论数与最近一条评论；处理任务卡评论（task_comment_added）之前先用它读全评论，包括没有同步到项目聊天的。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')

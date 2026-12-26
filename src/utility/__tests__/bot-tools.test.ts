@@ -329,6 +329,8 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
       'ade_metrics_record',
       'ade_project_read',
       'ade_status_report',
+      // V1.5 任务卡评论可达性：第五个团队工具（tools/list 按名字排序展开）
+      'ade_task_discussion_read',
       'ade_team_list_members',
       'ade_team_read_messages',
       'ade_team_send_message',
@@ -416,6 +418,8 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
     expect(list).toEqual([
       'ade_artifact_read',
       'ade_browser_use',
+      // V1.5 任务卡评论可达性：第五个团队工具（tools/list 按名字排序展开）
+      'ade_task_discussion_read',
       'ade_team_list_members',
       'ade_team_read_messages',
       'ade_team_send_message',

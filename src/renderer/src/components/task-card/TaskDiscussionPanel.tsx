@@ -27,6 +27,21 @@ const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'brief', label: '简报' }
 ]
 
+/**
+ * 留言框脚注（V1.5 任务卡评论可达性 §2.6）：按同步开关区分两句话。
+ * 管家会被任务卡新评论唤醒并必读（宿主侧保证），这句话告诉用户留言不再「无人认领」；
+ * 没勾同步时明确说明不会出现在项目聊天里。
+ */
+export function TaskCommentFooterHint({ syncToProject }: { syncToProject: boolean }) {
+  return (
+    <p className="text-[10px] text-fg-muted leading-snug" data-testid="task-comment-footer-hint">
+      {syncToProject
+        ? '管家会看到这条留言并处理；同步后也会出现在项目聊天里。'
+        : '管家会看到这条留言并处理，不会出现在项目聊天里。'}
+    </p>
+  )
+}
+
 export function TaskDiscussionPanel({ task }: { task: Task }) {
   const [controller] = useState(
     () =>
@@ -252,9 +267,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
                       )}
                     </p>
                   )}
-                  <p className="text-[10px] text-fg-muted leading-snug">
-                    留言保存为讨论，不表示 Agent 已收到或已读。
-                  </p>
+                  <TaskCommentFooterHint syncToProject={syncToProject} />
                 </div>
               }
             />

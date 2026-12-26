@@ -39,6 +39,7 @@ import { getManagerAuthorityBotProfile } from '../members/identity'
 import type { AdeStore } from '../db/store'
 import { getLatestPlanConfirmation } from '../db/analytics'
 import type { PlanConfirmationRecord } from '../db/store-shared'
+import { listProjectTaskCommentRows } from '../db/team-collaboration'
 import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
 import { listOpenMemberWorkTurnsForMember } from '../db/member-work-turns'
@@ -235,6 +236,10 @@ export interface ManagementTaskSummary {
   assigneeName: string | null
   /** 这个任务最新一条工作简报的摘要（V1.5 第二包 §2.2）；没有简报为 null */
   latestBrief: WorkBriefSummary | null
+  /** 任务卡上的评论数（用户与成员的 message 行，不含 bot 投影与系统行；V1.5 任务卡评论可达性 §2.3） */
+  commentCount: number
+  /** seq 最大的一条评论摘录；没有评论为 null。text 截到 120 字 */
+  latestComment: { text: string; createdAt: string; synced: boolean } | null
   createdAt: string
   updatedAt: string
   completedAt: string | null
@@ -267,6 +272,8 @@ export interface WorkBriefSummary {
 const WORK_BRIEF_SUMMARY_TEXT_LIMIT = 120
 /** 简报摘要的问题条数上限（规格 §2.2：最多 3 条） */
 const WORK_BRIEF_SUMMARY_ISSUE_LIMIT = 3
+/** 任务摘要里最近一条评论的摘录上限（V1.5 任务卡评论可达性 §2.3：截到 120 字） */
+const TASK_COMMENT_SUMMARY_TEXT_LIMIT = 120
 
 export interface ManagementBlockerSummary {
   taskId: string
@@ -639,10 +646,44 @@ function latestBriefSummaries(store: AdeStore, taskIds: readonly string[]): Map<
   return map
 }
 
+/** 任务卡评论的摘要：条数与最近一条的 120 字摘录；没有评论时 commentCount 为 0、latestComment 为 null */
+interface TaskCommentSummary {
+  commentCount: number
+  latestComment: ManagementTaskSummary['latestComment']
+}
+
+const NO_TASK_COMMENTS: TaskCommentSummary = { commentCount: 0, latestComment: null }
+
+/**
+ * 任务卡评论的摘要（V1.5 任务卡评论可达性 §2.3）：项目里全部评论行一次取齐
+ * （listProjectTaskCommentRows，判定条件与按任务取的那份查询相同），在内存里按任务归并——
+ * 这份摘要每回合都预取，不能在每个任务上各查一次。行按 seq 升序，每个任务最后见到的那条就是最近一条。
+ * 只带条数与摘录；要看全用 get_task_discussion。
+ */
+function taskCommentSummaries(store: AdeStore, projectId: string, tasks: readonly Task[]): Map<string, TaskCommentSummary> {
+  const summaries = new Map<string, TaskCommentSummary>()
+  for (const task of tasks) summaries.set(task.id, { commentCount: 0, latestComment: null })
+  for (const row of listProjectTaskCommentRows(store, projectId)) {
+    const summary = summaries.get(String(row.task_id))
+    if (!summary) continue
+    summary.commentCount += 1
+    const body = String(row.body ?? '').trim()
+    summary.latestComment = {
+      text: body.length > TASK_COMMENT_SUMMARY_TEXT_LIMIT
+        ? body.slice(0, TASK_COMMENT_SUMMARY_TEXT_LIMIT)
+        : body,
+      createdAt: String(row.created_at),
+      synced: row.published_to_project_at != null
+    }
+  }
+  return summaries
+}
+
 function summarizeTask(
   task: Task,
   latestBrief: WorkBriefSummary | null = null,
-  assigneeName: string | null = null
+  assigneeName: string | null = null,
+  comments: TaskCommentSummary = NO_TASK_COMMENTS
 ): ManagementTaskSummary {
   return {
     id: task.id,
@@ -665,6 +706,8 @@ function summarizeTask(
     assigneeMemberId: task.assigneeMemberId ?? null,
     assigneeName,
     latestBrief,
+    commentCount: comments.commentCount,
+    latestComment: comments.latestComment,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     completedAt: task.completedAt
@@ -929,13 +972,15 @@ export function buildManagementContext(
   const activeSprint = store.getActiveSprint(projectId)
   const sprintsIndex = buildIndex('Sprint', sprints.map(summarizeSprint), limits.sprints)
   const briefSummaries = latestBriefSummaries(store, tasks.map((task) => task.id))
+  const commentSummaries = taskCommentSummaries(store, projectId, tasks)
   const tasksIndex = buildIndex(
     '任务',
     tasks.map((task) =>
       summarizeTask(
         task,
         briefSummaries.get(task.id) ?? null,
-        task.assigneeMemberId ? teamRoster.nameById.get(task.assigneeMemberId) ?? null : null
+        task.assigneeMemberId ? teamRoster.nameById.get(task.assigneeMemberId) ?? null : null,
+        commentSummaries.get(task.id) ?? NO_TASK_COMMENTS
       )
     ),
     limits.tasks
@@ -1341,7 +1386,11 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
         `重试 ${task.retryCount}`,
         `预估费用 ${fmtMoney(task.estimatedCostUsd)}`,
         `实际费用 ${fmtMoney(task.actualCostUsd)}`,
-        task.latestBrief ? renderTaskBriefInline(task.latestBrief) : ''
+        task.latestBrief ? renderTaskBriefInline(task.latestBrief) : '',
+        // V1.5 任务卡评论可达性 §2.3：没有评论时这一项为空，任务行与改动前逐字一致
+        task.commentCount > 0 && task.latestComment
+          ? `评论 ${task.commentCount} 条，最近：${task.latestComment.text}`
+          : ''
       ].filter(Boolean)
       lines.push(
         `- [${task.status}] ${task.title}（id=${task.id}，stateVersion=${task.stateVersion}，${task.priority}，${task.taskType}，角色 ${task.agentRole}，${extra.join('，')}）`

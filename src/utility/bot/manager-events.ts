@@ -488,6 +488,9 @@ export function renderManagerEventBatch(
   if (events.some((event) => event.type === 'member_turn_finished')) {
     lines.push('成员回合已结束。请向用户确认该次结果，或要求返工；必须人工验收、发布或花费时只汇报，不能代签。同一任务若同时出现 task_review_ready，只确认一次。')
   }
+  if (events.some((event) => event.type === 'task_comment_added')) {
+    lines.push('CEO 在任务卡上留了评论。先读评论和任务现状再决定：需要返工就退回或改派，需要回答就回答并说明你做了什么，不需要处理就说明理由。评论没有同步到项目聊天时，不要把原文复述到项目聊天里。')
+  }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
 }

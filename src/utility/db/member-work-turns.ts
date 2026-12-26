@@ -13,7 +13,7 @@ import { getManagerSettings } from './manager-policy'
 import { enqueueManagerEvent } from './manager-events'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
-import { recordTeamSystemEvent } from './team-collaboration'
+import { authorInfo, listTaskCommentRowsForMember, recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
@@ -690,6 +690,51 @@ function recentBriefsPromptSection(store: AdeStore, taskId: string): string {
   return `${header}\n${kept.map((item, index) => `[${index + 1}] ${item}`).join('\n')}`
 }
 
+/** 接手提示词里最多带最近 5 条任务卡评论（V1.5 任务卡评论可达性 §2.4）。 */
+const COMMENT_PROMPT_MAX_ITEMS = 5
+/** 单条评论正文截到 500 字，超出加「…（已截断）」 */
+const COMMENT_PROMPT_TEXT_LIMIT = 500
+/** 评论段总长上限；超出从最旧的开始丢 */
+const COMMENT_PROMPT_TOTAL_LIMIT = 1500
+
+/** 评论时间戳按宿主本地时间渲染成 YYYY-MM-DD HH:mm。 */
+function commentPromptTimestamp(createdAt: string): string {
+  const at = new Date(createdAt)
+  if (Number.isNaN(at.getTime())) return createdAt
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
+/**
+ * 接手成员的默认任务卡评论段（V1.5 任务卡评论可达性 §2.4）：行来自 listTaskCommentRows，
+ * 成员可见性只走 canMemberSeeMessageRow 的既有口径（listTaskCommentRowsForMember，boundTaskId 传本任务）；
+ * control 与 private 永不进提示词。没有可带的评论时返回空串，提示词与改动前逐字一致。
+ */
+function recentCommentsPromptSection(store: AdeStore, projectId: string, taskId: string, memberId: string): string {
+  const rows = listTaskCommentRowsForMember(store, projectId, taskId, memberId, { boundTaskId: taskId })
+  if (rows.length === 0) return ''
+  const header = '这个任务上的评论（从旧到新）：'
+  const renderLine = (row: SqlRow): string => {
+    const author = authorInfo(store, row)
+    const body = String(row.body ?? '')
+    const text = body.length > COMMENT_PROMPT_TEXT_LIMIT
+      ? body.slice(0, COMMENT_PROMPT_TEXT_LIMIT) + '…（已截断）'
+      : body
+    return `${commentPromptTimestamp(String(row.created_at))} ${author.name}：${text}`
+  }
+  // 从最新的往回收集（最多 5 条、总长不超上限），输出仍从旧到新
+  const kept: string[] = []
+  let total = header.length
+  for (let index = rows.length - 1; index >= 0 && kept.length < COMMENT_PROMPT_MAX_ITEMS; index -= 1) {
+    const line = renderLine(rows[index]!)
+    if (total + line.length + 1 > COMMENT_PROMPT_TOTAL_LIMIT) break
+    kept.unshift(line)
+    total += line.length + 1
+  }
+  if (kept.length === 0) return ''
+  return `${header}\n${kept.map((line, index) => `[${index + 1}] ${line}`).join('\n')}`
+}
+
 export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): string {
   const turns = listOpenMemberWorkTurnsForTask(store, taskId)
   const turn = turns[0]
@@ -704,7 +749,9 @@ export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): strin
   })
   // 派工指令之后追加「这个任务最近的工作简报」；没有简报时提示词与改动前逐字一致（规格 §2.5）
   const briefs = recentBriefsPromptSection(store, taskId)
-  return briefs ? `${base}\n${briefs}` : base
+  // 简报之后再追加「这个任务上的评论」；没有可带的评论时同样逐字一致（V1.5 任务卡评论可达性 §2.4）
+  const comments = recentCommentsPromptSection(store, turn.projectId, taskId, turn.memberId)
+  return [base, briefs, comments].filter(Boolean).join('\n')
 }
 
 export function taskStateVersionForTurn(store: AdeStore, taskId: string): number {
