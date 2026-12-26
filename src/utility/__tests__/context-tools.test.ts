@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, sendTeamMessage } from '../db/team-collaboration'
 import { createBotToolHandlers } from '../bot/tool-handlers'
+import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { callAdeBotTool, ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_TOOL_NAMES, isAdeBotToolName, validateAdeBotToolArgs } from '../mcp/bot-tools'
 import {
   ADE_CONTEXT_TOOL_DEFINITIONS,
@@ -149,6 +150,32 @@ describe('检索工具的参数校验', () => {
     // 宿主入口（validateAdeBotToolArgs）与工具自己的校验同源
     const viaBot = validateAdeBotToolArgs('ade_context_read', { kind: 'everything', refId: 'x' })
     expect(viaBot).toEqual(badKind)
+  })
+})
+
+describe('超窗提示行（§6.6）', () => {
+  it('记忆超出上限时在记忆段末提示未列出条数并指向检索工具；没有超窗时不加行', () => {
+    const { store, project } = setup()
+    try {
+      // 30 条是 PROJECT_MEMORY_LIMITS.count；造 33 条把 3 条挤出提示词
+      for (let i = 0; i < 33; i += 1) {
+        store.createProjectMemory({ projectId: project.id, content: `第 ${i} 条要记住的经营事实`, source: 'ceo' })
+      }
+      const entries = selectMemoryForPrompt(store.listProjectMemory(project.id))
+      const rendered = renderMemoryPromptSection(entries)
+      const omitted = entries.filter((entry) => !entry.inPrompt).length
+      expect(omitted).toBe(3)
+      expect(rendered).toContain('另有 3 条记忆未列出，用 ade_context_search 查。')
+      // 提示行在记忆段末（最后一行）
+      expect(rendered.trim().endsWith('另有 3 条记忆未列出，用 ade_context_search 查。')).toBe(true)
+
+      const fewEntries = selectMemoryForPrompt([
+        { id: 'm1', projectId: project.id, content: '只有一条', source: 'ceo', sourceRetrospectiveId: null, approvedContentHash: null, createdAt: '2026-12-26T00:00:00.000Z' }
+      ])
+      expect(renderMemoryPromptSection(fewEntries)).not.toContain('ade_context_search')
+    } finally {
+      store.close()
+    }
   })
 })
 
