@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SCHEMA_VERSION } from '../db/schema'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, sendTeamMessage } from '../db/team-collaboration'
@@ -29,6 +29,7 @@ import {
   renderDigestIndexText,
   renderHandoffIndexText,
   renderWorkBriefIndexText,
+  upsertContextIndexRow,
   upsertContextIndexRowRaw
 } from '../search/context-index'
 
@@ -391,14 +392,7 @@ describe('索引文本的渲染（§6.1）', () => {
 })
 
 describe('索引行的定位（复核补充）', () => {
-  function keyPlan(store: AdeStore): string {
-    const rows = store.db
-      .prepare('EXPLAIN QUERY PLAN SELECT source_hash, fts_rowid FROM context_index_keys WHERE kind = ? AND ref_id = ?')
-      .all('team_message', 'x') as Array<{ detail: string }>
-    return rows.map((row) => row.detail).join(' | ')
-  }
-
-  it('I6 （种类，记录 id）经映射表按主键定位，不扫描 FTS 表；映射表与索引行一一对应，删除与重建都成对', () => {
+  it('I6 （种类，记录 id）经映射表按行号定位，不扫描 FTS 表；映射表与索引行一一对应，删除与重建都成对', () => {
     const { store, project } = setup()
     try {
       const ids = ['a', 'b', 'c'].map((suffix) => sendIndexedMessage(store, project.id, `key-${suffix}`, `达人合作进展 ${suffix}`))
@@ -443,10 +437,28 @@ describe('索引行的定位（复核补充）', () => {
       expect(countContextIndexRows(store)).toBe(3)
       expect((store.db.prepare('SELECT COUNT(*) AS n FROM context_index_keys').get() as { n: number }).n).toBe(3)
 
-      // 定位走映射表主键（SEARCH），不扫 FTS 表
-      const plan = keyPlan(store)
-      expect(plan).toContain('SEARCH')
-      expect(plan).not.toContain('SCAN')
+      // 定位与删除都按行号走映射表：实现里不许出现按 kind / ref_id 找 FTS 表行的语句
+      //（那是全表扫描，每写一条消息都要付一次）。监听实现真正准备的语句，而不是另写一条查询来看它的计划。
+      const spy = vi.spyOn(store.db, 'prepare')
+      let prepared: string[] = []
+      try {
+        removeContextIndexRow(store, 'team_message', ids[1]!)
+        upsertContextIndexRow(store, {
+          kind: 'team_message',
+          refId: ids[2]!,
+          projectId: project.id,
+          audience: 'team',
+          at: '2026-12-26T00:00:00.000Z',
+          text: '达人合作进展 c（改）'
+        })
+        prepared = spy.mock.calls.map((call) => String(call[0]))
+      } finally {
+        spy.mockRestore()
+      }
+      const ftsStatements = prepared.filter((sql) => /context_search\b/.test(sql))
+      expect(ftsStatements.length).toBeGreaterThan(0)
+      expect(ftsStatements.filter((sql) => /WHERE (kind|ref_id)/.test(sql))).toEqual([])
+      expect(ftsStatements.every((sql) => !/WHERE/.test(sql) || /WHERE rowid = \?/.test(sql))).toBe(true)
     } finally {
       store.close()
     }
