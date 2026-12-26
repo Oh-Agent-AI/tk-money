@@ -645,7 +645,10 @@ describe('F 记忆类宣称的宿主核对', () => {
       ])
     })
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING, turnId: 'turn-f1' })
-    expect(message.text).toBe(`已记住，以后周报都用中文。\n\n${MEMORY_CLAIM_HOST_NOTE}`)
+    // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段
+    expect(message.text).toBe(
+      `已记住，以后周报都用中文。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）\n\n${MEMORY_CLAIM_HOST_NOTE}`
+    )
     const rows = memoryClaimAudits(store, projectId)
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ actor: 'host', decision: 'blocked', eventType: 'manager_memory_claim_unbacked' })
@@ -670,7 +673,10 @@ describe('F 记忆类宣称的宿主核对', () => {
       ])
     })
     const { message } = await runner.run({ projectId, text: '把这段话记下来', binding: BINDING })
-    expect(message.text).toBe(`已记住这段长文。\n\n${MEMORY_CLAIM_HOST_NOTE}`)
+    // 回执事实栏（V1.5 回执事实栏 §5）：超长被拒的回执行写「未执行」加宿主原因
+    expect(message.text).toBe(
+      `已记住这段长文。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：未执行（动作执行失败：记忆内容过长，一条记忆最多 200 字）\n\n${MEMORY_CLAIM_HOST_NOTE}`
+    )
     expect(memoryClaimAudits(store, projectId)).toHaveLength(1)
     expect(listProjectMemory(store, projectId)).toHaveLength(0)
   })
@@ -689,7 +695,10 @@ describe('F 记忆类宣称的宿主核对', () => {
       ])
     })
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING })
-    expect(message.text).toBe('已记住，以后周报都用中文。')
+    // 回执事实栏（V1.5 回执事实栏 §5）：写入成功的回执行写「已生效」；记忆 id 动态，钉前缀与尾部
+    expect(message.text.startsWith(`已记住，以后周报都用中文。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：已生效（已写入项目记忆（`)).toBe(true)
+    expect(message.text.endsWith('CEO 可在设置的记忆面板查看或删除）')).toBe(true)
+    expect(message.text).not.toContain('【宿主核对】')
     expect(memoryClaimAudits(store, projectId)).toHaveLength(0)
     expect(listProjectMemory(store, projectId)).toHaveLength(1)
   })
@@ -709,7 +718,10 @@ describe('F 记忆类宣称的宿主核对', () => {
       ])
     })
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING })
-    expect(message.text).toBe('已记住，这条已经在记忆里了。')
+    // 回执事实栏（V1.5 回执事实栏 §5）：已有相同内容的回执行写「已生效」；记忆 id 动态，钉前缀与尾部
+    expect(message.text.startsWith(`已记住，这条已经在记忆里了。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：已生效（这条记忆已在项目记忆中（`)).toBe(true)
+    expect(message.text.endsWith('），未重复写入）')).toBe(true)
+    expect(message.text).not.toContain('【宿主核对】')
     expect(memoryClaimAudits(store, projectId)).toHaveLength(0)
     expect(listProjectMemory(store, projectId)).toHaveLength(1)
   })
@@ -729,7 +741,10 @@ describe('F 记忆类宣称的宿主核对', () => {
       ])
     })
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING })
-    expect(message.text).toBe('我把这条放进了待办，等你确认。')
+    // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段
+    expect(message.text).toBe(
+      `我把这条放进了待办，等你确认。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）`
+    )
     expect(memoryClaimAudits(store, projectId)).toHaveLength(0)
   })
 
@@ -753,6 +768,15 @@ describe('F 记忆类宣称的宿主核对', () => {
     })
     const { message } = await runner.run({ projectId, text: '开始调研并记住偏好', binding: BINDING })
     const tail = message.text.slice(reply.length)
-    expect(tail).toBe(`\n\n${MEMBER_CLAIM_HOST_NOTE}\n\n${PLAN_CLAIM_HOST_NOTE}\n\n${MEMORY_CLAIM_HOST_NOTE}`)
+    // 回执事实栏（V1.5 回执事实栏 §5）：事实栏插在叙述之后、三条核对说明之前；
+    // 计划被拒的回执行在前（按提交顺序），登记待确认的记忆回执行在后，说明顺序仍是成员、计划、记忆
+    expect(tail.startsWith(`\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：未执行（提案未通过宿主校验`)).toBe(true)
+    expect(tail).toContain(`- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）`)
+    expect(tail.endsWith(`\n\n${MEMBER_CLAIM_HOST_NOTE}\n\n${PLAN_CLAIM_HOST_NOTE}\n\n${MEMORY_CLAIM_HOST_NOTE}`)).toBe(true)
+    const memberAt = tail.indexOf(MEMBER_CLAIM_HOST_NOTE)
+    const planAt = tail.indexOf(PLAN_CLAIM_HOST_NOTE)
+    const memoryAt = tail.indexOf(MEMORY_CLAIM_HOST_NOTE)
+    expect(memberAt).toBeLessThan(planAt)
+    expect(planAt).toBeLessThan(memoryAt)
   })
 })

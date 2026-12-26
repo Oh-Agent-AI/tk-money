@@ -1043,7 +1043,7 @@ describe('D5-E E4 · T13 真实 MCP 伪造/跨项目/跨工单拒绝审计与泄
     const server = await mcp.issueSessionConfig(sessionId)
     const token = server.headers.find((h) => h.name.toLowerCase() === 'authorization')!.value.slice('Bearer '.length)
 
-    // tools/list 经真实 MCP 通道返回四个团队工具
+    // tools/list 经真实 MCP 通道返回五个团队工具（V1.5 任务卡评论可达性新增 ade_task_discussion_read）
     const listResp = await fetch(server.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -1051,7 +1051,7 @@ describe('D5-E E4 · T13 真实 MCP 伪造/跨项目/跨工单拒绝审计与泄
     })
     const listBody = await listResp.json() as any
     const toolNames = listBody.result.tools.map((t: { name: string }) => t.name)
-    for (const name of ['ade_team_list_members', 'ade_team_read_messages', 'ade_team_send_message', 'ade_work_get_progress']) {
+    for (const name of ['ade_team_list_members', 'ade_team_read_messages', 'ade_team_send_message', 'ade_work_get_progress', 'ade_task_discussion_read']) {
       expect(toolNames).toContain(name)
     }
 

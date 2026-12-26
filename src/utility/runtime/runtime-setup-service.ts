@@ -29,19 +29,23 @@ import type {
   RuntimeOnboardingState,
   RuntimeSetupAuthState,
   RuntimeSetupBinaryState,
+  RuntimeSetupLiveTestState,
   RuntimeSetupProtocolState,
   RuntimeSetupStatus,
   RuntimeSetupView
 } from '../../shared/runtime-setup-contracts'
 import type { RuntimeProviderId } from '../../shared/runtime-descriptors'
+import type { RuntimeTestResult } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import {
   clearRuntimeProtocolObservation,
   getRuntimeCliOverrides,
   getRuntimeOnboardingState,
   listRuntimeInstallOperations,
+  listRuntimeLiveTestObservations,
   listRuntimeProtocolObservations,
   saveRuntimeInstallOperations,
+  saveRuntimeLiveTestObservation,
   saveRuntimeOnboardingState,
   saveRuntimeProtocolObservation,
   setRuntimeCliOverride
@@ -53,6 +57,7 @@ import {
   testRuntimeConnectivity,
   updateRuntimeCliOverrides
 } from './cli-detector'
+import { protocolRequired, resolveRuntimeProtocolState, runtimeBinaryIdentityChanged } from './runtime-protocol-state'
 import { killProcessTree } from './run-controller'
 
 const PLAN_TTL_MS = 10 * 60_000
@@ -101,17 +106,30 @@ export type RuntimeProtocolVerifier = (
   runtimeId: RuntimeCliId
 ) => Promise<{ ok: boolean; detail: string }>
 
+/** 真实实测执行器；与 testRuntimeConnectivity 同型，测试注入替身避免真的跑模型推理。 */
+export type RuntimeRealProbeRunner = (
+  runtimeId: RuntimeProviderId
+) => Promise<RuntimeTestResult>
+
 export interface RuntimeSetupServiceOptions {
   store: AdeStore
   dataDir: string
   installRunner?: RuntimeInstallRunner
   verifyProtocol?: RuntimeProtocolVerifier
+  realProbeRunner?: RuntimeRealProbeRunner
   homeDir?: string
   now?: () => Date
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** 失败原因等长文本截断，去掉空白后为空则给 null。 */
+function truncateDetail(text: string, max: number): string | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed
 }
 
 function parseSemver(value: string | null | undefined): [number, number, number] | null {
@@ -266,15 +284,12 @@ function setupConnection(driverKind: string, kind: 'agent' | 'media'): string {
   return driverKind
 }
 
-function protocolRequired(driverKind: string): boolean {
-  return driverKind === 'acp' || driverKind === 'codex_app_server'
-}
-
 export class RuntimeSetupService {
   private readonly store: AdeStore
   private readonly dataDir: string
   private readonly installRunner: RuntimeInstallRunner
   private readonly verifyProtocol?: RuntimeProtocolVerifier
+  private readonly realProbeRunner: RuntimeRealProbeRunner
   private readonly homeDir: string
   private readonly now: () => Date
   private readonly plans = new Map<string, RuntimeInstallPlan>()
@@ -287,6 +302,7 @@ export class RuntimeSetupService {
     this.dataDir = options.dataDir
     this.installRunner = options.installRunner ?? defaultInstallRunner
     this.verifyProtocol = options.verifyProtocol
+    this.realProbeRunner = options.realProbeRunner ?? ((runtimeId) => testRuntimeConnectivity(runtimeId))
     this.homeDir = options.homeDir ?? homedir()
     this.now = options.now ?? (() => new Date())
     let reconciled = false
@@ -447,32 +463,24 @@ export class RuntimeSetupService {
     runtimeId: RuntimeCliId,
     binary: RuntimeSetupBinaryState
   ): RuntimeSetupProtocolState {
-    const descriptor = getRuntimeCliDescriptor(runtimeId)
-    if (!protocolRequired(descriptor.driverKind)) {
-      return {
-        status: 'not_applicable',
-        detail: '该 Runtime 不通过常驻会话协议运行，无需 ACP/app-server 握手。',
-        verifiedAt: null
-      }
+    // 判法抽在 runtime-protocol-state.ts，能力档案（runtime-capability-profile.ts）用同一份
+    return resolveRuntimeProtocolState({
+      driverKind: getRuntimeCliDescriptor(runtimeId).driverKind,
+      binary,
+      stored: listRuntimeProtocolObservations(this.store)[runtimeId]
+    })
+  }
+
+  /** 落库的实测记录；路径或版本对不上按 not_run 返回（旧结果随版本作废）。 */
+  private liveTestState(
+    runtimeId: RuntimeCliId,
+    binary: RuntimeSetupBinaryState
+  ): RuntimeSetupLiveTestState {
+    const stored = listRuntimeLiveTestObservations(this.store)[runtimeId]
+    if (!stored || runtimeBinaryIdentityChanged(stored, binary)) {
+      return { status: 'not_run', at: null, detail: null }
     }
-    const stored = listRuntimeProtocolObservations(this.store)[runtimeId]
-    if (
-      stored &&
-      (stored.binaryPath !== (binary.resolvedPath ?? null) ||
-        stored.version !== binary.version)
-    ) {
-      return {
-        status: 'unverified',
-        detail: 'Runtime 路径或版本已变化，需要重新握手验证。',
-        verifiedAt: null
-      }
-    }
-    if (stored) return stored
-    return {
-      status: 'unverified',
-      detail: '尚未执行零提示词协议握手。',
-      verifiedAt: null
-    }
+    return { status: stored.status, at: stored.at, detail: stored.detail }
   }
 
   private deriveStatus(
@@ -505,6 +513,7 @@ export class RuntimeSetupService {
     const activeInstall = this.activeOperationFor(runtimeId)
     const latestInstall = this.latestOperationFor(runtimeId)
     const realRun = info?.lastRealRun ?? null
+    const liveTest = this.liveTestState(runtimeId, binary)
     const sourceUrl = this.installSourceUrl(runtimeId)
     const installReason =
       getRuntimeCliOverrides(this.store)[runtimeId]
@@ -525,6 +534,7 @@ export class RuntimeSetupService {
       protocol,
       status: this.deriveStatus(runtimeId, binary, auth, protocol, activeInstall, latestInstall, realRun),
       realRun,
+      liveTest,
       install: {
         available: installReason === null,
         sourceUrl,
@@ -879,7 +889,17 @@ export class RuntimeSetupService {
     if (approved !== true) throw new Error('真实调用需要用户明确确认。')
     const id = runtimeForId(runtimeId)
     if (!id) throw new Error(`不支持的 Runtime：${runtimeId}`)
-    await testRuntimeConnectivity(id)
+    // 实测当时的二进制身份先取好，落库后由读取方与当前身份比对（随版本作废）。
+    // 没跑起来（未获批准、Runtime 不支持，执行器抛错）不写记录。
+    const before = await this.getState(id)
+    const result = await this.realProbeRunner(id)
+    saveRuntimeLiveTestObservation(this.store, id, {
+      status: result.ok ? 'passed' : 'failed',
+      at: this.isoNow(),
+      detail: result.ok ? null : truncateDetail(result.error ?? result.output ?? '', 300),
+      binaryPath: before.binary.resolvedPath,
+      version: before.binary.version
+    })
     return this.getState(id)
   }
 

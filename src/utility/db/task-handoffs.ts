@@ -130,6 +130,12 @@ function buildHandoffCore(
     const external = parseJson<Array<{ requestId?: string; provider?: string; status?: string }>>(row.external_requests_json, [])
     for (const request of external) {
       if (!request || !['unknown', 'reserved'].includes(String(request.status ?? 'unknown'))) continue
+      // 管家自己的模型调用在回合收口（completed/cancelled/superseded）后没有动作在途；
+      // 费用未知是 CLI 引擎的常态，不是待对账的账。只在读取时不把它算作在途，
+      // 不写库、不把未知标成已对账；回合还在进行（active/waiting）时照旧列出。
+      const isSettledManagerModelCall = String(request.requestId ?? '').startsWith('manager_model_call:')
+        && ['completed', 'cancelled', 'superseded'].includes(String(row.status ?? ''))
+      if (isSettledManagerModelCall) continue
       unknownInFlight.push({
         kind: 'external_request',
         id: `${String(row.id)}:${String(request.requestId ?? 'request')}`,

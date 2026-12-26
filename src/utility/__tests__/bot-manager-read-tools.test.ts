@@ -24,7 +24,7 @@ function setup(): { store: AdeStore; projectId: string } {
 }
 
 describe('Manager 只读查询动作执行', () => {
-  it('五个只读工具都走既有工具注册表并返回结构化结果', () => {
+  it('八个只读工具都走既有工具注册表并返回结构化结果', () => {
     const { store, projectId } = setup()
     try {
       for (const tool of MANAGER_READ_TOOL_IDS) {

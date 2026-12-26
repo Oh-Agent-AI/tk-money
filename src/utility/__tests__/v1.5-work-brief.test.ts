@@ -957,8 +957,17 @@ describe('E 接手的成员', () => {
   it('E2 提示词不含聊天内容、私密正文、旧回合的指令原文、旧成员的姓名', () => {
     const fx = setupHandoffFixture()
     const memberB = addAgentMember(fx.store, fx.projectId, '前任成员乙')
+    // V1.5 任务卡评论可达性处置：原种子把一条带 taskId 的任务评论当成「聊天内容」；
+    // 评论可达之后任务卡评论默认进接手提示词，这里把「聊天内容」换成真正的项目群消息（不带 taskId），
+    // 并补一条 private 受众的任务评论，两者都必须继续被挡在提示词外；普通任务评论则应出现在评论段。
     sendTeamMessage(fx.store, {
-      send: { projectId: fx.projectId, clientRequestId: 'e2-chat', operationKind: 'message', text: '群聊秘密内容 CHAT-SECRET-TEXT', mode: 'discuss', taskId: fx.taskId }
+      send: { projectId: fx.projectId, clientRequestId: 'e2-chat', operationKind: 'message', text: '群聊秘密内容 CHAT-SECRET-TEXT', mode: 'discuss' }
+    })
+    sendTeamMessage(fx.store, {
+      send: { projectId: fx.projectId, clientRequestId: 'e2-private-comment', operationKind: 'message', text: '私密评论内容 PRIVATE-COMMENT-TEXT', mode: 'discuss', taskId: fx.taskId, audience: 'private' }
+    })
+    sendTeamMessage(fx.store, {
+      send: { projectId: fx.projectId, clientRequestId: 'e2-task-comment', operationKind: 'message', text: '任务卡评论内容 TASK-COMMENT-TEXT', mode: 'discuss', taskId: fx.taskId }
     })
     closeTurnWithBrief(fx, {
       managerActionId: 'e2-old',
@@ -979,6 +988,9 @@ describe('E 接手的成员', () => {
     const suffix = assignedTaskPromptSuffix(fx.store, fx.taskId)
     expect(suffix).toContain('上一轮做完了背景调研')
     expect(suffix).not.toContain('CHAT-SECRET-TEXT')
+    expect(suffix).not.toContain('PRIVATE-COMMENT-TEXT')
+    // 形状随宿主读出形状变化：接手成员默认带这个任务上的评论
+    expect(suffix).toContain('TASK-COMMENT-TEXT')
     expect(suffix).not.toContain('OLD-TURN-INSTRUCTION-E2')
     expect(suffix).not.toContain('前任成员甲')
     expect(suffix).not.toContain('前任成员乙')

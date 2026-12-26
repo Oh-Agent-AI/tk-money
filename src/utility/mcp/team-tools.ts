@@ -14,10 +14,12 @@ import { TEAM_DEFAULT_CONTEXT_KEY } from '../../shared/team-context-contracts'
 import { isOrchestratorContextKey } from '../../shared/orchestrator-audience'
 import type { AdeStore } from '../db/store'
 import {
+  authorInfo,
   ensureDefaultTeam,
   getTeamMessageById,
   listTeamMembers,
   listTeamIncrementalMessages,
+  listTaskCommentRowsForMember,
   routeTeamSend
 } from '../db/team-collaboration'
 import { listTeamMemberDirectory } from '../db/team-member-lifecycle'
@@ -44,14 +46,16 @@ export const TEAM_MCP_ACTIONS = {
   listMembers: 'mcp.ade.team.members.read',
   readMessages: 'mcp.ade.team.messages.read',
   sendMessage: 'mcp.ade.team.message.send',
-  workProgress: 'mcp.ade.work.progress.read'
+  workProgress: 'mcp.ade.work.progress.read',
+  taskDiscussion: 'mcp.ade.team.discussion.read'
 } as const
 
 export const TEAM_MCP_TOOL_NAMES = [
   'ade_team_list_members',
   'ade_team_read_messages',
   'ade_team_send_message',
-  'ade_work_get_progress'
+  'ade_work_get_progress',
+  'ade_task_discussion_read'
 ] as const
 
 export type TeamMcpToolName = (typeof TEAM_MCP_TOOL_NAMES)[number]
@@ -119,6 +123,22 @@ export const TEAM_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
       },
       additionalProperties: false
     }
+  },
+  {
+    name: 'ade_task_discussion_read',
+    action: TEAM_MCP_ACTIONS.taskDiscussion,
+    description:
+      'Read task-card comments on a specific task of the bound project. Comments not synced to the project chat are only visible to members authorized on that task. Reading never confirms consumption; projectId and memberId are host-derived and rejected if passed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Task inside the bound project and caller authorization scope.' },
+        afterSeq: { type: 'number', minimum: 0, description: 'Return comments with seq greater than this value.' },
+        limit: { type: 'number', minimum: 1, maximum: 50 }
+      },
+      required: ['taskId'],
+      additionalProperties: false
+    }
   }
 ]
 
@@ -146,19 +166,27 @@ const workProgressSchema = z.object({
   runId: nonEmpty('runId').optional(),
   limit: z.number().int().min(1).max(50).optional()
 }).strict()
+// V1.5 任务卡评论可达性 §2.5：taskId 必填；projectId/memberId 由宿主派生，传了就拒
+const taskDiscussionSchema = z.object({
+  taskId: nonEmpty('taskId'),
+  afterSeq: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(50).optional()
+}).strict()
 
 const ALLOWED_KEYS: Record<TeamMcpToolName, readonly string[]> = {
   ade_team_list_members: [],
   ade_team_read_messages: ['afterSeq', 'afterChangeSeq', 'limit', 'taskId'],
   ade_team_send_message: ['text', 'mentionIds', 'replyToId', 'taskId', 'requestReply', 'publishToProject', 'mode', 'clientRequestId'],
-  ade_work_get_progress: ['taskId', 'runId', 'limit']
+  ade_work_get_progress: ['taskId', 'runId', 'limit'],
+  ade_task_discussion_read: ['taskId', 'afterSeq', 'limit']
 }
 
 const SCHEMAS: Record<TeamMcpToolName, z.ZodType> = {
   ade_team_list_members: listMembersSchema,
   ade_team_read_messages: readMessagesSchema,
   ade_team_send_message: sendMessageSchema,
-  ade_work_get_progress: workProgressSchema
+  ade_work_get_progress: workProgressSchema,
+  ade_task_discussion_read: taskDiscussionSchema
 }
 
 const HOST_DERIVED_KEYS = new Set([
@@ -708,6 +736,45 @@ export async function executeTeamMcpTool(input: {
         }
       })
       return jsonResult({ runs: items })
+    }
+
+    // V1.5 任务卡评论可达性 §2.5：成员按需读取指定任务上的评论。
+    // 行来自 listTaskCommentRows，成员可见性只走 canMemberSeeMessageRow（经 listTaskCommentRowsForMember），
+    // control/private 永不返回；范围检查沿用 checkTaskAndRunScope（本项目内 + 非受限任务放行 + 跨工单防线）。
+    if (toolName === 'ade_task_discussion_read') {
+      const taskId = v.taskId as string
+      const scope = checkTaskAndRunScope(store, state.session, state, principal.memberId, principal.projectId, taskId)
+      if (!scope.ok) {
+        auditDenial(store, sessionId, projectId, definition.action, scope.code, scope.reason, requestId, scope.crossProject)
+        return jsonResult({ error: 'authorization_denied', code: scope.code, reason: scope.reason }, true)
+      }
+      const afterSeq = (v.afterSeq as number | undefined) ?? 0
+      const limit = (v.limit as number | undefined) ?? 20
+      const boundTaskId = getTeamContext(store, principal.projectId, principal.memberId, principal.contextKey)?.taskId ?? null
+      const rows = listTaskCommentRowsForMember(store, principal.projectId, taskId, principal.memberId, { boundTaskId })
+      const eligible = rows.filter((row) => Number(row.seq) > afterSeq)
+      const page = eligible.slice(0, limit)
+      const items = page.map((row) => {
+        const author = authorInfo(store, row)
+        return {
+          seq: Number(row.seq),
+          id: String(row.id),
+          authorName: author.name,
+          authorKind: author.kind,
+          createdAt: String(row.created_at),
+          text: row.body == null ? '' : String(row.body),
+          mode: String(row.mode),
+          visibility: String(row.visibility),
+          replyToId: row.reply_to_id == null ? null : String(row.reply_to_id)
+        }
+      })
+      return jsonResult({
+        taskId,
+        items,
+        nextAfterSeq: page.length > 0 ? Number(page[page.length - 1]!.seq) : afterSeq,
+        hasMore: eligible.length > page.length,
+        consumptionAdvanced: false
+      })
     }
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : ''

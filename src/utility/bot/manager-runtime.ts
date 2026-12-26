@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import type { BotMessage, RuntimeBinding, SkillMeta } from '../../shared/contracts'
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
+  type ManagerActionReceipt,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
 import { contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
@@ -150,7 +151,7 @@ export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
           callId: { type: 'string' },
           tool: {
             type: 'string',
-            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs']
+            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities']
           },
           input: { type: 'object' }
         }
@@ -190,8 +191,10 @@ const OUTPUT_CONTRACT = [
   '{ "reply"?: string, "actions"?: [...], "reads"?: [...], "questions"?: string[], "claims"?: [...] }',
   '- reply 可省略：本轮没有结论时不写这个键；动作参数不合格的只拒绝那一个动作，其余照常生效',
   '- reply 只写给用户看的短结论。不要写入 actionId、任务 id、成员 id、动作 JSON 或【管理动作回执】；这些由宿主另行记账',
+  // V1.5 回执事实栏 §2.3：宿主会把真实结果附在回复后面，模型只写叙述、不自己罗列回执
+  '- 宿主会把本回合每个动作的真实结果附在你的回复后面，CEO 看得到。不要自己罗列回执；写你做了什么、为什么、接下来等什么。',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
@@ -249,6 +252,9 @@ const READ_TOOL_GUIDE = [
   '- search_resources: { query: string, kinds?: ("task"|"artifact"|"memory"|"sku"|"account"|"capability"|"tool")[], limit?: 1..100 }',
   '- read_artifact: { artifactId: string, offset?: number, maxBytes?: 1..65536 }；结果标明 eof / truncatedByBytes 时，按 nextOffset 继续读取',
   '- get_task_briefs: { taskId: string, limit?: 1..50 }（缺省 10，最大 50）。成员每干完一轮会留下一条工作简报：「事实」由宿主生成，「成员自述」是成员的说法、未经核实。规划、返工或处理阻塞之前先看这个任务的简报历史；同一个任务反复出现同类问题时，先检查计划、输入或分工，不要原样再派一次。',
+  '- get_team: { memberId?: string }（省略列全队名册；带成员 id 看这个成员的在办任务清单）。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。',
+  '- get_task_discussion: { taskId: string, afterSeq?: number, limit?: 1..50 }（缺省 20，最大 50）。任务摘要里每个任务都带评论数与最近一条评论；处理任务卡评论（task_comment_added）之前先用它读全评论，包括没有同步到项目聊天的。',
+  '- get_runtime_capabilities: { runtimeId?: string }（省略返回全部引擎）。每个引擎的安装、登录、协议握手、真实实测与最近成败，以及宿主按规则算出的「管家/成员」可用结论。为成员选引擎、判断某个引擎能不能用之前先查；结论是降级或不可用的引擎不要派给它新工作；真实实测没做过（liveTest 为 not_run）时，这个引擎的输出能不能过交付契约还没有验证过。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')
@@ -436,9 +442,139 @@ function userFacingFallback(result: ManagerTurnResult): string {
   return '（本回合没有产出结论）'
 }
 
+// ==================== 回执事实栏（V1.5 回执事实栏规格 §2.1） ====================
+
+/**
+ * 宿主把本回合每个动作的真实结果列给 CEO：回执是宿主执行器写的、如实记着生效 / 被拒 /
+ * 等确认 / 版本冲突，但从不进给 CEO 的消息，CEO 只能读模型的转述。这里把因果摆正——
+ * 每一行都只来自回执与提案，不来自模型文本；模型只写叙述，宣称核对（guardMemberClaimReply）
+ * 原样保留作为纵深。不翻译回执里的技术措辞（另一个包做），不做结构化卡片（消息仍是文本）。
+ */
+
+/** 事实栏标题；模型自己贴的【管理动作回执】仍由 stripMachineReceiptText 剥掉（既有行为不变） */
+export const MANAGER_TURN_FACTS_HEADER = '【本回合宿主记录】'
+
+/** 原因截断长度（规格 §2.1：截到 300 字并加「…」）；原样引用宿主执行器写的原因，不改写 */
+const FACTS_REASON_MAX_CHARS = 300
+/** 每行其余部分（标签 + 状态词 + 原因）的上限（规格 §2.1：每行其余部分不超过 400 字） */
+const FACTS_LINE_MAX_CHARS = 400
+/** 事实栏最多列出的动作回执行数；超出的写「另有 N 条未列出」 */
+const FACTS_MAX_LINES = 20
+
+const AWAITING_CEO_WORD = '等你确认'
+
+function truncateForFacts(text: string, maxChars: number): string {
+  return text.length > maxChars ? text.slice(0, maxChars) + '…' : text
+}
+
+/**
+ * 回执记的是「提案已登记」，事情本身还等 CEO 拍板——账本按 applied 记，但对 CEO 来说还没定。
+ * 只看结构化字段，不解析原因文本：审批请求本身就是请 CEO 决定；计划没有自动确认
+ * （data.autoConfirmed 为假）时停在计划卡；记忆提案的数据里没有 memory_write（写入与去重都带），
+ * 说明只是登记了待确认的提案。其它动作不在此列，照「已生效」写。
+ */
+function appliedButAwaitingCeo(receipt: ManagerActionReceipt, kind: string | undefined): boolean {
+  const data =
+    typeof receipt.data === 'object' && receipt.data !== null
+      ? (receipt.data as Record<string, unknown>)
+      : {}
+  if (kind === 'request_approval') return true
+  if (kind === 'propose_plan') return data.autoConfirmed === false
+  if (kind === 'propose_memory') return data.kind !== 'memory_write'
+  return false
+}
+
+/**
+ * 状态词（规格 §2.1 的表）：applied 里有两类不是「已生效」——等 CEO 拍板的提案、
+ * 等在跑的回合结束才生效的停用（data.outcome === 'waiting'）。kind 是按 actionId 回查到的提案种类，
+ * 查不到提案时为 undefined。
+ */
+function receiptFactsStatusWord(receipt: ManagerActionReceipt, kind?: string): string {
+  switch (receipt.status) {
+    case 'applied': {
+      if (appliedButAwaitingCeo(receipt, kind)) return AWAITING_CEO_WORD
+      const outcome =
+        typeof receipt.data === 'object' && receipt.data !== null
+          ? (receipt.data as { outcome?: unknown }).outcome
+          : undefined
+      return outcome === 'waiting' ? '已生效，等在跑的回合结束后生效' : '已生效'
+    }
+    case 'approval_required':
+      return AWAITING_CEO_WORD
+    case 'rejected':
+      return '未执行'
+    case 'conflict':
+      return '未执行（版本已变）'
+    default:
+      // ManagerActionStatus 只有四种；未知状态不渲染该行，防御将来契约扩展
+      return ''
+  }
+}
+
+/** 原因跟在状态词后面的括号里；没有内容时省略括号 */
+function receiptFactsReasonPart(receipt: ManagerActionReceipt): string {
+  const reason = typeof receipt.reason === 'string' ? receipt.reason : ''
+  return reason.trim().length > 0 ? `（${truncateForFacts(reason, FACTS_REASON_MAX_CHARS)}）` : ''
+}
+
+/**
+ * 按 actionId 回查本回合模型提交的提案（回执上没有 kind 与 targetRef，它们在提案上）；
+ * 提案不符合契约被单独拒绝时不会出现在这里，这类回执的行只写「动作 {actionId}」。
+ */
+function managerActionLabelsByActionId(
+  steps: readonly ManagerTurnStep[]
+): ReadonlyMap<string, { kind: string; targetRef: string }> {
+  const labels = new Map<string, { kind: string; targetRef: string }>()
+  for (const step of steps) {
+    for (const proposal of step.turn?.actions ?? []) {
+      if (!labels.has(proposal.actionId)) {
+        labels.set(proposal.actionId, { kind: proposal.action.kind, targetRef: proposal.targetRef })
+      }
+    }
+  }
+  return labels
+}
+
+/**
+ * 渲染「本回合宿主记录」段：本回合全部动作回执各一行，按 actionId 去重、保持首次出现的顺序。
+ * 数据来源是 result.receipts 与各步骤回执（steps[].receipts）的合并——runManagerTurn 里每个
+ * 回执都会同时进这两处，步骤回执在合并里按 actionId 去重，不重复列。纯函数：不读库、不读时钟，
+ * 同样的输入渲染出逐字相同的文本。没有动作回执时返回空串，消息文本与没有事实栏时逐字一致；
+ * 只读查询的回执（readReceipts）不是本函数的输入，不进这一段。
+ */
+export function renderTurnActionFactsSection(
+  receipts: readonly ManagerActionReceipt[],
+  steps: readonly ManagerTurnStep[]
+): string {
+  const labels = managerActionLabelsByActionId(steps)
+  const seenActionIds = new Set<string>()
+  const lines: string[] = []
+  for (const receipt of [...receipts, ...steps.flatMap((step) => step.receipts)]) {
+    if (seenActionIds.has(receipt.actionId)) continue
+    seenActionIds.add(receipt.actionId)
+    const statusWord = receiptFactsStatusWord(receipt, labels.get(receipt.actionId)?.kind)
+    if (statusWord === '') continue
+    const proposal = labels.get(receipt.actionId)
+    const label = proposal ? `${proposal.kind} → ${proposal.targetRef}` : `动作 ${receipt.actionId}`
+    lines.push(`${label}：${statusWord}${receiptFactsReasonPart(receipt)}`)
+  }
+  if (lines.length === 0) return ''
+  const rendered = lines
+    .slice(0, FACTS_MAX_LINES)
+    .map((line) => `- ${truncateForFacts(line, FACTS_LINE_MAX_CHARS)}`)
+  if (lines.length > FACTS_MAX_LINES) {
+    rendered.push(`- 另有 ${lines.length - FACTS_MAX_LINES} 条未列出`)
+  }
+  return [MANAGER_TURN_FACTS_HEADER, ...rendered].join('\n')
+}
+
 function renderTurnMessage(result: ManagerTurnResult): string {
   const visible = stripMachineReceiptText(result.reply?.trim() || '')
   const lines: string[] = [visible || userFacingFallback(result)]
+  const factsSection = renderTurnActionFactsSection(result.receipts, result.steps)
+  if (factsSection !== '') {
+    lines.push('', factsSection)
+  }
   if (result.questions.length > 0) {
     lines.push('', '【需要你确认】')
     for (const question of result.questions) lines.push(`- ${question}`)

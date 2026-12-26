@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '@shared/contracts'
 import type { ChatMessage } from '@shared/chat/contracts'
-import { TaskDiscussionPanel } from './TaskDiscussionPanel'
+import { TaskCommentFooterHint, TaskDiscussionPanel } from './TaskDiscussionPanel'
 import { MessageRow } from '../chat/MessageRow'
 
 afterEach(() => {
@@ -52,5 +52,26 @@ describe('TaskDiscussionPanel 挂载初始渲染', () => {
     expect(html).not.toContain('bg-user-bubble')
     expect(html).toContain('同步到项目聊天')
     expect(html).not.toContain('同步到项目群')
+  })
+})
+
+describe('V1.5 任务卡评论可达性 §2.6：留言框脚注按同步开关区分', () => {
+  it('E5 勾选同步与没勾同步各显示对应的那句话；面板默认（勾选）渲染勾选文案', () => {
+    const checked = renderToStaticMarkup(createElement(TaskCommentFooterHint, { syncToProject: true }))
+    expect(checked).toContain('管家会看到这条留言并处理；同步后也会出现在项目聊天里。')
+    expect(checked).not.toContain('不会出现在项目聊天里')
+
+    const unchecked = renderToStaticMarkup(createElement(TaskCommentFooterHint, { syncToProject: false }))
+    expect(unchecked).toContain('管家会看到这条留言并处理，不会出现在项目聊天里。')
+    expect(unchecked).not.toContain('；同步后也会出现在项目聊天里')
+
+    // 面板脚注由控制器状态驱动：控制器默认勾选同步，挂载初始渲染显示勾选文案
+    const html = renderToStaticMarkup(
+      createElement(TaskDiscussionPanel, {
+        task: { id: 'task-1', projectId: 'project-1' } as Task
+      })
+    )
+    expect(html).toContain('管家会看到这条留言并处理；同步后也会出现在项目聊天里。')
+    expect(html).not.toContain('留言保存为讨论')
   })
 })

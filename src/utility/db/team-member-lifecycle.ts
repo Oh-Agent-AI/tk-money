@@ -34,7 +34,7 @@ import { getManagerSettings } from './manager-policy'
 import { finishMemberWorkTurn, listOpenMemberWorkTurnsForMember } from './member-work-turns'
 import type { AdeStore } from './store'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
-import { listTeamMembers } from './team-collaboration'
+import { listTeamMembers, listTeamMembersReadOnly } from './team-collaboration'
 import { getTaskUnresolvedStopBlockReason } from './stop-block-guard'
 import { recordTaskHandoff } from './task-handoffs'
 import {
@@ -394,6 +394,11 @@ function toMemberSummary(store: AdeStore, projectId: string, member: TeamMemberV
 /** 成员目录（含短 ID 与职责标签），供 @ 选择器区分同名成员；发送时保存 memberId。 */
 export function listTeamMemberDirectory(store: AdeStore, projectId: string): TeamMemberSummary[] {
   return listTeamMembers(store, projectId).map((member) => toMemberSummary(store, projectId, member))
+}
+
+/** 只读的成员目录：不补建默认团队（不写库）。摘要的取法与 listTeamMemberDirectory 相同。 */
+export function listTeamMemberDirectoryReadOnly(store: AdeStore, projectId: string): TeamMemberSummary[] {
+  return listTeamMembersReadOnly(store, projectId).map((member) => toMemberSummary(store, projectId, member))
 }
 
 export function buildTeamMemberManualRoutes(input: {

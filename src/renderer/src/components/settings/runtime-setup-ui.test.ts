@@ -40,6 +40,7 @@ function view(overrides: Partial<RuntimeSetupView> = {}): RuntimeSetupView {
     },
     status: 'ready',
     realRun: null,
+    liveTest: { status: 'not_run', at: null, detail: null },
     install: {
       available: true,
       sourceUrl: 'https://chatgpt.com/codex/install.sh',
@@ -93,6 +94,23 @@ describe('Runtime lifecycle UI', () => {
     expect(html).toContain('已就绪')
     expect(html).toContain('data-testid="binary-path-input-cli_codex"')
     expect(html).not.toContain('本机 CLI 探测矩阵')
+  })
+
+  it('shows the persisted live test result: passed with time, failed with reason (D5)', () => {
+    seedRuntimeState({
+      views: [
+        view({ liveTest: { status: 'passed', at: '2026-12-25T08:30:00.000Z', detail: null } }),
+        view({
+          runtimeId: 'cli_agy',
+          label: 'Antigravity CLI (agy)',
+          liveTest: { status: 'failed', at: '2026-12-25T09:00:00.000Z', detail: '模型返回了不合法的 JSON' }
+        })
+      ],
+      loading: false
+    })
+    const html = renderToStaticMarkup(createElement(RuntimeSetupPanel))
+    expect(html).toContain('真实实测：通过（2026-12-25T08:30:00.000Z）')
+    expect(html).toContain('真实实测：失败：模型返回了不合法的 JSON')
   })
 
   it('renders Kimi Code through the unified CLI install/auth/protocol flow', () => {

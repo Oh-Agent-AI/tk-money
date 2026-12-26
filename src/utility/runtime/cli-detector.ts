@@ -1302,7 +1302,7 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
   }
 }
 
-function buildLocalBuiltinRuntimeInfo(): RuntimeInfo {
+export function buildLocalBuiltinRuntimeInfo(): RuntimeInfo {
   return {
     id: 'local_builtin',
     label: '本地内置引擎 (Built-in)',
