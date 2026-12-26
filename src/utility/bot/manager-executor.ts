@@ -82,7 +82,8 @@ import {
   createMemberWorkTurn,
   finishMemberWorkTurn,
   listOpenMemberWorkTurnsForTask,
-  pumpMemberWorkInquiries
+  pumpMemberWorkInquiries,
+  setMemberWorkTurnDelegationMessage
 } from '../db/member-work-turns'
 import {
   continueMemberExecution,
@@ -107,6 +108,14 @@ import {
   validateTeamMemberTools,
   type TeamMemberLifecyclePorts
 } from '../db/team-member-lifecycle'
+import { ensureDefaultTeam, recordManagerDelegationMessage, recordTeamSystemEvent } from '../db/team-collaboration'
+import {
+  addObligationLink,
+  ensureObligationForSourceMessage,
+  markObligationInProgress
+} from '../db/manager-obligations'
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { buildRuntimeCapabilityProfile } from '../runtime/runtime-capability-profile'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_plan',
@@ -121,6 +130,7 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_work_order',
   'record_metrics',
   'assign_member_work',
+  'delegate_member_work',
   'pause_member_work',
   'start_member_work',
   'continue_member_work',
@@ -172,6 +182,9 @@ function actionTaskId(envelope: ManagerActionEnvelope): string | null {
   }
   if (action.kind === 'reassign_task' || action.kind === 'cancel_task') {
     return action.payload.taskId
+  }
+  if (action.kind === 'delegate_member_work') {
+    return action.payload.taskId ?? null
   }
   return null
 }
@@ -489,7 +502,8 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           if (targetRef !== action.payload.memberId) return null
           return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
         }
-        case 'assign_member_work': {
+        case 'assign_member_work':
+        case 'delegate_member_work': {
           if (action.payload.taskId) {
             if (targetRef !== action.payload.taskId) return null
             return resolveTask(action.payload.taskId)?.projectId ?? null
@@ -540,7 +554,8 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
             ? teamMemberVersion(member)
             : null
         }
-        case 'assign_member_work': {
+        case 'assign_member_work':
+        case 'delegate_member_work': {
           if (action.payload.taskId) {
             const task = resolveTask(action.payload.taskId)
             return task ? managerTaskStateVersion(task) : null
@@ -620,6 +635,53 @@ function recordTeamActionBlockedAudit(
     metadataJson: JSON.stringify({ actionId: envelope.actionId, targetRef: envelope.targetRef, ...data })
   })
   return receipt
+}
+
+/**
+ * V1.5 群聊动态（规格 §5.5）：团队成员真实生效后在群聊写系统消息，正文由宿主渲染、不取模型自由文本。
+ * 只在回执 applied 之后调用；失败不影响已生效的管理动作回执。
+ */
+function recordMemberLifecycleNotice(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  receipt: ManagerActionReceipt
+): void {
+  if (receipt.status !== 'applied') return
+  const data = receipt.data as
+    | {
+        kind?: unknown
+        memberId?: unknown
+        displayName?: unknown
+        created?: unknown
+        status?: unknown
+      }
+    | undefined
+  if (!data?.memberId) return
+  const memberId = String(data.memberId)
+  const displayName = String(data.displayName ?? '').trim()
+  try {
+    if (envelope.action.kind === 'team_member_invite' && data.created === true) {
+      recordTeamSystemEvent(options.store, {
+        projectId: options.projectId,
+        sourceKind: 'team_member_joined',
+        sourceId: memberId,
+        revision: 1,
+        body: `项目管家邀请了「${displayName || '新成员'}」加入项目`
+      })
+      return
+    }
+    if (envelope.action.kind === 'team_member_deactivate' && data.status === 'inactive') {
+      recordTeamSystemEvent(options.store, {
+        projectId: options.projectId,
+        sourceKind: 'team_member_deactivated',
+        sourceId: memberId,
+        revision: 1,
+        body: `「${displayName || '成员'}」已停用`
+      })
+    }
+  } catch {
+    // 群动态写入失败不回滚已生效的成员动作，也不改变动作回执
+  }
 }
 
 function performTeamMemberInvite(
@@ -825,6 +887,290 @@ function performTeamMemberDeactivate(
       }
     }
     throw err
+  }
+}
+
+// ==================== V1.5 管家自主运营：真实委派 delegate_member_work ====================
+
+function delegationTitleFromInstruction(instruction: string): string {
+  const firstLine = instruction
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0)
+  if (!firstLine) return '委派指令'
+  return firstLine.length > 80 ? `${firstLine.slice(0, 80)}…` : firstLine
+}
+
+/**
+ * 委派来源 CEO 消息：显式给了就校验是本项目团队消息；没给就取本回合 ceo_request 事件的 ref。
+ * ceo_request 的 ref 通常是 bot 用户消息 id（团队消息落库后 source_id 指向它），
+ * 所以先按团队消息 id 直接匹配，再按 source_id 映射回团队消息 id（与 manager-reply-quote 同口径）。
+ */
+function resolveDelegateSourceMessageId(
+  store: AdeStore,
+  projectId: string,
+  payload: Extract<ManagerActionEnvelope['action'], { kind: 'delegate_member_work' }>['payload'],
+  turnId: string | undefined
+): { ok: true; sourceMessageId: string } | { ok: false; code: string; reason: string } {
+  const teamMessageExists = (id: string): boolean =>
+    Boolean(store.db.prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?').get(id, projectId))
+  if (payload.sourceMessageId !== undefined) {
+    const given = payload.sourceMessageId.trim()
+    if (!given) {
+      return {
+        ok: false,
+        code: 'SOURCE_MESSAGE_REQUIRED',
+        reason: '缺少来源 CEO 消息：sourceMessageId 为空，且本回合没有可用的 ceo_request 来源消息'
+      }
+    }
+    if (!teamMessageExists(given)) {
+      return {
+        ok: false,
+        code: 'SOURCE_MESSAGE_NOT_FOUND',
+        reason: `来源消息不存在或不属于当前项目：${given}`
+      }
+    }
+    return { ok: true, sourceMessageId: given }
+  }
+  if (turnId) {
+    const event = store.db
+      .prepare(
+        `SELECT ref FROM manager_events
+          WHERE project_id = ? AND turn_id = ? AND type = 'ceo_request'
+          ORDER BY received_at ASC, rowid ASC LIMIT 1`
+      )
+      .get(projectId, turnId) as { ref?: string | null } | undefined
+    const ref = event?.ref ? String(event.ref).trim() : ''
+    if (ref) {
+      if (teamMessageExists(ref)) return { ok: true, sourceMessageId: ref }
+      const mapped = store.db
+        .prepare(
+          `SELECT id FROM team_messages
+            WHERE project_id = ? AND source_id = ? AND source_kind = 'message'
+            ORDER BY seq ASC LIMIT 1`
+        )
+        .get(projectId, ref) as { id?: string } | undefined
+      if (mapped?.id) return { ok: true, sourceMessageId: String(mapped.id) }
+    }
+  }
+  return {
+    ok: false,
+    code: 'SOURCE_MESSAGE_REQUIRED',
+    reason: '缺少来源 CEO 消息：请提供 sourceMessageId，或在本回合 ceo_request 对应的 CEO 消息上发起委派'
+  }
+}
+
+function delegateRuntimeGate(
+  store: AdeStore,
+  projectId: string,
+  member: NonNullable<ReturnType<typeof getTeamMemberRow>>
+):
+  | { ok: true; runtimeId: string; profile: ReturnType<typeof buildRuntimeCapabilityProfile> }
+  | { ok: false; code: 'MEMBER_RUNTIME_UNAVAILABLE' | 'MEMBER_RUNTIME_NOT_VERIFIED'; reason: string; data: Record<string, unknown> } {
+  const repairSuggestions = ['验证引擎', '换引擎', '换成员', '新建可用成员']
+  const resolved = resolveMemberRuntimeForMember(store, { projectId, memberId: member.id })
+  const runtimeId = resolved.runtimeId
+  if (!runtimeId) {
+    return {
+      ok: false,
+      code: 'MEMBER_RUNTIME_UNAVAILABLE',
+      reason:
+        `成员「${member.displayName}」还没有可用的推理引擎。修复建议：验证引擎、换引擎、换成员或新建可用成员后再委派`,
+      data: { runtimeId: null, verdict: 'unavailable', liveTestStatus: 'not_run', repairSuggestions }
+    }
+  }
+  const profile = buildRuntimeCapabilityProfile(store, runtimeId)
+  if (profile.verdict.member === 'unavailable') {
+    const why = profile.verdict.reasons.join('；') || '引擎不可用'
+    return {
+      ok: false,
+      code: 'MEMBER_RUNTIME_UNAVAILABLE',
+      reason:
+        `成员「${member.displayName}」的引擎 ${runtimeId} 不可用：${why}。` +
+        `修复建议：验证引擎、换引擎、换成员或新建可用成员后再委派`,
+      data: {
+        runtimeId,
+        verdict: profile.verdict.member,
+        liveTestStatus: profile.liveTest.status,
+        reasons: profile.verdict.reasons,
+        repairSuggestions
+      }
+    }
+  }
+  if (profile.liveTest.status !== 'passed') {
+    const detail = profile.liveTest.detail ? `（${profile.liveTest.detail}）` : ''
+    return {
+      ok: false,
+      code: 'MEMBER_RUNTIME_NOT_VERIFIED',
+      reason:
+        `成员「${member.displayName}」的引擎 ${runtimeId} 尚未通过有效的交付实测` +
+        `（liveTest=${profile.liveTest.status}${detail}）。修复建议：验证引擎、换引擎、换成员或新建可用成员后再委派`,
+      data: {
+        runtimeId,
+        verdict: profile.verdict.member,
+        liveTestStatus: profile.liveTest.status,
+        liveTestDetail: profile.liveTest.detail,
+        repairSuggestions
+      }
+    }
+  }
+  return { ok: true, runtimeId, profile }
+}
+
+/**
+ * delegate_member_work 的执行（规格 §5.4，全部在同事务内）：校验成员与引擎 → 校验来源消息 →
+ * 任务型校验并设任务执行人 → 建成员回合 → 宿主渲染 @ 群消息 → 义务关联 → 回执。
+ * 任何校验失败都不写群消息、不建成员回合、不建义务。
+ */
+function performDelegateMemberWork(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: Extract<ManagerActionEnvelope['action'], { kind: 'delegate_member_work' }>['payload']
+): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
+  const { store, projectId } = options
+  const blocked = (
+    code: string,
+    reason: string,
+    data: Record<string, unknown> = {}
+  ): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } => ({
+    receipt: recordTeamActionBlockedAudit(options, envelope, 'rejected', code, reason, data),
+    wakeWorkflow: false
+  })
+
+  const instruction = payload.instruction.trim()
+  const expectedResult = payload.expectedResult.trim()
+  if (!instruction || !expectedResult) {
+    return blocked(
+      'DELEGATION_PAYLOAD_INVALID',
+      `委派内容不能为空：instruction 与 expectedResult 都必须填写（当前 instruction=${instruction ? '已填' : '空'}，expectedResult=${expectedResult ? '已填' : '空'}）`,
+      { memberId: payload.memberId }
+    )
+  }
+
+  const member = getTeamMemberRow(store, projectId, payload.memberId)
+  if (!member || member.status !== 'active' || member.kind !== 'agent') {
+    return blocked('DELEGATION_MEMBER_INVALID', '目标成员不存在、已停用或不属于当前项目的 Agent 成员', {
+      memberId: payload.memberId
+    })
+  }
+
+  const runtimeGate = delegateRuntimeGate(store, projectId, member)
+  if (!runtimeGate.ok) {
+    return blocked(runtimeGate.code, runtimeGate.reason, { memberId: member.id, ...runtimeGate.data })
+  }
+
+  const source = resolveDelegateSourceMessageId(store, projectId, payload, options.turnId)
+  if (!source.ok) {
+    return blocked(source.code, source.reason, { memberId: member.id })
+  }
+
+  const taskId = payload.taskId ?? null
+  let task: Task | null = null
+  if (taskId) {
+    const found = store.getTask(taskId)
+    if (!found || found.projectId !== projectId) {
+      throw new Error(`任务不存在或不属于当前项目：${taskId}`)
+    }
+    task = found
+    assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+    if (task.status !== 'todo') {
+      throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以委派`)
+    }
+    if (!findConfirmedPlanForTask(store, projectId, task.id)) {
+      throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动委派`)
+    }
+    if (!dependencySatisfied(store, task)) {
+      throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前委派`)
+    }
+    if (!automaticRunAllowed(store, task)) {
+      throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
+    }
+  }
+
+  // ---- 以下开始写库（在同一事务内，任何一步失败整体回滚）----
+  const team = ensureDefaultTeam(store, projectId)
+  const obligation = ensureObligationForSourceMessage(store, {
+    projectId,
+    sourceMessageId: source.sourceMessageId,
+    initialState: 'in_progress'
+  })
+  if (taskId) {
+    // 执行器按 tasks.assignee_member_id 解析成员（resolveTaskAgentMember）；已归属该成员时不重复写归属
+    if (task!.assigneeMemberId !== member.id) {
+      assignTeamMemberTask(store, { projectId, taskId, memberId: member.id, actor: 'manager' })
+    }
+  }
+  const replyToConversation = payload.replyToConversation !== false
+  const turn = createMemberWorkTurn(store, {
+    projectId,
+    memberId: member.id,
+    managerActionId: envelope.actionId,
+    kind: taskId ? 'task' : 'inquiry',
+    taskId,
+    title: task ? task.title : delegationTitleFromInstruction(instruction),
+    instructionText: instruction,
+    sourceMessageId: source.sourceMessageId,
+    expectedResult,
+    replyToConversation,
+    obligationId: obligation.id,
+    delegationMessageId: null
+  })
+  const message = recordManagerDelegationMessage(store, {
+    projectId,
+    managerMemberId: team.manager.id,
+    targetMemberId: member.id,
+    sourceId: `member_work_turn:${turn.id}`,
+    instruction,
+    expectedResult,
+    replyToId: source.sourceMessageId,
+    taskId
+  })
+  setMemberWorkTurnDelegationMessage(store, turn.id, message.id)
+  addObligationLink(store, {
+    projectId,
+    obligationId: obligation.id,
+    linkKind: 'delegation_message',
+    linkRef: message.id
+  })
+  addObligationLink(store, {
+    projectId,
+    obligationId: obligation.id,
+    linkKind: 'member_turn',
+    linkRef: turn.id
+  })
+  if (taskId) {
+    addObligationLink(store, {
+      projectId,
+      obligationId: obligation.id,
+      linkKind: 'task',
+      linkRef: taskId
+    })
+  }
+  markObligationInProgress(store, obligation.id)
+
+  const engine = {
+    runtimeId: runtimeGate.runtimeId,
+    verdict: runtimeGate.profile.verdict.member,
+    liveTestStatus: runtimeGate.profile.liveTest.status
+  }
+  const reason = task
+    ? `已委派「${member.displayName}」执行任务「${task.title}」（回合 ${turn.id}，群消息 ${message.id}），启动顺序由调度器决定`
+    : `已向「${member.displayName}」发出问询委派 ${turn.id}（群消息 ${message.id}）。问询不能改执行状态、发布或花费。`
+  return {
+    receipt: {
+      actionId: envelope.actionId,
+      status: 'applied',
+      reason,
+      data: {
+        turnId: turn.id,
+        messageId: message.id,
+        taskId,
+        obligationId: obligation.id,
+        memberId: member.id,
+        engine
+      }
+    },
+    wakeWorkflow: task !== null
   }
 }
 
@@ -1672,6 +2018,9 @@ function performManagerAction(
       return applied(`已向「${member.displayName}」发出问询回合 ${turn.id}。问询不能改执行状态、发布或花费。`, false)
     }
 
+    case 'delegate_member_work':
+      return performDelegateMemberWork(options, envelope, action.payload)
+
     default: {
       const exhaustive: never = action
       throw new Error(`未知的管理动作类型：${JSON.stringify(exhaustive)}`)
@@ -2025,8 +2374,18 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         if (receipt.status === 'applied' && wakeWorkflow) {
           options.startWorkflow?.(projectId)
         }
-        if (receipt.status === 'applied' && safeEnvelope.action.kind === 'assign_member_work' && safeEnvelope.action.payload.kind === 'inquiry') {
+        const inquiryAction =
+          (safeEnvelope.action.kind === 'assign_member_work' && safeEnvelope.action.payload.kind === 'inquiry') ||
+          (safeEnvelope.action.kind === 'delegate_member_work' && !safeEnvelope.action.payload.taskId)
+        if (receipt.status === 'applied' && inquiryAction) {
           await pumpMemberWorkInquiries(store, projectId)
+        }
+        if (
+          receipt.status === 'applied' &&
+          (safeEnvelope.action.kind === 'team_member_invite' ||
+            safeEnvelope.action.kind === 'team_member_deactivate')
+        ) {
+          recordMemberLifecycleNotice(options, safeEnvelope, receipt)
         }
         // 管家写入成功后重新导出记忆文件，与 CEO 手动添加走同一条路径（规格 §2.2）；
         // 事务已提交，导出在事务外执行；writeMemoryFile 写失败不抛错、不挡保存。

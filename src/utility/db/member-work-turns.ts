@@ -14,9 +14,10 @@ import { enqueueManagerEvent } from './manager-events'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import { syncContextIndexForBriefRow } from '../search/context-index'
-import { authorInfo, listTaskCommentRowsForMember, recordTeamSystemEvent } from './team-collaboration'
+import { authorInfo, listTaskCommentRowsForMember, recordMemberReplyMessage, recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
+import { markObligationNeedsFollowup } from './manager-obligations'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
@@ -47,6 +48,16 @@ export interface MemberWorkTurn {
   runId: string | null
   /** 收口时落下的结构化工作简报（JSON）；未收口或迁移前的旧回合为 null */
   briefJson: string | null
+  /** V1.5 §5.6：来源 CEO 消息 id（委派触发时）；旧回合为 null */
+  sourceMessageId: string | null
+  /** V1.5 §5.4：委派的预期结果（进入成员提示词）；旧回合为 null */
+  expectedResult: string | null
+  /** V1.5 §5.4：收口后是否由宿主把成员回复写回群聊（旧回合缺省 0 / false） */
+  replyToConversation: boolean
+  /** V1.5 §5.6：关联的 CEO 请求义务 id；旧回合为 null */
+  obligationId: string | null
+  /** V1.5 §5.4：委派消息 id（成员回复 / 失败消息的 reply_to_id）；旧回合为 null */
+  delegationMessageId: string | null
   createdAt: string
   updatedAt: string
   finishedAt: string | null
@@ -60,6 +71,11 @@ export interface AssignMemberWorkInput {
   taskId?: string | null
   title: string
   instructionText: string
+  sourceMessageId?: string | null
+  expectedResult?: string | null
+  replyToConversation?: boolean
+  obligationId?: string | null
+  delegationMessageId?: string | null
 }
 
 const TERMINAL = new Set<MemberWorkTurnStatus>(['succeeded', 'failed', 'cancelled', 'uncertain'])
@@ -79,12 +95,14 @@ export function buildMemberWorkPrompt(input: {
   kind: MemberWorkTurnKind
   title: string
   instructionText: string
+  expectedResult?: string | null
   task?: Pick<Task, 'deliverable' | 'description' | 'acceptanceCriteria' | 'reviewFeedback'> | null
 }): string {
   const lines = [
     `项目：${input.projectName}`,
     input.kind === 'inquiry' ? `问询：${input.title}` : `任务：${input.title}`,
     `目标与范围：${input.instructionText}`,
+    input.expectedResult ? `预期结果：${input.expectedResult}` : '',
     input.task?.deliverable ? `交付物：${input.task.deliverable}` : '',
     input.task?.description ? `说明：${input.task.description}` : '',
     input.task?.acceptanceCriteria?.length
@@ -122,6 +140,11 @@ function rowToTurn(row: SqlRow): MemberWorkTurn {
     sessionId: row.session_id == null ? null : String(row.session_id),
     runId: row.run_id == null ? null : String(row.run_id),
     briefJson: row.brief_json == null ? null : String(row.brief_json),
+    sourceMessageId: row.source_message_id == null ? null : String(row.source_message_id),
+    expectedResult: row.expected_result == null ? null : String(row.expected_result),
+    replyToConversation: Number(row.reply_to_conversation ?? 0) === 1,
+    obligationId: row.obligation_id == null ? null : String(row.obligation_id),
+    delegationMessageId: row.delegation_message_id == null ? null : String(row.delegation_message_id),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     finishedAt: row.finished_at == null ? null : String(row.finished_at)
@@ -206,6 +229,60 @@ function postTurnNotice(store: AdeStore, turn: MemberWorkTurn, extra: string): v
   })
 }
 
+/**
+ * 收口后的群聊可见结果（V1.5 规格 §5.4 末段 / §5.5）：
+ * - reply_to_conversation = 1 且成功：写成员回复（author_kind=agent + memberId），不再发通用系统提示；
+ * - reply_to_conversation = 1 且失败 / 取消 / 结果不明：不发冒充成员的回复，发宿主系统消息 delegation_failed；
+ * - reply_to_conversation = 0：保持既有 postTurnNotice 系统消息，不写成员回复。
+ * 两类写入都按 source_kind + source_id + revision 幂等。
+ */
+function postConversationOutcome(store: AdeStore, turn: MemberWorkTurn, extra = ''): void {
+  if (!turn.replyToConversation) {
+    postTurnNotice(store, turn, extra)
+    return
+  }
+  if (turn.status === 'succeeded') {
+    const summary = (turn.resultSummary ?? '').trim() || turn.status
+    const task = turn.taskId ? store.getTask(turn.taskId) : null
+    const lines = [summary]
+    if (turn.kind === 'task' && task) {
+      lines.push(`任务：${task.title}`)
+    }
+    const extraText = extra.trim()
+    if (extraText) lines.push(extraText)
+    recordMemberReplyMessage(store, {
+      projectId: turn.projectId,
+      memberId: turn.memberId,
+      sourceId: `member_work_turn:${turn.id}:reply`,
+      replyToId: turn.delegationMessageId,
+      taskId: turn.taskId,
+      body: lines.join('\n'),
+      mode: 'discuss'
+    })
+    return
+  }
+  const reasonText =
+    [turn.blockerText?.trim(), extra.trim()].filter(Boolean).join('；') ||
+    (turn.resultSummary ?? '').trim() ||
+    turn.status
+  recordTeamSystemEvent(store, {
+    projectId: turn.projectId,
+    taskId: turn.taskId,
+    sourceKind: 'delegation_failed',
+    sourceId: `member_work_turn:${turn.id}:failed`,
+    revision: 1,
+    body: `「${memberName(store, turn.memberId)}」的委派「${turn.title}」未完成（${turn.status}）：${reasonText}`,
+    replyToId: turn.delegationMessageId
+  })
+}
+
+/** 委派回合失败 / 取消 / 结果不明时，把关联义务推进到 needs_followup（终态不覆盖；satisfied 留给包 D）。 */
+function advanceObligationOnTurnClosure(store: AdeStore, turn: MemberWorkTurn): void {
+  if (!turn.obligationId) return
+  if (turn.status === 'succeeded') return
+  markObligationNeedsFollowup(store, turn.obligationId)
+}
+
 function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
   if (!getManagerSettings(store, turn.projectId).enabled) return
   const event: ManagerEvent = {
@@ -252,6 +329,7 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
     kind: input.kind,
     title: input.title,
     instructionText: input.instructionText,
+    expectedResult: input.expectedResult ?? null,
     task
   })
   const now = nowIso()
@@ -261,8 +339,10 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
       `INSERT INTO member_work_turns (
          id, project_id, member_id, kind, task_id, manager_action_id, title, instruction_text,
          prompt_digest, status, result_summary, artifact_refs_json, blocker_text, confirmation_status,
-         session_id, run_id, created_at, updated_at, finished_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, '[]', NULL, 'pending_manager', NULL, NULL, ?, ?, NULL)`
+         session_id, run_id, source_message_id, expected_result, reply_to_conversation,
+         obligation_id, delegation_message_id, created_at, updated_at, finished_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, '[]', NULL, 'pending_manager', NULL, NULL,
+         ?, ?, ?, ?, ?, ?, ?, NULL)`
     )
     .run(
       id,
@@ -274,10 +354,26 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
       input.title,
       input.instructionText,
       promptDigest(prompt),
+      input.sourceMessageId ?? null,
+      input.expectedResult ?? null,
+      input.replyToConversation === true ? 1 : 0,
+      input.obligationId ?? null,
+      input.delegationMessageId ?? null,
       now,
       now
     )
   return getMemberWorkTurn(store, id)!
+}
+
+/** 委派消息与回合互指：消息已写完（source_id 用回合 id）后回填回合上的委派消息 id。 */
+export function setMemberWorkTurnDelegationMessage(
+  store: AdeStore,
+  turnId: string,
+  delegationMessageId: string
+): void {
+  store.db
+    .prepare('UPDATE member_work_turns SET delegation_message_id = ?, updated_at = ? WHERE id = ?')
+    .run(delegationMessageId, nowIso(), turnId)
 }
 
 /**
@@ -405,7 +501,8 @@ export function finishMemberWorkTurn(
         ...(conflicted.kind === 'inquiry' ? { selfReportNotApplicable: true } : {})
       })
       const withBrief = getMemberWorkTurn(store, turnId)!
-      postTurnNotice(store, withBrief, '结果不明，先对账')
+      postConversationOutcome(store, withBrief, '结果不明，先对账')
+      advanceObligationOnTurnClosure(store, withBrief)
       if (input.emitInquiryEvent !== false && conflicted.kind === 'inquiry') {
         enqueueTurnFinished(store, conflicted)
       }
@@ -444,7 +541,8 @@ export function finishMemberWorkTurn(
       hostNote: input.hostNote ?? null,
       managerNote: input.managerNote ?? null
     })
-    postTurnNotice(store, finished, finished.blockerText ?? '')
+    postConversationOutcome(store, finished, finished.blockerText ?? '')
+    advanceObligationOnTurnClosure(store, finished)
     const shouldEmit = finished.kind === 'inquiry' || input.emitInquiryEvent === true
     if (shouldEmit) enqueueTurnFinished(store, finished)
     return finished
@@ -581,6 +679,7 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
       kind: 'inquiry',
       title: turn.title,
       instructionText: turn.instructionText,
+      expectedResult: turn.expectedResult,
       task
     })
     store.db
@@ -757,6 +856,7 @@ export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): strin
     kind: 'task',
     title: turn.title,
     instructionText: turn.instructionText,
+    expectedResult: turn.expectedResult,
     task: store.getTask(taskId)
   })
   // 派工指令之后追加「这个任务最近的工作简报」；没有简报时提示词与改动前逐字一致（规格 §2.5）

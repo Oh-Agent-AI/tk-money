@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 60
+export const SCHEMA_VERSION = 61
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3160,6 +3160,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateContextSearchIndexV60(db)
     }
+  },
+  {
+    version: 61,
+    name: 'manager_autonomous_operations_v61',
+    up: (db) => {
+      migrateManagerAutonomousOperationsV61(db)
+    }
   }
 ]
 
@@ -3321,6 +3328,48 @@ function migrateContextSearchIndexV60(db: DatabaseSync): void {
     `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   ).run('contextIndexVersion', CONTEXT_TOKENIZER_ID, new Date().toISOString())
+}
+
+// v61：管家自主运营（规格 §5.6）。两张表记录 CEO 请求义务与关联；成员工作回合加列记录
+// 来源 CEO 消息、预期结果、是否回群聊、义务与委派消息。可空或有默认值，旧行保持 null / 0，不回填。
+function migrateManagerAutonomousOperationsV61(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS manager_request_obligations (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      source_message_id TEXT NOT NULL,
+      source_event_id TEXT,
+      designated_member_id TEXT,
+      state TEXT NOT NULL DEFAULT 'open' CHECK (state IN
+        ('open','answered','in_progress','needs_followup','waiting_ceo','satisfied','closed')),
+      replied_at TEXT,
+      satisfied_at TEXT,
+      closed_at TEXT,
+      resolution_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (project_id, source_message_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_manager_obligations_project_state
+      ON manager_request_obligations(project_id, state, updated_at);
+
+    CREATE TABLE IF NOT EXISTS manager_obligation_links (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      obligation_id TEXT NOT NULL REFERENCES manager_request_obligations(id) ON DELETE CASCADE,
+      link_kind TEXT NOT NULL CHECK (link_kind IN ('task','member_turn','delegation_message','artifact')),
+      link_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (obligation_id, link_kind, link_ref)
+    );
+    CREATE INDEX IF NOT EXISTS idx_manager_obligation_links_obligation
+      ON manager_obligation_links(obligation_id);
+  `)
+  addColumnIfMissing(db, 'member_work_turns', 'source_message_id', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'expected_result', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'reply_to_conversation', 'INTEGER NOT NULL DEFAULT 0')
+  addColumnIfMissing(db, 'member_work_turns', 'obligation_id', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'delegation_message_id', 'TEXT')
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -3756,7 +3805,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' },
       { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' },
       { exists: hasSchema, version: 59, suffix: 'member-work-brief-v59' },
-      { exists: hasSchema, version: 60, suffix: 'context-search-index-v60' }
+      { exists: hasSchema, version: 60, suffix: 'context-search-index-v60' },
+      { exists: hasSchema, version: 61, suffix: 'manager-obligations-v61' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
