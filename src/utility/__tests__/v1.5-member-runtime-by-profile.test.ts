@@ -25,10 +25,14 @@ import {
   resetRuntimeCliResolverForTests
 } from '../runtime/cli-detector'
 import {
+  deactivateTeamMember,
   evaluateTeamMemberRuntimeAvailability,
   inviteTeamMember,
+  listTeamMemberDirectory,
   pickTeamMemberRuntime
 } from '../db/team-member-lifecycle'
+import { SCHEMA_VERSION } from '../db/schema'
+import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-verification'
 
 // 探测缓存替身：档案只 peek 这份快照；谁真去探测（detectInstalledRuntimes）就计数。
 const cacheStub: { snapshot: { probedAt: string; runtimes: RuntimeInfo[] } | null } = {
@@ -652,5 +656,45 @@ describe('D 提示词', () => {
     // 停用行没有被追加邀请行的新句子
     const deactivateLine = managerPromptLine(prompt, '- team_member_deactivate:')
     expect(deactivateLine.endsWith('outcome 是 waiting 时成员仍处于启用，不能说成已停用。')).toBe(true)
+  })
+})
+
+// ==================== E. 不变量（§2.5） ====================
+
+describe('E 不变量', () => {
+  it('E2 sessionAdapterConfigDigest 的输入名单不变：同一输入同摘要，cliResume 仍参与', () => {
+    expect(sessionAdapterConfigDigest({ mcpToolNames: ['b', 'a'] }))
+      .toBe(sessionAdapterConfigDigest({ mcpToolNames: ['a', 'b'] }))
+    expect(sessionAdapterConfigDigest({ mcpToolNames: null }))
+      .toBe(sessionAdapterConfigDigest({ mcpToolNames: null, cliResume: null }))
+    expect(sessionAdapterConfigDigest({ mcpToolNames: ['a'] }))
+      .not.toBe(sessionAdapterConfigDigest({ mcpToolNames: ['b'] }))
+  })
+
+  it('E3 SCHEMA_VERSION 仍是 59，本包不升 schema、不写迁移', () => {
+    expect(SCHEMA_VERSION).toBe(59)
+  })
+
+  it('E4 停用成员的兜底仍按角色绑定，不按档案另选', () => {
+    const { store, projectId } = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    seedDegradedBindingWithReadyAlternative(store, projectId)
+    // 直接插一个没有成员画像的 agent 成员：停用兜底会走 memberRuntimeId → 角色绑定
+    store.db
+      .prepare(
+        `INSERT INTO team_members (id, project_id, kind, display_name, role, runtime_binding_ref, status, created_at, updated_at)
+         VALUES (?, ?, 'agent', '无画像成员', 'coordinator', NULL, 'active', '2026-12-25T00:00:00.000Z', '2026-12-25T00:00:00.000Z')`
+      )
+      .run('tmm-e4-no-profile', projectId)
+
+    const result = deactivateTeamMember(store, {
+      projectId,
+      memberId: 'tmm-e4-no-profile',
+      strategy: 'cancel',
+      reason: '不变量检查：停用兜底不换引擎'
+    })
+    expect(result.deactivated).toBe(true)
+    // 兜底写进画像的是角色绑定的引擎（cli_codex），不是档案改选出来的 cli_claude
+    const summary = listTeamMemberDirectory(store, projectId).find((member) => member.memberId === 'tmm-e4-no-profile')
+    expect(summary?.runtimeId).toBe('cli_codex')
   })
 })
