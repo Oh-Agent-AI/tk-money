@@ -1126,6 +1126,12 @@ async function migrateLegacyProxyCredentials(
   console.error('[browser] legacy proxy credential migration did not complete (utility unavailable)')
 }
 
+// macOS：窗口被遮挡时 Chromium 默认暂停渲染（MacWebContentsOcclusion），
+// 可访问性树随之消失、合成点击被吞——屏幕阅读器与自动化工具在遮挡场景全部失效。
+// 在应用就绪前禁用该特性，让窗口保持绘制与可访问性树（真机 2026-12-26：
+// 管家回合与遮挡期间 AX 树 7 次不可读，自动化验收被迫中断）。
+app.commandLine.appendSwitch('disable-features', 'MacWebContentsOcclusion')
+
 void app.whenReady().then(() => {
   const dataDir = join(app.getPath('userData'), 'ade-data')
   const utilityPath = join(__dirname, 'utility.js')
