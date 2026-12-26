@@ -1,4 +1,5 @@
 import { codexContractPrompt, requiresPromptSchema } from './codex-output'
+import { CODEX_QUOTA_EXCEEDED_HINT, isCodexQuotaExceededMessage } from './codex-errors'
 import { codexAuthFailed, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { spawn } from 'node:child_process'
 import {
@@ -1665,8 +1666,8 @@ async function executeStructuredCli<T>(
     if (req.runtimeId === 'cli_codex') {
       const failed = parseNdjsonObjects(stdout).find(event => event.type === 'turn.failed')
       const message = (failed?.error as { message?: unknown } | undefined)?.message
-      if (typeof message === 'string' && /^You['’]ve hit your usage limit\b/i.test(message)) {
-        throw new Error('Codex 账号额度已用完。请在 ChatGPT 用量设置中查看恢复时间，额度恢复后重试原请求。')
+      if (typeof message === 'string' && isCodexQuotaExceededMessage(message)) {
+        throw new Error(CODEX_QUOTA_EXCEEDED_HINT)
       }
     }
     const baseMessage = `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
