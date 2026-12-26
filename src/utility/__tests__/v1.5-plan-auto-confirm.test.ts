@@ -930,7 +930,7 @@ describe('F 计划类宣称的宿主核对', () => {
     const { message } = await runner.run({ projectId, text: '帮我做三张海报', binding: BINDING })
     // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段；
     // 停在计划卡等 CEO 的 propose_plan 回执按 applied 记，事实行写「已生效」加宿主原因（预览 id 动态，钉前后缀）
-    expect(message.text.startsWith(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：已生效（已生成计划预览 plan_`)).toBe(true)
+    expect(message.text.startsWith(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（已生成计划预览 plan_`)).toBe(true)
     expect(message.text.endsWith(`，创建时等待 CEO 确认，当前状态请查看计划卡片）\n\n${PLAN_CLAIM_HOST_NOTE}`)).toBe(true)
     const rows = planClaimAudits(store, projectId)
     expect(rows).toHaveLength(1)
@@ -968,7 +968,7 @@ describe('F 计划类宣称的宿主核对', () => {
     const planReceipt = result.receipts.find((receipt) => receipt.data !== undefined)
     expect(planReceipt?.data).toMatchObject({ autoConfirmed: false, blockedBy: 'confirm_rejected' })
     // 回执事实栏（V1.5 回执事实栏 §5）：自动确认被拒的回执仍按 applied 记，事实行写「已生效」加宿主原因
-    expect(message.text.startsWith(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：已生效（计划未能自动确认（SKU 超出所选范围）`)).toBe(true)
+    expect(message.text.startsWith(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（计划未能自动确认（SKU 超出所选范围）`)).toBe(true)
     expect(message.text.endsWith(`等待 CEO 处理；可修正后重新提交计划）\n\n${PLAN_CLAIM_HOST_NOTE}`)).toBe(true)
     expect(planClaimAudits(drift, projectId)).toHaveLength(1)
     const metadata = JSON.parse(planClaimAudits(drift, projectId)[0]!.metadataJson ?? '{}')
@@ -1014,7 +1014,7 @@ describe('F 计划类宣称的宿主核对', () => {
     })
     const { message } = await runner.run({ projectId, text: '帮我做三张海报', binding: BINDING })
     // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段，无核对说明
-    expect(message.text.startsWith(`计划卡片已发出，等你在计划卡片上确认后再开工。\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：已生效（已生成计划预览 plan_`)).toBe(true)
+    expect(message.text.startsWith(`计划卡片已发出，等你在计划卡片上确认后再开工。\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（已生成计划预览 plan_`)).toBe(true)
     expect(message.text.endsWith('，创建时等待 CEO 确认，当前状态请查看计划卡片）')).toBe(true)
     expect(message.text).not.toContain('【宿主核对】')
     expect(planClaimAudits(store, projectId)).toHaveLength(0)

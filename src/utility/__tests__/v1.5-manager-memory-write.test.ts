@@ -647,7 +647,7 @@ describe('F 记忆类宣称的宿主核对', () => {
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING, turnId: 'turn-f1' })
     // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段
     expect(message.text).toBe(
-      `已记住，以后周报都用中文。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：已生效（已登记记忆提案，等待 CEO 确认）\n\n${MEMORY_CLAIM_HOST_NOTE}`
+      `已记住，以后周报都用中文。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）\n\n${MEMORY_CLAIM_HOST_NOTE}`
     )
     const rows = memoryClaimAudits(store, projectId)
     expect(rows).toHaveLength(1)
@@ -743,7 +743,7 @@ describe('F 记忆类宣称的宿主核对', () => {
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING })
     // 回执事实栏（V1.5 回执事实栏 §5）：本回合有动作回执时叙述后面多出【本回合宿主记录】一段
     expect(message.text).toBe(
-      `我把这条放进了待办，等你确认。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：已生效（已登记记忆提案，等待 CEO 确认）`
+      `我把这条放进了待办，等你确认。\n\n【本回合宿主记录】\n- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）`
     )
     expect(memoryClaimAudits(store, projectId)).toHaveLength(0)
   })
@@ -771,7 +771,7 @@ describe('F 记忆类宣称的宿主核对', () => {
     // 回执事实栏（V1.5 回执事实栏 §5）：事实栏插在叙述之后、三条核对说明之前；
     // 计划被拒的回执行在前（按提交顺序），登记待确认的记忆回执行在后，说明顺序仍是成员、计划、记忆
     expect(tail.startsWith(`\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：未执行（提案未通过宿主校验`)).toBe(true)
-    expect(tail).toContain(`- propose_memory → ${projectId}：已生效（已登记记忆提案，等待 CEO 确认）`)
+    expect(tail).toContain(`- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）`)
     expect(tail.endsWith(`\n\n${MEMBER_CLAIM_HOST_NOTE}\n\n${PLAN_CLAIM_HOST_NOTE}\n\n${MEMORY_CLAIM_HOST_NOTE}`)).toBe(true)
     const memberAt = tail.indexOf(MEMBER_CLAIM_HOST_NOTE)
     const planAt = tail.indexOf(PLAN_CLAIM_HOST_NOTE)

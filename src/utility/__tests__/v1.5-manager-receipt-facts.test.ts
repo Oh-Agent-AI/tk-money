@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { RuntimeBinding } from '../../shared/contracts'
-import type { ManagerActionProposal, ManagerActionReceipt, ManagerTurn } from '../../shared/manager-contracts'
+import type { ManagerActionProposal, ManagerActionReceipt, ManagerPlanProposal, ManagerTurn } from '../../shared/manager-contracts'
 import { SCHEMA_VERSION } from '../../utility/db/schema'
 import { sessionAdapterConfigDigest } from '../../utility/agent-session/session-adapter-verification'
 import {
@@ -355,7 +355,7 @@ describe('A 渲染（回合级 renderTurnMessage）', () => {
     })
     const { message } = await runner.run({ projectId, text: '以后周报用中文', binding: BINDING })
     const factsAt = message.text.indexOf('【本回合宿主记录】')
-    const factsLineAt = message.text.indexOf(`- propose_memory → ${projectId}：已生效（已登记记忆提案，等待 CEO 确认）`)
+    const factsLineAt = message.text.indexOf(`- propose_memory → ${projectId}：等你确认（已登记记忆提案，等待 CEO 确认）`)
     const questionsAt = message.text.indexOf('【需要你确认】')
     const noteAt = message.text.indexOf(MEMORY_CLAIM_HOST_NOTE)
     expect(message.text.startsWith('已记住，以后周报都用中文。\n\n【本回合宿主记录】')).toBe(true)
@@ -384,6 +384,83 @@ describe('A 渲染（回合级 renderTurnMessage）', () => {
     expect(message.text).not.toContain('act-a12')
     expect(message.text).toContain('【本回合宿主记录】')
     expect(message.text).toContain(`- propose_memory → ${projectId}：已生效（`)
+  })
+
+  it('A13 账本记 applied、事情还等 CEO 拍板的三类：状态词是「等你确认」；真正生效的照「已生效」', () => {
+    const proposals: ManagerActionProposal[] = [
+      {
+        actionId: 'act-approval',
+        targetRef: 'proj_facts',
+        expectedVersion: 0,
+        reason: '请求追加预算',
+        action: { kind: 'request_approval', payload: { subject: '追加预算', detail: '本月费用超支' } }
+      },
+      {
+        actionId: 'act-plan-wait',
+        targetRef: 'proj_facts',
+        expectedVersion: 0,
+        reason: '提交计划',
+        action: { kind: 'propose_plan', payload: { summary: '测试计划', items: [] } as ManagerPlanProposal }
+      },
+      {
+        actionId: 'act-plan-auto',
+        targetRef: 'proj_facts',
+        expectedVersion: 0,
+        reason: '提交计划',
+        action: { kind: 'propose_plan', payload: { summary: '测试计划', items: [] } as ManagerPlanProposal }
+      },
+      {
+        actionId: 'act-memory-wait',
+        targetRef: 'proj_facts',
+        expectedVersion: 0,
+        reason: '建议写入记忆',
+        action: { kind: 'propose_memory', payload: { content: '周报用中文', rationale: '统一格式' } }
+      },
+      {
+        actionId: 'act-memory-written',
+        targetRef: 'proj_facts',
+        expectedVersion: 0,
+        reason: '写入记忆',
+        action: { kind: 'propose_memory', payload: { content: '周报用中文', rationale: '统一格式' } }
+      },
+      {
+        actionId: 'act-memory-dup',
+        targetRef: 'proj_facts',
+        expectedVersion: 0,
+        reason: '写入记忆',
+        action: { kind: 'propose_memory', payload: { content: '周报用中文', rationale: '统一格式' } }
+      }
+    ]
+    const text = renderTurnActionFactsSection(
+      [
+        receipt('act-approval', 'applied', { reason: '已向 CEO 提交审批请求：追加预算' }),
+        receipt('act-plan-wait', 'applied', { reason: '已生成计划预览', data: { autoConfirmed: false } }),
+        receipt('act-plan-auto', 'applied', { reason: '计划已自动确认并开始执行', data: { autoConfirmed: true } }),
+        receipt('act-memory-wait', 'applied', { reason: '已登记记忆提案，等待 CEO 确认' }),
+        receipt('act-memory-written', 'applied', {
+          reason: '已写入项目记忆',
+          data: { kind: 'memory_write', written: true, memoryId: 'mem_1' }
+        }),
+        receipt('act-memory-dup', 'applied', {
+          reason: '这条记忆已在项目记忆中',
+          data: { kind: 'memory_write', written: false, duplicateOf: 'mem_1' }
+        })
+      ],
+      [stepWithActions(proposals)]
+    )
+    const lines = text.split('\n')
+    expect(lines[1]).toBe('- request_approval → proj_facts：等你确认（已向 CEO 提交审批请求：追加预算）')
+    expect(lines[2]).toBe('- propose_plan → proj_facts：等你确认（已生成计划预览）')
+    expect(lines[3]).toBe('- propose_plan → proj_facts：已生效（计划已自动确认并开始执行）')
+    expect(lines[4]).toBe('- propose_memory → proj_facts：等你确认（已登记记忆提案，等待 CEO 确认）')
+    expect(lines[5]).toBe('- propose_memory → proj_facts：已生效（已写入项目记忆）')
+    expect(lines[6]).toBe('- propose_memory → proj_facts：已生效（这条记忆已在项目记忆中）')
+    // 查不到提案时无从判断种类：只按回执状态写，标签退回「动作 {actionId}」
+    const orphan = renderTurnActionFactsSection(
+      [receipt('act-orphan', 'applied', { reason: '已向 CEO 提交审批请求' })],
+      []
+    )
+    expect(orphan).toContain('- 动作 act-orphan：已生效（已向 CEO 提交审批请求）')
   })
 })
 

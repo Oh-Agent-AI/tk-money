@@ -458,14 +458,38 @@ const FACTS_LINE_MAX_CHARS = 400
 /** 事实栏最多列出的动作回执行数；超出的写「另有 N 条未列出」 */
 const FACTS_MAX_LINES = 20
 
+const AWAITING_CEO_WORD = '等你确认'
+
 function truncateForFacts(text: string, maxChars: number): string {
   return text.length > maxChars ? text.slice(0, maxChars) + '…' : text
 }
 
-/** 状态词（规格 §2.1 的表）；唯一的「等待」是停用成员等在跑的回合结束（data.outcome === 'waiting'） */
-function receiptFactsStatusWord(receipt: ManagerActionReceipt): string {
+/**
+ * 回执记的是「提案已登记」，事情本身还等 CEO 拍板——账本按 applied 记，但对 CEO 来说还没定。
+ * 只看结构化字段，不解析原因文本：审批请求本身就是请 CEO 决定；计划没有自动确认
+ * （data.autoConfirmed 为假）时停在计划卡；记忆提案的数据里没有 memory_write（写入与去重都带），
+ * 说明只是登记了待确认的提案。其它动作不在此列，照「已生效」写。
+ */
+function appliedButAwaitingCeo(receipt: ManagerActionReceipt, kind: string | undefined): boolean {
+  const data =
+    typeof receipt.data === 'object' && receipt.data !== null
+      ? (receipt.data as Record<string, unknown>)
+      : {}
+  if (kind === 'request_approval') return true
+  if (kind === 'propose_plan') return data.autoConfirmed === false
+  if (kind === 'propose_memory') return data.kind !== 'memory_write'
+  return false
+}
+
+/**
+ * 状态词（规格 §2.1 的表）：applied 里有两类不是「已生效」——等 CEO 拍板的提案、
+ * 等在跑的回合结束才生效的停用（data.outcome === 'waiting'）。kind 是按 actionId 回查到的提案种类，
+ * 查不到提案时为 undefined。
+ */
+function receiptFactsStatusWord(receipt: ManagerActionReceipt, kind?: string): string {
   switch (receipt.status) {
     case 'applied': {
+      if (appliedButAwaitingCeo(receipt, kind)) return AWAITING_CEO_WORD
       const outcome =
         typeof receipt.data === 'object' && receipt.data !== null
           ? (receipt.data as { outcome?: unknown }).outcome
@@ -473,7 +497,7 @@ function receiptFactsStatusWord(receipt: ManagerActionReceipt): string {
       return outcome === 'waiting' ? '已生效，等在跑的回合结束后生效' : '已生效'
     }
     case 'approval_required':
-      return '等你确认'
+      return AWAITING_CEO_WORD
     case 'rejected':
       return '未执行'
     case 'conflict':
@@ -525,7 +549,7 @@ export function renderTurnActionFactsSection(
   for (const receipt of [...receipts, ...steps.flatMap((step) => step.receipts)]) {
     if (seenActionIds.has(receipt.actionId)) continue
     seenActionIds.add(receipt.actionId)
-    const statusWord = receiptFactsStatusWord(receipt)
+    const statusWord = receiptFactsStatusWord(receipt, labels.get(receipt.actionId)?.kind)
     if (statusWord === '') continue
     const proposal = labels.get(receipt.actionId)
     const label = proposal ? `${proposal.kind} → ${proposal.targetRef}` : `动作 ${receipt.actionId}`
