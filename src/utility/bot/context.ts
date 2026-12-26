@@ -19,6 +19,7 @@ import type { SqlRow } from '../db/store-shared'
 import { getManagerAuthorityBotProfile } from '../members/identity'
 import { scoreKeyResults } from '../okr/scoring'
 import { renderMemoryPromptSection, selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
+import { openingBriefText } from './opening-brief'
 import {
   audienceReadableInTurn,
   parseMessageAudience,
@@ -82,8 +83,11 @@ export interface ConversationContext {
   recentOmittedEarlier: boolean
   /** 这次带的是第一回合的摘录（不是一次性调用的固定窗口）：渲染时写明这是新会话、之前的内容以它为准 */
   recentIsExcerpt: boolean
-  /** 上一段对话的摘要（spec 5.4）：最近一条由 Agent 生成的摘要；只在第一回合且做过摘要时才有 */
-  previousSummary: string | null
+  /**
+   * 开场简报（会话上下文注入规格 §6.7）：第一回合（摘录模式）由宿主从库里现取的索引，
+   * 取代退役的「上一段对话的摘要」；其它模式为 null。库里已有的旧摘要行不再注入。
+   */
+  openingBrief: string | null
   recentMessages: Array<{ role: BotMessage['role']; text: string }>
   /** 用户主动关联到项目聊天的 Agent 会话；每次读取只包含未撤销的关联。 */
   associatedSessionSummaries: string[]
@@ -129,13 +133,12 @@ interface RecentExcerpt {
   messages: Array<{ role: BotMessage['role']; text: string }>
   /** 预算用完时更早的对话没带到 */
   omittedEarlier: boolean
-  /** 最近一条由 Agent 生成的摘要（kind = 'summary' 且 generatedBy 非空） */
-  previousSummary: string | null
 }
 
 /**
- * 第一回合的原文摘录（spec 5.3 / 5.4）：取最近的对话，至少 20 条，合计不超过 8000 字；
- * 20 条没用完预算就继续往前取。系统发出的卡片和报告照旧算在内，summary 行除外。
+ * 第一回合的原文摘录（spec 5.3）：取最近的对话，至少 20 条，合计不超过 8000 字；
+ * 20 条没用完预算就继续往前取。系统发出的卡片和报告照旧算在内，summary 行除外
+ * （旧摘要行保留在库里、仍可被检索，但不再进摘录、也不再注入提示词，§6.7）。
  * 按固定页宽从新往旧翻页（listBotMessages 的 offset），不用扩大 limit 再切片：
  * 那样新增的旧消息在数组前端，切片会一直重复读到最新的消息。
  */
@@ -171,32 +174,8 @@ export function collectRecentExcerpt(
     if (omittedEarlier || page.length < EXCERPT_PAGE_SIZE) break
   }
 
-  // 摘要在摘录预算之外也要找到：从最新往旧找第一条成功生成的摘要（spec 5.4）
-  const previousSummary = findLatestSuccessfulSummary(store, projectId, audience)
-
   messages.reverse()
-  return { messages, omittedEarlier, previousSummary }
-}
-
-/** 从最新的往前找第一条由 Agent 成功生成的摘要；找不到返回 null */
-export function findLatestSuccessfulSummary(
-  store: AdeStore,
-  projectId: string,
-  turnAudience?: MessageAudience | null
-): string | null {
-  const audience = resolveTurnReadAudience(turnAudience)
-  let scanned = 0
-  while (true) {
-    const page = listReadableProjectBotMessages(store, projectId, audience, EXCERPT_PAGE_SIZE, scanned)
-    if (page.length === 0) return null
-    for (let i = page.length - 1; i >= 0; i--) {
-      const message = page[i]
-      if (message.kind === 'summary' && message.generatedBy) {
-        return message.text.trim() || null
-      }
-    }
-    scanned += page.length
-  }
+  return { messages, omittedEarlier }
 }
 
 /**
@@ -334,6 +313,12 @@ export function buildConversationContext(
   const excerpt =
     recentMode === 'excerpt' ? collectRecentExcerpt(store, projectId, turnAudience) : null
   const recentMessages = recentMode === 'window' ? collectRecentWindow(store, projectId, turnAudience) : (excerpt?.messages ?? [])
+  // 开场简报只在第一回合（摘录模式）带（§6.7）：这两条路径不走台账，沿用原有的首回合判定；
+  // 取数出错时 openingBriefText 返回 null，不带（少带一份索引，方向安全）
+  const openingBrief =
+    recentMode === 'excerpt'
+      ? openingBriefText(store, projectId, turnAudience, { hasToolChannel: false })
+      : null
 
   return {
     project: {
@@ -377,7 +362,7 @@ export function buildConversationContext(
     recentIncluded: recentMode !== 'none',
     recentOmittedEarlier: excerpt?.omittedEarlier ?? false,
     recentIsExcerpt: recentMode === 'excerpt',
-    previousSummary: excerpt?.previousSummary ?? null,
+    openingBrief,
     recentMessages,
     associatedSessionSummaries: sessionAssociationPromptContext(store, projectId, turnAudience)
   }
@@ -390,25 +375,13 @@ function describeKr(kr: KeyResult, evaluation: KrEvaluation | undefined): string
   return `- ${kr.title}：目标 ${kr.target}${kr.unit ? ` ${kr.unit}` : ''}，当前 ${actual}，${scoreText}`
 }
 
-/**
- * 上一段摘要一节的文字（spec 5.4）：renderRecentSections 与 Manager 会话路径的首回合
- * （manager-runtime 的 buildPrompt）共用同一份文字，保证两条路径逐字一致。
- */
-export function renderPreviousSummarySection(summary: string): string[] {
-  return [
-    '【上一段对话的摘要】',
-    '以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准',
-    summary
-  ]
-}
-
-/** 上一段摘要与最近对话两节（spec 5.4 / 5.1）；renderContextAsText 与动作模式的摘录渲染共用 */
+/** 开场简报与最近对话两节（§6.7 / spec 5.1）；renderContextAsText 与动作模式的摘录渲染共用 */
 function renderRecentSections(ctx: ConversationContext): string[] {
   const lines: string[] = []
 
-  // 上一段对话的摘要（spec 5.4）：只进第一回合，前缀写明仅供参考
-  if (ctx.previousSummary) {
-    lines.push(...renderPreviousSummarySection(ctx.previousSummary))
+  // 开场简报（§6.7）：只进第一回合，宿主从库里现取的索引；旧摘要行不再注入
+  if (ctx.openingBrief) {
+    lines.push(ctx.openingBrief)
   }
 
   // 常驻会话的后续回合不带最近对话（原生会话里已有，spec 5.1）
