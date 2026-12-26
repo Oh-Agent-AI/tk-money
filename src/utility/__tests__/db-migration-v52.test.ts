@@ -299,7 +299,7 @@ function inviteDirectMemberRow(db: DatabaseSync, projectId: string, displayName:
 
 describe('数据库迁移 v52 team_member_authority_v52（真实 SQLite v51→v52 双次启动与 U10）', () => {
   it('v51 含 JSON/重名/停用/损坏JSON/受限工单/私聊升级两次：授权集合100%不变、快照回填、备份完整、零投递零模型', () => {
-    expect(SCHEMA_VERSION).toBe(59)
+    expect(SCHEMA_VERSION).toBe(60)
     const f = buildRealV51Database()
     const backupPath = `${f.dbPath}.before-team-member-authority-v52.sqlite`
     expect(existsSync(backupPath)).toBe(false)
@@ -308,7 +308,7 @@ describe('数据库迁移 v52 team_member_authority_v52（真实 SQLite v51→v5
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new Store(f.dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 59 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 60 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 52').get())
           .toEqual({ name: 'team_member_authority_v52' })
         expect(Number((store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE version = 52').get() as { n: number }).n)).toBe(1)

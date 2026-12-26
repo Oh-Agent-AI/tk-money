@@ -441,7 +441,7 @@ describe('A 任务卡评论唤醒管家', () => {
 
 describe('E 任务卡评论不变量', () => {
   it('E1 SCHEMA_VERSION 仍是 59，本包不升 schema', () => {
-    expect(SCHEMA_VERSION).toBe(59)
+    expect(SCHEMA_VERSION).toBe(60)
   })
 
   it('E2 团队工具不进会话适配器指纹：configDigest 与不含团队工具的名单一致；公式对名单敏感', () => {

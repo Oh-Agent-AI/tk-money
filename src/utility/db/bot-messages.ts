@@ -7,8 +7,9 @@ import type {
   PlanPreview
 } from '../../shared/contracts'
 import { parseMessageAudience, type MessageAudience } from '../../shared/orchestrator-audience'
-import { newId, nowIso, parseJsonArray, type SqlRow } from './store-shared'
+import { newId, nowIso, parseJsonArray, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { syncContextIndexForBotMessageRow } from '../search/context-index'
 
 export function rowToBotMessage(row: SqlRow): BotMessage {
   return {
@@ -66,33 +67,46 @@ export function createBotMessage(store: AdeStore, input: CreateBotMessageInput):
   const audience = input.audience ?? 'private'
   const conversationKey = input.conversationKey === undefined ? null : input.conversationKey
 
-  store.db
-    .prepare(
-      `INSERT INTO bot_messages (
-        id, project_id, role, kind, text, plan_json, pre_flight_json,
-        actions_json, task_id, run_id, retro_id, generated_by, created_at,
-        conversation_key, audience
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      id,
-      input.projectId,
-      input.role,
-      input.kind,
-      input.text ?? '',
-      input.plan ? JSON.stringify(input.plan) : null,
-      input.preFlight && input.preFlight.length > 0 ? JSON.stringify(input.preFlight) : null,
-      input.actions && input.actions.length > 0 ? JSON.stringify(input.actions) : null,
-      input.taskId ?? null,
-      input.runId ?? null,
-      input.retrospectiveId ?? null,
-      input.generatedBy ?? null,
-      createdAt,
-      conversationKey,
-      audience
-    )
-
-  return getBotMessage(store, id)!
+  // 消息与检索索引同事务写入（规格 §6.8）；只索引项目聊天里的行（sync 内部判定）
+  const created = withTransaction(store, () => {
+    store.db
+      .prepare(
+        `INSERT INTO bot_messages (
+          id, project_id, role, kind, text, plan_json, pre_flight_json,
+          actions_json, task_id, run_id, retro_id, generated_by, created_at,
+          conversation_key, audience
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.role,
+        input.kind,
+        input.text ?? '',
+        input.plan ? JSON.stringify(input.plan) : null,
+        input.preFlight && input.preFlight.length > 0 ? JSON.stringify(input.preFlight) : null,
+        input.actions && input.actions.length > 0 ? JSON.stringify(input.actions) : null,
+        input.taskId ?? null,
+        input.runId ?? null,
+        input.retrospectiveId ?? null,
+        input.generatedBy ?? null,
+        createdAt,
+        conversationKey,
+        audience
+      )
+    const message = getBotMessage(store, id)!
+    syncContextIndexForBotMessageRow(store, {
+      id: message.id,
+      project_id: message.projectId,
+      text: message.text,
+      audience: message.audience,
+      created_at: message.createdAt,
+      task_id: message.taskId,
+      conversation_key: conversationKey
+    })
+    return message
+  })
+  return created
 }
 
 export function getBotMessage(store: AdeStore, messageId: string): BotMessage | null {

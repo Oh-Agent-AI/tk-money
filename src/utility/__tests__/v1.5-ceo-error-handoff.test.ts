@@ -494,7 +494,7 @@ describe('V1.5 交接视图不再误报管家模型调用', () => {
 
 describe('V1.5 不变量', () => {
   it('D2 schema 不升、会话适配器指纹的输入名单不变', () => {
-    expect(SCHEMA_VERSION).toBe(59)
+    expect(SCHEMA_VERSION).toBe(60)
     // 钉住摘要的负载格式：换了输入名单或拼装方式，这个值就会变
     expect(sessionAdapterConfigDigest({ mcpToolNames: ['probe_tool_a', 'probe_tool_b'] }))
       .toBe('sha256:f4540485011fa692af6c6fe92dd25ab170ba6385d5e21aef5e0ca3c0c08b43ab')

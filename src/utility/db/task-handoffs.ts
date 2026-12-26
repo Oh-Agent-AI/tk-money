@@ -12,6 +12,7 @@ import { getTasksStopSummary } from './stop-block-guard'
 import { taskQualitySummary } from './task-quality'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { syncContextIndexForHandoffRow } from '../search/context-index'
 
 export interface BuildTaskHandoffOptions {
   eventId?: string
@@ -419,6 +420,10 @@ export function recordTaskHandoff(store: AdeStore, input: RecordTaskHandoffInput
       .get(taskId, view.dedupKey) as SqlRow | undefined
     if (existing) return rowToRecord(store, existing)
     const now = nowIso()
+    const supersededRows = store.db.prepare(`
+      SELECT id FROM task_handoffs
+       WHERE project_id = ? AND task_id = ? AND status = 'current'
+    `).all(projectId, taskId) as SqlRow[]
     store.db.prepare(`
       UPDATE task_handoffs
          SET status = 'superseded', invalid_reason = COALESCE(invalid_reason, ?)
@@ -443,6 +448,25 @@ export function recordTaskHandoff(store: AdeStore, input: RecordTaskHandoffInput
       JSON.stringify({ ...view, generatedAt: now }),
       now
     )
+    // 交接与检索索引同事务写入（规格 §6.8）：新 current 进索引，被取代的旧行撤出索引（§6.5）
+    for (const row of supersededRows) {
+      syncContextIndexForHandoffRow(store, {
+        id: String(row.id),
+        project_id: projectId,
+        task_id: taskId,
+        snapshot_json: row.snapshot_json == null ? null : String(row.snapshot_json),
+        created_at: String(row.created_at),
+        status: 'superseded'
+      })
+    }
+    syncContextIndexForHandoffRow(store, {
+      id,
+      project_id: projectId,
+      task_id: taskId,
+      snapshot_json: JSON.stringify({ ...view, generatedAt: now }),
+      created_at: now,
+      status: 'current'
+    })
     return rowToRecord(store, store.db.prepare('SELECT * FROM task_handoffs WHERE id = ?').get(id) as SqlRow)
   })
 }

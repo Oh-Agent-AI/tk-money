@@ -7,10 +7,12 @@ import {
   DEFAULT_BOT_TAGLINE
 } from '../../shared/bot-profile'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
+import { backfillContextIndex, ensureContextSearchTable } from '../search/context-index'
+import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 59
+export const SCHEMA_VERSION = 60
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3151,6 +3153,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateMemberWorkBriefV59(db)
     }
+  },
+  {
+    version: 60,
+    name: 'context_search_index_v60',
+    up: (db) => {
+      migrateContextSearchIndexV60(db)
+    }
   }
 ]
 
@@ -3300,6 +3309,18 @@ function migrateMemberExecutionPauseActionV58(db: DatabaseSync): void {
 // 迁移前已收口的旧行没有简报，界面上不显示简报卡、看板不计数，也不回填。
 function migrateMemberWorkBriefV59(db: DatabaseSync): void {
   addColumnIfMissing(db, 'member_work_turns', 'brief_json', 'TEXT')
+}
+
+// v60：会话上下文检索的 FTS5 索引表（规格 §6.1/§6.8）。源表是唯一事实，索引只用于查找：
+// 建表后从六个源表全量回填，版本键（分词方案标识）记进 app_settings，方案变了全量重建。
+// 回填在迁移自己的事务里完成（applyMigrations 以 BEGIN 包住每个迁移）。
+function migrateContextSearchIndexV60(db: DatabaseSync): void {
+  ensureContextSearchTable(db)
+  backfillContextIndex(db)
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  ).run('contextIndexVersion', CONTEXT_TOKENIZER_ID, new Date().toISOString())
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -3734,7 +3755,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 56, suffix: 'member-work-turns-v56' },
       { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' },
       { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' },
-      { exists: hasSchema, version: 59, suffix: 'member-work-brief-v59' }
+      { exists: hasSchema, version: 59, suffix: 'member-work-brief-v59' },
+      { exists: hasSchema, version: 60, suffix: 'context-search-index-v60' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
