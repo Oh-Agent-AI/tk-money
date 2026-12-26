@@ -22,7 +22,7 @@ const LISTED_LIMIT = 20 // 「已批准经验」的既有条数上限
 const RELATED_LIMIT = 3 // 代查最多附的条数
 const RELATED_ENTRY_CHARS = 200 // 每条内容的字数上限（按码点计）
 const RELATED_TOTAL_CHARS = 800 // 代查内容的合计字符上限
-const RELATED_HEADING_FRAGMENT = '与这条消息最相关的几条如下'
+const RELATED_HEADING_FRAGMENT = '与这条消息最相关'
 
 const REPO_SKILLS_DIR = path.resolve(__dirname, '../../..', 'skills')
 
@@ -117,7 +117,7 @@ describe('记忆超窗的宿主代查', () => {
     expect(ctx.learning.relatedMemories.remainingCount).toBe(1)
 
     const text = renderManagementContextAsText(ctx)
-    expect(text).toContain('另有 1 条更早的没有带，与这条消息最相关的几条如下：')
+    expect(text).toContain('另有 1 条更早的记忆没有带，与这条消息最相关的 2 条如下：')
     expect(text).toContain('- （CEO 交代，2026-11-02T00:00:00.000Z）黑曜石摆件补货经验')
     expect(text).toContain('- （CEO 交代，2026-11-01T00:00:00.000Z）摆件礼盒的发货经验')
     // 代查附在「已批准经验」列表之后
@@ -156,6 +156,34 @@ describe('记忆超窗的宿主代查', () => {
       mediumContent('丁')
     ])
     expect(ctx.learning.relatedMemories.remainingCount).toBe(3)
+    // 已批准的复盘经验在代查里的标签是「复盘经验」，日期写法与列表行一致
+    expect(renderManagementContextAsText(ctx)).toContain(
+      `- （复盘经验，2026-11-06T00:00:00.000Z）${longContent.slice(0, RELATED_ENTRY_CHARS - 1)}…`
+    )
+  })
+
+  it('W1 命中多的排在前面，哪怕它更旧：排序按命中数，不按新旧', () => {
+    createMemoriesWithHeldOut([
+      { content: '黑曜石摆件补货要先问供应商', createdAt: '2026-11-01T00:00:00.000Z' }, // 命中 4 个查询词，最旧
+      { content: '摆件礼盒的发货经验', createdAt: '2026-11-05T00:00:00.000Z' } // 命中 1 个，最新
+    ])
+    const ctx = buildManagementContext(store, projectId, { relatedQuery: '黑曜石摆件' })
+    expect(ctx.learning.relatedMemories.items.map((item) => item.content)).toEqual([
+      '黑曜石摆件补货要先问供应商',
+      '摆件礼盒的发货经验'
+    ])
+  })
+
+  it('W1 被挡在外面的全部附上时不写「另有 0 条」', () => {
+    createMemoriesWithHeldOut([
+      { content: '黑曜石摆件补货经验', createdAt: '2026-11-01T00:00:00.000Z' }
+    ])
+    const ctx = buildManagementContext(store, projectId, { relatedQuery: '黑曜石摆件要不要补货' })
+    expect(ctx.learning.relatedMemories.remainingCount).toBe(0)
+    const text = renderManagementContextAsText(ctx)
+    expect(text).toContain('更早的记忆共 1 条，都与这条消息相关，一并列在下面：')
+    expect(text).not.toContain('另有 0 条')
+    expect(text).toContain('- （CEO 交代，2026-11-01T00:00:00.000Z）黑曜石摆件补货经验')
   })
 
   it('W2 不超过上限、没有触发文字或一条都不命中时不附，提示词逐字不变', () => {
@@ -257,7 +285,9 @@ describe('记忆超窗的宿主代查', () => {
     )
     expect(withQuery.ok).toBe(true)
     const result = (withQuery as { ok: true; result: GetProjectStateResult }).result
-    expect(result.text).toContain(RELATED_HEADING_FRAGMENT)
+    // 被挡在外面的只有这一条且命中：全部附上，行文是「一并列在下面」
+    expect(result.text).toContain('更早的记忆共 1 条，都与这条消息相关，一并列在下面：')
+    expect(result.text).toContain('- （CEO 交代，2026-11-01T00:00:00.000Z）黑曜石摆件补货经验')
     expect(result.context.learning.relatedMemories.items.map((item) => item.content)).toEqual([
       '黑曜石摆件补货经验'
     ])
@@ -294,7 +324,7 @@ describe('记忆超窗的宿主代查', () => {
       text: '黑曜石摆件要不要补货',
       skillsDir: REPO_SKILLS_DIR
     })
-    expect(withHit.prompt).toContain('另有 1 条更早的没有带，与这条消息最相关的几条如下：')
+    expect(withHit.prompt).toContain('另有 1 条更早的记忆没有带，与这条消息最相关的 1 条如下：')
     expect(withHit.prompt).toContain('- （CEO 交代，2026-11-01T00:00:00.000Z）黑曜石摆件补货经验')
 
     const withoutHit = buildManagerPrompt({

@@ -1684,12 +1684,16 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
   } else {
     lines.push('- （暂无）')
   }
-  // 记忆代查（V1.5 会话上下文期二 §6.6）：只在真的有记忆被挡在外面且命中触发文字时才附这一段
-  if (ctx.learning.relatedMemories.items.length > 0) {
+  // 记忆代查（V1.5 会话上下文期二 §6.6）：只在真的有记忆被挡在外面且命中触发文字时才附这一段。
+  // 还有没带出来的就写明剩几条；被挡在外面的全部附上了就不写「另有 0 条」。
+  const related = ctx.learning.relatedMemories
+  if (related.items.length > 0) {
     lines.push(
-      `另有 ${ctx.learning.relatedMemories.remainingCount} 条更早的没有带，与这条消息最相关的几条如下：`
+      related.remainingCount > 0
+        ? `另有 ${related.remainingCount} 条更早的记忆没有带，与这条消息最相关的 ${related.items.length} 条如下：`
+        : `更早的记忆共 ${related.items.length} 条，都与这条消息相关，一并列在下面：`
     )
-    for (const memory of ctx.learning.relatedMemories.items) {
+    for (const memory of related.items) {
       const label = memory.kind === 'ceo_instruction' ? 'CEO 交代' : '复盘经验'
       lines.push(`- （${label}，${memory.createdAt}）${memory.content}`)
     }
