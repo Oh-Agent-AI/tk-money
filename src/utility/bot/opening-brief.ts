@@ -53,13 +53,23 @@ export const BRIEF_TASK_BRIEF_CLAUSE_CHARS = 80
 export const BRIEF_TASK_COMMENT_CLAUSE_CHARS = 60
 /** 否决理由一句的截断（同上，取 120 字） */
 export const BRIEF_REJECTED_REASON_CHARS = 120
+/**
+ * 各行里的标题（经营目标、Sprint 目标、任务、审批、成员工作回合）的截断（§6.7 没定数值）。
+ * 标题在库里没有长度上限，不截的话一个长标题就能把后面的节挤出 4,000 字符。取 80 字。
+ */
+export const BRIEF_TITLE_CHARS = 80
 
 /** 有 MCP 工具通道时的末行（§6.7 的表原文） */
-const BRIEF_END_LINE_WITH_TOOLS =
+export const BRIEF_END_LINE_WITH_TOOLS =
   '以上是宿主从记录里整理的索引；细节用 ade_context_search、ade_context_read 查，更早的聊天用 ade_team_read_messages 翻。'
-/** 没有工具通道的兜底车道的末行（§6.7：末行改成指向只读查询） */
-const BRIEF_END_LINE_FALLBACK =
-  '以上是宿主从记录里整理的索引；细节用只读查询 reads 查（tool = search_resources），更早的聊天也在项目对话记录里。'
+/**
+ * 没有工具通道的兜底车道的末行（§6.7：末行改成指向只读查询）。信封车道里模型只能提交 reads，
+ * 能点的就是下面这几个；更早的聊天在这条车道上确实取不到，照实说。
+ */
+export const BRIEF_END_LINE_FALLBACK =
+  '以上是宿主从记录里整理的索引；细节用只读查询 reads 查（get_project_state、get_task_briefs、get_task_discussion、search_resources）；更早的聊天这条车道查不了，缺了就照实说。'
+/** 全量超限、后面的行没有带全时加在末行之前的一句 */
+export const BRIEF_TRUNCATED_NOTICE = '（简报到了长度上限，后面的条目没有带全。）'
 
 /** 简报的一节：标题不带括号（渲染时统一加【】），行数为空时整节省略（§11 L2） */
 export interface OpeningBriefSection {
@@ -99,12 +109,14 @@ function objectiveSection(store: AdeStore, projectId: string): OpeningBriefSecti
   const objective = store.getActiveObjective(projectId) ?? store.getLatestClosedObjective(projectId)
   if (objective) {
     lines.push(
-      `- 经营目标 ${objective.id}：${objective.title}（${objective.cycleStart} 至 ${objective.cycleEnd}${objective.status === 'closed' ? '，已关闭' : ''}）`
+      `- 经营目标 ${objective.id}：${clampChars(objective.title, BRIEF_TITLE_CHARS)}（${objective.cycleStart} 至 ${objective.cycleEnd}${objective.status === 'closed' ? '，已关闭' : ''}）`
     )
   }
   const sprint = store.getActiveSprint(projectId)
   if (sprint) {
-    lines.push(`- 当前 Sprint ${sprint.id}：${sprint.name}（${sprint.startDate} 至 ${sprint.endDate}）：${sprint.goal}`)
+    lines.push(
+      `- 当前 Sprint ${sprint.id}：${clampChars(sprint.name, BRIEF_TITLE_CHARS)}（${sprint.startDate} 至 ${sprint.endDate}）：${clampChars(sprint.goal, BRIEF_TITLE_CHARS)}`
+    )
   }
   if (lines.length === 0) return null
   return { title: '目标与周期', lines: lines.slice(0, BRIEF_OBJECTIVE_MAX_LINES) }
@@ -181,7 +193,9 @@ function taskSection(store: AdeStore, projectId: string): OpeningBriefSection | 
       (task.assigneeMemberId ? roster.nameById.get(task.assigneeMemberId) : undefined) ??
       task.assignee ??
       '未指定'
-    const parts = [`- [${task.status}] ${task.id}「${task.title}」执行人：${assigneeName}`]
+    const parts = [
+      `- [${task.status}] ${task.id}「${clampChars(task.title, BRIEF_TITLE_CHARS)}」执行人：${clampChars(assigneeName, 40)}`
+    ]
     if (task.blockedReason) parts.push(`阻塞：${clampChars(task.blockedReason, 60)}`)
     const briefRow = listBriefRowsForTask(store, task.id, 1)[0]
     const briefClause = briefRow ? taskBriefClause(briefRow) : null
@@ -206,15 +220,15 @@ function pendingSection(store: AdeStore, projectId: string, turnAudience: Messag
   const tasks = store.listTasks(projectId)
   for (const task of tasks.filter((task) => task.status === 'needs_you')) {
     const reason = task.blockedReason ? `：${clampChars(task.blockedReason, 60)}` : ''
-    lines.push(`- 任务等你处理 ${task.id}「${task.title}」${reason}`)
+    lines.push(`- 任务等你处理 ${task.id}「${clampChars(task.title, BRIEF_TITLE_CHARS)}」${reason}`)
   }
   for (const turn of listUnconfirmedMemberWorkTurns(store, projectId)) {
     const taskRef = turn.taskId ? `，任务 ${turn.taskId}` : ''
-    lines.push(`- 成员工作回合待确认 ${turn.id}（${turn.title}${taskRef}）`)
+    lines.push(`- 成员工作回合待确认 ${turn.id}（${clampChars(turn.title, BRIEF_TITLE_CHARS)}${taskRef}）`)
   }
   if (turnAudience === 'control' || turnAudience === 'private') {
     for (const approval of store.listApprovals(projectId).filter((approval) => approval.status === 'pending')) {
-      lines.push(`- 待审批 ${approval.id}「${approval.title}」（${approval.kind}）`)
+      lines.push(`- 待审批 ${approval.id}「${clampChars(approval.title, BRIEF_TITLE_CHARS)}」（${approval.kind}）`)
     }
   }
   if (lines.length === 0) return null
@@ -307,7 +321,8 @@ function ceoQuoteSection(store: AdeStore, projectId: string, turnAudience: Messa
     totalChars += [...line].length
   }
   if (quotes.length === 0) return null
-  return { title: 'CEO 最近的原话', lines: quotes.reverse() }
+  // 最新的排在最前：全量超限时渲染层从最后一行起少带，被少带的是更旧的几条
+  return { title: 'CEO 最近的原话', lines: quotes }
 }
 
 /**
@@ -337,21 +352,41 @@ export function buildOpeningBrief(
 
 // ==================== 渲染 ====================
 
+/** 按字（码点）计的长度：各处上限都是这个口径 */
+function charCount(text: string): number {
+  return [...text].length
+}
+
 /**
  * 把简报渲染成一段提示词：全文以「【开场简报】」开头，节标题自定；空节不渲染，
- * 末行按有没有工具通道给两种写法（§6.7）。全文截到 OPENING_BRIEF_MAX_CHARS 以内。
+ * 末行按有没有工具通道给两种写法（§6.7）。全量不超过 OPENING_BRIEF_MAX_CHARS：超限时
+ * 从最后一行起整行少带（一个节的行去光连标题一起去），末行之前加一句说明，末行永远保留。
+ * 节表自下而上去，先少带的是 CEO 原话与预算（对话窗口里有最近的消息，预算别处也拿得到）。
  */
 export function renderOpeningBrief(brief: OpeningBrief, options?: { maxChars?: number }): string {
-  const lines: string[] = ['【开场简报】']
-  for (const section of brief.sections) {
-    if (section.lines.length === 0) continue
-    lines.push(`【${section.title}】`, ...section.lines)
-  }
-  lines.push(brief.hasToolChannel ? BRIEF_END_LINE_WITH_TOOLS : BRIEF_END_LINE_FALLBACK)
-  const text = lines.join('\n')
+  const endLine = brief.hasToolChannel ? BRIEF_END_LINE_WITH_TOOLS : BRIEF_END_LINE_FALLBACK
   const limit = options?.maxChars ?? OPENING_BRIEF_MAX_CHARS
-  const chars = [...text]
-  return chars.length > limit ? chars.slice(0, limit).join('') : text
+  const kept = brief.sections.map((section) => ({ title: section.title, lines: [...section.lines] }))
+  const render = (notice: string | null): string => {
+    const lines: string[] = ['【开场简报】']
+    for (const section of kept) {
+      if (section.lines.length === 0) continue
+      lines.push(`【${section.title}】`, ...section.lines)
+    }
+    if (notice) lines.push(notice)
+    lines.push(endLine)
+    return lines.join('\n')
+  }
+
+  if (charCount(render(null)) <= limit) return render(null)
+  for (let index = kept.length - 1; index >= 0; index -= 1) {
+    while (kept[index]!.lines.length > 0 && charCount(render(BRIEF_TRUNCATED_NOTICE)) > limit) {
+      kept[index]!.lines.pop()
+    }
+  }
+  const text = render(BRIEF_TRUNCATED_NOTICE)
+  // 上限比「标题 + 说明 + 末行」还小（只有测试会传这么小的上限）：照上限硬截
+  return charCount(text) > limit ? [...text].slice(0, limit).join('') : text
 }
 
 /**

@@ -313,13 +313,12 @@ async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotT
     contextKey: orchestratorContextKey(turnAudience)
   }
 
-  // 换引擎后的交接压缩（v1.5 交接压缩 spec §4.1）：对话理解、计划预览、Manager 回合
-  // 都经过这里，第一次打开新运行时的管家会话之前先让旧引擎写交接摘要（或宿主兜底）。
-  // 绝不抛出，这里再兜一层：交接失败只影响摘要行，回合照常打开新会话。
+  // 换引擎的交接边界（会话上下文注入规格 §6.7）：对话理解、计划预览、Manager 回合
+  // 都经过这里，第一次打开新运行时的管家会话之前先记一条审计（只检测与记录，不调模型）。
+  // 绝不抛出，这里再兜一层：交接失败只影响审计边界，回合照常打开新会话。
   try {
     await handoffManagerEngine({
       store: input.store,
-      sessions: input.sessions,
       projectId: input.projectId,
       toRuntimeId: input.binding.runtimeId,
       turnAudience

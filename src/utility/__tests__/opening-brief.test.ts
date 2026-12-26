@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { PlanPreview } from '../../shared/contracts'
+import { MANAGER_READ_TOOL_IDS } from '../../shared/manager-contracts'
 import { projectConversationKey } from '../../shared/orchestrator-audience'
 import {
   BRIEF_CEO_QUOTE_CHARS,
+  BRIEF_END_LINE_FALLBACK,
+  BRIEF_END_LINE_WITH_TOOLS,
   BRIEF_OBJECTIVE_MAX_LINES,
   BRIEF_PENDING_MAX_LINES,
   BRIEF_PLAN_MAX_LINES,
   BRIEF_REJECTED_MAX_LINES,
   BRIEF_TASK_MAX_LINES,
+  BRIEF_TITLE_CHARS,
+  BRIEF_TRUNCATED_NOTICE,
   OPENING_BRIEF_MAX_CHARS,
   buildOpeningBrief,
   openingBriefText,
@@ -263,9 +268,65 @@ describe('开场简报的取数与渲染（§6.7 → L2）', () => {
     for (const title of titles.filter((name) => name !== '预算')) {
       expect(emptyText).not.toContain(`【${title}】`)
     }
-    // 没有工具通道时的末行指向只读查询
-    expect(emptyText).toContain('细节用只读查询 reads 查')
+    // 没有工具通道时的末行指向只读查询：点的都是信封车道里模型真能提交的 reads
+    expect(emptyText.endsWith(BRIEF_END_LINE_FALLBACK)).toBe(true)
     expect(emptyText).not.toContain('ade_context_search')
+    for (const match of BRIEF_END_LINE_FALLBACK.matchAll(/([a-z_]+)/g)) {
+      if (match[1] !== 'reads') expect(MANAGER_READ_TOOL_IDS).toContain(match[1])
+    }
+    // 兜底车道上取不到更早的聊天：末行照实说，不指一个用不上的工具
+    expect(BRIEF_END_LINE_FALLBACK).toContain('更早的聊天这条车道查不了')
+  })
+
+  it('L2 CEO 原话最新的排在最前；标题与执行人截到一行放得下，后面的节不被一个长标题挤掉', () => {
+    const store = newStore()
+    const project = store.createProject({ name: '顺序项目', category: '解压玩具' })
+    const projectId = project.id
+    ensureDefaultTeam(store, projectId)
+    for (const [index, text] of ['最早的原话', '居中的原话', '最新的原话'].entries()) {
+      createBotMessage(store, {
+        projectId,
+        role: 'user',
+        kind: 'text',
+        text,
+        generatedBy: null,
+        createdAt: new Date(Date.parse(NOW) + index * 1000).toISOString(),
+        audience: 'team',
+        conversationKey: projectConversationKey(projectId)
+      })
+    }
+    const sections = buildOpeningBrief(store, projectId, 'team', { now: NOW }).sections
+    const quotes = sections.find((section) => section.title === 'CEO 最近的原话')!
+    expect(quotes.lines.map((line) => line.slice(line.lastIndexOf('：') + 1))).toEqual([
+      '最新的原话',
+      '居中的原话',
+      '最早的原话'
+    ])
+
+    // 300 字的标题出现在四个节里：都截到 BRIEF_TITLE_CHARS（省略号算在内）
+    const longTitle = '长'.repeat(300)
+    store.createObjective({
+      projectId,
+      title: longTitle,
+      cycleStart: '2026-12-01',
+      cycleEnd: '2026-12-31',
+      source: 'ceo'
+    })
+    const running = store.createTask({ projectId, taskType: 'general', agentRole: 'research', title: longTitle })
+    store.updateTaskStatus(running.id, 'running')
+    const needsYou = store.createTask({ projectId, taskType: 'general', agentRole: 'research', title: longTitle })
+    store.updateTaskStatus(needsYou.id, 'needs_you')
+    store.createApproval({ projectId, kind: 'publish_confirm', title: longTitle, payloadJson: '{}' })
+
+    const text = renderOpeningBrief(buildOpeningBrief(store, projectId, 'private', { now: NOW }))
+    const clamped = `${'长'.repeat(BRIEF_TITLE_CHARS - 1)}…`
+    for (const prefix of [`- [running] ${running.id}「`, `- 任务等你处理 ${needsYou.id}「`]) {
+      expect(text).toContain(`${prefix}${clamped}`)
+    }
+    expect(text).toMatch(new RegExp(`- 经营目标 [a-z0-9_]+：${clamped}（2026-12-01`))
+    expect(text).toMatch(new RegExp(`- 待审批 [a-z0-9_]+「${clamped}」（publish_confirm）`))
+    // 没有哪一行带着没截断的标题
+    for (const line of text.split('\n')) expect(line).not.toContain('长'.repeat(BRIEF_TITLE_CHARS))
   })
 })
 
@@ -400,10 +461,180 @@ describe('开场简报的上限（§6.7 → L3）', () => {
     const clamped = renderOpeningBrief(buildOpeningBrief(store, projectId, 'team', { now: NOW }), { maxChars: 40 })
     expect([...clamped].length).toBeLessThanOrEqual(40)
   })
+
+  it('L3 全量超过上限时从最后一行起整行少带：末行永远在、不截半行、留的是最新的 CEO 原话、加一句说明', () => {
+    const store = newStore()
+    const project = store.createProject({
+      name: '超限项目',
+      category: '解压玩具',
+      budgetDailyUsd: 50,
+      budgetMonthlyUsd: 500
+    })
+    const projectId = project.id
+    ensureDefaultTeam(store, projectId)
+    store.createObjective({
+      projectId,
+      title: '超限项目的目标',
+      cycleStart: '2026-12-01',
+      cycleEnd: '2026-12-31',
+      source: 'ceo'
+    })
+    // 任务节：10 个 running 任务，各带一条工作简报与一条任务卡评论
+    const invited = inviteTeamMember(store, {
+      projectId,
+      displayName: '超限研究员',
+      role: 'research',
+      runtimeId: 'cli_codex'
+    })
+    for (let i = 1; i <= 10; i += 1) {
+      const task = store.createTask({
+        projectId,
+        taskType: 'general',
+        agentRole: 'research',
+        title: `超限任务-${i}`
+      })
+      store.updateTaskStatus(task.id, 'running')
+      store.updateTask({ taskId: task.id, assignee: '超限研究员', assigneeMemberId: invited.memberId! })
+      const turn = createMemberWorkTurn(store, {
+        projectId,
+        memberId: invited.memberId!,
+        managerActionId: `overflow-assign-${i}`,
+        kind: 'task',
+        taskId: task.id,
+        title: `超限任务-${i}`,
+        instructionText: `做第 ${i} 件事`
+      })
+      finishMemberWorkTurn(store, turn.id, {
+        status: 'succeeded',
+        selfReport: {
+          selfReport: {
+            done: `第 ${i} 件事做完了，结论写进了报告，${'细节说明。'.repeat(12)}`,
+            remaining: null,
+            issues: [],
+            needsDecision: null,
+            nextStep: null,
+            outputs: [],
+            truncated: false,
+            outputsDropped: 0
+          },
+          status: 'provided'
+        }
+      })
+      sendTeamMessage(store, {
+        send: {
+          projectId,
+          clientRequestId: `overflow-comment-${i}`,
+          operationKind: 'message',
+          text: `评论 ${i}：${'达人这边说档期紧。'.repeat(6)}`,
+          mode: 'discuss',
+          taskId: task.id
+        }
+      })
+    }
+    // 计划状态：1 条已确认 + 4 条待确认预览（摘要 80 字截满）
+    savePlanConfirmation(store, 'overflow-conf', projectId, [])
+    for (let i = 1; i <= 4; i += 1) {
+      const preview: PlanPreview = {
+        previewToken: `overflow-prev-${i}`,
+        projectId,
+        prompt: 'p',
+        scope: {},
+        summary: `预览 ${i}：${'把对标账号最近四周的爆款按题材归类。'.repeat(4)}`,
+        items: [],
+        totalEstimatedCostUsd: 0,
+        accountStageSnapshot: {},
+        warnings: [],
+        createdAt: NOW,
+        okrDraft: null
+      }
+      savePlanPreview(store, {
+        preview,
+        now: new Date(Date.parse(NOW) + i * 1000),
+        supersedePending: false,
+        ttlMs: 86_400_000
+      })
+    }
+    // 否决：3 条
+    for (let i = 1; i <= 3; i += 1) {
+      store.recordActivity({
+        projectId,
+        actor: 'user',
+        action: 'task.review_rejected',
+        eventType: 'task_review_rejected',
+        decision: 'blocked',
+        reason: `超限项目的否决理由-${i}`,
+        metadata: {}
+      })
+    }
+    // CEO 原话：5 条，各 200 字，越靠后越新
+    for (let i = 1; i <= 5; i += 1) {
+      createBotMessage(store, {
+        projectId,
+        role: 'user',
+        kind: 'text',
+        text: `原话-${i}${'话'.repeat(196)}`,
+        generatedBy: null,
+        createdAt: new Date(Date.parse(NOW) + i * 1000).toISOString(),
+        audience: 'team',
+        conversationKey: projectConversationKey(projectId)
+      })
+    }
+
+    const brief = buildOpeningBrief(store, projectId, 'team', { now: NOW })
+    const untruncated = [
+      '【开场简报】',
+      ...brief.sections.flatMap((section) => [`【${section.title}】`, ...section.lines])
+    ].join('\n')
+    // 夹具本身超限，否则下面测不到少带
+    expect([...untruncated].length + [...BRIEF_END_LINE_WITH_TOOLS].length + 1).toBeGreaterThan(
+      OPENING_BRIEF_MAX_CHARS
+    )
+    const allQuotes = brief.sections.find((section) => section.title === 'CEO 最近的原话')!.lines
+    expect(allQuotes.length).toBe(4) // 节内 1,000 字符上限先收掉第 5 条
+
+    for (const hasToolChannel of [true, false]) {
+      const text = renderOpeningBrief({ ...brief, hasToolChannel })
+      const lines = text.split('\n')
+      const endLine = hasToolChannel ? BRIEF_END_LINE_WITH_TOOLS : BRIEF_END_LINE_FALLBACK
+      expect([...text].length).toBeLessThanOrEqual(OPENING_BRIEF_MAX_CHARS)
+      // 末行永远在，说明紧挨在它前面
+      expect(lines.at(-1)).toBe(endLine)
+      expect(lines.at(-2)).toBe(BRIEF_TRUNCATED_NOTICE)
+      // 只少带整行：带出来的每一行都是原简报里的整行、节标题、说明或末行
+      const whole = new Set([
+        '【开场简报】',
+        BRIEF_TRUNCATED_NOTICE,
+        endLine,
+        ...brief.sections.flatMap((section) => [`【${section.title}】`, ...section.lines])
+      ])
+      for (const line of lines) expect(whole.has(line)).toBe(true)
+      // 没有带光的节标题（标题后面至少跟着它的一行）
+      for (const [index, line] of lines.entries()) {
+        if (!/^【.+】$/.test(line) || line === '【开场简报】') continue
+        expect(lines[index + 1]).toBeDefined()
+        expect(/^【.+】$/.test(lines[index + 1]!) || lines[index + 1] === BRIEF_TRUNCATED_NOTICE).toBe(false)
+      }
+      // 节表自下而上去：只少带到 CEO 原话，前面的节都在
+      for (const title of ['目标与周期', '计划状态', '进行中的任务', '等 CEO 决定的事', '最近被否决的做法', '预算']) {
+        expect(lines).toContain(`【${title}】`)
+      }
+      expect(lines).toContain(brief.sections.find((section) => section.title === '预算')!.lines[0])
+      // 留下的是最新的那几条（最新在前，从后面少带）
+      const keptQuotes = lines.filter((line) => line.includes(' CEO（'))
+      expect(keptQuotes.length).toBeGreaterThan(0)
+      expect(keptQuotes.length).toBeLessThan(allQuotes.length)
+      expect(keptQuotes).toEqual(allQuotes.slice(0, keptQuotes.length))
+      expect(keptQuotes[0]).toContain('原话-5')
+      // 没超限就不加说明
+      expect(
+        renderOpeningBrief({ sections: brief.sections.slice(0, 1), hasToolChannel })
+      ).not.toContain(BRIEF_TRUNCATED_NOTICE)
+    }
+  })
 })
 
 describe('开场简报与相关记录的受众（§6.5/§6.7 → L8）', () => {
-  it('L8 team 回合的简报不含待审批明细与 private/control 消息；private 回合都带；相关记录同口径', () => {
+  it('L8 team 回合的简报不含待审批明细与 private/control 消息；control 回合带待审批明细、不带 private；private 回合都带；相关记录同口径', () => {
     const store = newStore()
     const project = store.createProject({
       name: '受众简报项目',
@@ -437,12 +668,31 @@ describe('开场简报与相关记录的受众（§6.5/§6.7 → L8）', () => {
       conversationKey: projectConversationKey(projectId)
     })
 
-    // team 回合：待审批明细与 private 原话都不出现；needs_you（不算待审批明细）出现
+    createBotMessage(store, {
+      projectId,
+      role: 'user',
+      kind: 'text',
+      text: '控制线程的原话 CONTROL-QUOTE-MARKER',
+      generatedBy: null,
+      createdAt: NOW,
+      audience: 'control',
+      conversationKey: projectConversationKey(projectId)
+    })
+
+    // team 回合：待审批明细与 private/control 原话都不出现；needs_you（不算待审批明细）出现
     const teamText = openingBriefText(store, projectId, 'team', { hasToolChannel: true, now: NOW })!
     expect(teamText).toContain('NEEDS-YOU-MARKER')
     expect(teamText).not.toContain('APPROVAL-MARKER')
     expect(teamText).toContain('TEAM-QUOTE-MARKER')
     expect(teamText).not.toContain('PRIVATE-QUOTE-MARKER')
+    expect(teamText).not.toContain('CONTROL-QUOTE-MARKER')
+
+    // control 回合：待审批明细带（D-1 只挡 team）；team 与 control 的原话带，private 的不带
+    const controlText = openingBriefText(store, projectId, 'control', { hasToolChannel: true, now: NOW })!
+    expect(controlText).toContain('APPROVAL-MARKER')
+    expect(controlText).toContain('TEAM-QUOTE-MARKER')
+    expect(controlText).toContain('CONTROL-QUOTE-MARKER')
+    expect(controlText).not.toContain('PRIVATE-QUOTE-MARKER')
 
     // private 回合：都带
     const privateText = openingBriefText(store, projectId, 'private', { hasToolChannel: true, now: NOW })!
@@ -486,6 +736,13 @@ describe('开场简报与相关记录的受众（§6.5/§6.7 → L8）', () => {
       audience: 'private'
     })
     expect(privateHit.items).toHaveLength(1)
+    // control 消息同理：team 查不到，control 查得到
+    expect(
+      collectRelatedContext(store, { projectId, query: 'CONTROL-QUOTE-MARKER', audience: 'team' }).items
+    ).toHaveLength(0)
+    expect(
+      collectRelatedContext(store, { projectId, query: 'CONTROL-QUOTE-MARKER', audience: 'control' }).items
+    ).toHaveLength(1)
 
     // 渲染层：相关记录空时不给空标题
     expect(

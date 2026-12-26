@@ -19,6 +19,7 @@ import {
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, sendTeamMessage } from '../db/team-collaboration'
 import { setAgentSessionMemberBinding } from '../db/team-contexts'
+import * as contextQuery from '../search/context-query'
 import { RELATED_CONTEXT_MAX_ITEMS } from '../search/context-query'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -926,7 +927,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     }
   })
 
-  it('L4 会话车道的三个入口都带开场简报：首回合、回合内换会话、换引擎；同一原生会话的第 2 回合不带', async () => {
+  it('L4 会话车道入口一（新原生会话的首回合）带开场简报；同一原生会话的第 2 回合不带', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, { enabled: true })
     const fake = fakeRotatingManagerSessions(projectId, [JSON.stringify({ reply: '首回合的结论' }), JSON.stringify({ reply: '第二回合的结论' })])
@@ -1062,6 +1063,69 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(toolsSend).toContain('【开场简报】')
     expect(toolsSend).toContain('细节用 ade_context_search、ade_context_read 查')
     expect(toolsSend).not.toContain('【相关记录')
+  })
+
+  it('L7 代查只在用得上的地方查：有工具通道的会话车道一次都不查，兜底模式只在带简报的那次发送查一次，一次性车道每次调用查一次', async () => {
+    const relatedSpy = vi.spyOn(contextQuery, 'collectRelatedContext')
+    try {
+      // 有工具通道：模型自己有检索工具，首回合与第 2 回合都不查
+      const toolsSetup = setup()
+      updateManagerSettings(toolsSetup.store, toolsSetup.projectId, { enabled: true })
+      const withTools = fakeRotatingManagerSessions(
+        toolsSetup.projectId,
+        [JSON.stringify({ reply: '第一条的结论' }), JSON.stringify({ reply: '第二条的结论' })],
+        { hostToolsAttached: true }
+      )
+      const withToolsRunner = createManagerTurnRunner({ store: toolsSetup.store, dataDir: tempDir, sessions: withTools.port })
+      await withToolsRunner.run({ projectId: toolsSetup.projectId, text: '查一下现状', binding: BINDING })
+      await withToolsRunner.run({ projectId: toolsSetup.projectId, text: '再查一下', binding: BINDING })
+      expect(withTools.sends[0]!.text).toContain('【开场简报】')
+      expect(withTools.sends[1]!.text).not.toContain('【开场简报】')
+      expect(relatedSpy).not.toHaveBeenCalled()
+
+      // 兜底模式：首回合带简报，查一次（查询是本次触发文字、受众是本回合受众）；第 2 回合不带简报，不查
+      const fallbackSetup = setup()
+      updateManagerSettings(fallbackSetup.store, fallbackSetup.projectId, { enabled: true })
+      const fallback = fakeRotatingManagerSessions(
+        fallbackSetup.projectId,
+        [JSON.stringify({ reply: '第一条的结论' }), JSON.stringify({ reply: '第二条的结论' })]
+      )
+      const fallbackRunner = createManagerTurnRunner({ store: fallbackSetup.store, dataDir: tempDir, sessions: fallback.port })
+      await fallbackRunner.run({ projectId: fallbackSetup.projectId, text: '查一下现状', binding: BINDING })
+      expect(fallback.sends[0]!.text).toContain('【开场简报】')
+      await fallbackRunner.run({ projectId: fallbackSetup.projectId, text: '再查一下', binding: BINDING })
+      expect(fallback.sends[1]!.text).not.toContain('【开场简报】')
+      expect(relatedSpy).toHaveBeenCalledTimes(1)
+      expect(relatedSpy.mock.calls[0]![1]).toMatchObject({
+        projectId: fallbackSetup.projectId,
+        query: '查一下现状',
+        audience: 'team'
+      })
+
+      // 一次性车道：每次模型调用查一次，查询都是本次触发文字
+      relatedSpy.mockClear()
+      const { store, projectId } = setup()
+      updateManagerSettings(store, projectId, { enabled: true })
+      let calls = 0
+      const oneShot = createManagerTurnRunner({
+        store,
+        dataDir: tempDir,
+        cliRunnerOverride: (async () => {
+          calls += 1
+          return calls === 1
+            ? { data: readsTurn('r1'), modelUsed: 'test-model' }
+            : { data: { reply: '一次性车道的结论' }, modelUsed: 'test-model' }
+        }) as unknown as typeof runStructuredCli
+      })
+      await oneShot.run({ projectId, text: '帮我分析一下推广效果', binding: BINDING })
+      expect(calls).toBe(2)
+      expect(relatedSpy).toHaveBeenCalledTimes(2)
+      for (const call of relatedSpy.mock.calls) {
+        expect(call[1]).toMatchObject({ projectId, query: '帮我分析一下推广效果' })
+      }
+    } finally {
+      relatedSpy.mockRestore()
+    }
   })
 
   it('会话车道第 2 回合只发增量：会话车道与台账一起工作（§5.8 走真实装配）', async () => {

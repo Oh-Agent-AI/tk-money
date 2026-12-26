@@ -740,14 +740,18 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         const historyText = renderHistory(call.history)
         const markerText = `【本回合第 ${call.iteration} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`
         // 一次性车道照旧整包（§11 F 组：与基线逐字相同）；宿主代查有命中时整包之后
-        // 多一段【相关记录】（§6.4 / §11 L10：只增不改，没有命中时与原来逐字相同）
-        const relatedSection = renderRelatedContextSection(
-          collectRelatedContext(options.store, {
-            projectId: input.projectId,
-            query: input.text,
-            audience: currentTurnAudience(input.projectId) ?? 'team'
-          })
-        )
+        // 多一段【相关记录】（§6.4 / §11 L10：只增不改，没有命中时与原来逐字相同）。
+        // 会话车道不发这份文本，也就不查：它的代查在下面的尾段里，只在兜底模式（没有
+        // 工具通道）带了简报时才做（§6.7）。
+        const relatedSection = sessionPort
+          ? null
+          : renderRelatedContextSection(
+              collectRelatedContext(options.store, {
+                projectId: input.projectId,
+                query: input.text,
+                audience: currentTurnAudience(input.projectId) ?? 'team'
+              })
+            )
         const prompt = [...[bundle.prompt, historyText, markerText].filter((section) => section !== ''), ...(relatedSection ? [relatedSection] : [])]
           .join('\n\n')
 

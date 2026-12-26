@@ -13,7 +13,6 @@ import type { AgentSession, RuntimeProviderId } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import type { SqlRow } from '../db/store-shared'
 import { listSessionMemberBindings } from '../db/team-contexts'
-import type { BotTurnSessionPort } from './turn'
 import { orchestratorContextKey, type MessageAudience } from '../../shared/orchestrator-audience'
 
 // ==================== 检测（原交接压缩 spec §4.2） ====================
@@ -99,7 +98,6 @@ function hasHandoffAuditRecord(
 
 export interface HandoffManagerEngineInput {
   store: AdeStore
-  sessions: BotTurnSessionPort
   projectId: string
   /** 本回合即将打开的运行时 */
   toRuntimeId: string
