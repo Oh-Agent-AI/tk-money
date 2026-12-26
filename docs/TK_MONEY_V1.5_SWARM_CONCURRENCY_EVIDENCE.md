@@ -80,6 +80,10 @@
 | `manager-defaults-ui.test.ts` | `defaultSnapshot()`、A2 草稿断言、E3 视图断言 | 默认快照无并发字段 | 补 `maxConcurrentTaskRuns: 2`；A2 断言草稿值为 `'2'`；E3 断言 `data-testid="manager-max-concurrent-runs"`、`value="2"`、`同时执行 2 个`、impact 文案；新增 F 组 3 条 | 规格 §5.3：界面加第三项 + 钉策略形状的用例补字段 |
 | `bot-sync.test.ts`、`bot-send-reconcile.test.ts`、`bot-input-queue.test.ts`、`live-turn-hide.test.ts` | 状态 mock | 无 `activeTaskIds` | 补 `activeTaskIds: []`（及 `bot-input-queue` 的 `statusImpl` 返回类型） | 规格 §5.4：`BotStatus.activeTaskIds` 为必填新字段 |
 
+| `v15-05d-d5-b-review-fixes.test.ts` | `setupStoppingScenario` 夹具（B-R01–B-R05、B-R12–B-R13 等 19 条） | 两个就绪任务（first P0、second P1），默认并发下只启动 first 并断言 `calls === [first]` | 夹具里把项目并发上限显式设为 1（`updateManagerSettings(..., { policy: { maxConcurrentTaskRuns: 1 } })`）；**一条断言都没改** | 这些用例钉的是暂停/恢复/停止阻断的状态机，断言只在逐个执行下成立（规格 §5.9 明确允许显式设成 1 保留断言）；并发默认 2 会让 second 也被派出 |
+| `v15-05d-d5-e-review-fixes.test.ts` | #7「projectBotMessagesToTeam 发变更提示，bot.act 后续消息与 regeneratePlanFromPrompt 自动投影到群」 | 确认计划后紧接着 `bot.regeneratePlan`，隐含「循环已在 `bot.act` 的微任务链里收尾」 | 在 `regeneratePlan` 前加 `await vi.waitFor(() => { expect(bot.status(pid).state).not.toBe('running') })`；其余断言不变 | 新窗口每处理一个结果多几个微任务，`bot.act` 返回时循环还在跑，`regeneratePlan` 撞上「当前已有执行中的计划，请等本轮任务完成…」 |
+| `v15-05d-d5-e01-project-team.test.ts` | T02「v47 前旧库升级与二次打开…」 | 确认待确认计划后立刻记 `botMessagesAfterConfirm = tableCount(upgraded, 'bot_messages', pid)` 并断言点击已执行卡片不新增消息；隐含循环已写完进度/报告消息 | 在记 `botMessagesAfterConfirm` 前同样等 `bot.status(pid).state !== 'running'`；其余断言不变（预期 count 6→8 变回 6） | 同上：确认后循环晚几个微任务写完 2 条消息，快照取早了 |
+
 无删除的既有用例。
 
 **原样通过、一字未改的既有用例**（证明成功路径逐字不变）：`bot-runtime.test.ts`「runs ready tasks one at a time and posts progress + final report」、`posts a needs_you card on failure without auto-retrying`、`does not auto-accept review tasks…`、`leaves review tasks without dependents…`、`prepares publish gates…`、`points out a manual-only task…`；`core-01-gates`、`core-03-generic-executor`、`v15-05d-d2-workflow-start`、`v15-05d-d5-a06-claim-race`、`v15-05d-d5-a07`、`v15-05d-plan-entry-points`、`v1.5-plan-auto-confirm`、`v1.5-host-policy-defaults`、`bot-manager-events`、`manager-events` 等直接跑循环的用例全部未改（这些用例的项目走产品默认并发 2，没有把上限设成 1）。
@@ -131,6 +135,7 @@ git diff --check          → 干净
 - `cli-runner.ts` 的 `realRunRecords` 并发写互相覆盖（只影响徽标显示，未测）。
 - 多个项目同时跑时的全局负载没有限制（非目标）。
 - 跨进程写竞争（单进程单连接前提，见规格 §11）。
+- 全量回归在本机高负载下 `runtime-cli-lifecycle.test.ts` 的 2 条用例曾以「Test timed out in 5000ms」超时（隔离跑 15 条全过、每条约 2.6 秒；该文件是运行时 CLI 探测，不涉及本包改动），归为环境负载；重建集成树后的全量结果见 §7 末尾。
 
 ## 10. 解读与待确认
 
