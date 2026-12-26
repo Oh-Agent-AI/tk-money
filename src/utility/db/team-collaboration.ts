@@ -1723,12 +1723,27 @@ export function listTaskMessageRows(store: AdeStore, projectId: string, taskId: 
  * control 不算（control/private 永不进成员提示词与成员工具，成员侧再走 canMemberSeeMessageRow）。
  * 管家摘要、管家工具 get_task_discussion、成员提示词与成员工具 ade_task_discussion_read 都从它取行，不各写一份 SQL。
  */
+/** 任务评论行的判定条件：挂在任务上、用户或成员的消息行、受众是 team 或 private。按任务取与按项目取共用，口径不分叉。 */
+const TASK_COMMENT_ROW_CONDITION = `source_kind = 'message' AND audience IN ('team', 'private')`
+
 export function listTaskCommentRows(store: AdeStore, projectId: string, taskId: string): SqlRow[] {
   return store.db.prepare(`
     SELECT * FROM team_messages
-     WHERE project_id = ? AND task_id = ? AND source_kind = 'message' AND audience IN ('team', 'private')
+     WHERE project_id = ? AND task_id = ? AND ${TASK_COMMENT_ROW_CONDITION}
      ORDER BY seq ASC
   `).all(projectId, taskId) as SqlRow[]
+}
+
+/**
+ * 项目里全部任务的评论行（按 seq 升序）。管家每回合预取项目状态时用它一次取齐，
+ * 不在每个任务上各查一次；判定条件与 listTaskCommentRows 是同一份。
+ */
+export function listProjectTaskCommentRows(store: AdeStore, projectId: string): SqlRow[] {
+  return store.db.prepare(`
+    SELECT * FROM team_messages
+     WHERE project_id = ? AND task_id IS NOT NULL AND ${TASK_COMMENT_ROW_CONDITION}
+     ORDER BY seq ASC
+  `).all(projectId) as SqlRow[]
 }
 
 /**

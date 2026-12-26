@@ -45,7 +45,7 @@
 
 受众列 `audience`（迁移 v54，`team` / `control` / `private`）：管家读评论时 `team` 与 `private` 都算、`control` 不算；成员永远读不到 `control` 与 `private`（沿用 `canMemberSeeMessageRow`，`src/utility/db/team-deliveries.ts:323-361`）。
 
-在 `team-collaboration.ts` 加一个查询函数，三处（管家摘要、管家工具、成员提示词）都从它取行，不要再各写一份 SQL：
+在 `team-collaboration.ts` 加查询函数，三处（管家摘要、管家工具、成员提示词）都从它取行，不要再各写一份 SQL。按任务取用 `listTaskCommentRows`；管家摘要是每回合预取的，用同一判定条件的按项目取（`listProjectTaskCommentRows`）一次取齐后在内存里归并，不在每个任务上各查一次：
 
 ```ts
 export function listTaskCommentRows(store: AdeStore, projectId: string, taskId: string): SqlRow[]
@@ -111,7 +111,7 @@ if (projectId && taskId && receipt.status !== 'blocked') {
 
 **任务摘要**（`src/utility/bot/management-context.ts`，`ManagementTaskSummary` 在 `:206-232`）加两个字段：
 
-- `commentCount`：`listTaskCommentRows` 的行数。
+- `commentCount`：这个任务上的评论行数（按项目一次取齐后归并，见 §2.1）。
 - `latestComment: { text, createdAt, synced } | null`：`seq` 最大的一行，`text` 截到 120 字。
 
 渲染（`renderManagementContextAsText`，任务行在 `:1199` 附近）在任务行末尾加「，评论 {n} 条，最近：{text}」；`commentCount` 为 0 时任务行与改动前逐字一致。
@@ -155,7 +155,7 @@ if (projectId && taskId && receipt.status !== 'blocked') {
 - 身份与项目由宿主派生（`resolveMcpTeamPrincipal`），沿用 `HOST_DERIVED_KEYS` 的拒绝规则。
 - 范围检查沿用 `checkTaskAndRunScope`（`team-tools.ts:361`）：任务要在本项目内；非受限任务不需要授权，受限任务（挂了工单的）要有授权，当前会话有活动工单范围时不能跨工单读。拒绝沿用既有错误码，并写审计。
 - 取行：`listTaskCommentRows`，再按 `canMemberSeeMessageRow` 用调用成员的身份过滤。结果是：成员看得到自己被授权任务的全部评论（含没同步的）；别的任务上只看得到已同步到项目的评论，除非他也授权在那个任务上。
-- 返回 `{ taskId, items: Array<{ seq, id, authorName, authorKind, createdAt, text, mode, visibility, replyToId }>, nextAfterSeq, hasMore, consumptionAdvanced: false }`。读取不确认消费。
+- 返回 `{ taskId, items: Array<{ seq, id, authorName, authorKind, createdAt, text, mode, visibility, replyToId }>, nextAfterSeq, hasMore, consumptionAdvanced: false }`。读取不确认消费。成功读取不写库也不记审计（与 `ade_team_read_messages` 同口径）；被拒的读取记审计。
 - 工具说明写明：读指定任务上的评论；没同步到项目聊天的评论只有该任务的授权成员看得到。
 - 团队工具不进会话适配器的指纹名单（`agent-session/service.ts:3450-3461` 只吃 `ADE_MCP_TOOL_DEFINITIONS`、`ADE_BOT_TOOL_NAMES`、Workflow 工具名），已验证的握手不作废。
 
@@ -223,7 +223,7 @@ if (projectId && taskId && receipt.status !== 'blocked') {
 - D5 `private` 与 `control` 行不返回。
 - D6 任务不属于本项目 → 拒绝。
 - D7 参数带 `projectId` / `memberId` → `HOST_DERIVED_FIELD_FORBIDDEN`；缺 `taskId` 被拒。
-- D8 读取不确认消费；除审计外库不变；审计里有这次读取。
+- D8 读取不确认消费；成功读取库不变、不记审计；被拒的读取留审计。
 - D9 登记：`TEAM_MCP_TOOL_NAMES` 含它；`tools/list` 对有成员身份的会话可见、对没有身份的会话不可见。
 
 **E. 不变量**

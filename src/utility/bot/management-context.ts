@@ -39,7 +39,7 @@ import { getManagerAuthorityBotProfile } from '../members/identity'
 import type { AdeStore } from '../db/store'
 import { getLatestPlanConfirmation } from '../db/analytics'
 import type { PlanConfirmationRecord } from '../db/store-shared'
-import { listTaskCommentRows } from '../db/team-collaboration'
+import { listProjectTaskCommentRows } from '../db/team-collaboration'
 import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
 import {
@@ -609,25 +609,37 @@ function latestBriefSummaries(store: AdeStore, taskIds: readonly string[]): Map<
   return map
 }
 
+/** 任务卡评论的摘要：条数与最近一条的 120 字摘录；没有评论时 commentCount 为 0、latestComment 为 null */
+interface TaskCommentSummary {
+  commentCount: number
+  latestComment: ManagementTaskSummary['latestComment']
+}
+
+const NO_TASK_COMMENTS: TaskCommentSummary = { commentCount: 0, latestComment: null }
+
 /**
- * 任务卡评论的摘要（V1.5 任务卡评论可达性 §2.3）：行来自 listTaskCommentRows（三处共用的同一份查询）。
- * 摘要每回合预取进管家的提示词，所以只带条数与最近一条的 120 字摘录；要看全用 get_task_discussion。
+ * 任务卡评论的摘要（V1.5 任务卡评论可达性 §2.3）：项目里全部评论行一次取齐
+ * （listProjectTaskCommentRows，判定条件与按任务取的那份查询相同），在内存里按任务归并——
+ * 这份摘要每回合都预取，不能在每个任务上各查一次。行按 seq 升序，每个任务最后见到的那条就是最近一条。
+ * 只带条数与摘录；要看全用 get_task_discussion。
  */
-function summarizeTaskComments(store: AdeStore, task: Task): { commentCount: number; latestComment: ManagementTaskSummary['latestComment'] } {
-  const rows = listTaskCommentRows(store, task.projectId, task.id)
-  if (rows.length === 0) return { commentCount: 0, latestComment: null }
-  const latest = rows[rows.length - 1]!
-  const body = String(latest.body ?? '').trim()
-  return {
-    commentCount: rows.length,
-    latestComment: {
+function taskCommentSummaries(store: AdeStore, projectId: string, tasks: readonly Task[]): Map<string, TaskCommentSummary> {
+  const summaries = new Map<string, TaskCommentSummary>()
+  for (const task of tasks) summaries.set(task.id, { commentCount: 0, latestComment: null })
+  for (const row of listProjectTaskCommentRows(store, projectId)) {
+    const summary = summaries.get(String(row.task_id))
+    if (!summary) continue
+    summary.commentCount += 1
+    const body = String(row.body ?? '').trim()
+    summary.latestComment = {
       text: body.length > TASK_COMMENT_SUMMARY_TEXT_LIMIT
         ? body.slice(0, TASK_COMMENT_SUMMARY_TEXT_LIMIT)
         : body,
-      createdAt: String(latest.created_at),
-      synced: latest.published_to_project_at != null
+      createdAt: String(row.created_at),
+      synced: row.published_to_project_at != null
     }
   }
+  return summaries
 }
 
 function summarizeTask(
@@ -840,9 +852,10 @@ export function buildManagementContext(
   const activeSprint = store.getActiveSprint(projectId)
   const sprintsIndex = buildIndex('Sprint', sprints.map(summarizeSprint), limits.sprints)
   const briefSummaries = latestBriefSummaries(store, tasks.map((task) => task.id))
+  const commentSummaries = taskCommentSummaries(store, projectId, tasks)
   const tasksIndex = buildIndex(
     '任务',
-    tasks.map((task) => summarizeTask(task, briefSummaries.get(task.id) ?? null, summarizeTaskComments(store, task))),
+    tasks.map((task) => summarizeTask(task, briefSummaries.get(task.id) ?? null, commentSummaries.get(task.id) ?? NO_TASK_COMMENTS)),
     limits.tasks
   )
   const blockers = tasks.filter(isBlockedTask)

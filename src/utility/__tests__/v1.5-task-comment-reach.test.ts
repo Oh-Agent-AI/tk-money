@@ -661,6 +661,57 @@ describe('B 管家必读（任务摘要与 get_task_discussion）', () => {
       'search_resources'
     ])
   })
+
+  it('B9 评论摘要一次查询取齐：多个任务各有评论时，项目状态装配只对 team_messages 查询一次，摘要仍逐任务正确', () => {
+    const fx = setupFixture()
+    sendComment(fx, 'B9 任务一的评论')
+    const other = fx.store.createTask({
+      projectId: fx.projectId,
+      taskType: 'general',
+      title: '另一个带评论的任务',
+      description: '',
+      agentRole: 'research',
+      execution: genericDocumentExecution()
+    })
+    sendTeamMessage(fx.store, {
+      send: {
+        projectId: fx.projectId,
+        clientRequestId: 'cr_b9_other_1',
+        operationKind: 'message',
+        text: 'B9 任务二的第一条',
+        taskId: other.id,
+        mode: 'discuss'
+      }
+    })
+    sendTeamMessage(fx.store, {
+      send: {
+        projectId: fx.projectId,
+        clientRequestId: 'cr_b9_other_2',
+        operationKind: 'message',
+        text: 'B9 任务二的第二条（没同步）',
+        taskId: other.id,
+        mode: 'discuss',
+        publishToProject: false
+      }
+    })
+    // 这份摘要每回合都预取：不能每个任务各查一次库
+    const spy = vi.spyOn(fx.store.db, 'prepare')
+    try {
+      buildManagementContext(fx.store, fx.projectId)
+    } finally {
+      const commentQueries = spy.mock.calls.map((call) => String(call[0])).filter((sql) => sql.includes('team_messages'))
+      spy.mockRestore()
+      expect(commentQueries).toHaveLength(1)
+    }
+    const ctx = buildManagementContext(fx.store, fx.projectId)
+    const first = ctx.delivery.tasks.items.find((item) => item.id === fx.taskId)!
+    const second = ctx.delivery.tasks.items.find((item) => item.id === other.id)!
+    expect(first.commentCount).toBe(1)
+    expect(first.latestComment!.text).toContain('B9 任务一的评论')
+    expect(second.commentCount).toBe(2)
+    expect(second.latestComment!.text).toContain('B9 任务二的第二条（没同步）')
+    expect(second.latestComment!.synced).toBe(false)
+  })
 })
 
 // ==================== C. 成员默认可见 ====================
