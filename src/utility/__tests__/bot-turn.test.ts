@@ -12,6 +12,7 @@ import type {
   SkillMeta
 } from '../../shared/contracts'
 import { describeCliFailure, interpretWithRuntime } from '../bot/conversation'
+import { projectConversationKey } from '../../shared/orchestrator-audience'
 import {
   runBotTurn,
   resetBotTurnUsageCacheForTests,
@@ -922,6 +923,55 @@ describe('开场简报按台账判定（会话上下文注入规格 §6.7 → L4
       expect(store.listBotMessages(projectId).filter((m) => m.kind === 'summary')).toHaveLength(0)
     } finally {
       store.close()
+    }
+  })
+
+  it('L8 回合层：简报按本回合受众取——private 回合带私密原话，team 回合看不到', async () => {
+    // 两套独立的库与端口：台账按（会话记录，原生会话）记，各跑一个首回合
+    const seed = (store: AdeStore): string => {
+      const seededProjectId = setupProject(store)
+      for (const [audience, text] of [
+        ['private', '只给管家的话 PRIVATE-TURN-MARKER'],
+        ['team', '群里说的话 TEAM-TURN-MARKER']
+      ] as const) {
+        store.createBotMessage({
+          projectId: seededProjectId,
+          role: 'user',
+          kind: 'text',
+          text,
+          generatedBy: null,
+          createdAt: '2026-12-20T10:00:00.000Z',
+          audience,
+          conversationKey: projectConversationKey(seededProjectId)
+        })
+      }
+      return seededProjectId
+    }
+    const privateStore = newStore()
+    const teamStore = newStore()
+    try {
+      const privateProjectId = seed(privateStore)
+      const privateTurn = segmentsRecordingInput(
+        privateStore,
+        makeFakePort({ text: CHAT_TEXT, nativeSessionIds: ['p1'] }).port,
+        { projectId: privateProjectId, turnAudience: 'private' }
+      )
+      await runBotTurn(privateTurn.input)
+      expect(privateTurn.infos[0]!.openingBrief!.text).toContain('PRIVATE-TURN-MARKER')
+      expect(privateTurn.infos[0]!.openingBrief!.text).toContain('TEAM-TURN-MARKER')
+
+      const teamProjectId = seed(teamStore)
+      const teamTurn = segmentsRecordingInput(
+        teamStore,
+        makeFakePort({ text: CHAT_TEXT, nativeSessionIds: ['t1'] }).port,
+        { projectId: teamProjectId }
+      )
+      await runBotTurn(teamTurn.input)
+      expect(teamTurn.infos[0]!.openingBrief!.text).toContain('TEAM-TURN-MARKER')
+      expect(teamTurn.infos[0]!.openingBrief!.text).not.toContain('PRIVATE-TURN-MARKER')
+    } finally {
+      privateStore.close()
+      teamStore.close()
     }
   })
 })

@@ -1085,6 +1085,17 @@ describe('会话上下文期一：会话车道按台账少发', () => {
 
       // 兜底模式：首回合带简报，查一次（查询是本次触发文字、受众是本回合受众）；第 2 回合不带简报，不查
       const fallbackSetup = setup()
+      // 私密线程里也有一条命中触发文字的消息：team 回合的代查不许把它带出来
+      fallbackSetup.store.createBotMessage({
+        projectId: fallbackSetup.projectId,
+        role: 'user',
+        kind: 'text',
+        text: '私密线程里的现状 PRIVATE-L7-MARKER',
+        generatedBy: null,
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, 0, 1)).toISOString(),
+        audience: 'private',
+        conversationKey: `group:${fallbackSetup.projectId}`
+      })
       updateManagerSettings(fallbackSetup.store, fallbackSetup.projectId, { enabled: true })
       const fallback = fakeRotatingManagerSessions(
         fallbackSetup.projectId,
@@ -1093,6 +1104,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
       const fallbackRunner = createManagerTurnRunner({ store: fallbackSetup.store, dataDir: tempDir, sessions: fallback.port })
       await fallbackRunner.run({ projectId: fallbackSetup.projectId, text: '查一下现状', binding: BINDING })
       expect(fallback.sends[0]!.text).toContain('【开场简报】')
+      expect(fallback.sends[0]!.text).not.toContain('PRIVATE-L7-MARKER')
       await fallbackRunner.run({ projectId: fallbackSetup.projectId, text: '再查一下', binding: BINDING })
       expect(fallback.sends[1]!.text).not.toContain('【开场简报】')
       expect(relatedSpy).toHaveBeenCalledTimes(1)
@@ -1102,15 +1114,27 @@ describe('会话上下文期一：会话车道按台账少发', () => {
         audience: 'team'
       })
 
-      // 一次性车道：每次模型调用查一次，查询都是本次触发文字
+      // 一次性车道：每次模型调用查一次，查询都是本次触发文字；私密消息同样带不出来
       relatedSpy.mockClear()
       const { store, projectId } = setup()
+      store.createBotMessage({
+        projectId,
+        role: 'user',
+        kind: 'text',
+        text: '私密线程里的推广分析 PRIVATE-L7-MARKER',
+        generatedBy: null,
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, 0, 1)).toISOString(),
+        audience: 'private',
+        conversationKey: `group:${projectId}`
+      })
       updateManagerSettings(store, projectId, { enabled: true })
       let calls = 0
+      const prompts: string[] = []
       const oneShot = createManagerTurnRunner({
         store,
         dataDir: tempDir,
-        cliRunnerOverride: (async () => {
+        cliRunnerOverride: (async (request: { prompt: string }) => {
+          prompts.push(request.prompt)
           calls += 1
           return calls === 1
             ? { data: readsTurn('r1'), modelUsed: 'test-model' }
@@ -1119,6 +1143,7 @@ describe('会话上下文期一：会话车道按台账少发', () => {
       })
       await oneShot.run({ projectId, text: '帮我分析一下推广效果', binding: BINDING })
       expect(calls).toBe(2)
+      expect(prompts.some((prompt) => prompt.includes('PRIVATE-L7-MARKER'))).toBe(false)
       expect(relatedSpy).toHaveBeenCalledTimes(2)
       for (const call of relatedSpy.mock.calls) {
         expect(call[1]).toMatchObject({ projectId, query: '帮我分析一下推广效果' })
