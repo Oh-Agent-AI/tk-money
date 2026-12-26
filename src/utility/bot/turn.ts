@@ -16,6 +16,27 @@ import { handoffManagerEngine } from './manager-handoff'
 import { summarizeBeforeRotate } from './summary'
 import type { BotTurnObservation } from './plan-diagnostics'
 import {
+  assembleSegmentsForSend,
+  readSessionLedgerEntry,
+  saveSessionLedgerDelivery,
+  type BotPromptSegment,
+  type LedgerBlockRecord,
+  type LedgerBlockKey
+} from './turn-ledger'
+
+// 会话上下文台账（会话上下文注入规格 §4.2）：段落类型定义在 turn-ledger，这里转出给调用方
+export type { BotPromptSegment } from './turn-ledger'
+
+/** 段落装配的入参（§5.1）：isFirstTurn 只决定传不传首回合才有的段；说明块省不省由台账定 */
+export interface BotTurnSegmentsInfo {
+  isFirstTurn: boolean
+  /**
+   * 台账里这条原生会话已发到的最后一条对话消息 id（§5.8）。调用方据此只发新消息：
+   * null 表示新原生会话或清过账，发完整窗口。
+   */
+  conversationCursor: string | null
+}
+import {
   attachRepairTrail,
   buildRepairPrompt,
   collectRepairIssues,
@@ -133,6 +154,13 @@ export interface BotTurnInput<T> {
    * 对话回合用：第一回合带摘录、项目记忆和上一段摘要，之后只带事实和项目记忆。
    */
   buildPrompt?: (isFirstTurn: boolean) => string
+  /**
+   * 按块装配（会话上下文注入规格 §5.1）：给了它就忽略 buildPrompt 与 prompt——调用方按本次
+   * 调用给出段落，说明块在这里按台账裁剪（省掉的补指引行），送达才记台账。对话增量起点经
+   * info.conversationCursor 给回调方。Manager 会话车道用；对话理解与计划预览照旧走
+   * buildPrompt，不受影响。
+   */
+  segments?: (info: BotTurnSegmentsInfo) => BotPromptSegment[]
   jsonSchema: Record<string, unknown>
   zodSchema: z.ZodType<T>
   timeoutMs: number
@@ -408,7 +436,23 @@ async function runEnvelopeTurn<T>(
   const isFirstTurn = opened.isFirstTurn
 
   let prompt: string
-  if (input.buildPrompt) {
+  // 台账装配的结果（§4.2）：本次发送带上的说明块与对话进度，送达（end_turn）才记
+  let ledgerDelivery: {
+    pendingBlocks: Partial<Record<LedgerBlockKey, LedgerBlockRecord>>
+    conversationLastMessageId: string | undefined
+  } | null = null
+  if (input.segments) {
+    // 省不省只看台账，不看 isFirstTurn（§4.2）：续接的原生会话重启后 isFirstTurn 为真，
+    // 但台账里有记录，说明块照旧省掉。原生会话 id 为空时对不上，按没给过处理退回整包。
+    const nativeSessionId = session.nativeSessionId ?? null
+    const entry = readSessionLedgerEntry(input.store, input.projectId, session.id, nativeSessionId)
+    const assembled = assembleSegmentsForSend(
+      input.segments({ isFirstTurn, conversationCursor: entry?.lastMessageId ?? null }),
+      entry
+    )
+    prompt = assembled.text
+    ledgerDelivery = { pendingBlocks: assembled.pendingBlocks, conversationLastMessageId: assembled.conversationLastMessageId }
+  } else if (input.buildPrompt) {
     prompt = input.buildPrompt(isFirstTurn)
   } else if (input.prompt != null) {
     prompt = input.prompt
@@ -509,6 +553,21 @@ async function runEnvelopeTurn<T>(
 
   const firstSend = await doSend(prompt)
   rememberSend(session, prompt, firstSend)
+  // 送达才算（§4.2）：send 正常返回且 stopReason === 'end_turn' 才把待送达的块和对话进度
+  // 记进台账。抛错、超时、取消、结果不明都不记：模型可能没看到，下次照发。
+  if (
+    ledgerDelivery !== null &&
+    firstSend.stopReason === 'end_turn' &&
+    (Object.keys(ledgerDelivery.pendingBlocks).length > 0 ||
+      ledgerDelivery.conversationLastMessageId !== undefined)
+  ) {
+    saveSessionLedgerDelivery(input.store, input.projectId, session.id, session.nativeSessionId ?? null, {
+      ...(Object.keys(ledgerDelivery.pendingBlocks).length > 0 ? { blocks: ledgerDelivery.pendingBlocks } : {}),
+      ...(ledgerDelivery.conversationLastMessageId !== undefined
+        ? { lastMessageId: ledgerDelivery.conversationLastMessageId }
+        : {})
+    })
+  }
 
   try {
     const validated = extractAndValidate(firstSend)
