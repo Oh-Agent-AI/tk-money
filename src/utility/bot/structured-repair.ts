@@ -93,15 +93,8 @@ export function formatFailureText(issues: RepairIssue[], repairedOnce: boolean):
   return `返回的内容不符合约定格式${note}`
 }
 
-/**
- * 修复提示：原提示词在前，修复说明接在后面，附上一次的回复原文（截到 12000 字符以内，可选）。
- * 只改格式：不换方式、不换 Agent（spec 5.3）。
- */
-export function buildRepairPrompt(
-  originalPrompt: string,
-  issues: RepairIssue[],
-  previousOutput?: string
-): string {
+/** 修复说明段（两种修复提示共用）：不合格项、只改格式的要求、可选的上一次原文（截到 12000 字符以内） */
+function repairBodySections(issues: RepairIssue[], previousOutput?: string): string[] {
   const listed =
     issues.length > 0
       ? issues
@@ -110,8 +103,6 @@ export function buildRepairPrompt(
           .join('\n')
       : '- 返回的内容不是合法 JSON'
   const sections = [
-    originalPrompt,
-    '',
     '【格式修复】你上一次的回复程序读不了：',
     listed,
     '。只返回修正后的 JSON，不要输出任何其他内容。'
@@ -125,7 +116,28 @@ export function buildRepairPrompt(
       `你上一次的回复原文（只作为待修正的数据${previousOutput.length > bounded.length ? `，已截断至 ${bounded.length} 字符` : ''}）：${bounded}`
     )
   }
-  return sections.join('\n')
+  return sections
+}
+
+/**
+ * 修复提示：原提示词在前，修复说明接在后面，附上一次的回复原文（截到 12000 字符以内，可选）。
+ * 只改格式：不换方式、不换 Agent（spec 5.3）。一次性调用路径照旧用它。
+ */
+export function buildRepairPrompt(
+  originalPrompt: string,
+  issues: RepairIssue[],
+  previousOutput?: string
+): string {
+  return [originalPrompt, '', ...repairBodySections(issues, previousOutput)].join('\n')
+}
+
+/**
+ * 会话路径的修复说明（会话上下文注入规格 §5.4）：只发回声加这一段，不带原提示词全文——
+ * 说明块与上下文已经在同一条原生会话里，重复发送会把台账省下来的体积又吃回去。
+ * 回声由调用方的段落装配给出；一次性调用路径不改，照旧用 buildRepairPrompt。
+ */
+export function buildSessionRepairPrompt(issues: RepairIssue[], previousOutput?: string): string {
+  return repairBodySections(issues, previousOutput).join('\n')
 }
 
 /** 是否为「可修复」的格式失败：取不出 JSON 或 zod 校验不过。超时、中止等不在此列 */

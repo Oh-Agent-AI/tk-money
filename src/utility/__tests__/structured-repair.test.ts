@@ -10,6 +10,7 @@ import {
 } from '../bot/manager-actions'
 import {
   buildRepairPrompt,
+  buildSessionRepairPrompt,
   collectRepairIssues,
   firstIssuePath,
   formatFailureText,
@@ -193,6 +194,36 @@ describe('buildRepairPrompt（spec 5.3）', () => {
     const withOutput = buildRepairPrompt(original, many, long)
     expect(withOutput).toContain('已截断至 12000 字符')
     expect(withOutput.length).toBeLessThan(original.length + 14_000)
+  })
+})
+
+describe('buildSessionRepairPrompt（会话上下文注入规格 §5.4）', () => {
+  const issues = [
+    { path: 'reply', message: 'Expected string, received number' },
+    { path: '', message: '顶层不合格' }
+  ]
+
+  it('只给修复说明本身：不带原提示词，含不合格项与「只返回修正后的 JSON」', () => {
+    const prompt = buildSessionRepairPrompt(issues)
+    expect(prompt.startsWith('【格式修复】你上一次的回复程序读不了：')).toBe(true)
+    expect(prompt).toContain('- reply：Expected string, received number')
+    expect(prompt).toContain('- (整体)：顶层不合格')
+    expect(prompt).toContain('。只返回修正后的 JSON，不要输出任何其他内容。')
+    expect(prompt).not.toContain('【输出约定】')
+  })
+
+  it('与既有 buildRepairPrompt 的修复说明部分逐字一致；附上一次原文时截到 12000 字符以内', () => {
+    const many = Array.from({ length: 8 }, (_, index) => ({
+      path: `field${index}`,
+      message: `原因${index}`
+    }))
+    const original = '【输出约定】只返回一个 JSON 对象'
+    const long = 'x'.repeat(15_000)
+    expect(buildSessionRepairPrompt(many, long)).toBe(buildRepairPrompt(original, many, long).slice(original.length + 2))
+    expect(buildSessionRepairPrompt(many)).toBe(buildRepairPrompt(original, many).slice(original.length + 2))
+    const bounded = buildSessionRepairPrompt(many, long)
+    expect(bounded).toContain('已截断至 12000 字符')
+    expect(bounded.length).toBeLessThan(14_000)
   })
 })
 
