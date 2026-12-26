@@ -66,6 +66,13 @@ describe('数据库迁移 v61 管家自主运营（请求义务表与成员回�
       .prepare('SELECT id, seq, body, mention_ids_json, updated_at FROM team_messages WHERE id = ?')
       .get(sent.messageId)
     const beforeTask = raw.prepare('SELECT id, title, status, updated_at FROM tasks WHERE id = ?').get(task.id)
+    const sourceTables = ['projects', 'team_members', 'team_messages', 'tasks', 'member_work_turns'] as const
+    const sourceCounts = Object.fromEntries(
+      sourceTables.map((table) => [
+        table,
+        Number((raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n?: number }).n ?? 0)
+      ])
+    ) as Record<(typeof sourceTables)[number], number>
     raw.close()
 
     expect(SCHEMA_VERSION).toBe(61)
@@ -113,7 +120,13 @@ describe('数据库迁移 v61 管家自主运营（请求义务表与成员回�
           delegation_message_id: null
         })
 
-        // 源表数据保持不变
+        // 源表数据保持不变：行数与原行内容都不变
+        for (const table of sourceTables) {
+          expect(
+            Number((store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n?: number }).n ?? 0),
+            table
+          ).toBe(sourceCounts[table])
+        }
         expect(
           store.db.prepare('SELECT id, seq, body, mention_ids_json, updated_at FROM team_messages WHERE id = ?').get(sent.messageId)
         ).toEqual(beforeTeamMessage)
