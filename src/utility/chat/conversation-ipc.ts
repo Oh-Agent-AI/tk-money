@@ -14,7 +14,8 @@ const TASK_FILTERS: ReadonlySet<string> = new Set([
   'discuss',
   'changes',
   'quality',
-  'handoff'
+  'handoff',
+  'brief'
 ])
 
 function requireNonEmptyString(value: unknown, field: string): string {

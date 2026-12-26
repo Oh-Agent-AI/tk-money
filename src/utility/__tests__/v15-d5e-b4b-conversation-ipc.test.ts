@@ -367,6 +367,26 @@ describe('Batch4B · conversation.read 与 AGENT_SESSION_SEND 类型化 IPC', ()
     expect(parsed.options.viewer).toEqual({ memberId: null })
     expect(parsed.options.taskFilter).toBe('quality')
   })
+
+  it('taskFilter 与共享类型 TaskTimelineFilter 同源：每个合法值（含 brief）都能过 IPC 解析，非法值仍被拒', () => {
+    // TaskTimelineFilter（shared/team-contracts）= 'all'|'discuss'|'changes'|'quality'|'handoff'|'brief'。
+    // 类型是编译期的，这里把六个值逐一喂给 IPC 解析：漏登记新筛选值时这条会红
+    // （真实事故：v1.5 工作简报包加了 'brief'，IPC 白名单没加，真机点「简报」页签报 CONVERSATION_READ_INVALID）。
+    const filters = ['all', 'discuss', 'changes', 'quality', 'handoff', 'brief'] as const
+    for (const filter of filters) {
+      const parsed = parseConversationReadIpcInput({
+        conversation: { kind: 'task_discussion', projectId: 'proj_x', taskId: 't-1' },
+        options: { taskFilter: filter }
+      })
+      expect(parsed.options.taskFilter).toBe(filter)
+    }
+    expect(() =>
+      parseConversationReadIpcInput({
+        conversation: { kind: 'task_discussion', projectId: 'proj_x', taskId: 't-1' },
+        options: { taskFilter: 'work_brief' }
+      })
+    ).toThrowError(/CONVERSATION_READ_INVALID/)
+  })
 })
 
 describe('Batch4B · ConversationReadOptions.sessionId 回看任意项目会话', () => {

@@ -392,6 +392,32 @@ function matchesPrewrittenContent(
   return content === expected.body
 }
 
+/**
+ * 交付文件落盘（一次性与原生会话两条车道共用同一套信任规则）：
+ * agentic CLI（如 DSH）会把答案直接写进 Run 目录——预写文件只有内容与本轮模型声明
+ * 完全一致才登记；符号链接/非常规文件/内容不一致一律拒绝，宿主绝不覆盖已有文件。
+ * （真机 2026-12-26：DSH 任务自己写出 project_intro.txt 且内容正确，旧的一次性车道
+ * 「见预写即拒绝」把正确交付挡在门外，本规则替换之。）
+ */
+export function writeOrVerifyDeliveryFile(
+  file: { key: string; filePath: string; text: string | null; body: string | null; json: unknown; csv: string | null },
+  runWorkDir: string
+): void {
+  if (file.text === null) return
+  const existing = lstatIfPresent(file.filePath)
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`预写交付路径不是普通文件或为符号链接（${file.key}），不登记可信结果`)
+    }
+    const content = readFileSync(file.filePath, 'utf8')
+    if (!matchesPrewrittenContent(content, { body: file.body!, text: file.text, json: file.json, csv: file.csv })) {
+      throw new Error(`预写交付文件内容与本轮交付不一致（${file.key}），不覆盖也不登记可信结果`)
+    }
+    return
+  }
+  writeFileSync(file.filePath, file.text, { encoding: 'utf8', flag: 'wx' })
+}
+
 export function outputsFor(execution: TaskExecution): GenericOutput[] {
   const contractError = genericExecutionContractError(execution as ExecutionWithWorkspaceLimits)
   if (contractError) throw new Error(`执行契约无效：${contractError}`)
@@ -1112,22 +1138,8 @@ export async function executeGenericAgentTask(ctx: {
     }
   })
   for (const file of files) {
-    const { filePath, text } = file
-    if (text !== null) {
-      const existing = lstatIfPresent(filePath)
-      if (existing) {
-        if (!nativeSession) throw new Error(`交付文件已存在，拒绝覆盖（${filePath}）`)
-        if (existing.isSymbolicLink() || !existing.isFile()) {
-          throw new Error(`预写交付路径不是普通文件或为符号链接（${file.key}），不登记可信结果`)
-        }
-        const content = readFileSync(filePath, 'utf8')
-        if (!matchesPrewrittenContent(content, { body: file.body!, text, json: file.json, csv: file.csv })) {
-          throw new Error(`预写交付文件内容与本轮交付不一致（${file.key}），不覆盖也不登记可信结果`)
-        }
-      } else {
-        writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' })
-      }
-    }
+    writeOrVerifyDeliveryFile(file, runWorkDir)
+    const { filePath } = file
     if (!pathInsideRoot(runWorkDir, filePath)) throw new Error('交付文件没有留在本次 Run 目录内，不登记可信结果')
     const stat = lstatSync(filePath)
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) throw new Error('Agent 自报完成但交付文件为空，不登记可信结果')
