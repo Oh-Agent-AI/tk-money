@@ -632,6 +632,12 @@ describe('B 管家必读（任务摘要与 get_task_discussion）', () => {
       expect(contractSentence).toContain(toolId)
       expect(bundle.prompt).toContain(`- ${toolId}:`)
     }
+    // 新工具自身的逐处登记（漏任何一处都要在这里失败，见变异 M10）
+    expect(MANAGER_READ_TOOL_IDS).toContain('get_task_discussion')
+    expect(getManagementTool('get_task_discussion')?.risk).toBe('read')
+    expect(enumValues).toContain('get_task_discussion')
+    expect(contractSentence).toContain('get_task_discussion')
+    expect(bundle.prompt).toContain('- get_task_discussion:')
     // 新工具经宿主只读通道可执行
     const receipt = executeManagementTool('get_task_discussion', { taskId: fx.taskId }, { store: fx.store, projectId: fx.projectId })
     expect(receipt.ok).toBe(true)
