@@ -23,6 +23,7 @@ import {
   type TeamMemberInviteMode,
   type TeamMemberInviteResult,
   type TeamMemberManualRoute,
+  type TeamMemberRuntimePickSource,
   type TeamMemberSummary
 } from '../../shared/manager-contracts'
 import { TEAM_AGENT_PROFILE_LIMITS } from '../../shared/team-contracts'
@@ -44,6 +45,11 @@ import {
   listWorkerScopes
 } from './worker-collaboration'
 import { getCachedRuntimeDetection } from '../runtime/cli-detector'
+import {
+  buildRuntimeCapabilityProfile,
+  listRuntimeCapabilityProfiles,
+  type RuntimeCapabilityProfile
+} from '../runtime/runtime-capability-profile'
 import { getManagerAuthorityBotProfile, getMemberPromptIdentity } from '../members/identity'
 import {
   defaultShortIdForMember,
@@ -319,6 +325,81 @@ function defaultRuntimeForRole(store: AdeStore, projectId: string, role: string)
     return store.getRuntimeBinding(role as AgentRole, projectId).runtimeId
   }
   return store.getRuntimeBinding('coordinator', projectId).runtimeId
+}
+
+/** 邀请成员选引擎的结果（V1.5 按档案给成员选引擎 §2.1）：绑定哪个引擎、来源与给回执的说明。 */
+export interface TeamMemberRuntimePick {
+  runtimeId: string
+  source: TeamMemberRuntimePickSource
+  /** 角色绑定的引擎；管家提示 CEO 改绑定时用 */
+  roleBindingRuntimeId: string
+  /** 给回执的说明：另选的原因、退回的原因 */
+  notes: string[]
+}
+
+/**
+ * 候选排序（§2.1 步骤 4）：只比证据强弱，不看负载。
+ * 真实实测通过是最强的证据（输出能不能过交付契约验证过），其次是握手验证时间，
+ * 再次是历史成功运行；仍相同按 RUNTIME_PROVIDER_IDS 的固定顺序保证确定性。
+ */
+function compareRuntimeCandidates(a: RuntimeCapabilityProfile, b: RuntimeCapabilityProfile): number {
+  const providerOrder = (runtimeId: string): number => {
+    const index = (RUNTIME_PROVIDER_IDS as readonly string[]).indexOf(runtimeId)
+    return index === -1 ? Number.MAX_SAFE_INTEGER : index
+  }
+  const aLivePassed = a.liveTest.status === 'passed'
+  const bLivePassed = b.liveTest.status === 'passed'
+  if (aLivePassed !== bLivePassed) return aLivePassed ? -1 : 1
+  if (aLivePassed) {
+    const byLiveAt = (b.liveTest.at ?? '').localeCompare(a.liveTest.at ?? '')
+    if (byLiveAt !== 0) return byLiveAt
+  }
+  const byProtocolAt = (b.protocol.verifiedAt ?? '').localeCompare(a.protocol.verifiedAt ?? '')
+  if (byProtocolAt !== 0) return byProtocolAt
+  const byLastSuccess = (b.recent.lastSuccessAt ?? '').localeCompare(a.recent.lastSuccessAt ?? '')
+  if (byLastSuccess !== 0) return byLastSuccess
+  return providerOrder(a.runtimeId) - providerOrder(b.runtimeId)
+}
+
+/**
+ * 邀请成员没指定引擎时按能力档案选（§2.1）：角色绑定的引擎对成员可用就用它；
+ * 否则在「成员结论为可用」的引擎里选证据最强的一个；一个都没有才退回角色绑定并说明原因。
+ * 显式给了引擎就按给的，不做替换。停用成员兜底路径不走这里，仍按角色绑定。
+ */
+export function pickTeamMemberRuntime(
+  store: AdeStore,
+  projectId: string,
+  role: string,
+  explicitRuntimeId?: string | null
+): TeamMemberRuntimePick {
+  const trimmed = explicitRuntimeId?.trim()
+  const roleBindingRuntimeId = defaultRuntimeForRole(store, projectId, role || 'general')
+  if (trimmed) {
+    return { runtimeId: trimmed, source: 'explicit', roleBindingRuntimeId, notes: [] }
+  }
+  const roleVerdict = buildRuntimeCapabilityProfile(store, roleBindingRuntimeId).verdict
+  if (roleVerdict.member === 'ready') {
+    return { runtimeId: roleBindingRuntimeId, source: 'role_binding', roleBindingRuntimeId, notes: [] }
+  }
+  const reasonText = roleVerdict.reasons.join('；')
+  const candidates = listRuntimeCapabilityProfiles(store)
+    .filter((profile) => profile.verdict.member === 'ready')
+    .sort(compareRuntimeCandidates)
+  const picked = candidates[0]
+  if (picked) {
+    return {
+      runtimeId: picked.runtimeId,
+      source: 'profile_pick',
+      roleBindingRuntimeId,
+      notes: [`角色绑定的引擎 ${roleBindingRuntimeId} 对成员不可用或降级（${reasonText}），按能力档案改选 ${picked.runtimeId}`]
+    }
+  }
+  return {
+    runtimeId: roleBindingRuntimeId,
+    source: 'role_binding_fallback',
+    roleBindingRuntimeId,
+    notes: [`角色绑定的引擎 ${roleBindingRuntimeId} 对成员不可用或降级（${reasonText}），没有其它对成员可用的引擎`]
+  }
 }
 
 function memberRuntimeId(store: AdeStore, projectId: string, member: TeamMemberView, profile: StoredMemberProfile | null): string {
@@ -688,7 +769,9 @@ export function inviteTeamMember(
       }
     }
 
-    const requestedRuntime = normalized.runtimeId ?? defaultRuntimeForRole(store, normalized.projectId, normalized.role)
+    // 没指定引擎时按能力档案选（§2.1）；给了就按给的。复用匹配照旧按选出来的比。
+    const runtimePick = pickTeamMemberRuntime(store, normalized.projectId, normalized.role, normalized.runtimeId)
+    const requestedRuntime = runtimePick.runtimeId
     let chosen: TeamMemberView | null = null
     let disposition: 'created' | 'reused' | 'replayed' = 'created'
     let reason = normalized.reason ?? '邀请加入项目工作群'
@@ -927,8 +1010,7 @@ export function resolveTeamMemberInviteRuntimeId(
   role: string,
   explicitRuntimeId?: string | null
 ): string {
-  const trimmed = explicitRuntimeId?.trim()
-  return trimmed || defaultRuntimeForRole(store, projectId, role || 'general')
+  return pickTeamMemberRuntime(store, projectId, role || 'general', explicitRuntimeId).runtimeId
 }
 
 export function evaluateTeamMemberRuntimeAvailability(
