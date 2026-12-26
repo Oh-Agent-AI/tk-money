@@ -587,7 +587,10 @@ export async function interpretWithRuntime(
         buildPrompt: (isFirstTurn) => {
           const ctx = buildConversationContext(store, projectId, {
             recent: isFirstTurn ? 'excerpt' : 'none',
-            turnAudience: currentTurnAudience(projectId) ?? 'team'
+            turnAudience: currentTurnAudience(projectId) ?? 'team',
+            // 动作回合只在挂上了宿主工具时才走（runBotActionTurn 每回合判）：这条车道上
+            // 模型有的是 ade_context_search 这类工具、没有 reads，简报末行指检索工具
+            openingBriefToolChannel: true
           })
           return buildActionPrompt(
             renderRecentAsText(ctx),

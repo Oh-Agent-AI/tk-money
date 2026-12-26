@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { BotMessageKind } from '../../shared/contracts'
 import type { MessageAudience } from '../../shared/orchestrator-audience'
 import { buildConversationPrompt } from '../bot/conversation'
+import { BRIEF_END_LINE_FALLBACK, BRIEF_END_LINE_WITH_TOOLS } from '../bot/opening-brief'
 import {
   buildConversationContext,
   collectRecentConversationSlice,
@@ -178,6 +179,17 @@ describe('第一回合的原文摘录（spec 5.3）', () => {
     expect(text).toContain('【开场简报】')
     // 简报节在最近对话节之前（原来摘要的位置）
     expect(text.indexOf('【开场简报】')).toBeLessThan(text.indexOf('【最近对话】'))
+    // 末行按调用方所在的车道写（§6.7）：缺省是没有工具通道的信封车道，指只读查询 reads；
+    // 挂上了宿主工具的会话（动作模式）指检索工具。简报其余部分两种写法逐字相同
+    expect(ctx.openingBrief!.endsWith(BRIEF_END_LINE_FALLBACK)).toBe(true)
+    const withTools = buildConversationContext(store, projectId, {
+      recent: 'excerpt',
+      openingBriefToolChannel: true
+    })
+    expect(withTools.openingBrief!.endsWith(BRIEF_END_LINE_WITH_TOOLS)).toBe(true)
+    expect(
+      withTools.openingBrief!.slice(0, -BRIEF_END_LINE_WITH_TOOLS.length)
+    ).toBe(ctx.openingBrief!.slice(0, -BRIEF_END_LINE_FALLBACK.length))
   })
 
   it('window 模式照旧固定 20 条、不带简报；none 模式整节不带', () => {

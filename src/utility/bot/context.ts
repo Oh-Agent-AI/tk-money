@@ -54,6 +54,11 @@ export interface BuildConversationContextOptions {
   recent?: RecentMessagesMode
   /** 本回合受众。缺省 team：旧私聊归档和 control/private 不进经典路径。 */
   turnAudience?: MessageAudience
+  /**
+   * 开场简报的末行按哪条车道写（会话上下文注入规格 §6.7）：挂上了宿主工具的会话传 true，
+   * 末行指向 ade_context_search / ade_context_read；缺省 false，指向只读查询 reads。
+   */
+  openingBriefToolChannel?: boolean
 }
 
 export interface ConversationContext {
@@ -314,10 +319,13 @@ export function buildConversationContext(
     recentMode === 'excerpt' ? collectRecentExcerpt(store, projectId, turnAudience) : null
   const recentMessages = recentMode === 'window' ? collectRecentWindow(store, projectId, turnAudience) : (excerpt?.messages ?? [])
   // 开场简报只在第一回合（摘录模式）带（§6.7）：这两条路径不走台账，沿用原有的首回合判定；
-  // 取数出错时 openingBriefText 返回 null，不带（少带一份索引，方向安全）
+  // 取数出错时 openingBriefText 返回 null，不带（少带一份索引，方向安全）。末行按调用方
+  // 所在的车道写（动作模式有工具通道，信封模式没有）
   const openingBrief =
     recentMode === 'excerpt'
-      ? openingBriefText(store, projectId, turnAudience, { hasToolChannel: false })
+      ? openingBriefText(store, projectId, turnAudience, {
+          hasToolChannel: options?.openingBriefToolChannel === true
+        })
       : null
 
   return {
