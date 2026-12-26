@@ -57,6 +57,12 @@ import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
 import { scoreKeyResults } from '../okr/scoring'
 import { listBuiltinTools } from '../tools/tool-registry'
+import {
+  buildRuntimeCapabilityProfile,
+  formatRuntimeCapabilityVerdictSuffix,
+  type RuntimeCapabilityProfile,
+  type RuntimeCapabilityVerdict
+} from '../runtime/runtime-capability-profile'
 
 // ==================== 经营型 Manager 管理上下文（SPEC V1.1 §8） ====================
 //
@@ -344,6 +350,13 @@ export interface ManagementToolSummary {
   status?: string
 }
 
+/** 绑定行带上的档案结论（V1.5 运行时能力档案 §2.2）：宿主确定性算出，只读、不构成授权。 */
+export interface ManagementRuntimeCapabilityVerdict {
+  manager: RuntimeCapabilityVerdict
+  member: RuntimeCapabilityVerdict
+  reasons: string[]
+}
+
 export interface ResourceLayer extends ManagementLayerBase {
   capabilities: PlannerExecutionCapability[]
   /** 工作流 Kit 目录（05D D1）：宿主开关关闭时 enabled=false 且不列 Kit */
@@ -355,7 +368,10 @@ export interface ResourceLayer extends ManagementLayerBase {
   runtimeBindings: Array<Pick<
     RuntimeBinding,
     'agentRole' | 'runtimeId' | 'modelOverride' | 'mediaRuntimeId' | 'enableAiMediaGen' | 'scope'
-  >>
+  > & {
+    /** 该绑定引擎的档案结论；档案构建意外失败时为 null，绑定行保持原样 */
+    capability: ManagementRuntimeCapabilityVerdict | null
+  }>
 }
 
 /**
@@ -1027,13 +1043,29 @@ export function buildManagementContext(
   }
 
   // ---------- resource ----------
+  // 绑定行的结论来自 §2.1 的只读档案；同一引擎只算一次，失败时该行不带结论（null）
+  const capabilityCache = new Map<string, ManagementRuntimeCapabilityVerdict | null>()
+  const capabilityFor = (runtimeId: string): ManagementRuntimeCapabilityVerdict | null => {
+    const cached = capabilityCache.get(runtimeId)
+    if (cached !== undefined) return cached
+    let verdict: ManagementRuntimeCapabilityVerdict | null = null
+    try {
+      const profile: RuntimeCapabilityProfile = buildRuntimeCapabilityProfile(store, runtimeId)
+      verdict = { manager: profile.verdict.manager, member: profile.verdict.member, reasons: [...profile.verdict.reasons] }
+    } catch {
+      verdict = null
+    }
+    capabilityCache.set(runtimeId, verdict)
+    return verdict
+  }
   const runtimeBindings = store.listRuntimeBindings(projectId).map((binding) => ({
     agentRole: binding.agentRole,
     runtimeId: binding.runtimeId,
     modelOverride: binding.modelOverride,
     mediaRuntimeId: binding.mediaRuntimeId,
     enableAiMediaGen: binding.enableAiMediaGen,
-    scope: binding.scope
+    scope: binding.scope,
+    capability: capabilityFor(binding.runtimeId)
   }))
   const resource: ResourceLayer = {
     truncated: false,
@@ -1464,8 +1496,11 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
   lines.push('运行时绑定：')
   if (ctx.resource.runtimeBindings.length > 0) {
     for (const binding of ctx.resource.runtimeBindings) {
+      const capabilitySuffix = binding.capability
+        ? formatRuntimeCapabilityVerdictSuffix(binding.capability)
+        : ''
       lines.push(
-        `- ${binding.agentRole} → ${binding.runtimeId}（模型：${binding.modelOverride ?? '默认'}，媒体运行时：${binding.mediaRuntimeId ?? '无'}，启用 AI 媒体生成 ${yn(binding.enableAiMediaGen)}，来源 ${binding.scope}）`
+        `- ${binding.agentRole} → ${binding.runtimeId}（模型：${binding.modelOverride ?? '默认'}，媒体运行时：${binding.mediaRuntimeId ?? '无'}，启用 AI 媒体生成 ${yn(binding.enableAiMediaGen)}，来源 ${binding.scope}）${capabilitySuffix}`
       )
     }
   } else {
