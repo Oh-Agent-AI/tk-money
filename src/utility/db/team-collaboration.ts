@@ -39,6 +39,8 @@ import {
   canMemberSeeMessageRow,
   createTeamDeliveriesForMessage,
   emitTeamChangedHint,
+  getMemberAuthorizedTaskIds,
+  getMemberGrantedRestrictedTaskIds,
   teamReceiptForRow
 } from './team-deliveries'
 import { getWorkerArtifactShare, getWorkerScope, listWorkerArtifactShares, listWorkerScopes } from './worker-collaboration'
@@ -1063,7 +1065,8 @@ function resolveInsertAuthorSnapshot(
   return { kind, name: explicitName || (kind === 'user' ? '用户' : kind === 'manager' ? '管家' : '已移除成员') }
 }
 
-function authorInfo(store: AdeStore, row: SqlRow): { kind: TeamMessageView['authorKind']; name: string } {
+/** 行上的作者署名（快照优先，缺了查成员表）：任务评论的工具返回与成员提示词共用。 */
+export function authorInfo(store: AdeStore, row: SqlRow): { kind: TeamMessageView['authorKind']; name: string } {
   const authorMemberId = row.author_member_id == null ? null : String(row.author_member_id)
   const member = authorMemberId
     ? (store.db.prepare('SELECT kind, display_name FROM team_members WHERE id = ?').get(authorMemberId) as { kind?: string; display_name?: string } | undefined)
@@ -1715,6 +1718,41 @@ export function listTaskMessageRows(store: AdeStore, projectId: string, taskId: 
 }
 
 /**
+ * 任务卡评论（V1.5 任务卡评论可达性 §2.1）：挂在任务上的用户与成员消息行。
+ * bot 投影（source_kind='bot_message'）与系统行不算；管家读时 audience 的 team 与 private 都算、
+ * control 不算（control/private 永不进成员提示词与成员工具，成员侧再走 canMemberSeeMessageRow）。
+ * 管家摘要、管家工具 get_task_discussion、成员提示词与成员工具 ade_task_discussion_read 都从它取行，不各写一份 SQL。
+ */
+export function listTaskCommentRows(store: AdeStore, projectId: string, taskId: string): SqlRow[] {
+  return store.db.prepare(`
+    SELECT * FROM team_messages
+     WHERE project_id = ? AND task_id = ? AND source_kind = 'message' AND audience IN ('team', 'private')
+     ORDER BY seq ASC
+  `).all(projectId, taskId) as SqlRow[]
+}
+
+/**
+ * 成员视角的任务评论行（V1.5 任务卡评论可达性 §2.4 / §2.5）：listTaskCommentRows 之后按
+ * canMemberSeeMessageRow 的既有口径逐行过滤，不新写可见性规则。成员提示词把 boundTaskId 传任务 id；
+ * 团队 MCP 工具把 boundTaskId 传成员当前上下文绑定的任务。放在本文件是因为
+ * team-collaboration → team-deliveries 的依赖方向已经存在，反过来引会成环。
+ */
+export function listTaskCommentRowsForMember(
+  store: AdeStore,
+  projectId: string,
+  taskId: string,
+  memberId: string,
+  options: { boundTaskId?: string | null } = {}
+): SqlRow[] {
+  const grantedTaskIds = [...getMemberAuthorizedTaskIds(store, projectId, memberId)]
+  const grantedRestrictedTaskIds = getMemberGrantedRestrictedTaskIds(store, projectId, memberId)
+  const boundTaskId = options.boundTaskId === undefined ? taskId : options.boundTaskId
+  return listTaskCommentRows(store, projectId, taskId).filter((row) =>
+    canMemberSeeMessageRow(store, row, memberId, grantedTaskIds, grantedRestrictedTaskIds, boundTaskId)
+  )
+}
+
+/**
  * Bot 消息投影到项目群：只在 team_messages 建 sourceKind='bot_message' + sourceId + revision 关联行，
  * body 保持 NULL，正文、计划卡、actions、actedAt 读取时从 bot_messages 原行实时投影，不复制第二份业务正文。
  */
@@ -1862,7 +1900,8 @@ function uncertainGroupTeamReceipt(
 
 /**
  * E1 TEAM_SEND 薄路由封装（不改写 sendTeamMessage 语义）：
- * - 任务内评论/回复、notice、非默认用户作者：原样走 sendTeamMessage，零管家调用；
+ * - 任务内评论/回复、notice、非默认用户作者：原样走 sendTeamMessage，零管家调用
+ *   （评论的管家唤醒在接口处理函数 utility/index.ts 的 TEAM_SEND 分支里，本函数不变）；
  * - 群里用户普通发言，包括残留的 @成员 文本：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.sendIdempotent 路由给管家
  *   （测试 fake 未提供 sendIdempotent 时回退 bot.send）；@ 不再创建成员投递；
  * - 路由账本记录在 chat_send_requests(channel='team')：已完成返回原回执；未越过模型派发边界的失败可用同 clientRequestId

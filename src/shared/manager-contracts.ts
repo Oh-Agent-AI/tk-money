@@ -364,7 +364,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'query_metrics',
   'search_resources',
   'read_artifact',
-  'get_task_briefs'
+  'get_task_briefs',
+  'get_task_discussion'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
@@ -633,6 +634,8 @@ export type ManagerEventType =
   | 'work_order_recheck'
   | 'scheduled_check'
   | 'member_turn_finished'
+  /** V1.5 任务卡评论可达性 §2.2：用户在任务卡上发评论后唤醒管家（成员留言与投影行不产生） */
+  | 'task_comment_added'
 
 export interface ManagerEvent {
   eventId: string
