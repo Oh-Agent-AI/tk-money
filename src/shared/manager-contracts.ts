@@ -232,6 +232,20 @@ export interface TeamMemberSummary {
   mentionLabel: string
 }
 
+/**
+ * 邀请成员时引擎的来源（V1.5 按档案给成员选引擎 §2.1）：
+ * 任务契约钉的是角色绑定的引擎，成员偏好排在契约之后，这里的来源只描述新建成员绑定哪个引擎。
+ */
+export type TeamMemberRuntimePickSource =
+  /** 调用方给了引擎 */
+  | 'explicit'
+  /** 角色绑定的引擎对成员可用 */
+  | 'role_binding'
+  /** 角色绑定的引擎不可用或降级，按档案另选了一个成员结论为可用的 */
+  | 'profile_pick'
+  /** 角色绑定的引擎不可用或降级，且没有别的可用引擎 */
+  | 'role_binding_fallback'
+
 export interface TeamMemberInviteResult {
   kind: 'team_member_invite'
   memberId: string
@@ -257,6 +271,10 @@ export interface TeamMemberInviteResult {
   readiness: 'ready' | 'discussion_only' | 'pending_runtime' | 'pending_budget'
   readinessReason: string
   runtimeStatus: 'ready' | 'unavailable'
+  /** 引擎是哪来的（V1.5 按档案给成员选引擎 §2.3）：给了 / 角色绑定 / 按档案改选 / 退回角色绑定 */
+  runtimeSource?: TeamMemberRuntimePickSource
+  /** 选引擎与可用性降级的说明；没有要说明的为空 */
+  runtimeNotes?: string[]
   budgetStatus: 'ok' | 'unconfirmed' | 'insufficient'
   managerEnabled: boolean
   autoExecutionAllowed: boolean

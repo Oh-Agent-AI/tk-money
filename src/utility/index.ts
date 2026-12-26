@@ -428,7 +428,7 @@ export function createUtilityRuntime(options?: {
       if (!runtimeId) {
         return { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', reason: '成员尚未配置可用 Runtime', retryable: true }
       }
-      const avail = evaluateTeamMemberRuntimeAvailability(runtimeId, projectId)
+      const avail = evaluateTeamMemberRuntimeAvailability(store, runtimeId, projectId)
       return avail.available
         ? { ok: true }
         : { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', ...(avail.reason ? { reason: avail.reason } : {}), retryable: true }

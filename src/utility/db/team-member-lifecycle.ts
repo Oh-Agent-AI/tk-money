@@ -15,7 +15,6 @@ import {
   COST_GATE_CODES,
   decideAutomationCost
 } from '../../shared/cost-authorization'
-import { isUsableAgentRuntime } from '../../shared/execution'
 import {
   MANAGER_READ_TOOL_IDS,
   type TeamMemberDeactivationResult,
@@ -23,6 +22,7 @@ import {
   type TeamMemberInviteMode,
   type TeamMemberInviteResult,
   type TeamMemberManualRoute,
+  type TeamMemberRuntimePickSource,
   type TeamMemberSummary
 } from '../../shared/manager-contracts'
 import { TEAM_AGENT_PROFILE_LIMITS } from '../../shared/team-contracts'
@@ -43,7 +43,11 @@ import {
   listWorkerResourceLeases,
   listWorkerScopes
 } from './worker-collaboration'
-import { getCachedRuntimeDetection } from '../runtime/cli-detector'
+import {
+  buildRuntimeCapabilityProfile,
+  listRuntimeCapabilityProfiles,
+  type RuntimeCapabilityProfile
+} from '../runtime/runtime-capability-profile'
 import { getManagerAuthorityBotProfile, getMemberPromptIdentity } from '../members/identity'
 import {
   defaultShortIdForMember,
@@ -71,6 +75,8 @@ function fail(code: string, message: string): never {
 export interface TeamMemberRuntimeAvailability {
   available: boolean
   reason?: string | null
+  /** 档案判为降级时的原因列表（放行但要让管家知道）；可用不降级或不可用时为空（§2.2） */
+  notes?: string[]
 }
 
 export interface TeamMemberBudgetAvailability {
@@ -321,6 +327,81 @@ function defaultRuntimeForRole(store: AdeStore, projectId: string, role: string)
   return store.getRuntimeBinding('coordinator', projectId).runtimeId
 }
 
+/** 邀请成员选引擎的结果（V1.5 按档案给成员选引擎 §2.1）：绑定哪个引擎、来源与给回执的说明。 */
+export interface TeamMemberRuntimePick {
+  runtimeId: string
+  source: TeamMemberRuntimePickSource
+  /** 角色绑定的引擎；管家提示 CEO 改绑定时用 */
+  roleBindingRuntimeId: string
+  /** 给回执的说明：另选的原因、退回的原因 */
+  notes: string[]
+}
+
+/**
+ * 候选排序（§2.1 步骤 4）：只比证据强弱，不看负载。
+ * 真实实测通过是最强的证据（输出能不能过交付契约验证过），其次是握手验证时间，
+ * 再次是历史成功运行；仍相同按 RUNTIME_PROVIDER_IDS 的固定顺序保证确定性。
+ */
+function compareRuntimeCandidates(a: RuntimeCapabilityProfile, b: RuntimeCapabilityProfile): number {
+  const providerOrder = (runtimeId: string): number => {
+    const index = (RUNTIME_PROVIDER_IDS as readonly string[]).indexOf(runtimeId)
+    return index === -1 ? Number.MAX_SAFE_INTEGER : index
+  }
+  const aLivePassed = a.liveTest.status === 'passed'
+  const bLivePassed = b.liveTest.status === 'passed'
+  if (aLivePassed !== bLivePassed) return aLivePassed ? -1 : 1
+  if (aLivePassed) {
+    const byLiveAt = (b.liveTest.at ?? '').localeCompare(a.liveTest.at ?? '')
+    if (byLiveAt !== 0) return byLiveAt
+  }
+  const byProtocolAt = (b.protocol.verifiedAt ?? '').localeCompare(a.protocol.verifiedAt ?? '')
+  if (byProtocolAt !== 0) return byProtocolAt
+  const byLastSuccess = (b.recent.lastSuccessAt ?? '').localeCompare(a.recent.lastSuccessAt ?? '')
+  if (byLastSuccess !== 0) return byLastSuccess
+  return providerOrder(a.runtimeId) - providerOrder(b.runtimeId)
+}
+
+/**
+ * 邀请成员没指定引擎时按能力档案选（§2.1）：角色绑定的引擎对成员可用就用它；
+ * 否则在「成员结论为可用」的引擎里选证据最强的一个；一个都没有才退回角色绑定并说明原因。
+ * 显式给了引擎就按给的，不做替换。停用成员兜底路径不走这里，仍按角色绑定。
+ */
+export function pickTeamMemberRuntime(
+  store: AdeStore,
+  projectId: string,
+  role: string,
+  explicitRuntimeId?: string | null
+): TeamMemberRuntimePick {
+  const trimmed = explicitRuntimeId?.trim()
+  const roleBindingRuntimeId = defaultRuntimeForRole(store, projectId, role || 'general')
+  if (trimmed) {
+    return { runtimeId: trimmed, source: 'explicit', roleBindingRuntimeId, notes: [] }
+  }
+  const roleVerdict = buildRuntimeCapabilityProfile(store, roleBindingRuntimeId).verdict
+  if (roleVerdict.member === 'ready') {
+    return { runtimeId: roleBindingRuntimeId, source: 'role_binding', roleBindingRuntimeId, notes: [] }
+  }
+  const reasonText = roleVerdict.reasons.join('；')
+  const candidates = listRuntimeCapabilityProfiles(store)
+    .filter((profile) => profile.verdict.member === 'ready')
+    .sort(compareRuntimeCandidates)
+  const picked = candidates[0]
+  if (picked) {
+    return {
+      runtimeId: picked.runtimeId,
+      source: 'profile_pick',
+      roleBindingRuntimeId,
+      notes: [`角色绑定的引擎 ${roleBindingRuntimeId} 对成员不可用或降级（${reasonText}），按能力档案改选 ${picked.runtimeId}`]
+    }
+  }
+  return {
+    runtimeId: roleBindingRuntimeId,
+    source: 'role_binding_fallback',
+    roleBindingRuntimeId,
+    notes: [`角色绑定的引擎 ${roleBindingRuntimeId} 对成员不可用或降级（${reasonText}），没有其它对成员可用的引擎`]
+  }
+}
+
 function memberRuntimeId(store: AdeStore, projectId: string, member: TeamMemberView, profile: StoredMemberProfile | null): string {
   return profile?.runtimeId || member.runtimeBindingRef || defaultRuntimeForRole(store, projectId, member.role)
 }
@@ -447,22 +528,19 @@ export function buildTeamMemberManualRoutes(input: {
   return routes
 }
 
-function defaultRuntimeAvailability(runtimeId: string): TeamMemberRuntimeAvailability {
-  if (!(RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId) || !isUsableAgentRuntime(runtimeId)) {
-    return {
-      available: false,
-      reason: `Runtime ${runtimeId} 未配置可用的推理 Agent（当前为内置占位或未知运行时，未启动任何进程）`
-    }
+/**
+ * 可用性判定读能力档案（§2.2）。放行口径不变：不可用才挡，降级只把原因放进 notes 说明；
+ * 探测缓存里没有这一项，档案判为降级（不是不可用），仍然放行——与改动前一致。
+ */
+function defaultRuntimeAvailability(store: AdeStore, runtimeId: string): TeamMemberRuntimeAvailability {
+  const verdict = buildRuntimeCapabilityProfile(store, runtimeId).verdict
+  if (verdict.member === 'unavailable') {
+    return { available: false, reason: verdict.reasons.join('；'), notes: [] }
   }
-  const cached = getCachedRuntimeDetection()
-  const probe = cached?.runtimes.find((item) => item.id === runtimeId)
-  if (probe && (!probe.available || probe.authStatus === 'missing_auth')) {
-    return {
-      available: false,
-      reason: `Runtime ${runtimeId} 当前不可用：${probe.note || (probe.authStatus === 'missing_auth' ? '缺少登录授权' : '未检测到已安装可执行程序')}`
-    }
+  if (verdict.member === 'degraded') {
+    return { available: true, reason: null, notes: verdict.reasons }
   }
-  return { available: true, reason: null }
+  return { available: true, reason: null, notes: [] }
 }
 
 function readAutomationSpendSummaryReadOnly(store: AdeStore, projectId: string): {
@@ -665,6 +743,9 @@ export function inviteTeamMember(
   return withTransaction(store, () => {
     const allMembers = listTeamMembers(store, normalized.projectId)
     const payloadHash = invitePayloadHash(normalized)
+    // 没指定引擎时按能力档案选（§2.1）；给了就按给的。重放路径也要带选引擎的说明，所以先算
+    const runtimePick = pickTeamMemberRuntime(store, normalized.projectId, normalized.role, normalized.runtimeId)
+    const requestedRuntime = runtimePick.runtimeId
 
     if (normalized.requestId) {
       const recorded = parseJson<{ payloadHash?: string; memberId?: string } | null>(
@@ -683,12 +764,13 @@ export function inviteTeamMember(
         return buildInviteResult(store, normalized, original, {
           disposition: 'replayed',
           reason: readProfile(store, normalized.projectId, original.id)?.reason || normalized.reason || '重放原邀请请求',
-          now
+          now,
+          pick: runtimePick
         }, options.ports)
       }
     }
 
-    const requestedRuntime = normalized.runtimeId ?? defaultRuntimeForRole(store, normalized.projectId, normalized.role)
+    // 没指定引擎时按能力档案选（§2.1）；给了就按给的。复用匹配照旧按选出来的比。
     let chosen: TeamMemberView | null = null
     let disposition: 'created' | 'reused' | 'replayed' = 'created'
     let reason = normalized.reason ?? '邀请加入项目工作群'
@@ -761,7 +843,7 @@ export function inviteTeamMember(
       )
     }
 
-    const result = buildInviteResult(store, normalized, chosen, { disposition, reason, now }, options.ports)
+    const result = buildInviteResult(store, normalized, chosen, { disposition, reason, now, pick: runtimePick }, options.ports)
     store.recordAudit({
       projectId: normalized.projectId,
       actor,
@@ -794,7 +876,7 @@ function buildInviteResult(
   store: AdeStore,
   normalized: NormalizedInvite,
   member: TeamMemberView,
-  meta: { disposition: 'created' | 'reused' | 'replayed'; reason: string; now: string },
+  meta: { disposition: 'created' | 'reused' | 'replayed'; reason: string; now: string; pick: TeamMemberRuntimePick },
   ports?: TeamMemberLifecyclePorts
 ): TeamMemberInviteResult {
   const projectId = normalized.projectId
@@ -814,7 +896,14 @@ function buildInviteResult(
   const budgetStatus = budget.status
   const managerEnabled = getManagerSettings(store, projectId).enabled
 
+  // 回执带说明（§2.3）：选引擎的说明（另选/退回的原因）与可用性降级的原因都进 notices 与 runtimeNotes；
+  // 角色绑定可用或显式给了引擎时两组都为空，notices 与改动前一致
+  const runtimeNotes: string[] = [...meta.pick.notes, ...(runtimeCheck.notes ?? [])]
+
   const notices: string[] = []
+  for (const note of runtimeNotes) {
+    notices.push(note)
+  }
   if (!managerEnabled) {
     notices.push('Manager 自动执行已关闭：禁止自动扩员与后台推理，手工增员、群内讨论和确认计划仍可用')
   }
@@ -891,6 +980,8 @@ function buildInviteResult(
     readiness,
     readinessReason,
     runtimeStatus,
+    runtimeSource: meta.pick.source,
+    runtimeNotes,
     budgetStatus,
     managerEnabled,
     autoExecutionAllowed: member.status === 'active' && readiness === 'ready' && managerEnabled,
@@ -916,28 +1007,18 @@ function evaluateRuntimeAvailability(
   projectId: string,
   ports?: TeamMemberLifecyclePorts
 ): TeamMemberRuntimeAvailability {
-  void store
   if (ports?.runtimeAvailability) return ports.runtimeAvailability(runtimeId, projectId)
-  return defaultRuntimeAvailability(runtimeId)
-}
-
-export function resolveTeamMemberInviteRuntimeId(
-  store: AdeStore,
-  projectId: string,
-  role: string,
-  explicitRuntimeId?: string | null
-): string {
-  const trimmed = explicitRuntimeId?.trim()
-  return trimmed || defaultRuntimeForRole(store, projectId, role || 'general')
+  return defaultRuntimeAvailability(store, runtimeId)
 }
 
 export function evaluateTeamMemberRuntimeAvailability(
+  store: AdeStore,
   runtimeId: string,
   projectId: string,
   ports?: TeamMemberLifecyclePorts
 ): TeamMemberRuntimeAvailability {
   if (ports?.runtimeAvailability) return ports.runtimeAvailability(runtimeId, projectId)
-  return defaultRuntimeAvailability(runtimeId)
+  return defaultRuntimeAvailability(store, runtimeId)
 }
 
 export function evaluateTeamMemberBudgetAvailability(
