@@ -144,7 +144,7 @@ const AGY_MODEL_EFFORT: ModelEffortSpec = {
   modelFlag: '--model',
   effortFlag: null,
   effortConfigKey: null,
-  skipSentinelValues: []
+  skipSentinelValues: ['default']
 }
 const CODEX_MODEL_EFFORT: ModelEffortSpec = {
   modelFlag: '--model',
@@ -215,7 +215,7 @@ const agySpec: RuntimeInteractionSpec = {
       '--print-timeout',
       `${timeoutSec}s`,
       ...addDirs.flatMap((d) => ['--add-dir', d]),
-      ...(modelOverride ? ['--model', modelOverride] : [])
+      ...(modelOverride && modelOverride !== 'default' ? ['--model', modelOverride] : [])
     ]
   }
 }

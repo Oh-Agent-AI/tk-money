@@ -1,5 +1,8 @@
 import { codexContractPrompt, requiresPromptSchema } from './codex-output'
 import { appendOutputContractPrompt } from './output-contract'
+import { withCodexHomeExecLock, CODEX_HOME_LOCK_TIMEOUT_CODE } from './codex-home-lock'
+import { appendEngineFailureLog } from './engine-failure-observer'
+import { codexHomeDir } from '../agent-session/codex-host-tools'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from './codex-errors'
 import {
   attachEngineFailure,
@@ -997,7 +1000,21 @@ export async function runStructuredCli<T>(
     })
     return result
   } catch (err) {
-    ensureEngineFailureAttached(err, { runtime: req.runtimeId, source: 'cli_runner' })
+    if ((err as { code?: unknown } | null)?.code === CODEX_HOME_LOCK_TIMEOUT_CODE) {
+      attachEngineFailure(err, {
+        runtime: req.runtimeId,
+        kind: 'rate_limited',
+        code: CODEX_HOME_LOCK_TIMEOUT_CODE,
+        retryable: true,
+        retryAfterMs: 30_000,
+        message: err instanceof Error ? err.message : String(err),
+        source: 'codex_home_exec_lock'
+      })
+    }
+    const failure = ensureEngineFailureAttached(err, { runtime: req.runtimeId, source: 'cli_runner' })
+    if (failure.kind !== 'cancelled') {
+      appendEngineFailureLog(req.logPath, failure, { source: 'cli_runner' })
+    }
     if (!isAbortError(err)) {
       realRunRecords.set(req.runtimeId, {
         ok: false,
@@ -1252,12 +1269,13 @@ async function executeStructuredCli<T>(
     throw attachCliRunnerFailure(createAbortError(`CLI run for ${req.runtimeId} was aborted before start`), req.runtimeId)
   }
 
-  const { stdout, stderr, exitCode, exitSignal } = await new Promise<{
+  type OneShotProcessResult = {
     stdout: string
     stderr: string
     exitCode: number | null
     exitSignal: NodeJS.Signals | null
-  }>((resolveRun, rejectRun) => {
+  }
+  const spawnAndRunOneShot = (): Promise<OneShotProcessResult> => new Promise<OneShotProcessResult>((resolveRun, rejectRun) => {
     let stdoutBuf = ''
     let stderrBuf = ''
     let aborted = false
@@ -1507,6 +1525,23 @@ async function executeStructuredCli<T>(
       })
     })
   })
+
+  // 只对共享 CODEX_HOME 的一次性 Codex 短命 spawn 加锁，避免 OAuth refresh token 并发轮转竞争；
+  // 不锁常驻会话、不锁其他引擎。锁内先复查取消信号，避免排队等锁期间被取消后拿到锁仍 spawn。
+  const { stdout, stderr, exitCode, exitSignal } =
+    req.runtimeId === 'cli_codex'
+      ? await withCodexHomeExecLock(codexHomeDir(env), async () => {
+          if (req.signal?.aborted) {
+            attachLocalProcessStopEvidence(req.signal, {
+              started: false,
+              processExited: true,
+              detail: '等 Codex 执行锁期间收到取消，未 spawn'
+            })
+            throw attachCliRunnerFailure(createAbortError(`CLI run for ${req.runtimeId} was aborted before start`), req.runtimeId)
+          }
+          return spawnAndRunOneShot()
+        })
+      : await spawnAndRunOneShot()
 
   if (exitCode !== 0) {
     const detail = (stderr.trim() || stdout.trim() || `signal=${exitSignal ?? 'none'}`).slice(-800)
