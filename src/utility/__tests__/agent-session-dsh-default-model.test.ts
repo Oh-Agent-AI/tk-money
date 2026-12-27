@@ -1,4 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { verifyAndRecordSessionAdapter } from '../agent-session/session-adapter-verification'
+import { setTeamWorkMemoryEnabled } from '../db/team-contexts'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -75,6 +77,8 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { configOptions: [${JSON.stringify(DSH_MODEL_OPTION)}] } })
   } else if (msg.method === 'session/set_config_option') {
     send({ id: msg.id, result: { configOptions: [] } })
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} })
   } else if (msg.method === 'session/prompt') {
     chunk('ok')
     send({ id: msg.id, result: { stopReason: 'end_turn' } })
@@ -88,6 +92,7 @@ process.on('SIGTERM', () => process.exit(0))
 function createService(store: AdeStore, dataDir: string, capture: string): AgentSessionService {
   return new AgentSessionService(store, {
     dataDir,
+    mcpEnabled: false, // 本夹具只提供模型与会话协议，不提供 MCP 客户端
     createSession: (options) => new DshAcpSession({ ...options, commandOverride: fakeDsh(capture) })
   })
 }
@@ -148,6 +153,10 @@ describe('DSH 会话在没人指定模型时的默认模型', () => {
     store.updateAgentSession(legacy.id, { nativeSessionId: 'native-old' })
     const service = createService(store, dir, capture)
     try {
+      setTeamWorkMemoryEnabled(store, projectId, true)
+      const verification = await verifyAndRecordSessionAdapter(service, store, 'cli_dsh')
+      expect(verification.status, verification.reason ?? '').toBe('verified')
+      writeFileSync(capture, '') // 探测用的 session/new 不属于旧会话续接
       const resumed = await service.resume(legacy.id)
 
       expect(resumed.nativeSessionId).toBe('native-old')
