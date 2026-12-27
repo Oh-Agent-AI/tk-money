@@ -1,5 +1,6 @@
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
+import { createSessionProcessSupervisor, type SessionProcessSupervisor } from '../runtime/process-supervisor'
 import {
   attachEngineFailure,
   classifyEngineFailure,
@@ -218,6 +219,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   private readonly log: (line: string) => void
   private child: ChildProcessWithoutNullStreams | null = null
+  private supervisor: SessionProcessSupervisor | null = null
   private stopTreeSnapshot: ProcessTreeSnapshot | null = null
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<
@@ -369,6 +371,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...(resolved.env ?? {}) }
     })
+    this.supervisor = createSessionProcessSupervisor(this.child, { label: 'codex-app-server', gracefulMs: 1500 })
 
     this.child.on('error', (err) => {
       this.log(`\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
@@ -1182,7 +1185,10 @@ export class CodexAppServerSession implements AgentSessionHandle {
       await this.prepareStopTreeSnapshot()
       this.close()
     }
-    const processExited = await this.waitForExitConfirmed(timeoutMs)
+    const supervised = this.supervisor ? await this.supervisor.stop('stopOwnedProcess') : null
+    const processExited = supervised
+      ? (supervised.rootExited || (await this.waitForExitConfirmed(timeoutMs)))
+      : await this.waitForExitConfirmed(timeoutMs)
     if (processExited) {
       const result: AgentStopResult = {
         outcome: 'stopped',

@@ -90,7 +90,8 @@ import {
   normalizeManualSessionTitle
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
-import { ensureEngineFailureAttached } from '../../shared/engine-failure'
+import { classifyEngineFailure, ensureEngineFailureAttached, toEngineFailureSummary } from '../../shared/engine-failure'
+import { appendEngineFailureLog, recordEngineFailureAudit, redactEngineFailureText } from '../runtime/engine-failure-observer'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
 import { appendOutputContractPrompt } from '../runtime/output-contract'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
@@ -1981,7 +1982,11 @@ export class AgentSessionService {
       .catch(() => undefined) // 前一回合失败不能卡住后面的排队
       .then(() => this.runTurn(record, session, text, options, turn, turnHooks))
       .catch((error: unknown) => {
-        ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
+        const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
+        // 会话启动失败与回合失败统一在此收口写一次失败审计（用户主动取消不算引擎故障，不记审计）
+        if (failure.kind !== 'cancelled') {
+          recordEngineFailureAudit(this.store, failure, { projectId: record.projectId, actor: 'agent_session' })
+        }
         throw error
       })
     const tail = result.then(
@@ -3749,7 +3754,20 @@ export class AgentSessionService {
       this.flushBuffered('thought', sessionId)
       this.flushBuffered('text', sessionId)
     }
-    this.recordEvent(sessionId, type, event, eventAttribution, active)
+    if (type === 'error') {
+      // 复用既有 'error' 类型（不改 schema/TS 联合类型），在 payload 上附加分类字段；原 message/error 字段保持原样
+      const sessionRuntime = this.store.getAgentSession(sessionId)?.runtimeId ?? null
+      const rawText = event.type === 'closed' ? (event.error ?? '') : ((event as { message?: unknown }).message ? String((event as { message?: unknown }).message) : String(event.error ?? ''))
+      const f = classifyEngineFailure({ runtime: sessionRuntime, message: rawText, source: 'agent_session_driver' })
+      const summary = { ...toEngineFailureSummary(f), message: redactEngineFailureText(f.message) }
+      this.recordEvent(sessionId, type, { ...event, failureKind: f.kind, failure: summary }, eventAttribution, active)
+      appendEngineFailureLog(join(this.options.dataDir, 'agent-sessions', sessionId, 'session.log'), f, {
+        source: 'agent_session_driver',
+        sessionId
+      })
+    } else {
+      this.recordEvent(sessionId, type, event, eventAttribution, active)
+    }
     if (event.type === 'turn-end' && active && this.turns.get(sessionId) === active) {
       // 推送完再清回合上下文，turn-end 这条记录才带得上阶段
       this.turns.delete(sessionId)

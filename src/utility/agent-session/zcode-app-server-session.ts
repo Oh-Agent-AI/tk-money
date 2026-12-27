@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 import { createInterface, type Interface } from 'node:readline'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
+import { createSessionProcessSupervisor, type SessionProcessSupervisor } from '../runtime/process-supervisor'
 import {
   captureProcessTree,
   captureProcessTreeAsync,
@@ -213,6 +214,7 @@ export class ZCodeAppServerSession {
   private closed = false
   private started = false
   private child: ChildProcessWithoutNullStreams | null = null
+  private supervisor: SessionProcessSupervisor | null = null
   private reader: Interface | null = null
   private nextRequestId = 1
   private readonly pending = new Map<string, PendingRequest>()
@@ -270,6 +272,7 @@ export class ZCodeAppServerSession {
       env: { ...process.env, ...(resolved.env ?? {}), ...(providerEnv?.env ?? {}) }
     })
     this.child = child
+    this.supervisor = createSessionProcessSupervisor(child, { label: 'zcode-app-server', gracefulMs: 1500 })
     this.exitPromise = new Promise((resolve) => child.once('close', () => resolve()))
     child.on('error', (error) => this.fail(error))
     child.on('close', () => {
@@ -704,7 +707,10 @@ export class ZCodeAppServerSession {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
       killProcessTree(child.pid)
     }
-    const processExited = await this.waitForExitConfirmed(timeoutMs)
+    const supervised = this.supervisor ? await this.supervisor.stop('stopOwnedProcess') : null
+    const processExited = supervised
+      ? (supervised.rootExited || (await this.waitForExitConfirmed(timeoutMs)))
+      : await this.waitForExitConfirmed(timeoutMs)
     const result: AgentStopResult = processExited
       ? {
           outcome: 'stopped',

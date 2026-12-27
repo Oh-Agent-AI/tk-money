@@ -15,6 +15,7 @@ import {
   resolveDshStartTimeoutPolicy
 } from './dsh-runtime'
 import { resolveDshProvisionedCredentials } from './dsh-credentials'
+import { createSessionProcessSupervisor, type SessionProcessSupervisor } from './process-supervisor'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
 import { defaultAgentModelId } from '../../shared/agent-model-catalog'
 import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
@@ -688,6 +689,7 @@ export class DshAcpSession {
   private readonly log: (line: string) => void
   private readonly runtimeId: DshAcpRuntimeId
   private child: ChildProcessWithoutNullStreams | null = null
+  private supervisor: SessionProcessSupervisor | null = null
   private stopTreeSnapshot: ProcessTreeSnapshot | null = null
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<
@@ -1037,6 +1039,7 @@ export class DshAcpSession {
         // 用户在主进程安全配置里保存的 DSH 凭据（白名单）在两种来源上同等显式覆盖。
         env: spawnEnv
       })
+      this.supervisor = createSessionProcessSupervisor(this.child, { label: this.runtimeId, gracefulMs: 1500 })
       this.log(
         `[${new Date().toISOString()}] [start-phase] spawned pid=${this.child.pid ?? 'unknown'} elapsedMs=${Date.now() - startedAt}\n`
       )
@@ -1860,7 +1863,10 @@ export class DshAcpSession {
     } else if (child.exitCode === null && child.signalCode === null && child.pid) {
       killProcessTree(child.pid)
     }
-    const processExited = await this.waitForExitConfirmed(timeoutMs)
+    const supervised = this.supervisor ? await this.supervisor.stop('stopOwnedProcess') : null
+    const processExited = supervised
+      ? (supervised.rootExited || (await this.waitForExitConfirmed(timeoutMs)))
+      : await this.waitForExitConfirmed(timeoutMs)
     if (processExited) {
       const result: AgentStopResult = {
         outcome: 'stopped',
