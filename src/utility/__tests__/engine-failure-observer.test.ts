@@ -8,6 +8,7 @@ import {
   appendEngineFailureLog,
   buildEngineFailureSessionEventPayload,
   formatEngineFailureLogLine,
+  redactRuntimeLog,
   recordEngineFailureAudit
 } from '../runtime/engine-failure-observer'
 
@@ -201,5 +202,14 @@ describe('engine-failure-observer', () => {
     })
     expect(payload.message).not.toContain('sk-livekey1234567890')
     expect(payload).not.toHaveProperty('raw')
+  })
+
+  it('redactRuntimeLog 处理 JSON 字符串内嵌 \\" 转义引号与分号串联字段，不残留密钥原文', () => {
+    const message = 'You hit your usage limit (insufficient_quota). Authorization: Bearer sk-live-abcdef1234567890; Cookie: session=cookie-secret-999; refresh_token="rt-secret-777"'
+    const line = JSON.stringify({ method: 'turn/completed', params: { turn: { error: { message } } } })
+    const redacted = redactRuntimeLog(line)
+    for (const secret of ['sk-live-abcdef1234567890', 'cookie-secret-999', 'rt-secret-777']) {
+      expect(redacted).not.toContain(secret)
+    }
   })
 })

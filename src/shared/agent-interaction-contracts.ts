@@ -7,12 +7,12 @@ export type AgentInteractionBackend = 'legacy' | 'agent-interaction-ts' | 'agent
 
 export const AGENT_INTERACTION_PROTOCOL_SOURCE = {
   repository: 'https://github.com/Oh-Agent-AI/agent-interaction-engine',
-  commit: 'd284be9540d3f4013de1bfc18ad9c37b001cb355',
+  commit: '07308e51b0a8e7b64d2883f2e4f49bc2f45c6b4b',
   schemaFile: 'protocol/v1.schema.json',
-  schemaSha256: '3f9493bcaf81cafe5b12e718c15b6a8eb7980eb09811340766b13cbf6517a8df',
-  schemaGitBlobSha1: '81dcc33e7b10880573b207ae6cf54256f2bba3a0',
-  coreVersion: '0.2.0',
-  adapterVersion: '0.2.0',
+  schemaSha256: 'f7db89f40fd513a478f53f97394679a3221bfabb9c43c2a5366aa3943dd40021',
+  schemaGitBlobSha1: '97f6b765a74f4c780b8e2b8520256539bf9e2673',
+  coreVersion: '0.2.3',
+  adapterVersion: '0.2.3',
   compatibility: 'backward-compatible within agent-interaction/v1; verified against sidecar server.ts and schema.ts at sourceCommit'
 } as const
 

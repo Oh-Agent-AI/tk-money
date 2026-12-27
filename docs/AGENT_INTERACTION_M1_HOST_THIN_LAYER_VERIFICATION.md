@@ -1,5 +1,6 @@
 # TK-Money 侧 Agent Interaction 薄接入层验证记录（M1 宿主侧 + OI-2 联调子集）
 
+> 后续更新：薄接入层在 AC-13 工作包中已将锁定版本升级至 `agent-interaction-ts@0.2.3` 并新增 `AgentInteractionSessionDriver`，最新记录见 [AC-13 验证记录](AGENT_INTERACTION_AC13_H5_CONFORMANCE.md)。  
 > 日期：2026-12-27  
 > 分支 / worktree：`feat/engine-interaction-v0.2-phase2`（仅 worktree 本地提交，未 push）  
 > 引擎仓库：`https://github.com/Oh-Agent-AI/agent-interaction-engine`，commit `d284be9540d3f4013de1bfc18ad9c37b001cb355`  

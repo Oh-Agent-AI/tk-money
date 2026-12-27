@@ -1,4 +1,4 @@
-import { redactRuntimeLog } from '../runtime/engine-failure-observer'
+import { redactEngineFailureText, redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
 import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from '../runtime/process-supervisor'
@@ -16,7 +16,7 @@ function codexSessionAttachedError(error: Error): Error {
 }
 
 function codexSessionTurnError(rawMessage: string | null | undefined, fallback: string): Error {
-  const detail = rawMessage ?? fallback
+  const detail = redactEngineFailureText(rawMessage ?? fallback, 800)
   if (isCodexQuotaExceededMessage(detail)) {
     return codexQuotaExceededError(detail, { runtime: 'cli_codex', source: 'codex_session' })
   }
@@ -557,6 +557,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
   }
 
   async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
+    if (options.signal?.aborted) {
+      throw codexSessionAttachedError(createAbortError('Codex app-server prompt cancelled before dispatch'))
+    }
     if (!this.started) {
       throw codexSessionAttachedError(new Error('Codex app-server session has not started'))
     }
@@ -762,7 +765,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     const threadId = asString(params?.threadId)
     if (threadId && threadId !== this.sessionIdValue) return null
     const turnId = asString(params?.turnId)
-    if (turnId && turnId !== active.turnId && this.endedTurnIds.has(turnId)) return null
+    if (turnId && turnId !== active.turnId && (active.turnId !== null || this.endedTurnIds.has(turnId))) return null
     return active
   }
 

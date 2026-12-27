@@ -37,7 +37,7 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
   { pattern: /([?&](?:key|token|signature|sig|access_token|api_key)=)[^&#\s"']+/gi, replacement: '$1***' },
   // Authorization 头或 JSON 字段（含 "Authorization": "Bearer xxx"）
   {
-    pattern: /((?:"|')?authorization(?:"|')?\s*[:=]\s*(?:"|')?)(?:Bearer\s+)?[^"',\r\n}]+/gi,
+    pattern: /((?:"|')?authorization(?:"|')?\s*[:=]\s*(?:\\"|"|')?)(?:Bearer\s+)?[^"',\r\n};]+/gi,
     replacement: '$1***'
   },
   // 裸 Bearer token
@@ -48,17 +48,17 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
   { pattern: /\bsk-[A-Za-z0-9_-]{3,}/gi, replacement: 'sk-***' },
   // Cookie / Set-Cookie 头（到引号或行尾整段打码）
   {
-    pattern: /((?:"|')?(?:set-cookie|cookie)(?:"|')?\s*[:=]\s*(?:"|'))[^"'\r\n]+/gi,
+    pattern: /((?:"|')?(?:set-cookie|cookie)(?:"|')?\s*[:=]\s*(?:\\"|"|'))[^"'\r\n]+/gi,
     replacement: '$1***'
   },
   {
-    pattern: /((?:\bset-cookie|\bcookie)\s*[:=]\s*)[^,\r\n]+/gi,
+    pattern: /((?:\bset-cookie|\bcookie)\s*[:=]\s*)[^,\r\n;]+/gi,
     replacement: '$1***'
   },
-  // api_key / token / secret / password 等 JSON 或 key=value 字段
+  // api_key / token / secret / password 等 JSON 或 key=value 字段（兼容 JSON 内嵌字符串的 \" 转义引号）
   {
     pattern:
-      /((?:"|')?(?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret)(?:"|')?\s*[:=]\s*(?:"|')?)[^"',\s\r\n}]+/gi,
+      /((?:"|')?(?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret)(?:"|')?\s*[:=]\s*(?:\\"|"|')?)[^"',\s\r\n}]+/gi,
     replacement: '$1***'
   }
 ]

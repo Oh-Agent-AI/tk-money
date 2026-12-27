@@ -136,7 +136,7 @@ export class AgentInteractionClient {
   private readonly pending = new Map<string, PendingEntry>()
   private readonly maxFrameBytes: number
   private readonly defaultTimeoutMs: number
-  private readonly handlers: AgentInteractionClientHandlers
+  private handlers: AgentInteractionClientHandlers
   private nextRequestId = 1
   private buffer: Buffer = Buffer.alloc(0)
   private closed = false
@@ -163,6 +163,11 @@ export class AgentInteractionClient {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  setHandlers(handlers: AgentInteractionClientHandlers): void {
+    if (this.closed) throw new Error('cannot set handlers on closed client')
+    this.handlers = handlers
   }
 
   private readonly handleData = (chunk: Buffer | string): void => {
@@ -448,6 +453,8 @@ export class AgentInteractionClient {
     codexHome?: string
     homeLockTimeoutMs?: number
     ephemeral?: boolean
+    hostMcpSettleTimeoutMs?: number
+    expectedTools?: string[]
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionSessionOpenResult> {
     return this.request('session/open', {
@@ -463,6 +470,7 @@ export class AgentInteractionClient {
     attemptId: string
     idempotencyKey: string
     text: string
+    requireHostMcpReady?: boolean
     deadlineMs?: number
   }, timeoutMs = 120_000): Promise<AgentInteractionSessionSendResult> {
     return this.request('session/send', params, { timeoutMs, schema: sessionSendResultSchema })
@@ -491,6 +499,8 @@ export class AgentInteractionClient {
     cwd?: string
     model?: string | null
     allowRecreate?: boolean
+    hostMcpSettleTimeoutMs?: number
+    expectedTools?: string[]
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionRecoverResult> {
     return this.request('session/recover', params, { timeoutMs, schema: sessionRecoverResultSchema })
