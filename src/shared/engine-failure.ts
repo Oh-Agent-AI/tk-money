@@ -424,7 +424,7 @@ const GENERIC_PATTERNS = {
   ],
   engineUnavailable: [
     /RUNTIME_UNAVAILABLE|RUNTIME_NOT_CONFIGURED/,
-    /不是外部推理|不是可用的推理引擎|没有可用的主 Agent|没有可用的\s*Agent|尚未配置 Manager 引擎|当前为内置占位或未知运行时/i,
+    /不是外部推理|不是可用的推理引擎|引擎不可用|没有可用的主 Agent|没有可用的\s*Agent|尚未配置 Manager 引擎|当前为内置占位或未知运行时/i,
     /所选\s+Runtime[^\n]{0,40}当前不可用/i,
     /Codex app-server session closed|Codex app-server session has not started|app-server session closed/i,
     /\bECONNREFUSED\b|\bECONNRESET\b|\bEPIPE\b|\bUND_ERR_SOCKET\b|\bconnection\s+refused\b|\bconnection\s+closed\b|\bconnection\s+lost\b/i,

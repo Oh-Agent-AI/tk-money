@@ -879,7 +879,7 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
       finishMemberWorkTurn(store, turn.id, {
         status: failedTurn ? 'failed' : 'uncertain',
         blockerText: err instanceof TeamDeliveryDispatchError
-          ? err.message
+          ? (err.reasonCode ? `${err.reasonCode}：${err.message}` : err.message)
           : failedTurn
             ? `${failure.kind}：${err instanceof Error ? err.message : String(err)}`
             : null,

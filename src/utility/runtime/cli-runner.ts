@@ -2,7 +2,6 @@ import { codexContractPrompt, requiresPromptSchema } from './codex-output'
 import { appendOutputContractPrompt } from './output-contract'
 import { withCodexHomeExecLock, CODEX_HOME_LOCK_TIMEOUT_CODE } from './codex-home-lock'
 import { appendEngineFailureLog } from './engine-failure-observer'
-import { codexHomeDir } from '../agent-session/codex-host-tools'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from './codex-errors'
 import {
   attachEngineFailure,
@@ -26,7 +25,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
@@ -1530,7 +1529,7 @@ async function executeStructuredCli<T>(
   // 不锁常驻会话、不锁其他引擎。锁内先复查取消信号，避免排队等锁期间被取消后拿到锁仍 spawn。
   const { stdout, stderr, exitCode, exitSignal } =
     req.runtimeId === 'cli_codex'
-      ? await withCodexHomeExecLock(codexHomeDir(env), async () => {
+      ? await withCodexHomeExecLock(env.CODEX_HOME?.trim() || join(homedir(), '.codex'), async () => {
           if (req.signal?.aborted) {
             attachLocalProcessStopEvidence(req.signal, {
               started: false,
