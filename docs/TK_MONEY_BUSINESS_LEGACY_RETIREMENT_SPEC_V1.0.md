@@ -1,5 +1,6 @@
-# TK-Money 业务 Legacy 退场与 AIE 切换规格 V1.0
+# TK-Money 业务 Legacy 退场与 AIE 切换规格 V1.1
 
+> **正文版本**：V1.1（2026-12-27 按用户“历史代码彻底清理干净、架构更干净”的目标修订：确立物理清理终态、legacy 隔离区管理与架构边界守卫）  
 > 状态：研究分析与实施规格（**本文件只做代码调研与方案定义，本批次未改动任何 `src/` 代码**）  
 > 日期：2026-12-27  
 > TK-Money worktree：`feat/engine-interaction-v0.2-phase2`（基线 `f98eb0f`）  
@@ -19,6 +20,19 @@
 | **A. 业务切流（Cutover）** | `AgentSessionService` / `driver-factory` 为指定 runtime 创建会话时，只创建 AIE sidecar 驱动；创建失败或运行失败显式报错，**绝不静默回退到 legacy 重跑**（除非发生在首次 dispatch 前且由宿主显式配置选择） | **本次实施的核心目标** |
 | **B. 退出默认回退路径（Disable fallback）** | 移除代码中的“sidecar 不可用就自动退回 legacy”或“失败后换 backend 重发”逻辑 | **支持**（这也本来就是迁移规格 §13 的要求） |
 | **C. 物理删除源码文件与测试（Delete files）** | 从仓库删除 `codex-app-server-session.ts`、`dsh-acp-client.ts` 等文件 | **分阶段有门禁执行**；现在就全删会直接破坏多个运行时、宿主类型引用与测试套件（证据见 §3.2、§4） |
+
+### 1.2 V1.1 核心原则：以“架构干净终态”为导向，拒绝永久双轨包袱
+
+用户明确目标：**历史代码能够清理干净，让架构更干净。** 本规格据此把终态与过渡期规则定为四条硬原则：
+
+1. **终态是物理清理，不是永久保留 legacy 回退代码**。已迁移 runtime 的 legacy 会话驱动文件、专属适配器常量、过期单测在过门禁后**删除源码**，回滚手段回归软件工程正途（`git revert` + 版本发布回滚），不靠产品代码里常驻两套会话状态机。这替代并明确优先于上游规格中“长期保留 legacy 开关”的保守措辞（用户已明确要彻底清理；过渡期未过门禁前仍遵守不在途跨 backend 重发）。
+2. **先拆依赖、后删文件（Clean Cut）**：删文件前先斩断非会话依赖——把 `AcpMcpServer`/`AcpMcpHttpServer`/`DshSessionEvent` 等共享类型移到独立类型文件，把 `runDshAcp`/`runZcodeAppServer` 等仍被 One-shot 引用的函数拆到对应模块，把 `model-list.ts` 的模型探测改走 AIE 或独立探测函数。确保被删的每个文件内部**只剩该被退役的会话状态机本身**。
+3. **过渡期强制隔离区（Legacy Quarantine）**：迁移过程中尚未退役的 legacy 会话驱动**统一集中到 `src/utility/agent-session/legacy/` 目录**（含 `README.md` 迁移台账：每个文件对应的 runtime、未迁阻断原因、计划清理里程碑），对应单测移入 `src/utility/agent-session/legacy/__tests__/`。`driver-factory.ts`、`service.ts` 等主干模块**禁止散落 `if legacy` 实现细节**，只按 runtime 映射到驱动构造；`legacy/` 目录的文件数和代码行数**只减不增**，直至随最后一个 runtime 迁移完成而整目录删除。
+4. **架构边界守卫防回潮（Automated Architecture Guard）**：新增 `scripts/check-legacy-boundary.mjs`（并在 `package.json` 挂 `check:legacy-boundary`、纳入交付前必跑检查），用 AST/正则静态断言：
+   - `legacy/` 目录之外的 `src/` 文件不得 import `legacy/` 内的会话驱动类（类型迁移完成后）；
+   - `driver-factory.ts` 主干不得直接 `new CodexAppServerSession` / `new DshAcpSession` / `new ZCodeAppServerSession`；
+   - 每删除一个 legacy 文件，`legacy/README.md` 台账同步移除并保证 `legacy/` 目录无孤儿测试引用。
+   这样清理成果由自动测试守住，不会在后续迭代里悄悄长回来。
 
 ### 1.1 方案选项（供用户拍板，推荐 R2）
 
@@ -348,17 +362,35 @@ Electron Utility 进程（TK-Money 宿主）
 
 ---
 
-## 8. 需要用户在实施前拍板的决策点
+## 8. 实施前决策项（V1.1 按“彻底清理、架构干净”原则给出默认裁决，用户只改不同意的项）
 
-1. **“业务 legacy 移除”的终态口径选哪一个**（对应 §1.1 方案表）：
-   - **R2-A**：业务切 AIE 后，已切换 runtime **不再实例化 legacy 会话驱动**（零 legacy 回退路径），但物理源码文件（`CodexAppServerSession` 等）暂时保留给测试对照，等稳定后再删文件。
-   - **R2-B**：业务切 AIE 并在门禁通过后**立即物理删除 `codex-app-server-session.ts` 等对应源码文件**（放弃代码级 legacy 回退，回滚只能靠 `git revert`/发版）。代价是需同时改写/归档 7 个 `CodexAppServerSession` 测试文件与 `service.ts` 类型引用。
-   - 推荐先按 **R2-A** 完成切流与真机验收，再做 **R2-B** 的物理清理。
-2. **未迁移 runtime 的处理**：`cli_mcode`（ACP 但 AIE 未支持，本机也没装 `mcode`）和 `cli_zcode`（ZCode 协议未迁 AIE）在各自迁入 AIE 前**保留各自 legacy 会话驱动**（推荐），还是要求同步立项迁移这两个引擎再统一删 legacy？（注意规格 §11/§14 M5 也是按引擎分批迁的。）
-3. **One-shot 与内置执行器的范围选择（上游口径已核对修正）**：上游迁移规格 §11（`:546`、`:854`）只规定 One-shot CLI **“第一阶段”**继续由 legacy `RuntimeInteractionSpec` 承载，§6 架构图里本来就画了 `D4[One-shot CLI Adapter]`，§14 **M5 标题（`:663`）明确把 `One-shot CLI` 列为后续扩展目标**——因此上游从未规定“永远不迁”。请在 **O1（第一阶段只切常驻会话，One-shot 暂留 legacy）/ O2（宿主侧用 AIE 临时会话包装单回合替代部分 `runStructuredCli`）/ O3（按上游 M5 在 AIE 正式新增 One-shot Adapter 迁移 `RuntimeInteractionSpec`）** 中选一个（对比见新增 §4.4）。`local_builtin` 是纯本地执行器永久归宿主；`cli_mmx` 的**生视频/语音媒体调用**永久留宿主（付费媒体适配器），而它自带的 `mmx text chat` LLM 能力当前未接线——是否要把它新增启用为文本推理 runtime 属单独产品/通道决策（见 §4.4，默认不动）。
-4. **回退策略与上游 M4/M6 门禁的关系**：本计划直接以“用户授权切业务流”推进到 T2，但 T2 门禁内仍保留真机 S9 与 AC-14 H1 实测作为**放行门槛**（测试不过就不切 `cli_codex` 默认），不拿用户指令当作跳过安全实测的理由。回退只发生在首次 dispatch 前由宿主显式切换配置，运行中绝不跨 backend 重发。
+以下默认值已与用户“清理干净”的目标对齐；用户只需回复“按默认开工”或指出要改哪一条：
 
----
+| # | 决策项 | V1.1 默认裁决（契合彻底清理目标） | 仍需接受的客观边界 |
+|---|---|---|---|
+| 1 | 已切 runtime 的 legacy 源码处理 | **物理删除终态**：按 T1～T3 门禁通过后，不在代码里留运行时回退分支；过渡期遗留文件统一进 `src/utility/agent-session/legacy/` 隔离区并挂 `check-legacy-boundary` 守卫，到达清理里程碑即删文件与台账行 | 回滚方式变为 `git revert` 与发布包版本回退（工程上更干净，但线上临时回退需要发版或配置切到仍在 quarantine 的未删项——观察期保留在隔离区正是缓冲） |
+| 2 | `cli_mcode` 与 `cli_zcode` 两个 AIE 未支持 runtime | **分两条干净路线清零**：① `cli_mcode` 本质是标准 ACP（`mcode acp`），把 `AcpSessionAdapter` 的 profile 列表补一个 `cli_mcode` 条目（`extraArgs: ['acp']`、通用字符串模型、通用强度 ID，成本极低），假引擎 E2E + AC-13 参数化全过即具备协议切流条件；② `cli_zcode` 是私有 ZCode app-server 协议，单独立 **M5-ZCode adapter** 工作包迁入 AIE，完成后连 `ZCodeAppServerSession` 会话类一起删除 | 本机未安装 `mcode`（`which mcode` 无），`cli_mcode` 的真机模型/S9 实测在本机标注“环境未安装 `mcode` 未执行”，不假报真机验证；`cli_claude`/`cli_gemini` 同理按实测环境如实标注。在 `cli_zcode` 完成 AIE adapter 前，其驱动只在 quarantine 隔离区暂存，不散落在主干 |
+| 3 | One-shot CLI（`cli-runner` / `RuntimeInteractionSpec`）清理路线 | **终态走上游 M5 正式 One-shot Adapter（架构图 D4）**：在 AIE 内实现协议级 One-shot Adapter，按 runtime 迁移 `RuntimeInteractionSpec` 的 `buildArgs`/schema 策略/错误匹配器；过渡期 O2 会话包装桥只作验证与过渡脚手架，D4 对应 runtime 验收后即从宿主删对应 legacy 状态机 | ① `runtimeMode: 'workspace'`（写工作区文件）在 AIE 沙箱策略放开且过 AC-14 H1 前**不硬切**，继续保留在隔离清单；② One-shot 的 JSON/Zod 提取、预算与费用账本、幂等账本按 H1/H4 留在 TK-Money 宿主（上游规格 §6.1 明确预算/账本归宿主），删的是引擎 wire/argv 组装状态机，不是宿主业务账本 |
+| 4 | `cli_mmx` 的 LLM 文本能力（`mmx text chat`） | **本轮默认不启用、不混入清理**：`cli_mmx` 的媒体生视频/语音适配器（`mmx-media-adapter.ts`）永久留宿主；`mmx text chat` 若要启用另立一个干净的新增 runtime 工作包（按 One-shot 文本通道接入并配测试），不在 legacy 清理 PR 里夹带新功能 | `cli_mmx` 媒体生成是付费外部 API 调用，宿主保留预算与 `paidRequestInFlight` 保护；不因清理 legacy 误删 `mmx-media-adapter.ts` |
+
+**补充说明：物理清理后的 `agent-session/` 目录目标形态（干净终态预览）**
+```text
+src/utility/agent-session/
+├── service.ts                      # 宿主会话编排（保留，不含 legacy wire 状态机）
+├── session-handle.ts               # 宿主会话接口（或收敛为 AIE 协议映射后的薄接口）
+├── session-manager.ts              # 宿主句柄与生命周期管理（保留）
+├── driver-factory.ts               # 只做 backend/driver 分派，几十行纯函数；legacy 会话类清零
+├── session-adapter-verification.ts # 宿主验证记录与指纹（保留）
+├── session-capabilities.ts         # 宿主能力护照合成（保留）
+├── stop-result.ts                  # 宿主停止判决与资源阻断（保留，AGENTS.md 硬约束）
+└── （T4 完成后无任何 legacy 会话驱动文件；测试目录只保留针对现行驱动的测试 + AC-13 历史回归场景）
+```
+
+**每个 legacy 文件的删除完成定义（DoD）**：
+1. 非测试代码零 import（`grep` 核验）；对应类型已迁移到中立位置；
+2. 对应业务 runtime 已在 AIE 后端跑绿参数化会话测试（**测的是 AIE 驱动，不是把测试删掉凑绿**）；
+3. `legacy/README.md` 台账删除该行，`scripts/check-legacy-boundary.mjs` 通过；
+4. 所在工作包独立提交前 `typecheck` + `build` + 定向测试绿，里程碑节点全量 `pnpm test`（标准 PATH）绿。
 
 ## 9. 批准后并行子代理实施拆包建议（文件所有权互斥）
 
