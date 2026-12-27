@@ -324,63 +324,47 @@ export class ConversationMessageReader {
   ): import('../../shared/chat/contracts').ConversationBudgetAttention {
     const project = this.store.getProject(env.projectId)
     const budgetConfirmed = Boolean(project?.productionBudgetConfirmed)
-    const projectRow = this.store.db
-      .prepare('SELECT updated_at FROM projects WHERE id = ?')
-      .get(env.projectId) as { updated_at?: string } | undefined
     const costAuth = getCostAuthorization(this.store, env.projectId)
+    // 只有有效费用授权的决定时间能覆盖旧阻断。生产预算和普通项目更新均不代表费用授权。
+    const lastAuthorizedAt = costAuth.status === 'active' ? costAuth.decidedAt || null : null
 
-    const authTimes = [
-      budgetConfirmed ? String(projectRow?.updated_at ?? '') : '',
-      costAuth.updatedAt || costAuth.decidedAt || ''
-    ].filter(Boolean).sort()
-    const lastAuthorizedAt = authTimes.length > 0 ? authTimes[authTimes.length - 1]! : null
+    // 先按群时间线的受众规则核对每个候选，再选择最新可见卡片，避免私密记录挤掉公开记录。
+    const candidates = this.store.db.prepare(`
+      SELECT tm.*, bm.kind AS bot_kind, bm.created_at AS blocked_at
+        FROM team_messages tm
+        JOIN bot_messages bm ON bm.id = tm.source_id AND bm.project_id = tm.project_id
+       WHERE tm.project_id = ? AND tm.source_kind = 'bot_message'
+         AND bm.role != 'user'
+         AND ((bm.kind = 'needs_you' AND bm.acted_at IS NULL) OR bm.kind = 'text')
+         AND bm.created_at > ?
+         AND (instr(bm.text, 'MANAGER_COST_NOT_AUTHORIZED') > 0
+           OR instr(bm.text, 'COST_AUTHORIZATION_REVOKED') > 0
+           OR instr(bm.text, 'SCHEDULER_COST_NOT_AUTHORIZED') > 0)
+       ORDER BY tm.seq DESC
+    `).iterate(env.projectId, lastAuthorizedAt ?? '')
+    let pendingCostApprovalId: string | null = null
+    let latestCostBlockedAt: string | null = null
+    for (const row of candidates) {
+      if (!this.groupRowAllowed(env, row)) continue
+      if (row.bot_kind === 'needs_you') {
+        pendingCostApprovalId = String(row.source_id)
+        break
+      }
+      latestCostBlockedAt ??= String(row.blocked_at)
+    }
 
-    // 撤销/待确认费用授权时留下的 needs_you 卡不会在重新授权后被宿主自动标 acted_at；
-    // 已被更新的有效授权（时间晚于卡片创建时间）覆盖的旧卡不再算未决阻断，新产生的待审批费用动作仍算。
-    const pendingRows = this.store.db
-      .prepare(`
-        SELECT bm.id AS id, bm.created_at AS created_at
-          FROM team_messages tm
-          INNER JOIN bot_messages bm ON bm.id = tm.source_id
-         WHERE tm.project_id = ? AND tm.source_kind = 'bot_message'
-           AND bm.kind = 'needs_you' AND bm.acted_at IS NULL
-           AND (bm.text LIKE '%MANAGER_COST_NOT_AUTHORIZED%'
-             OR bm.text LIKE '%COST_AUTHORIZATION_REVOKED%'
-             OR bm.text LIKE '%SCHEDULER_COST_NOT_AUTHORIZED%')
-         ORDER BY tm.seq DESC LIMIT 5
-      `)
-      .all(env.projectId) as Array<{ id?: string; created_at?: string }>
-    const unresolvedPending = pendingRows.find((row) =>
-      costAuth.status !== 'active' ||
-      !lastAuthorizedAt ||
-      String(row.created_at ?? '') > lastAuthorizedAt
-    )
-
-    const recentManagerRows = this.store.db
-      .prepare(`
-        SELECT bm.text AS text, bm.created_at AS created_at
-          FROM team_messages tm
-          INNER JOIN bot_messages bm ON bm.id = tm.source_id
-         WHERE tm.project_id = ? AND tm.source_kind = 'bot_message'
-           AND bm.kind = 'text' AND bm.role != 'user'
-         ORDER BY tm.seq DESC LIMIT 5
-      `)
-      .all(env.projectId) as Array<{ text?: string; created_at?: string }>
-    const blockedRow = recentManagerRows.find((row) => isCostGateBlockText(String(row.text ?? '')))
-    const visibleCostFailure = items.find(
-      (item) =>
-        item.createdAt &&
-        item.blocks.some(
-          (block) => block.kind === 'failure_notice' && isCostGateBlockText(block.failure.detail ?? '')
-        )
-    )
-    const latestCostBlockedAt = blockedRow?.created_at
-      ? String(blockedRow.created_at)
-      : visibleCostFailure?.createdAt ?? null
+    for (const item of items) {
+      if (item.source.kind === 'bot_message' || !item.createdAt) continue
+      if (item.blocks.some((block) =>
+        block.kind === 'failure_notice' && isCostGateBlockText(block.failure.detail ?? '')
+      ) && (!latestCostBlockedAt || item.createdAt > latestCostBlockedAt)) {
+        latestCostBlockedAt = item.createdAt
+      }
+    }
 
     return resolveBudgetAttention({
       budgetConfirmed,
-      pendingCostApprovalId: unresolvedPending?.id ? String(unresolvedPending.id) : null,
+      pendingCostApprovalId,
       latestCostBlockedAt,
       lastAuthorizedAt
     })

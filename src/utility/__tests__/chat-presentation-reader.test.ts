@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ConversationRef, ConversationPageResult } from '../../shared/chat/contracts'
 import { buildWorkRoundDisplayItems } from '../../shared/chat/work-round-groups'
+import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
+import { setProductionBudget } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
 import {
   ensureDefaultTeam,
@@ -55,6 +57,19 @@ function setup() {
   const writerId = mkAgent('tmm_writer_orig', '文案写手')
   const subId = mkAgent('tmm_writer_sub', '文案替补')
   return { store, projectId: project.id, userId: team.user.id, managerId: team.manager.id, writerId, subId, reader }
+}
+
+function authorizeSubscription(store: AdeStore, projectId: string) {
+  confirmCostAuthorization(store, {
+    projectId,
+    billingMode: 'subscription',
+    allowedRuntimeIds: ['cli_codex'],
+    extraSpendCapUsd: 0,
+    currency: 'USD',
+    subscriptionSource: '测试订阅',
+    subscriptionDailyCallLimit: null,
+    note: '恢复授权'
+  })
 }
 
 function groupRef(projectId: string): Extract<ConversationRef, { kind: 'project_group' }> {
@@ -303,7 +318,7 @@ describe('ConversationMessageReader 展示分层集成 (CP-1/CP-2)', () => {
     expect(managerVisible).not.toContain(SUB_DELIVERY)
   })
 
-  it('预算 action_required：最新管家回合被费用门禁阻断时提示，授权预算后状态消失', () => {
+  it('预算 action_required：最新管家回合被费用门禁阻断时提示，单独设置生产预算仍保留提示，恢复费用授权后消失', () => {
     const { store, projectId, managerId, reader } = setup()
     void managerId
     const bot = store.createBotMessage({
@@ -322,10 +337,27 @@ describe('ConversationMessageReader 展示分层集成 (CP-1/CP-2)', () => {
     const blockedPage = reader.read(groupRef(projectId), { limit: 50 })
     expect(blockedPage.budgetAttention?.state).toBe('action_required')
 
-    store.db.prepare('UPDATE projects SET production_budget_confirmed = 1, updated_at = ? WHERE id = ?')
-      .run('2026-12-27T10:00:00.000Z', projectId)
+    setProductionBudget(store, { projectId, dailyUsd: 100, monthlyUsd: 1000 })
+    expect(reader.read(groupRef(projectId)).budgetAttention?.state).toBe('action_required')
+    authorizeSubscription(store, projectId)
     const afterAuth = reader.read(groupRef(projectId), { limit: 50 })
     expect(afterAuth.budgetAttention?.state).toBe('none')
+  })
+
+  it.each(['needs_you', 'text'] as const)('私密费用记录 %s 不向旁观成员暴露阻断状态或审批 ID', (kind) => {
+    const { store, projectId, reader, subId } = setup()
+    const ref = groupRef(projectId)
+    const viewer = { memberId: subId }
+    const before = reader.read(ref, { viewer }).budgetAttention
+    const card = store.createBotMessage({
+      projectId, role: 'bot', kind, audience: 'private',
+      text: 'MANAGER_COST_NOT_AUTHORIZED', conversationKey: ref.conversationId
+    })
+    projectBotMessagesToTeam(store, projectId, [card])
+    expect(reader.read(ref).budgetAttention?.state).toBe('action_required')
+    const memberPage = reader.read(ref, { viewer })
+    expect(memberPage.budgetAttention).toEqual(before)
+    expect(JSON.stringify(memberPage)).not.toContain(card.id)
   })
 
   it('权限先于去重与详情：不可见 private 消息不进入投影，其正文不出现在任何展开 detail 中', () => {
@@ -364,8 +396,6 @@ describe('ConversationMessageReader 展示分层集成 (CP-1/CP-2)', () => {
 describe('预算恢复与投影异常回退 (§14 / AC-06 真机发现修复)', () => {
   it('旧未 acted 的费用 needs_you 卡在新授权后不持续阻断；授权后新建的待审批卡仍触发阻断', async () => {
     const { store, projectId, reader } = setup()
-    const { confirmCostAuthorization, revokeCostAuthorization } = await import('../db/cost-authorization')
-    const { setProductionBudget } = await import('../db/actual-costs')
 
     revokeCostAuthorization(store, projectId, '测试撤销')
     const oldCard = store.createBotMessage({
@@ -386,16 +416,7 @@ describe('预算恢复与投影异常回退 (§14 / AC-06 真机发现修复)', 
       expect(blocked.budgetAttention.approvalId).toBe(oldCard.id)
     }
 
-    confirmCostAuthorization(store, {
-      projectId,
-      billingMode: 'subscription',
-      allowedRuntimeIds: ['cli_codex'],
-      extraSpendCapUsd: 0,
-      currency: 'USD',
-      subscriptionSource: '测试订阅',
-      subscriptionDailyCallLimit: null,
-      note: '恢复授权'
-    })
+    authorizeSubscription(store, projectId)
     setProductionBudget(store, { projectId, dailyUsd: 100, monthlyUsd: 1000 })
 
     const cleared = reader.read(groupRef(projectId), { limit: 50 })
@@ -416,6 +437,9 @@ describe('预算恢复与投影异常回退 (§14 / AC-06 真机发现修复)', 
     projectBotMessagesToTeam(store, projectId, [newerCard])
     const afterNew = reader.read(groupRef(projectId), { limit: 50 })
     expect(afterNew.budgetAttention?.state).toBe('action_required')
+    store.db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?')
+      .run('2099-01-02T00:00:00.000Z', projectId)
+    expect(reader.read(groupRef(projectId)).budgetAttention).toEqual(afterNew.budgetAttention)
     if (afterNew.budgetAttention?.state === 'action_required') {
       expect(afterNew.budgetAttention.approvalId).toBe(newerCard.id)
     }
