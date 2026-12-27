@@ -3,11 +3,13 @@ import type { BotMessage, Task } from '@shared/contracts'
 import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
 import type { ChatMessage } from '@shared/chat/contracts'
-import { buildTranscriptDisplayRows, toGroupableMessage } from '@shared/chat/grouping'
+import { buildTranscriptDisplayRows, toGroupableMessage, type TranscriptDisplayRow } from '@shared/chat/grouping'
 import { blockMeta } from '@shared/chat/presentation'
+import { buildWorkRoundDisplayItems, type WorkRoundGroupItem } from '@shared/chat/work-round-groups'
 import { Loader2, ArrowDown, Lock } from 'lucide-react'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { MessageRow } from './MessageRow'
+import { WorkRoundGroupRow } from './WorkRoundGroupRow'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import type {
   AnswerPermissionHandler,
@@ -37,6 +39,8 @@ export interface TranscriptProps {
   liveTurnSlot?: ReactNode
   unreadDividerId?: string | null
   highlightedId?: string | null
+  deepLinkMessageId?: string | null
+  groupWorkRounds?: boolean
   compact?: boolean
   memberMetaById?: Readonly<Record<string, TranscriptMemberMeta>>
   replyPreviewsById?: Readonly<Record<string, ReplyPreviewView>>
@@ -106,6 +110,16 @@ export function Transcript(props: TranscriptProps) {
     previousFirstIdRef.current = firstMessageId
   }, [firstMessageId, lastMessageId, lastOrderKey, props.loadingMore, props.liveTurnSlot, messages])
 
+  type MessageDisplayRow = {
+    kind: 'message'
+    message: ChatMessage
+    continuedSender: boolean
+    timeLabel: string
+    fullTimestamp: string
+    groupPosition: 'start' | 'continued'
+  }
+  type NonMessageRow = Exclude<TranscriptDisplayRow, { kind: 'message' }>
+
   const rows = useMemo(() => {
     const groupables = messages.map(toGroupableMessage)
     const displayRows = buildTranscriptDisplayRows(groupables, {
@@ -115,10 +129,14 @@ export function Transcript(props: TranscriptProps) {
     // 署名只在该发送者分组里出现一次：分组以「思考」这类不署名的块开头时，
     // 署名顺延到组内第一条可署名的消息，避免整组消息都没有 Agent 名字。
     let headerShownInGroup = false
-    return displayRows.map((row) => {
+    const messageRowById = new Map<string, MessageDisplayRow>()
+    const prefixByFirstMessageId = new Map<string, NonMessageRow[]>()
+    let pendingPrefix: NonMessageRow[] = []
+    for (const row of displayRows) {
       if (row.kind !== 'message') {
         headerShownInGroup = false
-        return row
+        pendingPrefix.push(row)
+        continue
       }
       const message = byId.get(row.message.id)!
       const attributed = message.author.kind !== 'user' && message.author.kind !== 'system'
@@ -127,9 +145,63 @@ export function Transcript(props: TranscriptProps) {
       const showHeader = attributed && eligible && !headerShownInGroup
       if (showHeader) headerShownInGroup = true
       const groupPosition: 'start' | 'continued' = showHeader || !headerShownInGroup ? 'start' : 'continued'
-      return { ...row, message, groupPosition }
-    })
-  }, [messages, props.unreadDividerId])
+      messageRowById.set(message.id, { ...row, message, groupPosition })
+      prefixByFirstMessageId.set(message.id, pendingPrefix)
+      pendingPrefix = []
+    }
+
+    if (!props.groupWorkRounds) {
+      const out: Array<MessageDisplayRow | NonMessageRow> = []
+      for (const message of messages) {
+        const prefix = prefixByFirstMessageId.get(message.id)
+        if (prefix) out.push(...prefix)
+        const row = messageRowById.get(message.id)
+        if (row) out.push(row)
+      }
+      return out
+    }
+
+    type RenderRow = MessageDisplayRow | NonMessageRow | { kind: 'work_round'; id: string; groupItem: WorkRoundGroupItem }
+    const out: RenderRow[] = []
+    const items = buildWorkRoundDisplayItems(messages, { groupWorkRounds: true })
+    for (const item of items) {
+      const firstMessage = item.kind === 'single' ? item.message : item.messages[0]!
+      const prefix = prefixByFirstMessageId.get(firstMessage.id)
+      if (prefix) out.push(...prefix)
+      if (item.kind === 'work_round') {
+        out.push({ kind: 'work_round', id: item.id, groupItem: item })
+        headerShownInGroup = false
+      } else {
+        const row = messageRowById.get(item.message.id)
+        if (row) out.push(row)
+      }
+    }
+    return out
+  }, [messages, props.unreadDividerId, props.groupWorkRounds])
+
+  const deepLinkLoadRef = useRef<{ target: string | null; attempts: number }>({ target: null, attempts: 0 })
+  useEffect(() => {
+    const targetId = props.deepLinkMessageId ?? props.highlightedId ?? null
+    if (!targetId) return
+    if (deepLinkLoadRef.current.target !== targetId) {
+      deepLinkLoadRef.current = { target: targetId, attempts: 0 }
+    }
+    const el = typeof document !== 'undefined' ? document.getElementById(`chat-msg-${targetId}`) : null
+    if (el) {
+      el.scrollIntoView?.({ block: 'center' })
+      return
+    }
+    if (
+      props.deepLinkMessageId &&
+      props.hasMore &&
+      props.onLoadMore &&
+      !props.loadingMore &&
+      deepLinkLoadRef.current.attempts < 10
+    ) {
+      deepLinkLoadRef.current.attempts += 1
+      props.onLoadMore()
+    }
+  }, [props.deepLinkMessageId, props.highlightedId, messages, props.hasMore, props.loadingMore, props.onLoadMore])
 
   const handleOpenMember = (memberId: string): void => {
     if (props.onOpenMember) {
@@ -206,6 +278,38 @@ export function Transcript(props: TranscriptProps) {
                   </div>
                 )
               }
+              if ('groupItem' in row) {
+                const groupItem = row.groupItem
+                const activeTargetId = props.deepLinkMessageId ?? props.highlightedId ?? null
+                const targetInside = Boolean(
+                  activeTargetId && groupItem.messages.some((item) => item.id === activeTargetId)
+                )
+                return (
+                  <WorkRoundGroupRow
+                    key={row.id}
+                    groupKey={groupItem.groupKey}
+                    messages={groupItem.messages}
+                    highlightedId={activeTargetId}
+                    expandedByDeepLink={targetInside}
+                    linkedBotMessages={props.linkedBotMessages}
+                    linkedHandoffs={props.linkedHandoffs}
+                    pendingToken={props.pendingToken}
+                    tasks={props.tasks}
+                    acting={props.acting}
+                    actedMessageIds={props.actedMessageIds}
+                    memberMetaById={props.memberMetaById}
+                    replyPreviewsById={props.replyPreviewsById}
+                    memberReceiptsById={props.memberReceiptsById}
+                    onReply={props.onReply}
+                    onDiscussInDirect={props.onDiscussInDirect}
+                    onOpenMember={handleOpenMember}
+                    onOpenTask={props.onOpenTask}
+                    onAnswerPermission={props.onAnswerPermission}
+                    currentTaskId={props.currentTaskId}
+                    renderMessageFooter={props.renderMessageFooter}
+                  />
+                )
+              }
               const m = row.message
               const meta = props.messageMetaById?.[m.id]
               return (
@@ -229,10 +333,11 @@ export function Transcript(props: TranscriptProps) {
                 <MessageRow
                   message={m}
                   continuedSender={row.continuedSender}
-                  groupPosition={row.kind === 'message' ? row.groupPosition : undefined}
+                  groupPosition={'groupPosition' in row ? row.groupPosition : undefined}
                   timeLabel={row.timeLabel}
                   fullTimestamp={row.fullTimestamp}
-                  highlighted={props.highlightedId === m.id}
+                  highlighted={(props.deepLinkMessageId ?? props.highlightedId) === m.id}
+                  defaultOpenDisclosure={(props.deepLinkMessageId ?? props.highlightedId) === m.id}
                   compact={props.compact}
                   memberMeta={m.author.kind !== 'system' && m.author.memberId ? props.memberMetaById?.[m.author.memberId] : undefined}
                   replyPreview={m.replyToId ? (props.replyPreviewsById?.[m.id] ?? null) : undefined}

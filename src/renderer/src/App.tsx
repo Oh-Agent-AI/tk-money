@@ -23,6 +23,7 @@ import { SettingsModal } from './components/SettingsModal'
 import { ProjectSwitchGuardModal } from './components/settings/ProjectSwitchGuardModal'
 import { RuntimeOnboardingWizard } from './components/settings/RuntimeOnboardingWizard'
 import { useRuntimeSetupStore } from './store/useRuntimeSetupStore'
+import { I18nProvider } from './i18n/I18nProvider'
 
 /** 中栏主画布：项目外看全局，项目内看项目聊天和看板。成员跟进留在项目聊天工作面。 */
 export function MainCanvas({ view }: { view: MainWorkspaceView }) {
@@ -42,6 +43,14 @@ export function MainCanvas({ view }: { view: MainWorkspaceView }) {
 }
 
 export function App() {
+  return (
+    <I18nProvider>
+      <AppShell />
+    </I18nProvider>
+  )
+}
+
+function AppShell() {
   const utilityHealth = useAdeStore((s) => s.utilityHealth)
   const projects = useAdeStore((s) => s.projects)
   const loading = useAdeStore((s) => s.loading)

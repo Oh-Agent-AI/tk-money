@@ -36,6 +36,19 @@ import { getWorkOrderTaskLink } from '../db/work-orders'
 import { parseMessageAudience } from '../../shared/orchestrator-audience'
 import { parseWorkBrief } from '../../shared/work-brief'
 import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
+import { getCostAuthorization } from '../db/cost-authorization'
+import {
+  attachPresentationAnchors,
+  applyDeliveryDeduplication,
+  buildTurnFailureSummary,
+  isCostGateBlockText,
+  memberTurnIdFromSourceId,
+  parseStoredFailureSummary,
+  resolveBudgetAttention,
+  type PresentationBatchFacts,
+  type PresentationTurnFact,
+  type TeamRowAnchorHint
+} from './conversation-presentation-enrichment'
 
 const GROUP_TIMELINE_SQL = `(
   (visibility = 'project' AND published_to_project_at IS NOT NULL)
@@ -285,14 +298,244 @@ export class ConversationMessageReader {
     const env = this.createEnv(projectId, options.viewer)
     const latestChangeSeq = latestProjectChangeSeq(this.store, projectId)
 
+    let page: ConversationPageResult
     switch (conversation.kind) {
       case 'project_group':
-        return this.readProjectGroup(env, conversation, options, latestChangeSeq)
+        page = this.readProjectGroup(env, conversation, options, latestChangeSeq)
+        break
       case 'member_direct':
-        return this.readMemberDirect(env, conversation, options, latestChangeSeq)
+        page = this.readMemberDirect(env, conversation, options, latestChangeSeq)
+        break
       case 'task_discussion':
-        return this.readTaskDiscussion(env, conversation, options, latestChangeSeq)
+        page = this.readTaskDiscussion(env, conversation, options, latestChangeSeq)
+        break
     }
+    return { ...page, budgetAttention: this.computeBudgetAttention(env, page.items) }
+  }
+
+  private computeBudgetAttention(
+    env: ReadEnv,
+    items: readonly ChatMessage[]
+  ): import('../../shared/chat/contracts').ConversationBudgetAttention {
+    const project = this.store.getProject(env.projectId)
+    const projectRow = this.store.db
+      .prepare('SELECT updated_at FROM projects WHERE id = ?')
+      .get(env.projectId) as { updated_at?: string } | undefined
+    const costAuth = getCostAuthorization(this.store, env.projectId)
+
+    const pendingRow = this.store.db
+      .prepare(`
+        SELECT bm.id AS id
+          FROM team_messages tm
+          INNER JOIN bot_messages bm ON bm.id = tm.source_id
+         WHERE tm.project_id = ? AND tm.source_kind = 'bot_message'
+           AND bm.kind = 'needs_you' AND bm.acted_at IS NULL
+           AND (bm.text LIKE '%MANAGER_COST_NOT_AUTHORIZED%'
+             OR bm.text LIKE '%COST_AUTHORIZATION_REVOKED%'
+             OR bm.text LIKE '%SCHEDULER_COST_NOT_AUTHORIZED%')
+         ORDER BY tm.seq DESC LIMIT 1
+      `)
+      .get(env.projectId) as { id?: string } | undefined
+
+    const recentManagerRows = this.store.db
+      .prepare(`
+        SELECT bm.text AS text, bm.created_at AS created_at
+          FROM team_messages tm
+          INNER JOIN bot_messages bm ON bm.id = tm.source_id
+         WHERE tm.project_id = ? AND tm.source_kind = 'bot_message'
+           AND bm.kind = 'text' AND bm.role != 'user'
+         ORDER BY tm.seq DESC LIMIT 5
+      `)
+      .all(env.projectId) as Array<{ text?: string; created_at?: string }>
+    const blockedRow = recentManagerRows.find((row) => isCostGateBlockText(String(row.text ?? '')))
+    const visibleCostFailure = items.find(
+      (item) =>
+        item.createdAt &&
+        item.blocks.some(
+          (block) => block.kind === 'failure_notice' && isCostGateBlockText(block.failure.detail ?? '')
+        )
+    )
+
+    const authTimes = [
+      project?.productionBudgetConfirmed ? String(projectRow?.updated_at ?? '') : '',
+      costAuth.updatedAt || costAuth.decidedAt || ''
+    ].filter(Boolean).sort()
+    const lastAuthorizedAt = authTimes.length > 0 ? authTimes[authTimes.length - 1]! : null
+    const latestCostBlockedAt = blockedRow?.created_at
+      ? String(blockedRow.created_at)
+      : visibleCostFailure?.createdAt ?? null
+
+    return resolveBudgetAttention({
+      budgetConfirmed: Boolean(project?.productionBudgetConfirmed),
+      pendingCostApprovalId: pendingRow?.id ? String(pendingRow.id) : null,
+      latestCostBlockedAt,
+      lastAuthorizedAt
+    })
+  }
+
+  private loadTeamPresentationFacts(
+    env: ReadEnv,
+    facts: readonly TeamMessageFact[]
+  ): {
+    contextFailureMap: Record<string, import('../../shared/engine-failure').EngineFailureSummary>
+    batchFacts: PresentationBatchFacts
+    hintByItemId: Map<string, TeamRowAnchorHint>
+  } {
+    const hintByItemId = new Map<string, TeamRowAnchorHint>()
+    const batchFacts: PresentationBatchFacts = {
+      obligationBySourceMessageId: new Map(),
+      obligationByDelegationMessageId: new Map(),
+      obligationByMemberTurnId: new Map(),
+      turnById: new Map(),
+      turnsByDelegationMessageId: new Map()
+    }
+    const contextFailureMap: Record<string, import('../../shared/engine-failure').EngineFailureSummary> = {}
+    if (facts.length === 0) return { contextFailureMap, batchFacts, hintByItemId }
+
+    const rowIds = facts.map((fact) => fact.id)
+    const replyToIds = facts.map((fact) => fact.replyToId).filter((id): id is string => Boolean(id))
+    const turnIdsFromSource = facts
+      .map((fact) => memberTurnIdFromSourceId(fact.sourceId))
+      .filter((id): id is string => Boolean(id))
+    const messageCandidates = [...rowIds, ...replyToIds]
+    const delegationTurnIds = facts
+      .filter((fact) => fact.sourceKind === 'delegation_failed')
+      .map((fact) => memberTurnIdFromSourceId(fact.sourceId))
+      .filter((id): id is string => Boolean(id))
+    const turnCandidates = [...turnIdsFromSource, ...delegationTurnIds]
+
+    const obRows = this.queryBatchRows(
+      'SELECT id, source_message_id FROM manager_request_obligations WHERE project_id = ? AND source_message_id',
+      env.projectId,
+      messageCandidates
+    )
+    for (const row of obRows) {
+      batchFacts.obligationBySourceMessageId.set(String(row.source_message_id), String(row.id))
+    }
+
+    const linkDelegationRows = this.queryBatchRows(
+      "SELECT obligation_id, link_ref FROM manager_obligation_links WHERE project_id = ? AND link_kind = 'delegation_message' AND link_ref",
+      env.projectId,
+      messageCandidates
+    )
+    for (const row of linkDelegationRows) {
+      const linkRef = String(row.link_ref)
+      if (!batchFacts.obligationByDelegationMessageId.has(linkRef)) {
+        batchFacts.obligationByDelegationMessageId.set(linkRef, String(row.obligation_id))
+      }
+    }
+
+    const linkTurnRows = this.queryBatchRows(
+      "SELECT obligation_id, link_ref FROM manager_obligation_links WHERE project_id = ? AND link_kind = 'member_turn' AND link_ref",
+      env.projectId,
+      turnCandidates
+    )
+    for (const row of linkTurnRows) {
+      batchFacts.obligationByMemberTurnId.set(String(row.link_ref), String(row.obligation_id))
+      turnCandidates.push(String(row.link_ref))
+    }
+
+    const turnRows: SqlRow[] = []
+    const combinedTurnCandidates = [...new Set(turnCandidates)]
+    for (const part of chunk(combinedTurnCandidates)) {
+      const ph = part.map(() => '?').join(', ')
+      turnRows.push(
+        ...(this.store.db
+          .prepare(`
+            SELECT id, status, blocker_text, result_summary, obligation_id, delegation_message_id, source_message_id
+              FROM member_work_turns
+             WHERE project_id = ? AND (id IN (${ph}) OR delegation_message_id IN (${ph}))
+          `)
+          .all(env.projectId, ...part, ...part) as SqlRow[])
+      )
+    }
+
+    interface TurnDetail extends PresentationTurnFact {
+      blockerText: string | null
+      resultSummary: string | null
+    }
+    const turnDetailById = new Map<string, TurnDetail>()
+    for (const row of turnRows) {
+      const id = String(row.id)
+      if (turnDetailById.has(id)) continue
+      const detail: TurnDetail = {
+        id,
+        status: String(row.status ?? ''),
+        obligationId: row.obligation_id == null ? null : String(row.obligation_id),
+        delegationMessageId: row.delegation_message_id == null ? null : String(row.delegation_message_id),
+        sourceMessageId: row.source_message_id == null ? null : String(row.source_message_id),
+        blockerText: row.blocker_text == null ? null : String(row.blocker_text),
+        resultSummary: row.result_summary == null ? null : String(row.result_summary)
+      }
+      turnDetailById.set(id, detail)
+      batchFacts.turnById.set(id, detail)
+      if (detail.obligationId && !batchFacts.obligationByMemberTurnId.has(id)) {
+        batchFacts.obligationByMemberTurnId.set(id, detail.obligationId)
+      }
+      if (detail.delegationMessageId) {
+        const list = batchFacts.turnsByDelegationMessageId.get(detail.delegationMessageId) ?? []
+        if (!list.some((turn) => turn.id === id)) list.push(detail)
+        batchFacts.turnsByDelegationMessageId.set(detail.delegationMessageId, list)
+        if (detail.obligationId && !batchFacts.obligationByDelegationMessageId.has(detail.delegationMessageId)) {
+          batchFacts.obligationByDelegationMessageId.set(detail.delegationMessageId, detail.obligationId)
+        }
+      }
+    }
+
+    const eventFailureByTurnId = new Map<string, NonNullable<ReturnType<typeof parseStoredFailureSummary>>>()
+    for (const row of this.queryBatchRows(
+      "SELECT ref, payload_json FROM manager_events WHERE project_id = ? AND type = 'member_turn_finished' AND ref",
+      env.projectId,
+      delegationTurnIds
+    )) {
+      const parsed = parseStoredFailureSummary(parseJsonValue(row.payload_json))
+      if (parsed && !eventFailureByTurnId.has(String(row.ref))) {
+        eventFailureByTurnId.set(String(row.ref), parsed)
+      }
+    }
+
+    for (const fact of facts) {
+      hintByItemId.set(fact.id, {
+        id: fact.id,
+        sourceKind: fact.sourceKind,
+        sourceId: fact.sourceId,
+        replyToId: fact.replyToId
+      })
+      if (fact.sourceKind !== 'delegation_failed') continue
+      let turnId = memberTurnIdFromSourceId(fact.sourceId)
+      if (!turnId && fact.replyToId) {
+        const candidates = batchFacts.turnsByDelegationMessageId.get(fact.replyToId) ?? []
+        const ids = [...new Set(candidates.map((turn) => turn.id))]
+        if (ids.length === 1) turnId = ids[0]!
+      }
+      const fromEvent = turnId ? eventFailureByTurnId.get(turnId) : undefined
+      const detail = turnId ? turnDetailById.get(turnId) : undefined
+      contextFailureMap[fact.id] =
+        fromEvent ??
+        (detail
+          ? buildTurnFailureSummary(detail)
+          : buildTurnFailureSummary({
+              status: 'failed',
+              blockerText: fact.body,
+              resultSummary: null
+            }))
+    }
+
+    return { contextFailureMap, batchFacts, hintByItemId }
+  }
+
+  private queryBatchRows(sqlHead: string, projectId: string, values: readonly string[]): SqlRow[] {
+    const unique = [...new Set(values.filter((value) => Boolean(value)))]
+    const out: SqlRow[] = []
+    for (const part of chunk(unique)) {
+      const placeholders = part.map(() => '?').join(', ')
+      out.push(
+        ...(this.store.db
+          .prepare(`${sqlHead} IN (${placeholders})`)
+          .all(projectId, ...part) as SqlRow[])
+      )
+    }
+    return out
   }
 
   resolveQuotedMessageRef(ref: unknown, options: ResolveQuoteOptions): QuotedMessageRefView {
@@ -721,6 +964,10 @@ export class ConversationMessageReader {
       targetMemberId: quoteTargetMemberId
     })
 
+    const teamFacts = rows.map((row) =>
+      this.rowToTeamFact(env, row, extractTeamHandoffId(row))
+    )
+    const { contextFailureMap, batchFacts, hintByItemId } = this.loadTeamPresentationFacts(env, teamFacts)
     const context: ProjectorContext = {
       projectId: env.projectId,
       conversationId,
@@ -729,11 +976,12 @@ export class ConversationMessageReader {
       quotes,
       members: env.members,
       defaultUserMemberId: env.defaultUserMemberId,
-      managerMemberId: env.managerMemberId
+      managerMemberId: env.managerMemberId,
+      teamFailureByMessageId: contextFailureMap
     }
-    const items = rows.map((row) =>
-      this.projector.projectTeamMessage(this.rowToTeamFact(env, row, extractTeamHandoffId(row)), context)
-    )
+    const items = teamFacts.map((fact) => this.projector.projectTeamMessage(fact, context))
+    attachPresentationAnchors(items, hintByItemId, batchFacts)
+    applyDeliveryDeduplication(items)
     return { items, linkedBotMessages, linkedHandoffs, quotes, unlinkedSummaries }
   }
 

@@ -279,7 +279,31 @@ describe('RuntimePermissionCard 与卡片组件', () => {
         kind: 'quoted_message',
         quote: { messageId: 'm1', authorized: true, authorLabel: '作者', excerpt: '摘要', taskId: null }
       },
-      status: { kind: 'status', text: '普通状态' }
+      status: { kind: 'status', text: '普通状态' },
+      activity_group: {
+        kind: 'activity_group',
+        title: { id: 'chat.activity.groupTitle' },
+        items: [{
+          key: 'a1',
+          label: { id: 'chat.activity.memberInvite.label' },
+          status: 'succeeded',
+          summary: { id: 'chat.activity.memberInvite.applied' },
+          detail: null,
+          source: { kind: 'manager_action', id: 'act-1' }
+        }],
+        collapsedByDefault: true
+      },
+      failure_notice: {
+        kind: 'failure_notice',
+        failure: {
+          failureKind: 'unknown',
+          title: { id: 'chat.failure.unknown.title' },
+          summary: { id: 'chat.failure.unknown.summary' },
+          nextAction: { id: 'chat.failure.unknown.nextAction' },
+          detail: null
+        },
+        diagnosticCollapsedByDefault: true
+      }
     }
     expect(Object.keys(samples).sort()).toEqual(Object.keys(blockMeta).sort())
     const assistant: MessageAuthor = { kind: 'agent', memberId: 'a1', displayName: '成员', canInspectProfile: false }

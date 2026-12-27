@@ -1,9 +1,44 @@
 import type { AgentSession, AgentTurnAttribution, BotMessage } from '../contracts'
+import type { EngineFailureKind } from '../engine-failure'
 import type { TaskHandoffRecordView } from '../d5d-handoff-contracts'
 import type { TaskTimelineFilter } from '../team-contracts'
 import type { WorkBrief } from '../work-brief'
 import type { TeamContinuityRecord } from '../team-context-contracts'
 import type { WorkerMessageArtifactRef } from '../worker-collaboration-contracts'
+import type { ChatCopy } from './copy'
+
+export type { ChatCopy, ChatCopyId, ChatCopyValue } from './copy'
+
+export type ChatActivityStatus = 'succeeded' | 'pending' | 'failed' | 'unknown'
+
+export interface ChatActivityItem {
+  key: string
+  label: ChatCopy
+  status: ChatActivityStatus
+  summary: ChatCopy
+  detail: string | null
+  source: {
+    kind: 'manager_action' | 'team_message' | 'member_turn'
+    id: string
+  }
+}
+
+export interface ChatFailurePresentation {
+  failureKind: EngineFailureKind
+  title: ChatCopy
+  summary: ChatCopy
+  nextAction: ChatCopy | null
+  detail: string | null
+}
+
+export type ChatPresentationAnchor =
+  | { kind: 'obligation'; id: string; role: 'request' | 'delegation' | 'reply' | 'review' | 'activity' }
+  | { kind: 'turn'; id: string; role: 'delegation' | 'reply' | 'review' | 'activity' }
+
+export type ConversationBudgetAttention =
+  | { state: 'none' }
+  | { state: 'informational'; copy: ChatCopy }
+  | { state: 'action_required'; copy: ChatCopy; approvalId?: string }
 
 export type ConversationRef =
   | {
@@ -117,6 +152,17 @@ export type ChatBlock =
   | { kind: 'quoted_message'; quote: QuotedMessageRefView }
   | { kind: 'work_brief'; brief: WorkBrief }
   | { kind: 'status'; text: string }
+  | {
+      kind: 'activity_group'
+      title: ChatCopy
+      items: ChatActivityItem[]
+      collapsedByDefault: true
+    }
+  | {
+      kind: 'failure_notice'
+      failure: ChatFailurePresentation
+      diagnosticCollapsedByDefault: true
+    }
 
 /** 回合归属锚点：turnId 是权威身份，attemptId 定位同回合内的具体尝试，attribution 标明是否可核对 */
 export interface ChatTurnAnchor {
@@ -143,6 +189,10 @@ export interface ChatMessage {
   runId: string | null
   /** 回合归属锚点；仅 agent_session 投影填写，缺省/null 表示旧数据或无法核对 */
   turnAnchor?: ChatTurnAnchor | null
+  /** 展示聚合锚点：只读内存/IPC 投影，不写回事实表 */
+  presentationAnchor?: ChatPresentationAnchor | null
+  /** 同义务逐字完整重复正文的展示替换提示；事实正文不变 */
+  deliveryDeduplicated?: { copy: ChatCopy; targetMessageId: string } | null
   blocks: ChatBlock[]
   source: {
     kind: 'team_message' | 'bot_message' | 'agent_session' | 'task_event'
@@ -180,6 +230,7 @@ export interface ConversationPageResult {
   nextCursor?: string
   latestChangeSeq?: number
   hasMore: boolean
+  budgetAttention?: ConversationBudgetAttention
 }
 
 export function assertNever(value: never): never {

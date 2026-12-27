@@ -12,6 +12,9 @@ import {
 import type { TaskHandoffRecordView } from '../../shared/d5d-handoff-contracts'
 import type { TaskTimelineItemView } from '../../shared/team-contracts'
 import type { WorkerMessageArtifactRef } from '../../shared/worker-collaboration-contracts'
+import { classifyEngineFailure, type EngineFailureSummary } from '../../shared/engine-failure'
+import { presentEngineFailure, redactFailureDetail } from '../../shared/chat/engine-failure-copy'
+import { projectManagerTextBlocks } from './manager-turn-presentation'
 
 export interface ProjectorMemberInfo {
   kind: 'user' | 'manager' | 'agent'
@@ -44,6 +47,8 @@ export interface ProjectorContext {
   runtimePermissions?: Readonly<Record<string, RuntimePermissionMeta>>
   permissionTitles?: Readonly<Record<string, string>>
   handoffIdBySourceKey?: Readonly<Record<string, string>>
+  /** delegation_failed 等团队消息对应的结构化引擎失败摘要（按 team_message.id 批量装配） */
+  teamFailureByMessageId?: Readonly<Record<string, EngineFailureSummary>>
 }
 
 export interface TeamMessageFact {
@@ -189,7 +194,7 @@ export class ChatMessageProjector {
           })()
 
     const baseBlocks = context.linkedBotMessages[message.id]
-      ? this.botBlocks(message.kind, message.id, message.text, context)
+      ? this.botBlocks(message.kind, message.id, message.text, context, message.role)
       : [{ kind: 'status', text: BOT_CARD_FALLBACK_TEXT[message.kind as Exclude<BotMessageKind, 'text'>] ?? '原消息当前不可见' } as ChatBlock]
     const quoteRef = context.botQuotedRefs?.[message.id] ?? null
     const quotedView = quoteRef ? this.resolveQuoteView(quoteRef, context) : null
@@ -218,34 +223,119 @@ export class ChatMessageProjector {
   }
 
   projectTeamMessage(fact: TeamMessageFact, context: ProjectorContext): ChatMessage {
-    const author = this.resolveTeamAuthor(fact, context)
+    let author = this.resolveTeamAuthor(fact, context)
     const blocks: ChatBlock[] = []
 
     const quoteView = this.resolveQuoteView(fact.quotedMessageRef ?? null, context)
     if (quoteView) blocks.push({ kind: 'quoted_message', quote: quoteView })
 
-    if (fact.sourceKind === 'bot_message' && fact.sourceId) {
-      const original = context.linkedBotMessages[fact.sourceId]
-      if (original && original.projectId === context.projectId) {
-        blocks.push(...this.botBlocks(original.kind, original.id, original.text, context))
-      } else if (fact.body) {
-        blocks.push({ kind: 'text', text: fact.body, format: 'markdown' })
-      } else {
-        blocks.push({ kind: 'status', text: '原管家消息不存在或当前不可见' })
+    switch (fact.sourceKind) {
+      case 'bot_message': {
+        const original = fact.sourceId ? context.linkedBotMessages[fact.sourceId] : undefined
+        if (original && original.projectId === context.projectId) {
+          blocks.push(...this.botBlocks(original.kind, original.id, original.text, context, original.role))
+        } else if (fact.body) {
+          if (author.kind === 'manager') blocks.push(...projectManagerTextBlocks(fact.body))
+          else blocks.push({ kind: 'text', text: fact.body, format: 'markdown' })
+        } else {
+          blocks.push({ kind: 'status', text: '原管家消息不存在或当前不可见' })
+        }
+        break
       }
-    } else if (fact.sourceKind === 'message' || fact.sourceKind === 'quote') {
-      if (fact.body && fact.body.length > 0) {
-        blocks.push({ kind: 'text', text: fact.body, format: 'markdown' })
+      case 'message':
+      case 'quote': {
+        if (fact.body && fact.body.length > 0) {
+          blocks.push({ kind: 'text', text: fact.body, format: 'markdown' })
+        }
+        break
       }
-    } else if (fact.handoffId || fact.sourceKind === 'handoff') {
-      const handoffId = fact.handoffId ?? fact.sourceId ?? ''
-      if (handoffId && context.linkedHandoffs[handoffId]) {
-        blocks.push({ kind: 'handoff', handoffId })
-      } else {
-        blocks.push({ kind: 'status', text: fact.body || '交接卡片原记录不存在或当前不可见' })
+      case 'member_reply': {
+        if (author.kind !== 'agent') {
+          const member = fact.authorMemberId ? context.members?.[fact.authorMemberId] : undefined
+          author = {
+            kind: 'agent',
+            memberId: fact.authorMemberId ?? null,
+            displayName:
+              member?.displayName ||
+              nonEmptyString(fact.authorNameSnapshot) ||
+              (author.kind === 'system' ? null : author.displayName) ||
+              'Agent',
+            currentDisplayName: member?.displayName ?? null,
+            canInspectProfile: Boolean(fact.authorMemberId && member)
+          }
+        }
+        if (fact.body && fact.body.length > 0) {
+          blocks.push({ kind: 'text', text: fact.body, format: 'markdown' })
+        }
+        break
       }
-    } else if (fact.body) {
-      blocks.push({ kind: 'status', text: fact.body })
+      case 'manager_delegation': {
+        const targetMemberId = fact.mentionIds[0] ?? null
+        const targetName = targetMemberId ? context.members?.[targetMemberId]?.displayName : undefined
+        const fallbackTarget = /^@(\S+)/.exec(fact.body?.trim() ?? '')?.[1]
+        const resolvedTarget = (targetName && targetName.trim()) || fallbackTarget || ''
+        const turnRef = fact.sourceId?.replace(/^member_work_turn:/, '') || fact.id
+        blocks.push({
+          kind: 'activity_group',
+          title: { id: 'chat.activity.groupTitle' },
+          collapsedByDefault: true,
+          items: [{
+            key: fact.id,
+            label: { id: 'chat.activity.delegateWork.label' },
+            status: 'succeeded',
+            summary: resolvedTarget
+              ? { id: 'chat.delegation.summary', values: { target: resolvedTarget } }
+              : { id: 'chat.activity.delegateWork.applied' },
+            detail: fact.body ? redactFailureDetail(fact.body, 4000) || null : null,
+            source: { kind: 'member_turn', id: turnRef }
+          }]
+        })
+        break
+      }
+      case 'team_member_joined':
+      case 'team_member_deactivated': {
+        if (fact.body) blocks.push({ kind: 'status', text: fact.body })
+        break
+      }
+      case 'delegation_failed': {
+        author = { kind: 'system', displayName: '系统' }
+        const summary = context.teamFailureByMessageId?.[fact.id]
+        if (summary) {
+          blocks.push({
+            kind: 'failure_notice',
+            failure: presentEngineFailure(summary),
+            diagnosticCollapsedByDefault: true
+          })
+        } else {
+          const classified = classifyEngineFailure({
+            message: fact.body ?? '',
+            source: 'delegation_failed'
+          })
+          blocks.push({
+            kind: 'failure_notice',
+            failure: presentEngineFailure({
+              kind: classified.kind,
+              code: classified.code ?? null,
+              retryable: classified.kind === 'result_unknown' ? false : classified.retryable,
+              message: `${fact.body ?? ''}\n${classified.message}`
+            }),
+            diagnosticCollapsedByDefault: true
+          })
+        }
+        break
+      }
+      default: {
+        if (fact.handoffId || fact.sourceKind === 'handoff') {
+          const handoffId = fact.handoffId ?? fact.sourceId ?? ''
+          if (handoffId && context.linkedHandoffs[handoffId]) {
+            blocks.push({ kind: 'handoff', handoffId })
+          } else {
+            blocks.push({ kind: 'status', text: fact.body || '交接卡片原记录不存在或当前不可见' })
+          }
+        } else if (fact.body) {
+          blocks.push({ kind: 'status', text: fact.body })
+        }
+      }
     }
 
     if (fact.handoffId && !blocks.some((b) => b.kind === 'handoff')) {
@@ -636,10 +726,12 @@ export class ChatMessageProjector {
     kind: BotMessageKind,
     sourceMessageId: string,
     text: string,
-    context: ProjectorContext
+    context: ProjectorContext,
+    role?: BotMessage['role']
   ): ChatBlock[] {
     switch (kind) {
       case 'text':
+        if (role && role !== 'user') return projectManagerTextBlocks(text)
         return [{ kind: 'text', text, format: 'markdown' }]
       case 'plan':
         return [{ kind: 'plan', sourceMessageId }]

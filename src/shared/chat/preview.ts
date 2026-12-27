@@ -1,11 +1,13 @@
 import type { BotMessage } from '../contracts'
 import { assertNever, type ChatBlock, type ChatMessage } from './contracts'
+import type { ChatCopy } from './copy'
 
 const DEFAULT_PREVIEW_CHARS = 80
 
 export interface MessagePreviewOptions {
   linkedBotMessages?: Readonly<Record<string, BotMessage>>
   maxChars?: number
+  translateCopy?: (copy: ChatCopy) => string
 }
 
 function normalizeInline(text: string): string {
@@ -14,7 +16,8 @@ function normalizeInline(text: string): string {
 
 export function summarizeChatBlock(
   block: ChatBlock,
-  linkedBotMessages: Readonly<Record<string, BotMessage>> = {}
+  linkedBotMessages: Readonly<Record<string, BotMessage>> = {},
+  translateCopy?: (copy: ChatCopy) => string
 ): string {
   switch (block.kind) {
     case 'text':
@@ -65,6 +68,10 @@ export function summarizeChatBlock(
         : '引用内容不可用'
     case 'status':
       return normalizeInline(block.text)
+    case 'activity_group':
+      return translateCopy ? normalizeInline(translateCopy(block.title)) : ''
+    case 'failure_notice':
+      return translateCopy ? normalizeInline(translateCopy(block.failure.title)) : ''
     default:
       return assertNever(block)
   }
@@ -81,7 +88,7 @@ export function messagePreviewText(
   const maxChars = Math.max(1, Math.floor(options.maxChars ?? DEFAULT_PREVIEW_CHARS))
   const parts: string[] = []
   for (const block of message.blocks) {
-    const text = summarizeChatBlock(block, options.linkedBotMessages ?? {})
+    const text = summarizeChatBlock(block, options.linkedBotMessages ?? {}, options.translateCopy)
     if (text) parts.push(text)
     if (parts.join(' ').length >= maxChars) break
   }

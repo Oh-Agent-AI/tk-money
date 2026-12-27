@@ -12,6 +12,8 @@ import { formatMessageTime } from '@shared/chat/grouping'
 import { Kanban, CornerDownLeft, Copy, MessagesSquare } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import type { ChatCopy } from '@shared/chat/contracts'
+import { useI18n } from '../../i18n/I18nProvider'
 import { AuthorAvatar, MessageAuthorRow } from './MessageAuthorRow'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { MemberRouteReceiptList } from './MemberRouteReceiptList'
@@ -44,6 +46,7 @@ export interface MessageRowProps {
   onOpenTask?: OpenTaskHandler
   onAnswerPermission?: AnswerPermissionHandler
   currentTaskId?: string | null
+  defaultOpenDisclosure?: boolean
   extraFooter?: ReactNode
   /**
    * 发送者分组内的位置：由 Transcript 计算。
@@ -58,6 +61,27 @@ export function messagePlainText(message: Pick<ChatMessage, 'blocks'>): string {
     .flatMap((block) => (block.kind === 'text' ? [block.text] : []))
     .join('\n')
     .trim()
+}
+
+function DeliveryDedupNotice({ copy, targetMessageId }: { copy: ChatCopy; targetMessageId: string }) {
+  const { t } = useI18n()
+  const jump = (): void => {
+    const target = typeof document !== 'undefined'
+      ? document.getElementById(`chat-msg-${targetMessageId}`)
+      : null
+    target?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    target?.focus?.()
+  }
+  return (
+    <button
+      type="button"
+      data-testid={`delivery-dedup-link-${targetMessageId}`}
+      onClick={jump}
+      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-info-fg underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring cursor-pointer"
+    >
+      {t(copy)}
+    </button>
+  )
 }
 
 export function MessageRow(props: MessageRowProps) {
@@ -80,7 +104,7 @@ export function MessageRow(props: MessageRowProps) {
   const useGutter = !isUser && !isSystem && (groupPosition ? true : showAuthorHeader || continued)
 
   const structuredOnly = message.blocks.length > 0 && message.blocks.every(block =>
-    ['plan', 'approval', 'handoff', 'summary', 'status', 'timeline_event', 'work_brief'].includes(block.kind)
+    ['plan', 'approval', 'handoff', 'summary', 'status', 'timeline_event', 'work_brief', 'activity_group'].includes(block.kind)
   )
   const showReply = Boolean(props.onReply) && canReplyToMessage(message) && !structuredOnly
   const showDiscuss = Boolean(props.onDiscussInDirect) && canDiscussMessageInDirect(message) && !structuredOnly
@@ -134,12 +158,22 @@ export function MessageRow(props: MessageRowProps) {
           )}
 
           <div className={isUser ? 'flex flex-col items-end space-y-1' : 'space-y-1.5'}>
+            {message.deliveryDeduplicated && (
+              <DeliveryDedupNotice
+                copy={message.deliveryDeduplicated.copy}
+                targetMessageId={message.deliveryDeduplicated.targetMessageId}
+              />
+            )}
             {message.blocks.map((block, index) => (
               <MessageBlockRenderer
                 key={`${message.id}:${block.kind}:${index}`}
                 author={message.author}
                 block={block}
                 projectId={message.projectId}
+                blockKey={`${message.id}:${block.kind}:${index}`}
+                defaultOpenDisclosure={
+                  props.defaultOpenDisclosure || props.highlighted ? true : undefined
+                }
                 linkedBotMessages={props.linkedBotMessages}
                 linkedHandoffs={props.linkedHandoffs}
                 pendingToken={props.pendingToken}
