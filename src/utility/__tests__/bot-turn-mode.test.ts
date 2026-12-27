@@ -32,15 +32,16 @@ function makeService(options: { mcpEnabled?: boolean } = {}): {
 }
 
 describe('predictBotTurnMode', () => {
-  it('不是常驻会话驱动的运行时是一次性调用（zcode / claude / gemini / 未知 id）', () => {
-    expect(predictBotTurnMode('cli_zcode', true)).toBe('oneshot')
+  it('不是常驻会话驱动的运行时是一次性调用（claude / gemini / 未知 id）', () => {
     expect(predictBotTurnMode('cli_claude', true)).toBe('oneshot')
     expect(predictBotTurnMode('cli_gemini', false)).toBe('oneshot')
     expect(predictBotTurnMode('not_a_runtime', true)).toBe('oneshot')
   })
 
   it('常驻驱动但协议通道没有可挂的会话 → 信封模式（挂不上不换通道，spec §8.4）', () => {
-    // 目前常驻驱动都有 session / thread_config 通道；这个分支兜住未来 sdk 等通道
+    // ZCode 已并入常驻 zcode_app_server，但 toolChannel 为 'none'，与总开关关闭一样走信封模式
+    expect(predictBotTurnMode('cli_zcode', true)).toBe('envelope')
+    expect(predictBotTurnMode('cli_zcode', false)).toBe('envelope')
     expect(predictBotTurnMode('cli_dsh', false)).toBe('envelope')
     expect(predictBotTurnMode('cli_codex', false)).toBe('envelope')
   })

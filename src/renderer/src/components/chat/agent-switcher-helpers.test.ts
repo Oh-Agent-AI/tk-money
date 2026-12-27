@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { RuntimeBinding, RuntimeInfo, RuntimeProviderId } from '@shared/contracts'
 import { BOT_TURN_MODE_HINTS, BOT_TURN_MODE_LABELS, type BotTurnMode } from '@shared/bot-turn-copy'
+import { getAgentModelChoices } from '@shared/agent-model-catalog'
 import {
   SEED_MODEL_SUGGESTIONS,
   bindingScopeBadge,
@@ -62,9 +63,12 @@ describe('SEED_MODEL_SUGGESTIONS', () => {
     ])
   })
 
-  it('keeps Antigravity and builtin empty because Orca ships no seed for them', () => {
-    // Orca agent-session-option-catalog-antigravity.ts 中 models: []（模型由账号决定）
-    expect(getSeedModelSuggestions('cli_agy')).toEqual([])
+  it('offers agy only the do-not-pass default sentinel and keeps builtin/mmx empty', () => {
+    // P3：agy 探测失败时静态兜底只有 default 哨兵（由 agy 自身配置决定模型，不作为 --model 下发）
+    expect(getSeedModelSuggestions('cli_agy')).toEqual(['default'])
+    expect(
+      getAgentModelChoices('cli_agy').find((choice) => choice.id === 'default')?.doNotPassAsFlag
+    ).toBe(true)
     expect(getSeedModelSuggestions('local_builtin')).toEqual([])
     expect(getSeedModelSuggestions('cli_mmx')).toEqual([])
   })
