@@ -138,6 +138,41 @@
 | **P1-5** | **ACP 沙箱与 H1 隔离空白**：DSH/Kimi/AGY 在 AIE 的 `sandboxModes` 均为 `[]`，`cancelDescendants: false` | 切到 AIE 不会比 legacy 更差（legacy ACP 也没有 OS 沙箱），但**也不满足 AC-14 H1 原生 shell 隔离标准**；`sandbox: 'read-only'` 在 `session/open` 里只是兼容字段，被 ACP adapter 忽略 | 业务切 ACP 时必须确认业务任务默认有 `nativeApprovalInterceptable: true` 审批桥 + 宿主工具裁剪（原生工具未拦截验证前按 H2 默认约束），并在 AC-14 中针对 ACP 引擎重新评估 H1 达标口径；在 SPEC 与 UI 技术详情中如实展示 `sandboxModes: []`，不显示“沙箱隔离已开启” |
 | **P1-6** | **`AgentInteractionSessionDriver` 的 `close()` 与 `stopOwnedProcess()` 语义映射需过 `service.ts` 全量停止测试**：当前驱动 `close()` 只是 `void closeSession()` 异步触发，`doCloseSession` 在 `session_not_found` 时返回 `outcome: 'unknown', confirmed: false` | `service.ts` 的 `close()` 后立即 `waitForExitConfirmed` 在某些异常分支可能因 `engineExited` 只在 `closeSession` 返回 `tree_cleared` 时置 true 而超时 | 给 sidecar 驱动补 `engine.exited` 事件与 `close` 后立即本地标记句柄关闭、并透传已确认进程树退出证据的状态机单测（对照 `agent-session-cancel.test.ts` 的相同场景参数化跑一遍 sidecar 驱动） |
 
+
+### 4.3 信息分词与上下文检索子系统的影响评估（专项代码核对）
+
+针对用户提出的“信息分词和检索会不会受 legacy 移除影响”，按源码逐层核对结论如下：
+
+#### A. 分词器、FTS5 索引与写库同步：**完全不受影响（零耦合）**
+
+- 分词实现在 `src/utility/search/tokenize.ts`：**自研中文二元词组分词（`CONTEXT_TOKENIZER_ID = 'bigram-v1'`）**，纯 TypeScript、**零外部 npm 依赖**（注释明确 `jieba` 等外部方案只在评测临时加载、不进仓库依赖；`setContextTokenizer` 是预留适配点）。它在宿主 Utility/Node 进程内运行，与 sidecar 子进程无关，也不会进 AIE 的 bundle 闭包。
+- 索引在宿主 SQLite FTS5（`src/utility/search/context-index.ts`，版本键 `contextIndexVersion`），由宿主 DB 写路径同步维护（`src/utility/db/` 下的 `bot-messages.ts`、`team-collaboration.ts`、`team-memory.ts`、`task-handoffs.ts`、`okr.ts`、`member-work-turns.ts`、`schema.ts` 的 `backfillContextIndex`，以及迁移 v48 `team_memory_index_v48`）。索引键按项目与业务记录 ID 组织，**不依赖引擎原生 sessionId、不依赖某个 backend 的对话状态机**。legacy 驱动或 AIE sidecar 都不读写这张索引表。
+
+#### B. 宿主主动预检索与记忆注入：**完全不受影响（在 prompt 组装前已完成）**
+
+- `collectRelatedContext`（`src/utility/search/context-query.ts:468`）在 `src/utility/bot/manager-runtime.ts:774、:822` 和 `src/utility/bot/opening-brief.ts:28、:429` 由宿主在组装提示词前主动查询，渲染成 `【相关记录（检索所得，不是全部）】` 等段落放进 prompt 文本；`src/utility/memory/prompt-memory.ts` 也直接在 prompt 里拼项目记忆（并提示模型可再用 `ade_context_search` 深查）。
+- 无论 backend 是 legacy 还是 AIE，`session.prompt` 最终走 AIE `session/send.text` 把拼好的整段 prompt 发给引擎，宿主预检索内容原样到达模型，不经过引擎原生上下文注入机制。
+
+#### C. 模型主动调用检索工具按需深查（`ade_context_search` / `ade_context_read`）：**取决于 ADE MCP 挂载是否就绪**
+
+- 两个工具定义在 `src/utility/mcp/context-tools.ts`（`ade_context_search` / `ade_context_read`），并入管家级工具名单（`src/utility/mcp/bot-tools.ts:30、:575`），参数校验与执行在宿主 `bot-tools.ts` → `src/utility/bot/tool-handlers.ts:751`（`contextSearch`）/ `:769`（`contextRead`）→ `searchContext`/`readContextItem`。
+- **可见面限制**：只对管家对话会话开放（`src/utility/mcp/ade-mcp-host.ts:1292、:1313` 明确 `surface === 'bot'` 才可调用管家级工具；普通成员 task 会话不开放这套管家工具，普通成员有自己的任务工具面）。检索回执有长度上限（搜索约 5,800 字符、读取约 7,800 字符，`context-tools.ts:18-20`）。
+- 按 runtime 评估对这条链路的影响：
+  - **`cli_codex`**：AIE 通过 `session/open.hostMcpServers` 把宿主 `attachCodexHostTools` 签发的 HTTP MCP 声明（含一次性 Bearer token）写进线程 config，sidecar 用 `mcpServerStatus/list` 验证工具列表把 `hostMcpStatus` 置 `ready`（AIE `0.5.0` 假引擎与 AC-13 H5-3/H5-4 已验过令牌重签与 MCP 就绪）。**只要 T1 把 `hostMcpServer` 正确传给 sidecar 驱动（SPEC P0-4 的 Codex 分支已支持），切流后模型调 `ade_context_search` 的路径是通的**。
+  - **ACP（`cli_dsh` / `cli_kimi` / `cli_agy`）**：走 `toolChannel: 'session'`，就绪判据依赖宿主真实握手观测（`readHostMcpHandshake`）。在 **P0-3（`host/mcp/handshake` 跨进程桥）和 P0-4（sidecar 驱动接收并下发 `mcpServers`）未补齐前**，切 ACP 会让 `hostMcpStatus` 停在 `pending` → `service.hostToolsAttached` 为 false → 管家会话落入**信封模式（envelope）**。信封模式不附带 `buildActionPrompt` 的工具调用通道，模型退化为**只能消费宿主预注入/预检索的内容，不能主动调 `ade_context_search` 按需翻历史**——这是可观测的检索能力退化，因此把 P0-3/P0-4 设为 ACP 切流的硬前置是有检索业务依据的。
+
+#### D. 正向收益（为什么宿主检索架构对迁移是有利的）
+
+- 因为分词索引与预检索都在宿主侧，跨引擎替补或原生线程失效重建（如 AIE `recover` 返回 `recreated`、M3 替补切换不同引擎）时，**宿主检索索引不会随旧引擎会话一起丢失**，仍能给新会话/新引擎提供一致的项目记忆与历史检索。只要满足门禁（T1 护照与 MCP 桥补齐），引擎切换不影响检索资产连续性。
+
+#### E. 检索专项验收门禁（追加到 T2 / T3 放行条件）
+
+1. 定向回归：`context-index.test.ts`、`context-query` 相关测试、bot 工具校验测试在切流后全绿。
+2. 真机隔离项目端到端验证（不只断言 `hostMcpStatus === 'ready'`）：
+   - 对管家（`surface === 'bot'`）在 AIE 后端上发送需要查历史的问题，**真实模型发起 `ade_context_search`（及至少一次 `ade_context_read`）调用**，宿主 MCP 审计/调用记账表出现对应工具调用记录，回执内容包含预置的非公开测试标记文本；
+   - 核对参数篡改/越权拒绝路径在 AIE `host/approval` 与宿主 MCP 入口复检下仍 fail-closed（MCP 工具调用不信任 sidecar 放行结论）；
+   - 断言检索回执中的测试 token（MCP 凭据）不出现在 sidecar stderr、桥后事件或会话诊断日志里。
+
 ---
 
 ## 5. 目标架构与协议/接口变更设计
