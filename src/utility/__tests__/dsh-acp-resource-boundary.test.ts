@@ -203,6 +203,7 @@ rl.on('line', (line) => {
     const session = new DshAcpSession({
       workDir: tmpdir(),
       logPath: join(makeTempDir('dsh-resume-fail-log-'), 'start.log'),
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-stale-id',
       commandOverride: commandFor(script)
     })

@@ -1,6 +1,6 @@
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
-import { createSessionProcessSupervisor, type SessionProcessSupervisor } from '../runtime/process-supervisor'
+import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from '../runtime/process-supervisor'
 import {
   attachEngineFailure,
   classifyEngineFailure,
@@ -113,11 +113,32 @@ const CODEX_TRIM_BUNDLED_TOOLS_ARGS = ['-c', 'mcp_servers={}', '-c', 'features.a
 /** 握手时退订本驱动用不到的通知流（schema: ClientCapabilities.optOutNotificationMethods，T3 Code 同款做法） */
 const CODEX_OPT_OUT_NOTIFICATION_METHODS = ['turn/diff/updated']
 
+function codexStructuredOutputText(value: unknown): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value) ?? null
+  } catch {
+    return null
+  }
+}
+
+function codexStructuredOutputFrom(value: unknown): string | null {
+  const record = asRecord(value)
+  if (!record) return null
+  const direct = codexStructuredOutputText(record.structured_output ?? record.structuredOutput)
+  if (direct !== null) return direct
+  const result = asRecord(record.result)
+  return codexStructuredOutputText(result?.structured_output ?? result?.structuredOutput)
+}
+
 /** 一个进行中的回合；通知都按 threadId / turnId 对到这里 */
 interface CodexActiveTurn {
   turnId: string | null
   /** agentMessage 增量的拼接（服务端没给完整文字时的兜底） */
   chunks: string[]
+  /** 原生 outputSchema 的结构化结果，序列化后优先于普通 agentMessage 文本 */
+  structuredOutputText: string | null
   /** 收到过 agentMessage 的 item/completed 时，以它的 item.text 为准 */
   agentMessageText: string | null
   usage: AgentTurnUsage | null
@@ -136,10 +157,10 @@ export type CodexThreadPersistence = SessionPersistenceMode
 
 /**
  * 宿主适配器契约版本（不是 Codex CLI 的 semver）。
- * v2：thread/start 按线程配置挂宿主签发的 HTTP MCP（规格 §7.2），宿主已有的
- * Codex 会话验证记录按设计需要重新握手。
+ * v3：读取原生 structured_output，进程树停止采用完整 supervisor 判决；
+ * 旧 Codex 会话验证记录按新指纹重新握手。
  */
-export const CODEX_APP_SERVER_SESSION_ADAPTER_VERSION = 'codex-app-server-session/v2'
+export const CODEX_APP_SERVER_SESSION_ADAPTER_VERSION = 'codex-app-server-session/v3'
 
 /**
  * Codex app-server 驱动（常驻 thread/turn）的能力声明。
@@ -560,6 +581,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     const active: CodexActiveTurn = {
       turnId: null,
       chunks: [],
+      structuredOutputText: null,
       agentMessageText: null,
       usage: null,
       onEvent: options.onEvent,
@@ -804,10 +826,11 @@ export class CodexAppServerSession implements AgentSessionHandle {
         if (!active) return
         const item = asRecord(params?.item) as CodexThreadItem | null
         if (!item) return
-        if (item.type === 'agentMessage' && typeof item.text === 'string') {
-          // 最终文字以服务端给完整的为准，增量拼接只是兜底
-          active.agentMessageText = item.text
-          return
+        if (item.type === 'agentMessage') {
+          const structured = codexStructuredOutputFrom(item)
+          if (structured !== null) active.structuredOutputText = structured
+          if (typeof item.text === 'string') active.agentMessageText = item.text
+          if (structured !== null || typeof item.text === 'string') return
         }
         const tool = toolEventOfItem(item)
         if (tool) this.emit(tool)
@@ -882,6 +905,8 @@ export class CodexAppServerSession implements AgentSessionHandle {
             detail: `turn/completed(${status || 'unknown'}) after timeout; outcome remains timeout`
           }
         }
+        const structured = codexStructuredOutputFrom(params) ?? codexStructuredOutputFrom(turn)
+        if (structured !== null) active.structuredOutputText = structured
         this.settleTurnFromCompleted(active, turn)
         return
       }
@@ -1021,7 +1046,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     const stopReason = status === 'interrupted' ? 'cancelled' : 'end_turn'
     const result: AgentPromptResult = {
       stopReason,
-      text: active.agentMessageText ?? active.chunks.join(''),
+      text: active.structuredOutputText ?? active.agentMessageText ?? active.chunks.join(''),
       usage: active.usage
     }
     this.log(
@@ -1185,10 +1210,12 @@ export class CodexAppServerSession implements AgentSessionHandle {
       await this.prepareStopTreeSnapshot()
       this.close()
     }
-    const supervised = this.supervisor ? await this.supervisor.stop('stopOwnedProcess') : null
-    const processExited = supervised
-      ? (supervised.rootExited || (await this.waitForExitConfirmed(timeoutMs)))
-      : await this.waitForExitConfirmed(timeoutMs)
+    if (this.supervisor) {
+      const result = supervisorVerdictToAgentStopResult(await this.supervisor.stop('stopOwnedProcess'))
+      this.lastStopDiagnostic = result
+      return result
+    }
+    const processExited = await this.waitForExitConfirmed(timeoutMs)
     if (processExited) {
       const result: AgentStopResult = {
         outcome: 'stopped',

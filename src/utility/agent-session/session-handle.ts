@@ -61,10 +61,11 @@ export type HostMcpAttachState = 'pending' | 'ready' | 'failed'
  * - `persistent`：允许长期持久化原生线程（需项目开启工作记忆、交互线程且适配器指纹验证通过）。
  * 各协议驱动的真实映射（不伪造原生能力）：
  * - Codex：`thread/start` / `thread/resume` 的 `ephemeral` 原生字段；
- * - ACP：协议没有 ephemeral 会话参数，驱动只把它记入日志，不据此禁用原生会话落盘，也不跳过
- *   `session/resume`（resumeSessionId 存在时仍需原生续接保持对话上下文）；
+ * - ACP：协议没有 ephemeral 会话参数；临时模式忽略旧 resumeSessionId、总是 session/new，并在本地
+ *   close 时发出 session/close 请求。只有 closeSession 等到对端确认后才算原生删除完成；
+ *   persistent 模式保留原生续接。
  * - ZCode app-server：`session/create` 的 `persistence` 字段是 `'immediate'|'deferred'` 落盘时机，
- *   不是 ephemeral 开关；本驱动只把它记入选项，原生会话存续与续接仍由 ZCode 会话库管理。
+ *   不是 ephemeral 开关；临时模式同样禁止续接并在 close 时请求 session/close，persistent 保留续接。
  */
 export type SessionPersistenceMode = 'ephemeral' | 'persistent'
 

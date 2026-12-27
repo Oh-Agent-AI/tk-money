@@ -46,7 +46,7 @@ describe('ZCode 0.18.4 app-server 真机最小往返（真实回合落盘 → �
     const s1Exited = await s1.waitForExitConfirmed(5_000)
     expect(s1Exited).toBe(true)
 
-    const s2 = new ZCodeAppServerSession(makeOpts(dir, 's2.log', { resumeSessionId: started1.sessionId }))
+    const s2 = new ZCodeAppServerSession(makeOpts(dir, 's2.log', { sessionPersistence: 'persistent', resumeSessionId: started1.sessionId }))
     const started2 = await s2.start()
     const log2 = readFileSync(join(dir, 's2.log'), 'utf-8')
     results.step2Resume = { started: started2, fellBack: log2.includes('falling back to session/create') }
@@ -81,7 +81,7 @@ describe('ZCode 0.18.4 app-server 真机最小往返（真实回合落盘 → �
 
     // 步骤 4：不存在的 nativeSessionId 回退 session/create
     const missingId = `sess_p4_missing_${Date.now()}`
-    const s3 = new ZCodeAppServerSession(makeOpts(dir, 's3.log', { resumeSessionId: missingId }))
+    const s3 = new ZCodeAppServerSession(makeOpts(dir, 's3.log', { sessionPersistence: 'persistent', resumeSessionId: missingId }))
     const started3 = await s3.start()
     results.step4ResumeMissingFallback = { requested: missingId, started: started3 }
     expect(started3.sessionId).toBeTruthy()

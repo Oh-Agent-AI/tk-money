@@ -22,6 +22,7 @@ import {
 } from '../../shared/manager-contracts'
 import {
   createManagerEventDispatcher,
+  commitFailedManagerTurn,
   managerTurnOutcome,
   ManagerTurnGate,
   recoverManagerEvents,
@@ -385,7 +386,7 @@ describe('INT-15 有界重试与人工阻塞', () => {
         now: () => clock,
         runTurn: async ({ events }) => {
           attempts.push(events.map((entry) => entry.eventId))
-          if (failing) throw new Error('CLI 超时：120 秒内没有返回')
+          if (failing) throw new Error('临时 upstream 故障')
           return turnResult()
         }
       })
@@ -395,7 +396,7 @@ describe('INT-15 有界重试与人工阻塞', () => {
       expect(first).toMatchObject({
         status: 'failed',
         eventIds: ['flaky'],
-        error: 'CLI 超时：120 秒内没有返回',
+        error: '临时 upstream 故障',
         failureKind: 'retryable',
         needsManualEventIds: [],
         retryScheduled: [{ eventId: 'flaky', attemptCount: 1, nextAttemptAt: iso(T0 + MINUTE) }]
@@ -408,7 +409,7 @@ describe('INT-15 有界重试与人工阻塞', () => {
         leaseExpiresAt: null,
         processedAt: null,
         nextAttemptAt: iso(T0 + MINUTE),
-        lastError: 'CLI 超时：120 秒内没有返回'
+        lastError: '临时 upstream 故障'
       })
       expect(firstEvent.turnId).toMatch(/^mgr_event_/)
 
@@ -432,7 +433,7 @@ describe('INT-15 有界重试与人工阻塞', () => {
 
       const blocked = getManagerEvent(store, 'flaky')!
       expect(blocked).toMatchObject({ status: 'needs_manual', attemptCount: 3, nextAttemptAt: null, processedAt: null })
-      expect(blocked.lastError).toContain('CLI 超时')
+      expect(blocked.lastError).toContain('临时 upstream 故障')
       expect(listManagerEventsNeedingManual(store, projectId).map((entry) => entry.eventId)).toEqual(['flaky'])
       expect(dispatcher.pendingCount(projectId)).toBe(0)
       expect(auditActions(store, projectId, 'manager.event_turn_failed')).toEqual(['blocked', 'blocked', 'needs_you'])
@@ -441,7 +442,7 @@ describe('INT-15 有界重试与人工阻塞', () => {
       const cards = store.listBotMessages(projectId).filter((message) => message.kind === 'needs_you')
       expect(cards).toHaveLength(1)
       expect(cards[0]!.text).toContain('flaky')
-      expect(cards[0]!.text).toContain('CLI 超时')
+      expect(cards[0]!.text).toContain('临时 upstream 故障')
       expect(cards[0]!.text).toContain('已自动尝试 3 次')
       expect(cards[0]!.taskId).toBe(tasks[0]!.id)
       expect(cards[0]!.actions.some((action) => action.type === 'open_task')).toBe(true)
@@ -489,9 +490,9 @@ describe('INT-15 有界重试与人工阻塞', () => {
       ])
       expect(new Set(history.map((attempt) => attempt.turnId)).size).toBe(4)
       expect(history.map((attempt) => attempt.error)).toEqual([
-        'CLI 超时：120 秒内没有返回',
-        'CLI 超时：120 秒内没有返回',
-        'CLI 超时：120 秒内没有返回',
+        '临时 upstream 故障',
+        '临时 upstream 故障',
+        '临时 upstream 故障',
         null
       ])
       expect(history.every((attempt) => attempt.endedAt !== null)).toBe(true)
@@ -709,7 +710,7 @@ describe('INT-15 完成判定与部分完成', () => {
       }
     })
     expect(thrownManagerTurnOutcome('ECONNRESET')).toEqual({
-      kind: 'retryable',
+      kind: 'manual',
       reason: 'ECONNRESET',
       failure: {
         runtime: null,
@@ -718,6 +719,11 @@ describe('INT-15 完成判定与部分完成', () => {
         retryable: false,
         message: 'ECONNRESET'
       }
+    })
+
+    expect(thrownManagerTurnOutcome(new Error('请求已发出但回执未确认，请先核对结果，不要直接重发'))).toMatchObject({
+      kind: 'manual',
+      failure: { kind: 'result_unknown', retryable: false }
     })
 
     // 被预算拦下的动作只要还有，就不算完成——哪怕模型随后收尾、没有留下续接说明
@@ -750,6 +756,65 @@ describe('INT-15 完成判定与部分完成', () => {
         { actionId: 'a-3', status: 'approval_required' as const }
       ]
     })).toEqual({ kind: 'completed' })
+  })
+
+  it('结构化恢复策略禁止结果未知自动重跑，并采用引擎 retryAfterMs', () => {
+    const { store, projectId, tasks } = setup(1)
+    try {
+      enqueueManagerEvent(store, projectId, event({ eventId: 'unknown-receipt', type: 'task_failed', ref: tasks[0]!.id }))
+      const unknownClaims = claimManagerEvents(store, projectId, ['unknown-receipt'], 'unknown-turn', { at: iso(T0) })
+      const unknown = thrownManagerTurnOutcome(new Error('请求已发出但回执未确认，请先核对结果，不要直接重发'))
+      expect(commitFailedManagerTurn(store, projectId, unknownClaims, unknown, {
+        turnId: 'unknown-turn',
+        at: iso(T0)
+      }).needsManual).toEqual(['unknown-receipt'])
+      expect(getManagerEvent(store, 'unknown-receipt')).toMatchObject({ status: 'needs_manual', nextAttemptAt: null })
+
+      enqueueManagerEvent(store, projectId, event({ eventId: 'rate-limit', type: 'task_failed', ref: tasks[0]!.id }))
+      const rateClaims = claimManagerEvents(store, projectId, ['rate-limit'], 'rate-turn', { at: iso(T0) })
+      const rate = commitFailedManagerTurn(store, projectId, rateClaims, {
+        kind: 'retryable',
+        reason: 'HTTP 429',
+        failure: {
+          runtime: 'cli_codex',
+          kind: 'rate_limited',
+          code: '429',
+          retryable: true,
+          retryAfterMs: 42_000,
+          message: 'HTTP 429'
+        }
+      }, { turnId: 'rate-turn', at: iso(T0) })
+      expect(rate.rescheduled[0]).toMatchObject({
+        eventId: 'rate-limit',
+        nextAttemptAt: iso(T0 + 42_000)
+      })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('单次策略重试只补跑一次，随后转为待处理而不无限循环', () => {
+    const { store, projectId, tasks } = setup(1)
+    try {
+      enqueueManagerEvent(store, projectId, event({ eventId: 'timeout-once', type: 'task_failed', ref: tasks[0]!.id }))
+      const firstClaims = claimManagerEvents(store, projectId, ['timeout-once'], 'timeout-turn-1', { at: iso(T0) })
+      const failure = thrownManagerTurnOutcome(new Error('CLI 超时'))
+      const first = commitFailedManagerTurn(store, projectId, firstClaims, failure, {
+        turnId: 'timeout-turn-1',
+        at: iso(T0)
+      })
+      expect(first.rescheduled[0]?.nextAttemptAt).toBe(iso(T0 + MINUTE))
+      const secondClaims = claimManagerEvents(store, projectId, ['timeout-once'], 'timeout-turn-2', {
+        at: iso(T0 + MINUTE)
+      })
+      const second = commitFailedManagerTurn(store, projectId, secondClaims, failure, {
+        turnId: 'timeout-turn-2',
+        at: iso(T0 + MINUTE)
+      })
+      expect(second.needsManual).toEqual(['timeout-once'])
+    } finally {
+      store.close()
+    }
   })
 
   it('预算耗尽、部分动作成功：保留已完成回执，重试只继续未完成的部分，不重复派工', async () => {
@@ -868,14 +933,14 @@ describe('INT-15 CEO 请求与后台事件使用同一完成判定', () => {
     const cliRunner = (async (request: { prompt: string }) => {
       prompts.push(request.prompt)
       calls += 1
-      if (calls === 1) throw new Error('CLI 超时：120 秒内没有返回')
+      if (calls === 1) throw new Error('临时 upstream 故障')
       return { data: { reply: '已评估：这次失败是环境问题，已记录。', actions: [] }, modelUsed: 'stub' }
     }) as unknown as typeof runStructuredCli
     const { store, projectId, bot } = botSetup(cliRunner)
     try {
       const [userMessage, reply] = await bot.send(projectId, '任务为什么失败了？')
       expect(reply!.text).toContain('【回合中止】')
-      expect(reply!.text).toContain('CLI 超时')
+      expect(reply!.text).toContain('临时 upstream 故障')
       const eventId = `ceo_request:${userMessage!.id}`
       const failed = getManagerEvent(store, eventId)!
       expect(failed).toMatchObject({

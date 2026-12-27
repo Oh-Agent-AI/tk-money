@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { createInterface, type Interface } from 'node:readline'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
-import { createSessionProcessSupervisor, type SessionProcessSupervisor } from '../runtime/process-supervisor'
+import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from '../runtime/process-supervisor'
 import {
   captureProcessTree,
   captureProcessTreeAsync,
@@ -44,7 +44,7 @@ const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const DEFAULT_TRANSCRIPT_TIMEOUT_MS = 10_000
 const DEFAULT_TURN_STOP_TIMEOUT_MS = 3_000
 
-export const ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION = 'zcode-app-server-session/v2'
+export const ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION = 'zcode-app-server-session/v3'
 
 type JsonRecord = Record<string, unknown>
 
@@ -202,7 +202,8 @@ interface ActiveTurn {
  * `{ ok: false, reason: 'official_auth_unavailable' }` 让服务端走无凭据回退而非悬挂。
  * 停止根回合用实测的 `session/stop { sessionId }`（zcode 0.18.4 同步 abort activeAbortController）。
  * 注意：协议 `session/close` 后该会话无法再 `session/resume`（实测报 project.session-lineage-invalid），
- * 因此本地传输回收 close() 不发 session/close；只有显式 closeSession() 才发原生关闭。
+ * 因此 persistent 会话的本地传输回收 close() 不发 session/close；ephemeral 会话关闭时会发出
+ * 原生 session/close 请求，未收到确认时不伪报删除完成。显式 closeSession() 会等待原生确认。
  */
 export class ZCodeAppServerSession {
   readonly modelSelection: ZcodeModelSelection
@@ -222,6 +223,7 @@ export class ZCodeAppServerSession {
   private exitPromise: Promise<void> | null = null
   private lastStopDiagnostic: AgentStopResult | null = null
   private stopTreeSnapshot: ProcessTreeSnapshot | null = null
+  private nativeCloseConfirmed = false
 
   constructor(private readonly opts: ZCodeAppServerSessionOptions) {
     mkdirSync(dirname(opts.logPath), { recursive: true })
@@ -297,7 +299,12 @@ export class ZCodeAppServerSession {
         workspacePath: this.opts.workDir,
         workspaceKey: this.opts.workDir
       }
-      const requestedResumeId = this.currentSessionId?.trim() ?? ''
+      const persistence = this.opts.sessionPersistence ?? 'ephemeral'
+      const storedResumeId = this.currentSessionId?.trim() ?? ''
+      const requestedResumeId = persistence === 'persistent' ? storedResumeId : ''
+      if (storedResumeId && !requestedResumeId) {
+        safeAppendLog(this.opts.logPath, `[${new Date().toISOString()}] [session] ephemeral mode ignores stored native resume id\n`)
+      }
       let result: unknown
       let usedCreate = true
       if (requestedResumeId) {
@@ -587,11 +594,28 @@ export class ZCodeAppServerSession {
     return turn.stopPromise
   }
 
-  /** 本地传输回收：不发 session/close（协议 session/close 会让该会话无法再 session/resume） */
+  /** 本地传输回收：persistent 不发 session/close，保留后续原生续接；ephemeral 发出原生关闭请求 */
   close(): void {
     if (this.closed) return
     this.closed = true
     const child = this.child
+    if (
+      (this.opts.sessionPersistence ?? 'ephemeral') === 'ephemeral' &&
+      this.started &&
+      this.currentSessionId &&
+      !this.nativeCloseConfirmed &&
+      child &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      try {
+        const id = `req-${this.nextRequestId++}`
+        child.stdin.write(`${JSON.stringify({ id, method: 'session/close', params: { sessionId: this.currentSessionId } })}\n`)
+        safeAppendLog(this.opts.logPath, `[${new Date().toISOString()}] [close] ephemeral session/close requested\n`)
+      } catch {
+        // 原生删除未确认；仍继续回收本地进程
+      }
+    }
     if (child?.pid && child.exitCode === null && child.signalCode === null && !this.stopTreeSnapshot) {
       this.stopTreeSnapshot = captureProcessTree(child.pid)
     }
@@ -630,6 +654,7 @@ export class ZCodeAppServerSession {
         const result = await this.request('session/close', { sessionId }, timeoutMs)
         const closedFlag = asRecord(result)?.closed
         nativeClosed = closedFlag !== false
+        if (nativeClosed) this.nativeCloseConfirmed = true
         if (!nativeClosed) failureDetail = 'session/close returned closed:false'
       } catch (error) {
         failureOutcome = isTimeoutStopError(error) ? 'timeout' : 'failed'
@@ -707,10 +732,12 @@ export class ZCodeAppServerSession {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
       killProcessTree(child.pid)
     }
-    const supervised = this.supervisor ? await this.supervisor.stop('stopOwnedProcess') : null
-    const processExited = supervised
-      ? (supervised.rootExited || (await this.waitForExitConfirmed(timeoutMs)))
-      : await this.waitForExitConfirmed(timeoutMs)
+    if (this.supervisor) {
+      const result = supervisorVerdictToAgentStopResult(await this.supervisor.stop('stopOwnedProcess'))
+      this.lastStopDiagnostic = result
+      return result
+    }
+    const processExited = await this.waitForExitConfirmed(timeoutMs)
     const result: AgentStopResult = processExited
       ? {
           outcome: 'stopped',

@@ -15,7 +15,7 @@ import {
   resolveDshStartTimeoutPolicy
 } from './dsh-runtime'
 import { resolveDshProvisionedCredentials } from './dsh-credentials'
-import { createSessionProcessSupervisor, type SessionProcessSupervisor } from './process-supervisor'
+import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from './process-supervisor'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
 import { defaultAgentModelId } from '../../shared/agent-model-catalog'
 import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
@@ -89,7 +89,7 @@ const FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS = process.platform === 'win32' ? 10_
 export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
 
 /** 宿主适配器契约版本（不是 Agent CLI 的 semver），供能力护照指纹/验证记录对齐。 */
-export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v2'
+export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v3'
 
 /** 宿主 MCP 服务侧可观测的客户端握手证据（由宿主经回调注入，驱动不直连宿主模块） */
 export interface AcpHostMcpHandshakeEvidence {
@@ -301,13 +301,12 @@ export interface DshAcpSessionOptions {
    */
   fallbackModel?: string | null
   effort?: string | null
-  /** 已落库的原生 sessionId；有则先 session/resume，失败再新开 */
+  /** 已落库的原生 sessionId；persistent 模式先 session/resume，失败再新开；ephemeral 忽略 */
   resumeSessionId?: string | null
   /**
    * 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral。
-   * ACP 协议本身没有 ephemeral session 参数：本驱动不据此关闭原生会话落盘或跳过
-   * `session/resume`（resumeSessionId 存在时始终按原生续接保持对话上下文）；该值只记录进
-   * 会话日志作为宿主策略事实。原生会话在 Agent 自身存储中的存续由 Agent 协议决定。
+   * ACP 协议没有 ephemeral 参数：临时模式总是新建，并在 close 时发出 session/close 请求；
+   * 对端未确认时不声称原生删除完成。persistent 模式保留原生续接。
    */
   sessionPersistence?: SessionPersistenceMode
   logPath: string
@@ -1103,7 +1102,12 @@ export class DshAcpSession {
         `[${new Date().toISOString()}] [start-phase] initialize ok elapsedMs=${Date.now() - startedAt}\n`
       )
 
-      const resumeSessionId = this.opts.resumeSessionId?.trim() ?? ''
+      const persistence = this.opts.sessionPersistence ?? 'ephemeral'
+      const storedResumeSessionId = this.opts.resumeSessionId?.trim() ?? ''
+      const resumeSessionId = persistence === 'persistent' ? storedResumeSessionId : ''
+      if (storedResumeSessionId && !resumeSessionId) {
+        this.log(`[${new Date().toISOString()}] [session] ephemeral mode ignores stored native resume id\n`)
+      }
       // 续接成功过：应答里没有 sessionId 时（实测 DSH 的 session/resume 只回 configOptions）沿用请求里的 id
       let resumed = false
       // 调用方给的声明在新建、续接、续接失败回退新建三条路径上是同一份；未传保持 []。
@@ -1785,6 +1789,7 @@ export class DshAcpSession {
         'session/close'
       )
       nativeConfirmed = true
+      this.nativeCloseConfirmed = true
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const timedOut = error instanceof Error && error.name === 'TimeoutError'
@@ -1863,10 +1868,12 @@ export class DshAcpSession {
     } else if (child.exitCode === null && child.signalCode === null && child.pid) {
       killProcessTree(child.pid)
     }
-    const supervised = this.supervisor ? await this.supervisor.stop('stopOwnedProcess') : null
-    const processExited = supervised
-      ? (supervised.rootExited || (await this.waitForExitConfirmed(timeoutMs)))
-      : await this.waitForExitConfirmed(timeoutMs)
+    if (this.supervisor) {
+      const result = supervisorVerdictToAgentStopResult(await this.supervisor.stop('stopOwnedProcess'))
+      this.lastStopDiagnostic = result
+      return result
+    }
+    const processExited = await this.waitForExitConfirmed(timeoutMs)
     if (processExited) {
       const result: AgentStopResult = {
         outcome: 'stopped',
@@ -1958,6 +1965,18 @@ export class DshAcpSession {
       this.write({ method: 'session/cancel', params: { sessionId: this.sessionIdValue } })
     } catch {
       // ignore
+    }
+    if (
+      (this.opts.sessionPersistence ?? 'ephemeral') === 'ephemeral' &&
+      this.started &&
+      this.sessionIdValue &&
+      !this.nativeCloseConfirmed
+    ) {
+      this.write({
+        id: this.nextId++,
+        method: 'session/close',
+        params: { sessionId: this.sessionIdValue }
+      })
     }
     this.closed = true
     try {

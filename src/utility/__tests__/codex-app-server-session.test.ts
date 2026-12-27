@@ -458,6 +458,54 @@ rl.on('line', (line) => {
     }
   }, 60_000)
 
+  it('读取 item 与 turn 的原生 structured_output，优先于普通 agentMessage 文本', async () => {
+    const dir = makeTempDir('codex-session-structured-output-')
+    const script = join(dir, 'app-server.mjs')
+    writeFileSync(
+      script,
+      `${PREAMBLE.replace(
+        "let THREAD_ID = 'thread-1'",
+        "let THREAD_ID = 'thread-1'\nlet turns = 0"
+      )}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    HANDSHAKE(msg)
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
+  } else if (msg.method === 'turn/start') {
+    turns++
+    const turnId = 'turn-structured-' + turns
+    send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    if (turns === 1) {
+      send({ method: 'item/completed', params: { threadId: THREAD_ID, turnId, item: { type: 'agentMessage', id: 'structured-item', structured_output: { source: 'item', ok: true } } } })
+      send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed', error: null } } })
+    } else {
+      send({ method: 'item/completed', params: { threadId: THREAD_ID, turnId, item: { type: 'agentMessage', id: 'plain-item', text: '普通文本' } } })
+      send({ method: 'turn/completed', params: { threadId: THREAD_ID, turnId, structured_output: { source: 'turn', ok: true }, turn: { id: turnId, status: 'completed', error: null } } })
+    }
+  }
+})
+`,
+      'utf-8'
+    )
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const fromItem = await session.prompt('item 结构', { timeoutMs: 20_000 })
+      expect(JSON.parse(fromItem.text)).toEqual({ source: 'item', ok: true })
+      const fromTurn = await session.prompt('turn 结构', { timeoutMs: 20_000 })
+      expect(JSON.parse(fromTurn.text)).toEqual({ source: 'turn', ok: true })
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
+
   it('turn/completed 是 failed 时 prompt 失败；error 通知 willRetry=true 不打断回合', async () => {
     const dir = makeTempDir('codex-session-failed-')
     const script = join(dir, 'app-server.mjs')
@@ -900,7 +948,7 @@ rl.on('line', (line) => {
         expect(claim.state).not.toBe('verified')
       }
       expect(snapshot.adapterVersion).toBe(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION)
-      expect(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION).toBe('codex-app-server-session/v2')
+      expect(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION).toBe('codex-app-server-session/v3')
     } finally {
       session.close()
       await session.waitForExit()

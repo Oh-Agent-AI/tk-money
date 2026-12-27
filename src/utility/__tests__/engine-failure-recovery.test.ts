@@ -341,14 +341,14 @@ describe('member_turn_finished 与 manager-events', () => {
     expect(batch).toContain('恢复指引')
   })
 
-  it('thrownManagerTurnOutcome / managerTurnOutcome 返回精确 failure 摘要且保持 manual vs retryable 既有决策', () => {
+  it('thrownManagerTurnOutcome / managerTurnOutcome 返回精确 failure 摘要并按结构化策略决策', () => {
     const cases: Array<{ err: unknown; turnKind: 'manual' | 'retryable'; failureKind: EngineFailureKind }> = [
       { err: new Error("You've hit your usage limit"), turnKind: 'manual', failureKind: 'quota_exhausted' },
       { err: Object.assign(new Error('Too Many Requests'), { status: 429 }), turnKind: 'retryable', failureKind: 'rate_limited' },
       { err: Object.assign(new Error('Unauthorized'), { status: 401 }), turnKind: 'manual', failureKind: 'auth_required' },
       { err: Object.assign(new Error('spawn codex ENOENT'), { code: 'ENOENT' }), turnKind: 'manual', failureKind: 'engine_not_installed' },
       { err: new Error('request timed out after 401 ms'), turnKind: 'retryable', failureKind: 'timeout' },
-      { err: Object.assign(new Error('CLI run cancelled'), { name: 'AbortError' }), turnKind: 'retryable', failureKind: 'cancelled' }
+      { err: Object.assign(new Error('CLI run cancelled'), { name: 'AbortError' }), turnKind: 'manual', failureKind: 'cancelled' }
     ]
     for (const c of cases) {
       const outcome = thrownManagerTurnOutcome(c.err)

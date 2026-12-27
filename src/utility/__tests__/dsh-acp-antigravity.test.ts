@@ -148,6 +148,7 @@ process.on('SIGTERM', () => process.exit(0))
       runtimeId: 'cli_agy',
       workDir: tmpdir(),
       logPath: join(makeTempDir('agy-log-'), 'mcp.log'),
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-stale',
       commandOverride: commandFor(script),
       mcpServers: HOST_MCP_SERVERS,

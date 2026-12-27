@@ -166,10 +166,28 @@ describe('ZCodeAppServerSession', () => {
   it('resumes an existing native session instead of creating a replacement', async () => {
     const dir = tempDir()
     const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-resume'
     })))
     expect((await session.start()).sessionId).toBe('sess-resume')
     session.close()
+  })
+
+  it('ephemeral 忽略旧原生会话并在本地关闭时请求 session/close', async () => {
+    const dir = tempDir()
+    const script = writeFakeAppServer(dir)
+    const session = trackSession(new ZCodeAppServerSession(options(dir, script, {
+      sessionPersistence: 'ephemeral',
+      resumeSessionId: 'sess-old-native',
+      env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl') }
+    })))
+    expect((await session.start()).sessionId).toBe('sess-fake')
+    const methods = readCapturedMethods(dir).map((entry) => entry.method)
+    expect(methods).toContain('session/create')
+    expect(methods).not.toContain('session/resume')
+    session.close()
+    expect(await session.waitForExitConfirmed(3_000)).toBe(true)
+    expect(readFileSync(join(dir, 'session.log'), 'utf-8')).toContain('ephemeral session/close requested')
   })
 
   it('fails before prompting when the registry has no available models', async () => {
@@ -276,6 +294,7 @@ describe('ZCodeAppServerSession', () => {
     const dir = tempDir()
     const script = writeFakeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, {
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-missing',
       env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl'), FAKE_NEW_ID: '1' }
     })))

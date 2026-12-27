@@ -164,6 +164,7 @@ rl.on('line', (line) => {
     const session = new DshAcpSession({
       workDir: dir,
       logPath: join(dir, 'run.log'),
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-stored-1',
       commandOverride: commandFor(script)
     })
@@ -179,6 +180,48 @@ rl.on('line', (line) => {
         'session/resume',
         'session/prompt'
       ])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('ephemeral 忽略旧原生会话并在本地关闭时请求 session/close', async () => {
+    const dir = makeTempDir('dsh-session-ephemeral-')
+    const script = join(dir, 'agent.mjs')
+    const callsLog = join(dir, 'calls.log')
+    const runLog = join(dir, 'run.log')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+import { appendFileSync } from 'node:fs'
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  appendFileSync(${JSON.stringify(callsLog)}, msg.method + '\\n')
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-ephemeral-new', configOptions: [] } })
+  } else if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath: runLog,
+      sessionPersistence: 'ephemeral',
+      resumeSessionId: 'sess-old-native',
+      commandOverride: commandFor(script)
+    })
+    try {
+      expect((await session.start()).sessionId).toBe('sess-ephemeral-new')
+      expect(readFileSync(callsLog, 'utf-8').trim().split('\n')).toEqual(['initialize', 'session/new'])
+      session.close()
+      await session.waitForExit()
+      expect(readFileSync(runLog, 'utf-8')).toContain('[sent] session/close')
     } finally {
       session.close()
       await session.waitForExit()
@@ -208,6 +251,7 @@ rl.on('line', (line) => {
     const session = new DshAcpSession({
       workDir: dir,
       logPath: join(dir, 'run.log'),
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-stored-1',
       commandOverride: commandFor(script)
     })
@@ -308,6 +352,7 @@ rl.on('line', (line) => {
     const resumed = new DshAcpSession({
       workDir: dir,
       logPath: join(dir, 'resume.log'),
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-default-resume',
       commandOverride: commandFor(script)
     })
@@ -351,6 +396,7 @@ rl.on('line', (line) => {
     const session = new DshAcpSession({
       workDir: dir,
       logPath: join(dir, 'run.log'),
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-mcp-resume',
       mcpServers,
       commandOverride: commandFor(script)
@@ -401,6 +447,7 @@ rl.on('line', (line) => {
     const session = new DshAcpSession({
       workDir: dir,
       logPath,
+      sessionPersistence: 'persistent',
       resumeSessionId: 'sess-mcp-stale',
       mcpServers,
       commandOverride: commandFor(script),

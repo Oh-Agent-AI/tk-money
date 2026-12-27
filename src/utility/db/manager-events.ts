@@ -4,8 +4,8 @@
  * - eventId 是主键：重复投递只保留第一条（去重）。
  * - 领取按「状态 + 处理者 + 租约版本」做条件更新：只有抢到租约的处理者才能提交结果，
  *   旧处理者迟到的回执提交不上，调用方只能把它记进审计。
- * - 处理失败分两类：可重试的回到 pending 并按 1 / 5 / 15 分钟退避，最多 3 次；
- *   需要人工处理的进入 needs_manual。进程在处理中退出时，启动与定时检查按同样规则恢复过期租约。
+ * - 处理失败分两类：可重试的回到 pending，按调用方给出的恢复策略或默认 1 / 5 / 15 分钟退避；
+ *   不可自动重试或达到上限的进入 needs_manual。进程退出后的过期租约按通用上限恢复。
  * - 同项目并发的第一道闸是调用方的回合闸门（bot/manager-events.ts），表上的条件更新是跨进程的最后一道。
  */
 import type { ManagerEvent, ManagerEventType } from '../../shared/manager-contracts'
@@ -175,9 +175,13 @@ function rowToManagerEvent(row: SqlRow): ManagerEventRecord {
 }
 
 /** 第 attemptCount 次失败后的等待时长；超出退避表时取最后一档。 */
-export function managerEventBackoffMs(attemptCount: number): number {
-  const index = Math.min(Math.max(Math.floor(attemptCount), 1), MANAGER_EVENT_BACKOFF_MS.length) - 1
-  return MANAGER_EVENT_BACKOFF_MS[index]
+export function managerEventBackoffMs(
+  attemptCount: number,
+  backoffMs: readonly number[] = MANAGER_EVENT_BACKOFF_MS
+): number {
+  const schedule = backoffMs.length > 0 ? backoffMs : MANAGER_EVENT_BACKOFF_MS
+  const index = Math.min(Math.max(Math.floor(attemptCount), 1), schedule.length) - 1
+  return schedule[index]!
 }
 
 export function getManagerEvent(store: AdeStore, eventId: string): ManagerEventRecord | null {
@@ -472,7 +476,14 @@ export function failManagerEvents(
   store: AdeStore,
   projectId: string,
   claims: readonly ManagerEventClaim[],
-  options: { error: string; at?: string; maxAttempts?: number; manual?: boolean }
+  options: {
+    error: string
+    at?: string
+    maxAttempts?: number
+    manual?: boolean
+    backoffMs?: readonly number[]
+    retryAfterMs?: number | null
+  }
 ): ManagerEventFailureCommit {
   const at = options.at ?? nowIso()
   const maxAttempts = options.maxAttempts ?? DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS
@@ -480,7 +491,10 @@ export function failManagerEvents(
   for (const claim of claims) {
     const attemptCount = claim.event.attemptCount
     const giveUp = options.manual === true || attemptCount >= maxAttempts
-    const nextAttemptAt = new Date(Date.parse(at) + managerEventBackoffMs(attemptCount)).toISOString()
+    const delayMs = options.retryAfterMs != null
+      ? Math.max(0, options.retryAfterMs)
+      : managerEventBackoffMs(attemptCount, options.backoffMs)
+    const nextAttemptAt = new Date(Date.parse(at) + delayMs).toISOString()
     const changes = store.db
       .prepare(
         `UPDATE manager_events

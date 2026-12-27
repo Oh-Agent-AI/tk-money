@@ -37,6 +37,9 @@ export interface CodexThreadItem {
   id?: unknown
   /** agentMessage / plan 的完整文字 */
   text?: unknown
+  /** 原生 outputSchema 结果；不同协议版本也可能使用 camelCase */
+  structured_output?: unknown
+  structuredOutput?: unknown
   /** reasoning 的摘要（本机实测常常是空的）与原文 */
   summary?: unknown
   content?: unknown

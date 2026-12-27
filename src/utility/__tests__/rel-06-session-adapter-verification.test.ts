@@ -8,7 +8,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createAgentDriverCapabilitySnapshot,
   resolveAgentCapability,
@@ -714,6 +714,7 @@ rl.on('line', (line) => {
     const projectId = fx.store.createProject({ name: 'resume 退挂验证', category: 'SaaS' }).id
     const seeded = fx.store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', surface: 'bot', nativeSessionId: 'native-resume-seed' })
     fx.store.updateAgentSession(seeded.id, { status: 'closed', nativeSessionId: 'native-resume-seed' })
+    vi.spyOn(fx.service, 'resolveSessionPersistence').mockReturnValue('persistent')
 
     const resumed = await fx.service.open({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', surface: 'bot' })
     expect(resumed.id).toBe(seeded.id)

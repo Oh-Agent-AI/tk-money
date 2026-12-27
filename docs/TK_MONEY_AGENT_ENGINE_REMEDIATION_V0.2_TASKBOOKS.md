@@ -18,7 +18,7 @@
 | P0-a | `feat/engine-v0.2-p0a` `c849037` | `codex-output.ts`、`codex-errors.ts`（新）、`cli-runner.ts`（额度）、`codex-app-server-session.ts`（双路径/额度）、`codex-schema-compatibility.test.ts`（新，148 条） | 已合入集成分支 |
 | G14 | `feat/engine-v0.2-g14` `8130b91` | `task-runtime.ts`（`resolveRuntimeForTaskLike`）、`plan-validation.ts`、`planner.ts`、`preflight.ts`、`apply-review.ts`、`task-executor.ts`（拒绝原因附来源/target）、`runtime-resolution-unification.test.ts`（新，11 条） | 已合入集成分支 |
 | G2 | `feat/engine-v0.2-g2` `21a50f5` | `output-contract.ts`（新，`appendOutputContractPrompt`）、`service.ts`（`structuredOutput !== true` 的会话统一在 prompt 末尾拼契约，user 事件只存原话）、`cli-runner.ts`（`cli_zcode` CLI 与 `cli_gemini` 一次性拼 schema）、`output-contract-prompt.test.ts`（新，5 条） | 已合入集成分支 |
-| P2 | `feat/engine-v0.2-p2` | `src/shared/engine-failure.ts`、驱动挂接、`task_failed`/`member_turn_finished` payload、读工具 `failureKind`、管家恢复指引、幂等与边界测试 | 后台子 Agent 实施中 |
+| P2 | `feat/engine-v0.2-p2` | `src/shared/engine-failure.ts`、驱动挂接、`task_failed`/`member_turn_finished` payload、读工具 `failureKind`、管家恢复指引、幂等与边界测试 | 已合入集成分支；复审已接通实际重试调度 |
 
 ## 第二阶段任务书（第一阶段 §9 验收通过后开工）
 
@@ -108,4 +108,26 @@
 
 ## 验收记录汇总
 
-（各包完成后在这里回填实际命令、测试通过/跳过条数、变异结果、真机实测与未实测项；§9 业务验收单独出验收记录。）
+### 集成复审修复（2026-12-27）
+
+复审发现的四项问题已修复：
+
+1. **恢复调度**：`managerTurnOutcome` / `thrownManagerTurnOutcome` 的外层重试车道采用结构化 `EngineFailure`；`result_unknown`、不可重试的引擎不可用等不再自动重跑。`commitFailedManagerTurn` 使用各类恢复策略的补跑次数、退避表及 `retryAfterMs`，显式全局次数上限仍然有效。
+2. **进程树停止**：Codex、ACP、ZCode 的 `stopOwnedProcess` 统一使用 `supervisorVerdictToAgentStopResult`；`treeCleared=false/null` 均保持未确认，不再只凭根进程退出报告 `descendants=isolated`。
+3. **Codex 结构化输出**：会话驱动读取 `item/completed` 与 `turn/completed` 的 `structured_output` / `structuredOutput`（含 `result` 嵌套），原生结构优先于普通 agentMessage 文本。
+4. **临时会话**：ACP/ZCode 的 `ephemeral` 忽略旧原生 resume id、总是新建；本地 close 发出 `session/close` 请求，只有显式 `closeSession` 收到对端确认才视为原生关闭确认。`persistent` 保留续接。Codex/ACP/ZCode 适配器版本均升至 v3，旧验证记录按新指纹重新握手。
+
+实际运行命令与结果：
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | Node / Web 类型检查通过 |
+| `pnpm run build` | 主进程、preload、renderer 构建通过 |
+| `pnpm test src/utility/__tests__/manager-event-recovery.test.ts src/utility/__tests__/hc-r2-failure-classification.test.ts src/utility/__tests__/hardcode-r2-p0.test.ts src/utility/__tests__/engine-failure-recovery.test.ts` | 4 文件、43 条通过 |
+| `pnpm test src/utility/__tests__/p5-driver-stop-verdict.test.ts src/utility/__tests__/process-supervisor.test.ts src/utility/__tests__/codex-app-server-session.test.ts src/utility/__tests__/dsh-session.test.ts src/utility/__tests__/zcode-app-server-session.test.ts` | 5 文件、57 条通过 |
+| `pnpm test src/utility/__tests__/codex-app-server-session.test.ts src/utility/__tests__/codex-schema-compatibility.test.ts src/utility/__tests__/output-contract-prompt.test.ts` | 3 文件、172 条通过 |
+| `pnpm test src/utility/__tests__/dsh-session.test.ts src/utility/__tests__/zcode-app-server-session.test.ts src/utility/__tests__/dsh-acp-antigravity.test.ts src/utility/__tests__/dsh-acp-resource-boundary.test.ts src/utility/__tests__/dsh-runtime-model-list.test.ts src/utility/__tests__/p5-driver-stop-verdict.test.ts` | 6 文件、64 条通过 |
+| `pnpm test src/utility/__tests__/rel-06-session-adapter-verification.test.ts src/utility/__tests__/dsh-session.test.ts src/utility/__tests__/zcode-app-server-session.test.ts src/utility/__tests__/codex-app-server-session.test.ts` | 4 文件、74 条通过 |
+| `pnpm test`（日志 `/tmp/tk-engine-review-fixes-full.log`） | 运行约 869 秒后被用户中止；中止前日志有 212 个测试文件通过记录、0 条 FAIL，无最终汇总，不能记为全量通过 |
+
+新增回归覆盖：结果未知禁止重跑、429 自定义等待、超时只补跑一次；三个驱动的存活/未知后代停止判决；Codex item/turn 两种结构化结果；ACP/ZCode 临时与持久会话分路。未安装引擎与 Windows 进程树仍未真机实测，P6 按 §12 决策暂缓。

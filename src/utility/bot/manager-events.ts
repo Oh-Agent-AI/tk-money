@@ -7,8 +7,9 @@ import { CODEX_AUTH_REQUIRED } from '../runtime/codex-auth'
  * - 批处理：一次回合取走当前全部到期的 pending 事件，渲染时保留每个事件对象。
  * - 频控：距上次成功唤醒不足 windowMs 时只延后（事件保持 pending），绝不丢弃。
  * - 租约：领取按「状态 + 租约版本」做条件更新，回合期间续期；提交结果时租约版本对不上的回执只进审计。
- * - 重试：失败分「可重试」与「待人工」。可重试的按 1 / 5 / 15 分钟退避、最多 3 次，
- *   用完转为人工阻塞并给用户一张待办卡片；处理中崩溃的事件由启动与定时检查按同样规则恢复。
+ * - 重试：失败先形成结构化 EngineFailure；结果未知、权限/认证等不可自动重跑的直接转待处理，
+ *   其余按各类恢复策略的次数、退避表与 retryAfterMs 有界重试，超过上限转待人工。
+ *   处理中崩溃的事件由启动与定时检查按通用上限恢复。
  *
  * CEO 请求与后台事件共用同一套领取、提交与完成判定（managerTurnOutcome）。
  */
@@ -100,6 +101,7 @@ import {
   TRANSIENT_FAILURE_TYPE_TOKENS,
   classifyEngineFailure,
   engineRecoveryHint,
+  engineRecoveryPolicy,
   normalizedFailureToken,
   toEngineFailureSummary,
   type EngineFailureSummary
@@ -140,9 +142,9 @@ export type ManagerTurnOutcome =
 export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed' }>
 
 /**
- * 必须由人处理的失败：认证与登录异常、额度或计费问题、运行时未绑定 / 未安装 / 被关闭、权限被撤销。
- * 其余失败（超时、CLI 暂时不可用、模型输出不符合契约）换一次采样或等一会儿可能恢复，按可重试处理，
- * 由尝试次数上限兜底。
+ * 必须由人处理或先对账的失败：认证与登录异常、额度或计费问题、运行时未绑定 / 未安装 / 被关闭、
+ * 权限被撤销、回执或停止结果未知。
+ * 其余失败按结构化恢复策略决定是否补跑及次数；通用临时故障保留 1 / 5 / 15 分钟退避。
  *
  * 认证失败优先看异常自带的结构化事实（HTTP 状态、错误类型/错误码），读不到才回退文案。
  */
@@ -172,12 +174,24 @@ function textIndicatesAuthFailure(message: string): boolean {
   )
 }
 
-function failureKind(message: string, facts: ManagerFailureFacts = { messages: [] }): ManagerTurnFailure['kind'] {
+function failureKind(
+  message: string,
+  facts: ManagerFailureFacts = { messages: [] },
+  failure?: EngineFailureSummary
+): ManagerTurnFailure['kind'] {
   const structured = structuredAuthDecision(facts)
   if (structured === 'manual') return 'manual'
   const text = facts.messages.length > 0 ? [message, ...facts.messages].join('\n') : message
   if (structured === 'unknown' && textIndicatesAuthFailure(text)) return 'manual'
-  return MANUAL_FAILURE_PATTERNS.some((pattern) => pattern.test(text)) ? 'manual' : 'retryable'
+  if (MANUAL_FAILURE_PATTERNS.some((pattern) => pattern.test(text))) return 'manual'
+  if (
+    failure &&
+    failure.kind !== 'unknown' &&
+    engineRecoveryPolicy(failure.kind).maxAttempts === 0
+  ) {
+    return 'manual'
+  }
+  return 'retryable'
 }
 
 /**
@@ -197,7 +211,7 @@ export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcom
     // 授权被宿主明确拒绝：补授权前重试不会改变结果
     if (result.error.code === MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED) return { kind: 'manual', reason, failure }
     return {
-      kind: failureKind(result.error.reason, readManagerFailureFacts(result.error)),
+      kind: failureKind(result.error.reason, readManagerFailureFacts(result.error), failure),
       reason,
       failure
     }
@@ -250,10 +264,11 @@ export function thrownManagerTurnOutcome(error: unknown): ManagerTurnFailure {
           typeof (error as { message?: unknown }).message === 'string'
         ? (error as { message: string }).message
         : String(error)
+  const failure = toEngineFailureSummary(classifyEngineFailure({ error, message, source: 'manager_turn' }))
   return {
-    kind: failureKind(message, readManagerFailureFacts(error)),
+    kind: failureKind(message, readManagerFailureFacts(error), failure),
     reason: message,
-    failure: toEngineFailureSummary(classifyEngineFailure({ error, message, source: 'manager_turn' }))
+    failure
   }
 }
 
@@ -1170,10 +1185,17 @@ export function commitFailedManagerTurn(
   failure: ManagerTurnFailure,
   options: { turnId: string; at?: string; maxAttempts?: number }
 ): ManagerEventFailureCommit {
+  const recovery = failure.failure ? engineRecoveryPolicy(failure.failure.kind) : null
+  const configuredMaxAttempts = options.maxAttempts ?? DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS
+  const maxAttempts = recovery && recovery.maxAttempts > 0
+    ? Math.min(configuredMaxAttempts, recovery.maxAttempts + 1)
+    : configuredMaxAttempts
   const commit = failManagerEvents(store, projectId, claims, {
     error: failure.reason,
     ...(options.at ? { at: options.at } : {}),
-    ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+    maxAttempts,
+    ...(recovery?.backoffMs ? { backoffMs: recovery.backoffMs } : {}),
+    ...(failure.failure?.retryAfterMs != null ? { retryAfterMs: failure.failure.retryAfterMs } : {}),
     manual: failure.kind === 'manual'
   })
   for (const eventId of commit.needsManual) {
