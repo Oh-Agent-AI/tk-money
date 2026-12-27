@@ -17,7 +17,7 @@ TK-Money 将建设独立的多引擎组件 **Agent Interaction**。Agent Interac
 实施顺序：
 
 1. 完成 OI-0 依赖、许可与运行时闭包核验，固定迁移清单（见主规格 OI-0 实测数据：基础闭包 51 文件、Codex launch 定义闭包 67 文件，剔除 `import type` 后无 `electron` 依赖）。
-2. 在独立 `agent-interaction` 仓库中先迁入 Orca TypeScript **Codex 最小端到端切片**（Adapter/Registry/Router + Codex 必要子集），第一版作为独立 Node.js sidecar 运行，协议固定为 `agent-interaction/v1`。
+2. 在独立 `agent-interaction-engine` 仓库中先迁入 Orca TypeScript **Codex 最小端到端切片**（Adapter/Registry/Router + Codex 必要子集），第一版作为独立 Node.js sidecar 运行，协议固定为 `agent-interaction/v1`。
 3. TK-Money 宿主只通过 `AgentInteractionClient` 使用新组件，保持现有引擎实现作为 `legacy` 后端双轨对照。
 4. Codex 切片通过跨 backend conformance 与真实 S9 后，再决定 ACP（须先端口化 `acp-shared-server-pool` 等耦合）、完整 Journal 和进程池的迁移规模；每个引擎单独记录实测能力与限制。
 5. Rust 作为**不绑定时间的可选后续演进**：仅当 TS sidecar 已达标且实测存在明确资源/部署/维护问题时才立项，按 `agent-interaction/v1` 切片替换。
@@ -31,8 +31,8 @@ TK-Money 将建设独立的多引擎组件 **Agent Interaction**。Agent Interac
 | 品牌/简称 | **Agent Interaction** |
 | 中文全称 | **Agent 交互引擎** |
 | 英文技术全称 | **Agent Interaction Engine** |
-| 独立仓库 | `agent-interaction`（建议组织内地址 `Oh-Agent-AI/agent-interaction`） |
-| 推荐本地 sibling 目录 | `/Users/em/project/agent-interaction` |
+| 独立仓库 | `agent-interaction-engine`（远程 `https://github.com/Oh-Agent-AI/agent-interaction-engine`） |
+| 推荐本地 sibling 目录 | `/Users/em/project/agent-interaction-engine` |
 | 协议版本 | `agent-interaction/v1` |
 | TypeScript sidecar | `agent-interaction-ts` |
 | Rust sidecar | `agent-interaction-rs` |
@@ -174,10 +174,10 @@ Adapter 不包含 Manager 决策、CEO 文案、项目预算、通用 UI 或跨�
 
 ### 7.1 独立 Agent Interaction 仓库
 
-Agent Interaction 在独立 Git 仓库中开发，建议仓库名为 `agent-interaction`，本地作为 sibling checkout 放在 `/Users/em/project/agent-interaction`。该仓库拥有自己的 `AGENTS.md`、依赖锁、测试、CI、版本标签、CHANGELOG 和发布流程：
+Agent Interaction 在独立 Git 仓库中开发，仓库名为 `agent-interaction-engine`，本地作为 sibling checkout 放在 `/Users/em/project/agent-interaction-engine`。该仓库拥有自己的 `AGENTS.md`、依赖锁、测试、CI、版本标签、CHANGELOG 和发布流程：
 
 ```text
-agent-interaction/                       # 独立 Git 仓库，不位于 TK-Money 内
+agent-interaction-engine/                # 独立 Git 仓库，不位于 TK-Money 内
 ├── protocol/
 │   ├── v1.schema.json
 │   ├── errors.md
@@ -628,7 +628,7 @@ type AgentInteractionBackend = 'legacy' | 'agent-interaction-ts' | 'agent-intera
 
 交付：
 
-- 独立 `agent-interaction` Git 仓库、lockfile、CI 与版本化发布流程；
+- 独立 `agent-interaction-engine` Git 仓库、lockfile、CI 与版本化发布流程；
 - TS sidecar 可执行 bundle 与 `THIRD_PARTY_NOTICES` / `SHA256SUMS`；
 - TK-Money 侧 `AgentInteractionClient`、协议类型同步与 `packaging/agent-interaction-lock.json`；
 - `initialize`（能力协商）/`shutdown`、宿主 `process-manager.ts` 健康检查与崩溃看护、默认 `backend=legacy`。

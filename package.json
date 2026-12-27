@@ -19,7 +19,9 @@
     "verify:dsh-runtime-darwin": "node scripts/stage-dsh-runtime-darwin.mjs --verify-only resources/dsh-runtime --shared-node resources/node/bin/node",
     "package:win": "node scripts/package-windows.mjs",
     "package:darwin": "node scripts/package-darwin.mjs",
-    "db:maintenance": "node scripts/ade-db-maintenance.mjs"
+    "db:maintenance": "node scripts/ade-db-maintenance.mjs",
+    "stage:agent-interaction": "node scripts/stage-agent-interaction.mjs",
+    "verify:agent-interaction": "node scripts/stage-agent-interaction.mjs --verify-only"
   },
   "dependencies": {
     "playwright-core": "1.59.1",
