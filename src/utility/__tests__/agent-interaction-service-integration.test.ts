@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -345,6 +346,99 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       }
     },
     60_000
+  )
+
+  it.runIf(Boolean(SIDECAR_ENTRY))(
+    'sidecar SIGKILL transport loss: old handle closes, next business send restarts sidecar and recovers same native session, receipts persisted',
+    async (ctx) => {
+      if (!SIDECAR_ENTRY) return ctx.skip()
+      const dir = makeTempDir('t2c-reconnect-')
+      const workDir = join(dir, 'work')
+      mkdirSync(workDir, { recursive: true })
+      const fakeCodex = createSharedFakeCodex(join(dir, 'fake-codex'), {})
+
+      const store = new AdeStore(join(dir, 'business.sqlite'), dir)
+      store.updateAppSettings({ agentAutoName: false })
+      const service = new AgentSessionService(store, {
+        dataDir: dir,
+        mcpEnabled: true,
+        // cli_codex 默认即 AIE，只固定锁定 bundle entry 与 fake codex 路径
+        agentInteraction: {
+          processManagerOptions: {
+            entryPath: SIDECAR_ENTRY,
+            enforceHashForEntryPath: true,
+            codexExecutable: fakeCodex,
+            allowEnvOverride: false
+          }
+        }
+      })
+
+      const killTestSidecarTree = (): number => {
+        const out = execFileSync('ps', ['-axo', 'pid=,ppid=,args='], { encoding: 'utf-8' })
+        const rows: Array<{ pid: number; ppid: number; args: string }> = []
+        for (const line of out.split('\n')) {
+          const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)
+          if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] })
+        }
+        const sidecar = rows.find((r) => r.ppid === process.pid && r.args.includes(SIDECAR_ENTRY!))
+        if (!sidecar) return 0
+        const pids = new Set<number>([sidecar.pid])
+        let changed = true
+        while (changed) {
+          changed = false
+          for (const r of rows) {
+            if (pids.has(r.ppid) && !pids.has(r.pid)) { pids.add(r.pid); changed = true }
+          }
+        }
+        const ordered = Array.from(pids).filter((p) => p !== sidecar.pid).sort((a, b) => b - a)
+        ordered.push(sidecar.pid)
+        for (const pid of ordered) { try { process.kill(pid, 'SIGKILL') } catch { /* exited */ } }
+        return sidecar.pid
+      }
+
+      try {
+        const project = store.createProject({ name: 'AIE 重连业务会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
+        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_codex', surface: 'panel' })
+        const first = await service.send(session.id, 'turn-before-sidecar-kill')
+        expect(first.text).toContain('turn-before-sidecar-kill')
+        const nativeIdBefore = store.getAgentSession(session.id)?.nativeSessionId
+        expect(nativeIdBefore).toBeTruthy()
+
+        const receiptsBefore = Number((store.db.prepare('SELECT COUNT(*) AS n FROM agent_interaction_receipts').get() as { n: number }).n)
+        expect(receiptsBefore).toBeGreaterThan(0)
+        expect(store.db.prepare("SELECT COUNT(*) AS n FROM agent_interaction_receipts WHERE kind = 'turn.completed'").get()).toMatchObject({ n: 1 })
+
+        // 直接 SIGKILL sidecar（不经宿主优雅关闭），验证传输断开检测与后续重连
+        const killedPid = killTestSidecarTree()
+        expect(killedPid).toBeGreaterThan(0)
+
+        const manager = (service as unknown as { manager: { get(id: string): unknown } }).manager
+        const deadline = Date.now() + 10_000
+        while (manager.get(session.id) !== null && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100))
+        }
+        expect(manager.get(session.id)).toBeNull()
+
+        const second = await service.send(session.id, 'turn-after-sidecar-restart')
+        expect(second.text).toContain('turn-after-sidecar-restart')
+        expect(store.getAgentSession(session.id)?.nativeSessionId).toBe(nativeIdBefore)
+
+        const reqs = readFakeLog(dirname(fakeCodex).endsWith('fake-codex') ? dirname(fakeCodex) : fakeCodex)
+          .filter((e) => e.kind === 'req')
+        expect(reqs.filter((e) => e.method === 'turn/start')).toHaveLength(2)
+        expect(reqs.filter((e) => e.method === 'thread/resume').length).toBeGreaterThanOrEqual(1)
+
+        const receiptsAfter = Number((store.db.prepare('SELECT COUNT(*) AS n FROM agent_interaction_receipts').get() as { n: number }).n)
+        expect(receiptsAfter).toBeGreaterThan(receiptsBefore)
+
+        await service.closeSession(session.id, { timeoutMs: 8_000 })
+      } finally {
+        await service.closeAllAndWait(8_000)
+        killTestSidecarTree()
+        store.close()
+      }
+    },
+    90_000
   )
 })
 
