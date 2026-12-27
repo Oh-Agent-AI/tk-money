@@ -1,7 +1,7 @@
-# TK-Money Agent Interaction（Agent 交互引擎 / Agent Interaction Engine）：独立项目与 Orca TypeScript 接入规格 V1.1（含可选 Rust 演进）
+# TK-Money Agent Interaction（Agent 交互引擎 / Agent Interaction Engine）：独立项目与 Orca TypeScript 接入规格 V1.2（含可选 Rust 演进）
 
-> **版本**：V1.1（文件名保留 `_V1.0.md` 以兼容既有链接）  
-> **状态**：待实施；安全硬契约 H1～H5 与主规格 §16.0 一致，为强制门禁  
+> **版本**：V1.2（文件名保留 `_V1.0.md` 以兼容既有链接）  
+> **状态**：Codex 切片与 H5 假引擎跨 backend 对照已落地；业务默认仍为 `legacy`，业务切流与物理清理按新增 §1 附录 V1.2 契约推进；安全硬契约 H1～H5 为强制门禁  
 > **组件名**：Agent Interaction  
 > **协议**：`agent-interaction/v1`  
 > **TK-Money 基线**：`46e921f`  
@@ -9,6 +9,8 @@
 > **现有基线数据**：`artifacts/engine-core-baseline-current-ts-46e921f.json`  
 > **关联规格**：`docs/TK_MONEY_V1.5_CEO_CHAT_PRESENTATION_AND_CODEX_PARITY_SPEC_V1.0.md`（正文版本 V1.1）  
 > **V1.1 修订**：与主规格同步五条硬性安全/运行契约；补全 `agent-interaction/v1` 最小协议矩阵、进程所有权、Home 锁共享、Journal 敏感数据治理、`journalAck` 与 `resumeProof` 语义；实施顺序改为 Codex 垂直切片优先，ACP 待解耦后接入，Rust 不绑定替换时间；修正性能样本口径。
+
+> **V1.2 修订（2026-12-27，产品负责人确认）**：①终态目标改为**业务切流与 legacy 源码分阶段物理清理**，过渡期以 `src/utility/agent-session/legacy/` 隔离区集中管理与 `check-legacy-boundary` 守卫约束，废弃“代码内永久保留 legacy 运行时回退开关”的长期形态（回滚走版本回退/`git revert`，在途绝不跨 backend 静默重发）；②业务层与引擎层分维护，AIE 公共核心改为 **`RuntimePlugin` 注册表 + 协议族（`codex_app_server`/`acp`）内部分发**，禁止按具体 `runtimeId` 硬编码分支，统一宿主启动环境变量 `AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON`；③协议在 `agent-interaction/v1` 内向后兼容新增 `host/mcp/handshake` 与 `effort`/`outputSchema`/`modelUsed`/`usage` 可选字段，纳入 `cli_mcode` ACP profile；④One-shot CLI 按 §6 D4 蓝图在 M5 正式 One-shot Adapter 路线分阶段迁移，`local_builtin` 与 `cli_mmx` 媒体生成调用永久留宿主（`mmx` 的 `text chat` LLM 通道未接线，不夹带启用）；⑤实施契约细则见 `docs/TK_MONEY_BUSINESS_LEGACY_RETIREMENT_SPEC_V1.0.md`（正文 V1.1）。**诚实声明：本条修订更新目标契约与实施顺序优先级，不等于已完成真机 S9、AC-14 或生产切流；对应门禁实测通过前不得宣称生产准入。**  
 
 ## 1. 决策摘要
 
@@ -380,9 +382,19 @@ shutdown
 host/event/append
 host/approval
 host/approval/revoke   # 宿主主动撤销尚未消费或会话级批准
+host/mcp/handshake     # V1.2 新增：sidecar 查询指定会话的宿主 MCP 真实握手观测证据（ACP toolChannel=session 就绪判据）
 host/audit
 host/log
 ```
+
+**V1.2 协议向后兼容增量（`agent-interaction/v1` 不变）**：
+
+- `host/mcp/handshake`：sidecar 以带 `e_` ID 的请求发起，参数 `{ sessionId: string, nativeSessionId?: string }`（`$defs/HostMcpHandshakeParams`）；宿主按映射找到业务 `mcpSessionId` 后返回宿主 `AdeMcpClientHandshake` JSON 或 `null`（含 `initializeSeen`、`toolsListSeen`、`toolNamesCount`、`lastToolNames` 等字段；只有宿主 MCP 服务真实观测到 `initialize` 与 `tools/list` 时 `initializeSeen`/`toolsListSeen` 才为真）。宿主未提供该能力或查询失败时返回 `null`，sidecar 保持 `hostMcp.status='pending'`，绝不伪造 `ready`。
+- `session/open` 与 `session/send` 新增可选 `effort`（正长度字符串）：Codex 透传到 `turn/start.effort`，ACP 在会话配置阶段经 `session/set_config_option` 下发（按 adapter 能力规则匹配强度选项）。
+- `session/send` 新增可选 `outputSchema`（JSON Schema object）：Codex 透传到 `turn/start.outputSchema`；不支持原生结构化输出的 adapter 不伪造支持（由宿主按 `capabilities.structuredOutput` 拼 prompt 契约）。
+- `session/open` 响应新增可选 `modelUsed`（`string | null`）：回传 adapter 实际下发成功的模型标签，未知保持 `null`。
+- Codex `turn.completed` 事件 `payload.usage` 可选归一化 token 用量对象，字段严格限定为可选非负数值：`inputTokens`、`cachedInputTokens`、`outputTokens`、`reasoningOutputTokens`、`totalTokens`、`contextWindow`（从引擎 `thread/tokenUsage/updated` 的 `params.tokenUsage.last` 与 `params.tokenUsage.modelContextWindow` 提取；只传引擎事实，**不在 sidecar 计算 `costUsd`**，成本计价与 `costStatus` 归宿主账本）。引擎未上报用量时省略 `usage`，不拿 0 顶替。
+- 引擎启动描述统一经宿主启动环境变量 `AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON` 传入：JSON 对象 `{ [runtimeId]: { executable, args: string[], env?, envPolicy?: 'isolated'|'inherit' } }`，只来自宿主 `process-manager` 启动环境；会话 `open`/`send` 参数不得指定 binary 或 launch 命令（H1）。旧单引擎 `AGENT_INTERACTION_<...>` 环境变量仅作向后兼容别名。
 
 `session/recover` 请求返回结构至少包含：
 

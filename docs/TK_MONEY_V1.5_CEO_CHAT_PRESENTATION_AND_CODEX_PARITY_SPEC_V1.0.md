@@ -802,6 +802,8 @@ Manager 不再必须经历“邀请一轮 → 思考 → 委派一轮”。
 | 5 | **逐步扩展 ACP 与其他引擎** | 先解除 `acp-shared-server-pool` 等耦合再测 ACP 运行时闭包；按引擎分别记录真实能力、沙箱/审批限制与未支持项（允许 ZCode、One-shot CLI 暂由 legacy 承载） |
 | 6 | **按证据决定是否引入 Rust** | 有明确测量问题与收益证明才立项，否则长期维护 TS sidecar |
 
+> **V1.1 执行补充决议（2026-12-27，产品负责人确认）**：①业务 legacy 的终态定为**分阶段物理清理**而非代码内永久保留 `legacy` 开关，过渡期用隔离区与边界守卫管理，回滚走版本回退（细则与门禁见 `docs/TK_MONEY_BUSINESS_LEGACY_RETIREMENT_SPEC_V1.0.md` V1.1 和迁移规格 V1.2）；②AIE 引擎层改为 `RuntimePlugin` 注册表适配架构，后续接入更多 Agent 在引擎层 adapter 内完成，业务层不写新的会话 wire 状态机；③`cli_mcode` 纳入 ACP profile 扩展，`cli_zcode` 单独立 ZCode adapter 工作包；One-shot CLI 按上游 §6 D4 蓝图在 M5 正式迁移；④协议增加 `host/mcp/handshake` 以支撑 ACP `session` 通道的真实 MCP 握手就绪（直接关系 `ade_context_search` 等宿主检索工具是否可用）。**上表的安全实测门禁（阶段 3/4/5 的真实 S9、AC-14 与 Home 锁无冲突）不因本条优先级调整而豁免：实测未通过前，TK-Money 生产业务默认仍保持 `legacy`，且禁止在途跨 backend 重发。**
+
 ## 17. 验收用例
 
 ### AC-01：Manager 正文与账本分离

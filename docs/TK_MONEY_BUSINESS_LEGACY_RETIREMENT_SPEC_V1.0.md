@@ -272,7 +272,8 @@ Electron Utility 进程（TK-Money 宿主）
 | `session/open` 增可选 `effort` | host → sidecar | `effort: z.string().min(1).optional()`：Codex 传给 `turn/start` 默认 `effort`（或线程级支持位置），ACP 传 `AcpOpenSessionInput.effort` |
 | `session/send` 增可选 `effort` 与 `outputSchema` | host → sidecar | `effort?: string`（可选覆盖本轮 `turn/start.effort`）；`outputSchema?: z.record(z.unknown())`（Codex 写入 `turn/start.outputSchema`；ACP adapter 不支持原生 schema 返回 `capability_unsupported` 或由宿主拼 prompt 时就不传） |
 | `sessionOpenResultSchema` / AIE `toAcpOpenResult` 透出 `modelUsed`（可选字段） | sidecar → host | 增加可选 `modelUsed: z.string().nullable().optional()`，把 ACP adapter 已算出的 `modelUsed` 带回宿主（Codex 也可回传实际 thread 生效模型或保持 null） |
-| Codex `usage` 事件 / `turn.completed` payload 增加 `usage` | sidecar → host | `usage?: { inputTokens?, outputTokens?, cachedInputTokens?, totalTokens?, modelContextWindow? }`（字段名在实现前用真实 `codex 0.178.0` 的 `tokenUsage` 帧采样对齐，再做宿主 `AgentTurnUsage` 映射） |
+| Codex `usage` 在 `turn.completed` payload 增加可选 `usage`（`thread/tokenUsage/updated` 事件驱动） | sidecar → host | 线协议字段名定死为可选非负数值 `inputTokens`、`cachedInputTokens`、`outputTokens`、`reasoningOutputTokens`、`totalTokens`、`contextWindow`（sidecar 从 `tokenUsage.last` 对应字段与 `tokenUsage.modelContextWindow` 提取；未上报则省略 `usage`；sidecar 绝不填 `costUsd`）。宿主侧 `AgentInteractionSessionDriver` 映射为 `AgentTurnUsage`（含 `contextWindow`），由 `service.ts` 现有 `enrichAgentTurnUsage` 补 `source`/`costStatus` 未知等账本元数据 |
+| `host/mcp/handshake` 请求精确契约 | sidecar → host（`e_` 请求） | 请求 JSON 参数 `{ sessionId: string, nativeSessionId?: string }`，JSON Schema `$defs.HostMcpHandshakeParams`；响应为宿主 `AdeMcpClientHandshake` 完整 JSON（含 `initializeSeen`、`toolsListSeen`、`toolNamesCount`、`lastToolNames`）或 `null`；sidecar 侧超时默认 5 秒，超时/异常按无证据处理保持 `pending` |
 
 ### 5.3 TK-Money 侧改动落点（精确到文件）
 
