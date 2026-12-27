@@ -1,10 +1,10 @@
 # TK-Money 业务 Legacy 退场与 AIE 切换规格 V1.1
 
 > **正文版本**：V1.1（2026-12-27 增补“业务层/引擎层分维护、接入新 Agent 在引擎层插件化适配”架构契约，含 AIE 核心去 `runtimeId` 分支重构）  
-> 状态：研究分析与实施规格（**本文件只做代码调研与方案定义，本批次未改动任何 `src/` 代码**）  
+> 状态：**实施中**——T1（薄层通用驱动/护照/`RuntimePlugin` 分维护契约）、T2-a（`AgentSessionService` 接入 sidecar 策略路由、指纹隔离，默认 `legacy`）已完成；T2-b（`cli_codex` 隔离真模型冒烟、管家真实调 `ade_context_search`、AC-14 H1 shell 隔离、真实 Electron S9 九项含回放）已实测通过，验证记录见 [`AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md`](./AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md)；T2-c（切业务默认、legacy 隔离区与物理删除）尚未执行。  
 > 日期：2026-12-27  
-> TK-Money worktree：`feat/engine-interaction-v0.2-phase2`（基线 `f98eb0f`）  
-> 关联引擎仓：`agent-interaction-engine` `agent-interaction-ts@0.5.0`（HEAD `16af06b`）  
+> TK-Money worktree：`feat/engine-interaction-v0.2-phase2`（本规格基线 `f98eb0f`；实施后续提交见分支 log）  
+> 关联引擎仓：`agent-interaction-engine` `agent-interaction-ts@0.6.4`（HEAD `9fc2f6d221bedec9211c7d5f00d9f0a80ba85f55`，CI run `52119709344` `success`，线协议仍为 `agent-interaction/v1`）  
 > 上游规格：`docs/TK_MONEY_V1.5_CEO_CHAT_PRESENTATION_AND_CODEX_PARITY_SPEC_V1.0.md`（V1.1 正文，§16.0 H1～H5、AC-13、AC-14）与 `docs/TK_MONEY_AGENT_INTERACTION_TS_TO_RUST_MIGRATION_SPEC_V1.0.md`（V1.1 正文，§6～§15、M0～M7）
 
 ---
@@ -369,7 +369,10 @@ export interface RuntimePlugin {
 
 ### 阶段 T2：`cli_codex` 业务唯一驱动切到 AIE（零静默回退）并真机验收
 
-- 在 `driver-factory.ts` 将 `cli_codex` 业务创建切到 `AgentInteractionSessionDriver`（保留 `CodexAppServerSession` 源码仅作为测试参考与 `legacy` 对照，不再被业务构造）。
+> 执行顺序实际落地为三个子步：**T2-a** 在 `service.ts` `buildSessionDriver` 接入策略路由（默认仍 `legacy`，`createSession` mock 优先级最高，指纹按 backend 隔离）——已完成并验证；**T2-b** 在默认不切的前提下，用显式 `agentInteraction.runtimeBackends` 或 `TK_MONEY_AGENT_INTERACTION_RUNTIMES` 在隔离项目跑真模型与 S9/AC-14 门禁——已实测通过（见 `AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md`），全量 `pnpm test` 为其最后一道门禁；**T2-c** 在 T2-b 全过后才把 `cli_codex` 业务默认切到 `agent-interaction-ts`（零静默 legacy 回退），并进入隔离区与物理清理流程。  
+> T2-b 已覆盖：AIE `verifyAdapter`、私聊多轮记忆与原生/契约 schema、原生 MCP `ade_context_search` 调用（含宿主放行审计）、S9 成员派工/失败/替补交付/核验全链（含结构化 `model_unavailable`）、AC-14 H1 原生 shell 读写隔离、真实 token `usage`。T2-b 未单独用真模型逐项重复跑：显式工具审批「允许/拒绝各一次」与 Stop Run 取消确认的专项脚本（对应语义已由 AC-13 H5-1/H5-6/H5-9 在 sidecar 参数化测试中覆盖并通过）；在 T2-c 切默认前或随 T2-c 首轮验收补齐复测。
+
+- `service.ts` 的 `buildSessionDriver` 在切默认后仅对 `cli_codex` 构造 `AgentInteractionSessionDriver`（`legacy` 类源码进入 `legacy/` 隔离区直至 T4 删除，业务代码无静默回退分支）。
 - `service.ts` 的 `buildSessionDriver` 仍复用同一 `attachCodexHostTools`（签发 `hostMcpServer`）与 `onPermission` 回调，确保 REL-04 令牌重签与审批回调口径完全不变。
 - 真机隔离项目验证（不得用插库假数据）：
   - `verifyAdapter` 真机握手探测通过；

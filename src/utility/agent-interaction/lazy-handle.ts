@@ -24,6 +24,23 @@ export interface AgentInteractionServiceBackendOptions {
 }
 
 /**
+ * 从环境变量解析显式 AIE runtime 路由（用于隔离验收与灰度配置）：
+ * TK_MONEY_AGENT_INTERACTION_RUNTIMES="cli_codex,cli_kimi" → 这些 runtime 走 AIE，其余仍为 legacy。
+ * 未设置或空串返回 undefined，保持业务默认 legacy 不变。
+ */
+export function agentInteractionPolicyFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): AgentInteractionServiceBackendOptions | undefined {
+  const raw = env.TK_MONEY_AGENT_INTERACTION_RUNTIMES
+  if (!raw || !raw.trim()) return undefined
+  const ids = Array.from(new Set(raw.split(',').map((s) => s.trim()).filter(Boolean)))
+  if (ids.length === 0) return undefined
+  const runtimeBackends: Record<string, 'legacy' | 'agent-interaction-ts'> = {}
+  for (const id of ids) runtimeBackends[id] = 'agent-interaction-ts'
+  return { runtimeBackends }
+}
+
+/**
  * 将异步创建的 sidecar 会话驱动包装成同步可得的 AgentSessionHandle：
  * - `service.ts` 在 `start()` 前就会同步读取 `capabilityPassport` 与 `capabilities`，因此这些字段预先计算；
  * - `onEvent` / `promptOptions` 原样透传给内部驱动一次，不重复回调；

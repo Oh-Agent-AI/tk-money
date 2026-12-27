@@ -301,4 +301,77 @@ describe('AgentInteractionSessionDriver (generic AIE driver)', () => {
     expect(fake.sendSession.mock.calls[0]![0].outputSchema).toEqual(schema)
     await driver.closeSession()
   })
+
+  it('forwards live tool.call events as driver tool events and usage events to onEvent', async () => {
+    const received: Array<{ type: string; [k: string]: unknown }> = []
+    const fake = createFakeClient({
+      onSend: (_params, getHandlers) => {
+        setTimeout(() => {
+          void emitEvent(getHandlers(), event({
+            attemptId: 'att-tool',
+            seq: 1,
+            kind: 'tool.call',
+            durable: false,
+            payload: { toolCallId: 'it-1', title: 'ade_context_search', status: 'in_progress', toolKind: 'mcpToolCall' }
+          }))
+          void emitEvent(getHandlers(), event({
+            attemptId: 'att-tool',
+            seq: 2,
+            kind: 'turn.completed',
+            payload: {
+              status: 'completed',
+              text: 'done',
+              usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 }
+            }
+          }))
+        }, 5)
+      }
+    })
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, {
+      onEvent: (ev: { type: string }) => { received.push(ev) }
+    }))
+    await driver.start()
+    const res = await driver.prompt('hi', { attemptId: 'att-tool' })
+    expect(res.text).toBe('done')
+    expect(res.usage?.totalTokens).toBe(105)
+    const toolEv = received.find((e) => e.type === 'tool')
+    expect(toolEv).toMatchObject({ type: 'tool', id: 'it-1', title: 'ade_context_search', status: 'in_progress', kind: 'mcpToolCall' })
+    expect(received.some((e) => e.type === 'usage')).toBe(true)
+    await driver.closeSession()
+  })
+
+  it('maps host/approval toolName to structured DshPermissionRequest.binding and keeps requestId/digest binding', async () => {
+    const seen: Array<{ toolAction?: string; requestId: unknown }> = []
+    const onPermission = vi.fn(async (req: { title?: string; binding?: { action?: string }; requestId: unknown }) => {
+      seen.push({ toolAction: req.binding?.action, requestId: req.requestId })
+      return { decision: 'allow', optionId: 'allow_once' }
+    })
+    const fake = createFakeClient()
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { onPermission }))
+    await driver.start()
+    const onApproval = fake.handlers().onApproval!
+    for (const [toolName, expectedAction] of [
+      ['shell', 'shell.command'],
+      ['apply_patch', 'file.write'],
+      ['permissions', 'permission.request'],
+      ['mcp_elicitation', 'mcp.elicitation']
+    ] as const) {
+      const digest = 'a'.repeat(64)
+      const ans = await onApproval({
+        requestId: `r-${toolName}`,
+        sessionId: 'ps1',
+        generation: 'g1',
+        attemptId: 'att-x',
+        toolName,
+        resourceRef: 'ref',
+        paramsDigest: digest,
+        grantVersion: 'g1',
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30_000).toISOString()
+      })
+      expect(ans).toMatchObject({ decision: 'allow_once', requestId: `r-${toolName}`, generation: 'g1', paramsDigest: digest })
+    }
+    expect(seen.map((s) => s.toolAction)).toEqual(['shell.command', 'file.write', 'permission.request', 'mcp.elicitation'])
+    await driver.closeSession()
+  })
 })

@@ -15,6 +15,7 @@ import {
   verifyLockFileIntegrity
 } from '../agent-interaction/process-manager'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
+import { agentInteractionPolicyFromEnv } from '../agent-interaction/lazy-handle'
 import { createSharedFakeCodex, readFakeLog } from './helpers/shared-fake-codex-app-server'
 
 function findRepoRoot(): string {
@@ -134,6 +135,16 @@ rl.on('line', (line) => {
 }
 
 describe('T2-a AgentSessionService × AIE sidecar integration (default stays legacy, sidecar opt-in verified)', () => {
+  it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env legacy', () => {
+    expect(agentInteractionPolicyFromEnv({})).toBeUndefined()
+    expect(agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: '  ' })).toBeUndefined()
+    expect(
+      agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: 'cli_codex, cli_kimi,cli_codex' })
+    ).toEqual({
+      runtimeBackends: { cli_codex: 'agent-interaction-ts', cli_kimi: 'agent-interaction-ts' }
+    })
+  })
+
   it('default fingerprint remains byte-identical to legacy, and options.createSession mock wins over sidecar policy', async () => {
     const dir = makeTempDir('t2a-default-')
     const store = new AdeStore(':memory:')

@@ -23,7 +23,7 @@ import { AgentInteractionClient, AgentInteractionRpcError } from './client'
 import { AgentInteractionEventBridge } from './event-bridge'
 import { AgentInteractionApprovalBridge } from './approval-bridge'
 
-export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/0.6.0'
+export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/0.6.4'
 
 export interface AgentInteractionSessionDriverOptions {
   client: AgentInteractionClient
@@ -258,7 +258,18 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           options: [
             { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
             { optionId: 'reject', name: 'Reject', kind: 'reject' }
-          ]
+          ],
+          // H2：不能缺 binding（缺了宿主统一判为 action='unknown'）。只按 sidecar 结构化 toolName 映射动作类型，
+          // 不解析 reasonSummary 文本；只读沙箱下 shell/file.write 仍因 tools.workspace 未验证而不能自动放行。
+          ...(req.toolName === 'shell'
+            ? { binding: { action: 'shell.command' } }
+            : req.toolName === 'apply_patch'
+              ? { binding: { action: 'file.write' } }
+              : req.toolName === 'permissions'
+                ? { binding: { action: 'permission.request' } }
+                : req.toolName === 'mcp_elicitation'
+                  ? { binding: { action: 'mcp.elicitation' } }
+                  : {})
         }
         const decision = await this.opts.onPermission(permissionRequest)
         if (decision?.decision === 'allow') {
@@ -520,6 +531,25 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       if (st === 'ready' || st === 'pending' || st === 'failed') this.hostMcpStatusValue = st
       return
     }
+    if (event.kind === 'tool.call') {
+      const activeTool = this.activePrompt
+      if (!activeTool || activeTool.settled) return
+      if (event.attemptId && event.attemptId !== activeTool.attemptId) return
+      if (activeTool.nativeTurnId && event.turnId && event.turnId !== activeTool.nativeTurnId) return
+      const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {}
+      const ev: AgentDriverEvent = {
+        type: 'tool',
+        id: typeof payload.toolCallId === 'string' ? payload.toolCallId : `tool_${randomUUID().slice(0, 8)}`,
+        ...(typeof payload.title === 'string' ? { title: payload.title } : {}),
+        ...(typeof payload.status === 'string' ? { status: payload.status } : {}),
+        ...(typeof payload.toolKind === 'string' ? { kind: payload.toolKind } : {}),
+        attemptId: activeTool.attemptId,
+        ...(event.turnId ? { turnId: event.turnId } : {})
+      }
+      this.opts.onEvent?.(ev)
+      activeTool.onEvent?.(ev)
+      return
+    }
     const active = this.activePrompt
     if (!active || active.settled) return
     if (event.attemptId !== active.attemptId) return
@@ -577,7 +607,17 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       if (event.attemptId && event.attemptId !== active.attemptId) return
       const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
       const parsed = agentInteractionTokenUsageSchema.safeParse(payload.usage ?? payload)
-      if (parsed.success) active.usage = parsed.data
+      if (parsed.success) {
+        active.usage = parsed.data
+        const ev: AgentDriverEvent = {
+          type: 'usage',
+          usage: parsed.data,
+          attemptId: active.attemptId,
+          ...(event.turnId ? { turnId: event.turnId } : {})
+        }
+        this.opts.onEvent?.(ev)
+        active.onEvent?.(ev)
+      }
       return
     }
 
@@ -602,7 +642,12 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     const parsedUsage = agentInteractionTokenUsageSchema.safeParse(payload.usage)
     const usage = parsedUsage.success ? parsedUsage.data : active.usage
 
+    const usageEv: AgentDriverEvent | null = usage
+      ? { type: 'usage', usage, attemptId: active.attemptId, ...(turnId ? { turnId } : {}) }
+      : null
+
     if (status === 'interrupted' || status === 'cancelled' || failureKind === 'cancelled') {
+      if (usageEv) { this.opts.onEvent?.(usageEv); active.onEvent?.(usageEv) }
       const ev: AgentDriverEvent = { type: 'turn-end', stopReason: 'cancelled', attemptId: active.attemptId }
       this.opts.onEvent?.(ev)
       active.onEvent?.(ev)
@@ -611,6 +656,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     }
 
     if (status === 'completed' && !failureKind) {
+      if (usageEv) { this.opts.onEvent?.(usageEv); active.onEvent?.(usageEv) }
       const ev: AgentDriverEvent = { type: 'turn-end', stopReason: 'end_turn', attemptId: active.attemptId }
       this.opts.onEvent?.(ev)
       active.onEvent?.(ev)

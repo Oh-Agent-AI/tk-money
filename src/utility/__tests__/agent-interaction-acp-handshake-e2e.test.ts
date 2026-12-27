@@ -92,7 +92,7 @@ describe('TK-Money AgentInteractionRuntimeHost ↔ real AIE sidecar ACP host/mcp
       try {
         // Lock hash enforcement verifies bundle matches packaging/agent-interaction-lock.json (0.6.0)
         const lock = loadAgentInteractionLock(join(findRepoRoot(), 'packaging', 'agent-interaction-lock.json'))
-        expect(lock.version).toBe('0.6.0')
+        expect(lock.version).toBe('0.6.4')
 
         const driver = await runtimeHost.createDriver({
           hostSessionId: 'dsh-hs-host-1',

@@ -72,7 +72,7 @@ import { ADE_MCP_SERVER_NAME, ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-cr
 import { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES, type AdeBotToolHandlers } from '../mcp/bot-tools'
 import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
-import { readCodexHostToolsConflict } from './codex-host-tools'
+import { codexHomeDir, readCodexHostToolsConflict } from './codex-host-tools'
 import type { CodexAppServerSessionOptions } from './codex-app-server-session'
 import type {
   AgentDriverEvent,
@@ -3436,6 +3436,11 @@ export class AgentSessionService {
     if (this.agentInteractionRuntimeHost) return this.agentInteractionRuntimeHost
     const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
     const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
+    if (this.resolveSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts' && !extraEnv.CODEX_HOME) {
+      // H3：sidecar 进程环境只透传白名单变量，必须显式给 CODEX_HOME，
+      // 使 AIE 的 open/recover Home 锁目录与实际 Codex 子进程使用的 Home 完全一致。
+      extraEnv.CODEX_HOME = codexHomeDir()
+    }
 
     // Codex 可执行入口：优先显式配置或解析出的直接可执行脚本；若带 prefixArgs 则生成宿主自有启动包装脚本
     let codexExecutable = explicitPmOptions.codexExecutable
@@ -3524,6 +3529,7 @@ export class AgentSessionService {
       ...(isCodex && hostMcpServer ? { hostMcpServer } : {}),
       ...(!isCodex && mcpServers ? { mcpServers } : {}),
       mcpSessionId: input.mcpSessionId,
+      hostMcpSettleTimeoutMs: 20_000,
       structuredOutput: isCodex,
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
       onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined
@@ -3634,6 +3640,12 @@ export class AgentSessionService {
    * （Codex 因同名冲突退让时也从不为真）。
    */
   hostToolsAttached(sessionId: string): boolean {
+    // 迟到就绪自愈合：open 时 MCP 仍在 pending 的会话，后续 handle 报告 ready 后同步挂载状态
+    //（仅对实现了 hostMcpStatus 的驱动生效；未实现该字段的 legacy 驱动保持原快照不变）。
+    const liveHandle = this.manager.get(sessionId) as AgentSessionHandle | undefined
+    if (liveHandle && (liveHandle as { hostMcpStatus?: HostMcpAttachState | null }).hostMcpStatus === 'ready') {
+      this.hostToolsAttachedSessions.add(sessionId)
+    }
     return this.hostToolsAttachedSessions.has(sessionId)
   }
 

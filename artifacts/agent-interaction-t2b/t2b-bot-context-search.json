@@ -1,0 +1,51 @@
+{
+  "hostToolsAttached": true,
+  "botTurnToolStatsSnapshotNote": {
+    "calls": 0,
+    "rejected": 0
+  },
+  "toolEventCount": 2,
+  "shellCommandCount": 0,
+  "searchToolEventCount": 2,
+  "completedSearchToolEventCount": 1,
+  "hostAuthorizationAllowAudits": [
+    {
+      "action": "mcp.ade.bot.context.search",
+      "sessionId": "sess_d472a7746c47",
+      "code": "allowed"
+    }
+  ],
+  "searchToolSamples": [
+    {
+      "type": "tool",
+      "id": "exec-2a9f8463-3154-491d-b8c2-968253987923",
+      "title": "ade_context_search",
+      "status": "in_progress",
+      "kind": "mcpToolCall",
+      "attemptId": "attempt_da67c7f2-e412-43f8-884c-f93bd592af73",
+      "turnId": "01a2b7d4-6fce-7bf3-a2c1-27308c10b48e"
+    },
+    {
+      "type": "tool",
+      "id": "exec-2a9f8463-3154-491d-b8c2-968253987923",
+      "title": "ade_context_search",
+      "status": "completed",
+      "kind": "mcpToolCall",
+      "attemptId": "attempt_da67c7f2-e412-43f8-884c-f93bd592af73",
+      "turnId": "01a2b7d4-6fce-7bf3-a2c1-27308c10b48e"
+    }
+  ],
+  "replyText": "我会按你指定的关键词查询团队群消息，核对完整代号。\n\n已通过 `ade_context_search` 查询团队群消息确认，完整代号是 **ZEPHYR-8842**。",
+  "replyUsage": {
+    "inputTokens": 15182,
+    "cachedInputTokens": 14989,
+    "outputTokens": 31,
+    "reasoningOutputTokens": 0,
+    "totalTokens": 15213,
+    "contextWindow": 258400,
+    "source": "root_turn",
+    "coverage": "complete",
+    "costStatus": "unknown",
+    "costUsd": null
+  }
+}
