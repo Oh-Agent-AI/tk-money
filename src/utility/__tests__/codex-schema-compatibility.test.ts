@@ -10,6 +10,7 @@ import { PROPOSED_EXECUTION_SHAPE, contractJsonSchema } from '../../shared/execu
 import { WORK_BRIEF_INPUT_JSON_SCHEMA } from '../../shared/work-brief'
 import { CONVERSATION_JSON_SCHEMA } from '../bot/conversation'
 import { MANAGER_TURN_JSON_SCHEMA } from '../bot/manager-runtime'
+import { readAttachedEngineFailure } from '../../shared/engine-failure'
 import { CodexAppServerSession } from '../agent-session/codex-app-server-session'
 import { GENERIC_DELIVERY_JSON_SCHEMA, GENERIC_MULTI_DELIVERY_JSON_SCHEMA } from '../executor/generic-agent'
 import { actionJsonSchema } from '../executor/workspace-agent'
@@ -706,7 +707,9 @@ describe('Codex 额度错误双车道对齐', () => {
     }
     expect(cliError).toBeInstanceOf(Error)
     const cliMessage = (cliError as Error).message
-    expect(cliMessage).toBe(CODEX_QUOTA_EXCEEDED_HINT)
+    expect(cliMessage.startsWith(`${CODEX_QUOTA_EXCEEDED_HINT}\n原始错误：`)).toBe(true)
+    expect(cliMessage).toContain("You've hit your usage limit. CLI raw detail.")
+    expect(readAttachedEngineFailure(cliError)?.kind).toBe('quota_exhausted')
 
     const script = join(dir, 'app-server.mjs')
     writeFileSync(script, quotaServerScript('turn-completed-curly'), 'utf-8')
@@ -727,8 +730,7 @@ describe('Codex 额度错误双车道对齐', () => {
       session.close()
       await session.waitForExit()
     }
-    expect(sessionMessage).toContain(cliMessage)
-    expect(sessionMessage.startsWith(cliMessage)).toBe(true)
+    expect(sessionMessage.startsWith(`${CODEX_QUOTA_EXCEEDED_HINT}\n原始错误：`)).toBe(true)
 
     // 非额度失败保持原样透传，不套额度提示
     const plainScript = join(dir, 'app-server-plain.mjs')
