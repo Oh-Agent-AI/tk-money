@@ -47,6 +47,8 @@ import {
   withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
+import { windowsCodexExecutable } from '../agent-interaction/windows-codex'
+import { receiptWriter } from '../agent-interaction/receipts'
 import { AgentInteractionRuntimeHost } from '../agent-interaction/runtime-host'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import {
@@ -3431,8 +3433,13 @@ export class AgentSessionService {
     return { driver: create(driverOptions), hostToolsAttached }
   }
 
-  private getAgentInteractionHost(): AgentInteractionRuntimeHost {
-    if (this.agentInteractionRuntimeHost) return this.agentInteractionRuntimeHost
+  private windowsCodexLaunchFailure: Error | null = null
+
+  private getAgentInteractionHost(isCodex: boolean): AgentInteractionRuntimeHost {
+    if (this.agentInteractionRuntimeHost) {
+      if (isCodex && this.windowsCodexLaunchFailure) throw this.windowsCodexLaunchFailure
+      return this.agentInteractionRuntimeHost
+    }
     const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
     const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
     if (this.resolveSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts' && !extraEnv.CODEX_HOME) {
@@ -3446,7 +3453,16 @@ export class AgentSessionService {
     if (!codexExecutable) {
       const resolved = resolveCliCommand('cli_codex')
       if (resolved) {
-        if (resolved.prefixArgs.length === 0) {
+        if (process.platform === 'win32') {
+          // Other ACP runtimes can still start if the installed Codex shim is broken.
+          this.windowsCodexLaunchFailure = null
+          try {
+            codexExecutable = windowsCodexExecutable(resolved)
+          } catch (err) {
+            if (isCodex) throw err
+            this.windowsCodexLaunchFailure = err instanceof Error ? err : new Error(String(err))
+          }
+        } else if (resolved.prefixArgs.length === 0) {
           codexExecutable = resolved.executable
         } else {
           const dir = join(this.options.dataDir, 'agent-interaction')
@@ -3493,6 +3509,7 @@ export class AgentSessionService {
     }
 
     this.agentInteractionRuntimeHost = new AgentInteractionRuntimeHost({
+      persistDurableEvent: receiptWriter(this.store.db),
       processManagerOptions: {
         ...explicitPmOptions,
         ...(codexExecutable ? { codexExecutable } : {}),
@@ -3515,7 +3532,7 @@ export class AgentSessionService {
     const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
     const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-    const hostPromise = this.getAgentInteractionHost().createDriver({
+    const hostPromise = this.getAgentInteractionHost(isCodex).createDriver({
       hostSessionId: protocolSessionId,
       generation: `g_${randomUUID().slice(0, 8)}`,
       workDir: input.workDir,

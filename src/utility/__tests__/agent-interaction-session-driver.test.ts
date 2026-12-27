@@ -1,3 +1,4 @@
+import { readAttachedEngineFailure } from '../../shared/engine-failure'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentInteractionSessionDriver, AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import type { AgentInteractionClient, AgentInteractionClientHandlers } from '../agent-interaction/client'
@@ -374,4 +375,18 @@ describe('AgentInteractionSessionDriver (generic AIE driver)', () => {
     expect(seen.map((s) => s.toolAction)).toEqual(['shell.command', 'file.write', 'permission.request', 'mcp.elicitation'])
     await driver.closeSession()
   })
+})
+
+it('fails an interrupted ACP turn as result_unknown on the actual runtime without resending', async () => {
+  const fake = createFakeClient()
+  const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_dsh' }))
+  await driver.start()
+  const result = driver.prompt('test', { attemptId: 'broken-turn' }).catch((err: unknown) => err)
+  await Promise.resolve()
+  fake.handlers().onTransportClosed?.(new Error('unexpected exit'))
+  expect(readAttachedEngineFailure(await result)).toMatchObject({
+    runtime: 'cli_dsh', kind: 'result_unknown', retryable: false
+  })
+  expect(driver.isClosed).toBe(true)
+  expect(fake.sendSession).toHaveBeenCalledTimes(1)
 })

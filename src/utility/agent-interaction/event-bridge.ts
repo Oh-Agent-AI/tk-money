@@ -18,9 +18,12 @@ export interface DurableEventRecord {
   event: AgentInteractionEvent
 }
 
+type Receipt = number | { hostSeq: number; deduplicated: boolean }
+
 export interface EventBridgeOptions {
   maxRememberedEventIds?: number
-  persistDurableEvent?: (record: Omit<DurableEventRecord, 'hostSeq'>) => Promise<number> | number
+  checkReplay?: boolean
+  persistDurableEvent?: (record: Omit<DurableEventRecord, 'hostSeq'>, replayOnly?: boolean) => Promise<Receipt> | Receipt
   onLiveEvent?: (event: AgentInteractionEvent, eventId: string) => void
   onDurableEvent?: (record: DurableEventRecord) => void
   onRejectedEvent?: (reason: string, sessionId: string | null) => void
@@ -96,17 +99,18 @@ export class AgentInteractionEventBridge {
 
     const streamKey = `${event.sessionId}\u0000${event.generation}`
     const previousSeq = this.lastSeqByStream.get(streamKey) ?? 0
-    const knownSeq = this.seenEventIds.get(eventId)
+    const key = JSON.stringify([event.sessionId, event.generation, eventId])
+    const knownSeq = event.durable && this.options.checkReplay ? undefined : this.seenEventIds.get(key)
     if (knownSeq !== undefined) {
       return { accepted: true, deduplicated: true, hostSeq: event.durable ? knownSeq : 0 }
     }
-    if (event.seq <= previousSeq) {
+    if (event.seq <= previousSeq && !(event.durable && this.options.persistDurableEvent && this.options.checkReplay)) {
       this.options.onRejectedEvent?.('non_monotonic_seq', event.sessionId)
       return { accepted: false, deduplicated: false, hostSeq: 0 }
     }
 
     if (!event.durable) {
-      this.rememberEventId(eventId, 0)
+      this.rememberEventId(key, 0)
       this.lastSeqByStream.set(streamKey, event.seq)
       this.options.onLiveEvent?.(event, eventId)
       return { accepted: true, deduplicated: false, hostSeq: 0 }
@@ -115,21 +119,27 @@ export class AgentInteractionEventBridge {
     if (!this.options.persistDurableEvent) {
       this.nextHostSeq += 1
       const hostSeq = this.nextHostSeq
-      this.rememberEventId(eventId, hostSeq)
+      this.rememberEventId(key, hostSeq)
       this.lastSeqByStream.set(streamKey, event.seq)
       this.options.onDurableEvent?.({ hostSeq, eventId, sessionId: event.sessionId, generation: event.generation, seq: event.seq, event })
       return { accepted: true, deduplicated: false, hostSeq }
     }
 
     try {
-      const hostSeq = await this.options.persistDurableEvent({
+      const receipt = await this.options.persistDurableEvent({
         eventId,
         sessionId: event.sessionId,
         generation: event.generation,
         seq: event.seq,
         event
-      })
-      this.rememberEventId(eventId, hostSeq)
+      }, event.seq <= previousSeq)
+      const hostSeq = typeof receipt === 'number' ? receipt : receipt.hostSeq
+      if (!Number.isSafeInteger(hostSeq) || hostSeq < 1) throw new Error('invalid event receipt')
+      if (typeof receipt !== 'number' && receipt.deduplicated) {
+        this.lastSeqByStream.set(streamKey, Math.max(previousSeq, event.seq))
+        return { accepted: true, deduplicated: true, hostSeq }
+      }
+      this.rememberEventId(key, hostSeq)
       this.lastSeqByStream.set(streamKey, event.seq)
       this.options.onDurableEvent?.({ hostSeq, eventId, sessionId: event.sessionId, generation: event.generation, seq: event.seq, event })
       return { accepted: true, deduplicated: false, hostSeq }

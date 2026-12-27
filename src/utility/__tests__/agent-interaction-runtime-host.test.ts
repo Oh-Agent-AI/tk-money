@@ -79,6 +79,44 @@ afterEach(async () => {
 })
 
 describe('AgentInteractionRuntimeHost', () => {
+  it('replaces a closed transport once and drops its MCP bindings', async () => {
+    const factory = createFakePmFactory(1)
+    const host = new AgentInteractionRuntimeHost({ createProcessManager: factory.createProcessManager })
+    try {
+      const driver = await host.createDriver({
+        hostSessionId: 'lost', generation: 'g1', workDir: tmpdir(), mcpSessionId: 'old'
+      })
+      const first = driver.client
+      first.terminate(new Error('unexpected EOF'), false)
+      expect(driver.isClosed).toBe(true)
+      expect(host.getBoundMcpSessionId('lost')).toBeUndefined()
+      const clients = await Promise.all(Array.from({ length: 8 }, () => host.getClient()))
+      expect(factory.totalStarts()).toBe(2)
+      expect(factory.instances[0]!.stop).toHaveBeenCalledTimes(1)
+      expect(new Set(clients).size).toBe(1)
+      expect(clients[0]).not.toBe(first)
+      expect(clients[0]!.isClosed).toBe(false)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('unbinds MCP when session open fails without shutting down the shared sidecar', async () => {
+    const factory = createFakePmFactory(1)
+    const host = new AgentInteractionRuntimeHost({ createProcessManager: factory.createProcessManager })
+    try {
+      const driver = await host.createDriver({
+        hostSessionId: 'bad', generation: 'g1', workDir: tmpdir(), mcpSessionId: 'secret'
+      })
+      vi.spyOn(driver.client, 'openSession').mockRejectedValueOnce(new Error('open failed'))
+      await expect(driver.start()).rejects.toThrow('open failed')
+      expect(host.getBoundMcpSessionId('bad')).toBeUndefined()
+      expect(await host.getClient()).toBe(driver.client)
+    } finally {
+      await host.stop()
+    }
+  })
+
   it('starts the sidecar only once under concurrent getClient()/createDriver() calls', async () => {
     const factory = createFakePmFactory(20)
     const host = new AgentInteractionRuntimeHost({ createProcessManager: factory.createProcessManager })
