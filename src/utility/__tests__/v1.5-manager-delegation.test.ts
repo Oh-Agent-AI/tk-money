@@ -1225,4 +1225,32 @@ describe('V0.2 P2 问询失败分类与替补接手（真机根因回归）', ()
     const turnId = (receipt.data as { turnId: string }).turnId
     expect(getMemberWorkTurn(store, turnId)!.sourceMessageId).toBe(ceoMessageId)
   })
+
+  it('回合进行中 source_id 未回填时，显式 sourceMessageId 可经义务 source_event_id 解析到团队消息', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案成员2')
+    const ceoMessageId = createCeoMessage(store, projectId)
+    // 模拟 bot.send 尚未回填 source_id 的窗口：source_id 改成未关联值，但义务已存在
+    store.db.prepare('UPDATE team_messages SET source_id = ? WHERE id = ?').run('pending-backfill', ceoMessageId)
+    ensureObligationForSourceMessage(store, { projectId, sourceMessageId: ceoMessageId, initialState: 'open' })
+    store.db
+      .prepare('UPDATE manager_request_obligations SET source_event_id = ? WHERE project_id = ? AND source_message_id = ?')
+      .run('ceo_request:msg_midturn_ref', projectId, ceoMessageId)
+
+    setMemberWorkDriver({
+      async dispatch() {
+        return { turnRef: 't-mid', replyText: '收到', stopReason: 'end_turn' }
+      }
+    })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const receipt = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'act-source-midturn-map',
+      memberId,
+      sourceMessageId: 'msg_midturn_ref'
+    }))
+    expect(receipt.status).toBe('applied')
+    const turnId = (receipt.data as { turnId: string }).turnId
+    expect(getMemberWorkTurn(store, turnId)!.sourceMessageId).toBe(ceoMessageId)
+  })
 })

@@ -391,24 +391,38 @@ async function main() {
         shotDelivered = true
       }
 
-      // 完成判定：义务 satisfied/closed 且管家在替补交付后有后续动作/消息；或义务已关闭后稳定 30s
-      if (shotDelivered && obligations[0] && ['satisfied', 'closed'].includes(obligations[0].state)) {
+      // 完成判定：义务 satisfied/closed 且替补交付完成事件已被管家回合消费（或交付后管家已发核验回复），
+      // 再稳定 15s 收尾；若 180s 内核验回合未消费完，也如实截图并按实际状态记录（不虚报核验）。
+      if (shotDelivered && succeededSubTurn && obligations[0] && ['satisfied', 'closed'].includes(obligations[0].state)) {
         if (!substituteSucceededAt) substituteSucceededAt = Date.now()
-        if (Date.now() - Math.max(substituteSucceededAt, lastProgressAt) >= 15_000 || Date.now() - substituteSucceededAt >= 45_000) {
+        const subFinishEv = queryDb(
+          "SELECT status FROM manager_events WHERE project_id = ? AND type = 'member_turn_finished' AND ref = ? LIMIT 1",
+          [projectId, succeededSubTurn.id]
+        )[0]
+        const postBotReply = queryDb(
+          'SELECT COUNT(*) AS n FROM bot_messages WHERE created_at > ?',
+          [succeededSubTurn.finished_at || '']
+        )[0]
+        const checked = subFinishEv?.status === 'processed' && Number(postBotReply?.n ?? 0) > 0
+        const settledFor = Date.now() - Math.max(substituteSucceededAt, lastProgressAt)
+        if (checked && settledFor >= 15_000) {
+          obligationFinal = obligations[0]
+          break
+        }
+        if (Date.now() - substituteSucceededAt > 180_000) {
+          logStep('post-delivery-check-wait-timeout', { subFinishEv, postBotReplies: postBotReply?.n })
           obligationFinal = obligations[0]
           break
         }
       }
-      // 兜底：义务已完成或关闭且 60s 无新变化
-      if (obligations[0] && ['satisfied', 'closed'].includes(obligations[0].state) && Date.now() - lastProgressAt > 60_000) {
-        obligationFinal = obligations[0]
-        break
-      }
       await sleep(5000)
     }
 
+    const tailObligations = ceoMessageId
+      ? queryDb('SELECT id, state, satisfied_at, closed_at, resolution_note FROM manager_request_obligations WHERE project_id = ? AND source_message_id = ? ORDER BY created_at DESC', [projectId, ceoMessageId])
+      : []
     evidence.timedOut = !obligationFinal
-    if (obligations[0]) obligationFinal = obligations[0]
+    obligationFinal = tailObligations[0] ?? obligationFinal
     await sleep(2000)
     await shot(page, '06-project-chat-final')
 
@@ -479,6 +493,13 @@ async function main() {
       l.created_at >= (subTurn?.created_at ?? '') &&
       ['review_delivery', 'delegate_member_work', 'resolve_blocker', 'dispatch_task'].includes(l.action_kind)
     )
+    const postDeliveryBotMessages = subTurn?.finished_at
+      ? queryDb('SELECT id, substr(text, 1, 500) AS text, created_at FROM bot_messages WHERE created_at > ? ORDER BY created_at ASC', [subTurn.finished_at])
+      : []
+    const subFinishEventRows = subTurn
+      ? queryDb("SELECT status FROM manager_events WHERE project_id = ? AND type = 'member_turn_finished' AND ref = ?", [projectId, subTurn.id])
+      : []
+    evidence.summaryDataExtra = { postDeliveryBotMessages, subFinishEventStatus: subFinishEventRows.map((r) => r.status) }
 
     evidence.summaryData = {
       timedOut: Boolean(evidence.timedOut),
@@ -508,7 +529,7 @@ async function main() {
       { item: 4, label: '在授权范围内创建替代 Agent（invite 账本 applied + 新成员落库）', pass: Boolean(subMember && inviteLedgers.some((l) => JSON.parse(l.receipt_json || '{}').status === 'applied')), evidence: { subMemberId: subMember?.id ?? null, inviteActionCount: inviteLedgers.length } },
       { item: 5, label: '在项目群中实际 @ 新成员（真实群消息）', pass: Boolean(subDelegationMsg && subMember && subDelegationMsg.body?.includes(`@${subMember.display_name}`)), evidence: { messageId: subDelegationMsg?.id ?? null, body: subDelegationMsg?.body ?? null } },
       { item: 6, label: '新成员完成文案交付（成员回合 succeeded + 结果非空）', pass: Boolean(subTurn && subTurn.status === 'succeeded' && (subTurn.result_summary?.trim() || finalMessages.some((m) => m.author_member_id === subTurn.member_id))), evidence: { turnId: subTurn?.id ?? null, summary: subTurn?.result_summary?.slice(0, 300) ?? null } },
-      { item: 7, label: '管家检查交付结果', pass: postDeliveryManagerMessages.length > 0 || reviewActions.length > 0, evidence: { postDeliveryManagerMessageCount: postDeliveryManagerMessages.length, reviewActionCount: reviewActions.length, sample: postDeliveryManagerMessages.slice(-1).map((m) => m.body?.slice(0, 300)) } },
+      { item: 7, label: '管家检查交付结果（交付后管家核验回合已处理并产出回复/验收动作）', pass: (subFinishEventRows.some((r) => r.status === 'processed') && postDeliveryBotMessages.length > 0) || reviewActions.some((l) => l.action_kind === 'review_delivery'), evidence: { subFinishEventStatus: subFinishEventRows.map((r) => r.status), postDeliveryBotMessages: postDeliveryBotMessages.slice(0, 3), reviewDeliveryActions: reviewActions.filter((l) => l.action_kind === 'review_delivery').length } },
       { item: 8, label: '原始请求正确关闭（义务 satisfied/closed，原失败回合已被接手或收尾）', pass: Boolean(obligationFinal && ['satisfied', 'closed'].includes(obligationFinal.state)), evidence: obligationFinal },
       { item: 9, label: '重复事件不重复建成员/派工（由关闭后回放脚本验证）', pass: null, evidence: 'pending replay test on DB copy' }
     ]

@@ -1166,7 +1166,17 @@ function resolveDelegateSourceMessageId(
           ORDER BY CASE WHEN source_kind = 'message' THEN 0 ELSE 1 END ASC, seq ASC LIMIT 1`
       )
       .get(projectId, idOrSource) as { id?: string } | undefined
-    return row?.id ? String(row.id) : null
+    if (row?.id) return String(row.id)
+    // 回合进行中 bot.send 尚未回填 team_messages.source_id：经义务 source_event_id（ceo_request:<botMsgId>）反查
+    const obligationRow = store.db
+      .prepare(
+        `SELECT source_message_id AS id FROM manager_request_obligations
+          WHERE project_id = ? AND source_event_id IN (?, ?)
+          ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(projectId, idOrSource, `ceo_request:${idOrSource}`) as { id?: string | null } | undefined
+    if (obligationRow?.id && teamMessageExists(String(obligationRow.id))) return String(obligationRow.id)
+    return null
   }
   if (payload.sourceMessageId !== undefined) {
     const given = payload.sourceMessageId.trim()
