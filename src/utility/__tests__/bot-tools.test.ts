@@ -20,6 +20,7 @@ import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '
 import { AgentSessionService } from '../agent-session/service'
 import { createBotRuntime } from '../bot/runtime'
 import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_WORKFLOW_TOOL_NAMES, validateAdeBotToolArgs } from '../mcp/bot-tools'
+import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import { AdeStore } from '../db/store'
 import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
 import { setBrowserMainRpcTransportForTest } from '../browser/browser-client'
@@ -901,6 +902,7 @@ describe('授权规则与验证指纹', () => {
         'ade_browser_research',
         'ade_browser_use',
         ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
+        ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
         ...ADE_BOT_WORKFLOW_TOOL_NAMES
       ]
     })

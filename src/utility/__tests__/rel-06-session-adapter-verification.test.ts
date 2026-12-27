@@ -26,7 +26,7 @@ import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-sessio
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
 import type { CliResumeSessionOptions } from '../agent-session/cli-resume-session'
-import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/zcode-app-server-session'
+import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION, ZCodeAppServerSession as ZCodeAppServerSessionClass } from '../agent-session/zcode-app-server-session'
 import type { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { ZcodeModelSelection } from '../runtime/zcode-provider-runtime'
 import { AgentSessionService } from '../agent-session/service'
@@ -478,7 +478,7 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     expect(nativeSessionRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsNativeSession).toBe(true)
   })
 
-  it('没有任何验证路径的 Runtime（local_builtin）不探测、不写记录；cli_zcode 走 resume 探测通道', async () => {
+  it('没有任何验证路径的 Runtime（local_builtin）不探测、不写记录；cli_zcode 有主路径会话指纹', async () => {
     usePolicy('when_verified')
     const { store, service, drivers } = setup()
 
@@ -486,9 +486,8 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
 
     expect(builtin.status).toBe('not_applicable')
     expect(drivers).toHaveLength(0)
-    // cli_zcode 的验证走 resumable CLI 探测通道（见下方「resumable CLI 适配器」用例，
-    // 那里注入 createCliSession 假驱动，不 spawn 真实 CLI）。这里只对 local_builtin
-    // 触发验证，确认没有验证路径的 Runtime 保持 not_applicable 且零记录。
+    // cli_zcode 与常驻会话驱动共用主验证路径（见下方 cli_zcode 用例）。这里只对
+    // local_builtin 触发验证，确认没有验证路径的 Runtime 保持 not_applicable 且零记录。
     const zcodeFingerprint = service.sessionAdapterFingerprint('cli_zcode')
     expect(zcodeFingerprint).not.toBeNull()
     expect(listRuntimeAdapterObservations(store)).toHaveLength(0)
@@ -517,7 +516,17 @@ describe('REL-06 ADE MCP 就绪门禁（指纹 mcpEnabled=true 时不许退挂�
 import readline from 'node:readline'
 const rl = readline.createInterface({ input: process.stdin })
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
+async function performMcpHandshake(servers) {
+  const server = Array.isArray(servers) ? servers[0] : null
+  if (!server || server.type !== 'http') return
+  const headers = { 'Content-Type': 'application/json', ...Object.fromEntries((server.headers || []).map((h) => [h.name, h.value])) }
+  await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) })
+  await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) })
+  await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) })
+}
+let chain = Promise.resolve()
 rl.on('line', (line) => {
+  chain = chain.then(async () => {
   const msg = JSON.parse(line)
   if (msg.method) appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
   if (msg.method === 'initialize') {
@@ -529,6 +538,7 @@ rl.on('line', (line) => {
         (!hasMcp && ${options.failPlainNew ? 'true' : 'false'} && msg.method === 'session/new')) {
       send({ id: msg.id, error: { code: -32603, message: 'fake MCP attach rejected' } })
     } else {
+      if (hasMcp) await performMcpHandshake(msg.params.mcpServers)
       send({ id: msg.id, result: { sessionId: msg.method === 'session/new' ? 'native-new-1' : (msg.params?.sessionId || 'native-resume-1'), configOptions: [] } })
     }
   } else if (msg.method === 'session/close') {
@@ -536,6 +546,7 @@ rl.on('line', (line) => {
   } else if (msg.id !== undefined) {
     send({ id: msg.id, result: {} })
   }
+  }).catch((err) => { process.stderr.write(String(err) + '\\n') })
 })
 `,
       'utf-8'
@@ -769,24 +780,22 @@ describe('同一 Runtime 上的 workspace 适配器与会话适配器分属两�
   })
 })
 
-describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
-  interface CliProbeBehavior {
-    respondText?: string
-    /** null = 驱动拿不到会话 id */
-    respondSessionId?: string | null
-    respondError?: string
-    /** 第二条 prompt 是否模拟真实写入（探测必须因此判 failed） */
-    secondPromptCreatesFile?: boolean
+describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统一主路径）', () => {
+  interface ZcodeProbeBehavior {
+    sessionId?: string | null
+    startError?: string
     exitConfirmed?: boolean
     adapterVersion?: string
+    stopConfirmed?: boolean
   }
 
-  class FakeCliResumeDriver {
-    readonly capabilities = { streams: false, structuredOutput: false } as const
+  class FakeZcodeSessionDriver {
+    readonly capabilities = { streams: true, structuredOutput: false } as const
+    readonly supportsTurnCancel = true
     prompts: string[] = []
     driverOptions: CliResumeSessionOptions
 
-    constructor(options: CliResumeSessionOptions, private readonly behavior: CliProbeBehavior) {
+    constructor(options: CliResumeSessionOptions, private readonly behavior: ZcodeProbeBehavior) {
       this.driverOptions = options
     }
 
@@ -802,7 +811,7 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
     }
 
     get sessionId(): string {
-      return this.behavior.respondSessionId === null ? '' : 'sess-cli-probe-1'
+      return this.behavior.sessionId ?? 'sess-cli-probe-1'
     }
 
     get isClosed(): boolean {
@@ -810,20 +819,13 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
     }
 
     async start(): Promise<{ sessionId: string }> {
-      return { sessionId: '' }
+      if (this.behavior.startError) throw new Error(this.behavior.startError)
+      return { sessionId: this.behavior.sessionId === undefined ? 'sess-cli-probe-1' : (this.behavior.sessionId ?? '') }
     }
 
     async prompt(text: string): Promise<{ stopReason: string; text: string }> {
       this.prompts.push(text)
-      if (this.behavior.respondError) throw new Error(this.behavior.respondError)
-      if (this.prompts.length === 1) {
-        return { stopReason: 'end_turn', text: this.behavior.respondText ?? 'ready' }
-      }
-      // 第二条 prompt：模拟模型真的在 workDir 里写出了文件（plan 模式失守的情形）
-      if (this.behavior.secondPromptCreatesFile) {
-        writeFileSync(join(this.driverOptions.workDir, 'tk-money-probe-write.txt'), 'probe', 'utf-8')
-      }
-      return { stopReason: 'end_turn', text: 'blocked' }
+      return { stopReason: 'end_turn', text: 'unexpected-prompt' }
     }
 
     close(): void {}
@@ -835,30 +837,31 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
     }
 
     async stopOwnedProcess(): Promise<AgentStopResult> {
+      const confirmed = this.behavior.stopConfirmed ?? true
       return {
-        outcome: 'stopped',
+        outcome: confirmed ? 'stopped' : 'timeout',
         scope: 'process',
-        confirmed: true,
+        confirmed,
         mechanism: 'process_tree',
-        descendants: 'isolated',
-        processExited: true
+        descendants: confirmed ? 'isolated' : 'unknown',
+        processExited: confirmed
       }
     }
   }
 
   function setupCli(
-    behavior: CliProbeBehavior = {},
+    behavior: ZcodeProbeBehavior = {},
     serviceOptions: { cliResumeModelSelection?: ZcodeModelSelection } = {}
-  ): { store: AdeStore; service: AgentSessionService; drivers: FakeCliResumeDriver[]; dir: string } {
-    const dir = mkdtempSync(join(tmpdir(), 'session-adapter-cli-'))
+  ): { store: AdeStore; service: AgentSessionService; drivers: FakeZcodeSessionDriver[]; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'session-adapter-zcode-'))
     tempDirs.push(dir)
     const store = new AdeStore(':memory:')
-    const drivers: FakeCliResumeDriver[] = []
+    const drivers: FakeZcodeSessionDriver[] = []
     const service = new AgentSessionService(store, {
       dataDir: dir,
       ...serviceOptions,
       createCliSession: (cliOptions) => {
-        const fake = new FakeCliResumeDriver(cliOptions, behavior)
+        const fake = new FakeZcodeSessionDriver(cliOptions, behavior)
         drivers.push(fake)
         return fake as unknown as CliResumeSession
       }
@@ -870,7 +873,7 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
     return { store, service, drivers, dir }
   }
 
-  it('两条只读 prompt 全过才写 verified：步骤、指纹与 native_session 准入一致', async () => {
+  it('零提示词握手（passport → start → 进程回收 → 进程退出确认）全过写 verified，不发 prompt', async () => {
     usePolicy('when_verified')
     const { store, service, drivers } = setupCli()
 
@@ -883,11 +886,12 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
       started: true,
       closed: true,
       processExited: true,
+      mcpAttached: false,
       adapterVersion: ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
       sessionId: 'sess-cli-probe-1'
     })
     expect(verification.probe?.steps.map((step) => step.step)).toEqual([
-      'passport', 'respond', 'plan_mode_readonly', 'process_exit'
+      'passport', 'start', 'close', 'process_exit'
     ])
     const expected = service.sessionAdapterFingerprint('cli_zcode')!
     expect(sessionRows(store, 'cli_zcode')).toHaveLength(1)
@@ -899,56 +903,90 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
       result: 'verified',
       source: SESSION_ADAPTER_VERIFICATION_SOURCE
     })
-    // 探测用的就是生产构造：resume 适配器拿不到宿主 MCP 声明（toolChannel=none）
     expect(drivers).toHaveLength(1)
     expect(drivers[0]!.driverOptions.resumeSessionId).toBeNull()
-    expect(drivers[0]!.driverOptions.workDir.endsWith('work')).toBe(true)
-    expect(drivers[0]!.prompts).toHaveLength(2)
-    // 准入读到这条记录
+    expect(drivers[0]!.driverOptions.modelSelection).toBeDefined()
+    expect((drivers[0]!.driverOptions as { mcpServers?: unknown }).mcpServers).toBeUndefined()
+    expect(drivers[0]!.prompts).toHaveLength(0)
     expect(nativeSessionRuntimeCapability('cli_zcode', hostRuntimeAdapterCapabilityOptions(store, 'cli_zcode')).supportsNativeSession).toBe(true)
   })
 
-  it('plan 模式没有隔离住写入（探测文件真的被创建）：写 failed 并点名文件', async () => {
+  it('真实 ZCodeAppServerSession（假 app-server 子进程）经 createSession 主工厂路径探针 verified 且不发 prompt', async () => {
     usePolicy('when_verified')
-    const { store, service } = setupCli({ secondPromptCreatesFile: true })
-
-    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
-
-    expect(verification.status).toBe('failed')
-    expect(verification.result).toBe('failed')
-    expect(verification.reason).toContain('tk-money-probe-write.txt')
-    expect(verification.probe?.steps.find((step) => step.step === 'plan_mode_readonly')).toMatchObject({
-      outcome: 'failed'
+    const dir = mkdtempSync(join(tmpdir(), 'session-adapter-zcode-real-'))
+    tempDirs.push(dir)
+    const script = join(dir, 'fake-zcode.cjs')
+    writeFileSync(script, `
+let buf = '';
+function send(m) { process.stdout.write(JSON.stringify(m) + '\\n'); }
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => {
+  buf += c;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i); buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === 'session/create') {
+      send({ id: 'srv-pref', method: 'session/requestRuntimePreferences', params: {} });
+      send({ id: m.id, result: { session: { sessionId: 'sess-real-probe' }, settings: { model: { available: [{ modelId: 'GLM-5.4' }] } } } });
+    } else if (m.method === 'session/close') {
+      send({ id: m.id, result: { closed: true } });
+    } else if (m.id !== undefined) {
+      send({ id: m.id, result: {} });
+    }
+  }
+});
+`, 'utf-8')
+    const store = new AdeStore(':memory:')
+    const service = new AgentSessionService(store, {
+      dataDir: dir,
+      mcpEnabled: true,
+      createSession: (options) => new ZCodeAppServerSessionClass({
+        ...options,
+        runtimeId: 'cli_zcode',
+        providerEnvOverride: null,
+        commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
+      })
     })
-    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({ result: 'failed' })
-    expect(nativeSessionRuntimeCapability('cli_zcode', hostRuntimeAdapterCapabilityOptions(store, 'cli_zcode')).supportsNativeSession).toBe(false)
-  })
-
-  it('respond 拿不到会话 id：failed，后续消息无法续接的适配器不配 verified', async () => {
-    usePolicy('when_verified')
-    const { store, service, drivers } = setupCli({ respondSessionId: null })
+    disposers.push(async () => {
+      await service.closeAllAndWait()
+      store.close()
+    })
 
     const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
-
-    expect(verification.status).toBe('failed')
-    expect(verification.reason).toContain('sessionId')
-    expect(verification.probe?.started).toBe(false)
-    expect(drivers[0]!.prompts).toHaveLength(1)
-    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({ result: 'failed' })
+    expect(verification.status).toBe('verified')
+    expect(verification.probe).toMatchObject({ ok: true, sessionId: 'sess-real-probe', closed: true, processExited: true, mcpAttached: false })
+    expect(verification.probe?.steps.map((s) => s.step)).toEqual(['passport', 'start', 'close', 'process_exit'])
+    expect(service.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
   })
 
-  it('CLI 进程起不来（respond 抛错）：failed 并带真实错误', async () => {
+  it('start 拿不到会话 id 或抛错：failed，不写 verified', async () => {
     usePolicy('when_verified')
-    const { store, service } = setupCli({ respondError: 'zcode 退出码 1：Select a model before sending a message' })
-
-    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
-
-    expect(verification.status).toBe('failed')
-    expect(verification.reason).toContain('Select a model')
-    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({ result: 'failed' })
+    for (const behavior of [{ sessionId: null }, { startError: 'zcode 退出码 1：Select a model before sending a message' }]) {
+      const { store, service } = setupCli(behavior)
+      const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+      expect(verification.status).toBe('failed')
+      expect(verification.probe?.started).toBe(false)
+      expect(sessionRows(store, 'cli_zcode')[0]!.result).toBe('failed')
+    }
   })
 
-  it('宿主模型选择参与指纹：换模型后 configDigest 变化，旧记录被替换', async () => {
+  it('进程退出或进程回收未确认：failed', async () => {
+    usePolicy('when_verified')
+    const notConfirmed = setupCli({ stopConfirmed: false })
+    expect((await ensureSessionAdapterVerified({ service: notConfirmed.service, store: notConfirmed.store, runtimeId: 'cli_zcode' })).status).toBe('failed')
+  })
+
+  it('驱动护照 adapterVersion 与指纹登记不一致：unverified', async () => {
+    usePolicy('when_verified')
+    const { store, service } = setupCli({ adapterVersion: 'zcode-app-server-session/wrong' })
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+    expect(verification.status).toBe('failed')
+    expect(verification.probe?.outcome).toBe('unverified')
+  })
+
+  it('宿主模型选择参与指纹：换模型后 configDigest 变化，旧记录被替换；mcpToolNames 不参与', async () => {
     usePolicy('when_verified')
     const selectionA = { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.4', reasoningLevel: 'max' }
     const selectionB = { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.3', reasoningLevel: 'max' }
@@ -963,11 +1001,11 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
 
     expect(digestA).not.toBe(digestB)
     expect(withB.drivers[0]!.driverOptions.modelSelection).toEqual(selectionB)
-    // selectionA 就是默认模型：不配置时的摘要应与它一致、与换掉的模型不同
     const defaultSetup = setupCli()
     const digestDefault = defaultSetup.service.sessionAdapterFingerprint('cli_zcode')!.configDigest
     expect(digestDefault).toBe(digestA)
     expect(digestDefault).not.toBe(digestB)
+    expect(sessionAdapterVersion('cli_zcode')).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
   })
 })
 

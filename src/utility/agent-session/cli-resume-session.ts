@@ -27,7 +27,11 @@ import type { AgentPromptOptions, AgentSessionHandle, SessionPersistenceMode } f
 import { createStopTimeoutError, type AgentStopResult } from './stop-result'
 
 /**
- * resume 型会话适配器：没有常驻进程，每条消息 spawn 一次 CLI，
+ * Legacy（不在生产路径实例化）：按消息一进程的 resume 型会话适配器。
+ * 生产 `cli_zcode` 由常驻 `ZCodeAppServerSession`（`zcode app-server`）承载；
+ * 本类保留仅为其独立单测与共享 `CliResumeSessionOptions` 类型来源。
+ *
+ * 原 resume 语义：没有常驻进程，每条消息 spawn 一次 CLI，
  * 用 CLI 自己的会话机制延续上下文：
  * - zcode：`zcode -p <text> --json --resume <sess_...>`（实测 0.18.4 支持 --resume）
  *
@@ -92,6 +96,7 @@ export function cliResumeSessionCapabilitySnapshot(
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 
+/** 共享会话构造选项；名字保留兼容，ZCode 生产驱动 `ZCodeAppServerSession` 也使用它（别名 CliSessionOptions） */
 export interface CliResumeSessionOptions {
   runtimeId: CliResumeRuntimeId
   workDir: string
@@ -112,6 +117,8 @@ export interface CliResumeSessionOptions {
   /** 测试注入：跳过真实的 Provider 环境解析/写文件（null = 显式不注入环境；undefined = 真实解析） */
   providerEnvOverride?: ZcodeProviderSpawnEnv | null
 }
+
+export type CliSessionOptions = CliResumeSessionOptions
 
 export interface CliResumePromptResult {
   stopReason: string

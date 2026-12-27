@@ -88,7 +88,18 @@ const FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS = process.platform === 'win32' ? 10_
 export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
 
 /** 宿主适配器契约版本（不是 Agent CLI 的 semver），供能力护照指纹/验证记录对齐。 */
-export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v1'
+export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v2'
+
+/** 宿主 MCP 服务侧可观测的客户端握手证据（由宿主经回调注入，驱动不直连宿主模块） */
+export interface AcpHostMcpHandshakeEvidence {
+  initializeSeen: boolean
+  toolsListSeen: boolean
+  lastToolNames?: readonly string[] | null
+  toolNamesCount?: number | null
+}
+
+/** 实测 agy 1.6.4 与内置 DSH 都在 session/new 返回前完成 initialize + tools/list；留 4s 有界宽限 */
+export const DEFAULT_HOST_MCP_HANDSHAKE_TIMEOUT_MS = 4_000
 
 const DSH_02_ACCEPTANCE_REF = 'docs/TK_MONEY_EMBEDDED_DSH_DSH_02_ACP_SUBAGENT_ACCEPTANCE.md'
 
@@ -291,7 +302,12 @@ export interface DshAcpSessionOptions {
   effort?: string | null
   /** 已落库的原生 sessionId；有则先 session/resume，失败再新开 */
   resumeSessionId?: string | null
-  /** 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral */
+  /**
+   * 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral。
+   * ACP 协议本身没有 ephemeral session 参数：本驱动不据此关闭原生会话落盘或跳过
+   * `session/resume`（resumeSessionId 存在时始终按原生续接保持对话上下文）；该值只记录进
+   * 会话日志作为宿主策略事实。原生会话在 Agent 自身存储中的存续由 Agent 协议决定。
+   */
   sessionPersistence?: SessionPersistenceMode
   logPath: string
   /**
@@ -301,6 +317,16 @@ export interface DshAcpSessionOptions {
    * 丢弃条目），空值请显式传 []。构造与授权、stdio 绝对路径等校验由调用方负责。
    */
   mcpServers?: readonly AcpMcpServer[]
+  /**
+   * 读取宿主 MCP 服务观测到的真实客户端握手证据（如 AdeMcpHost.readClientHandshake）。
+   * 传入 mcpServers 时，只有观测到该会话凭据完成 initialize 且已服务 tools/list 才把
+   * hostMcpStatus 置 'ready'；未提供回调或超时未观测到保持 'pending'，start 仍正常结算。
+   */
+  readHostMcpHandshake?: () => AcpHostMcpHandshakeEvidence | null
+  /** 宿主 MCP 握手证据的有界等待上限（默认 4000ms；0 = 只立即检查一次） */
+  hostMcpHandshakeTimeoutMs?: number
+  /** 测试可注入的轮询间隔（默认 25ms） */
+  hostMcpHandshakePollMs?: number
   onEvent?: (event: DshSessionEvent) => void
   /** 权限请求的决策；不传 = 一律 cancelled（保持现有执行器的行为） */
   onPermission?: (
@@ -698,9 +724,9 @@ export class DshAcpSession {
   /** prompt 的 signal 会发 session/cancel 并中止当前根回合（不停止后代） */
   readonly supportsTurnCancel = true
   /**
-   * 宿主 MCP（ADE）挂载状态（session-handle.ts 的 HostMcpAttachState）：带宿主声明开
-   * 会话并被接受是 'ready'；没带声明或按规格 §8.4 退让（去掉声明重试成功）后是 null。
-   * start 之前无从谈起，保持 null。
+   * 宿主 MCP（ADE）挂载状态（session-handle.ts 的 HostMcpAttachState）：带宿主声明的
+   * session/new|resume 被接受后先记 'pending'，核验到宿主观测的真实 MCP initialize +
+   * tools/list 证据后才转 'ready'；超时未观测到保持 'pending'；没带声明或按 §8.4 退挂后是 null。
    */
   private hostMcpStatusValue: HostMcpAttachState | null = null
 
@@ -730,7 +756,7 @@ export class DshAcpSession {
     return this.advertisedModelOffersValue
   }
 
-  /** 宿主 MCP（ADE）挂载状态的只读快照；只有把声明交给 Agent 并被接受才是 'ready' */
+  /** 宿主 MCP（ADE）挂载状态的只读快照；观测到真实 MCP 握手与工具列表证据才是 'ready' */
   get hostMcpStatus(): HostMcpAttachState | null {
     return this.hostMcpStatusValue
   }
@@ -1105,7 +1131,6 @@ export class DshAcpSession {
         this.hostMcpStatusValue = 'pending'
         try {
           const result = await this.request(method, { ...params, mcpServers })
-          this.hostMcpStatusValue = 'ready'
           return result
         } catch (error) {
           this.log(
@@ -1160,8 +1185,9 @@ export class DshAcpSession {
         throw new Error('DSH ACP session/new did not return a sessionId')
       }
       this.sessionIdValue = sessionId
+      await this.awaitHostMcpHandshakeEvidence()
       this.log(
-        `[${new Date().toISOString()}] [session] runtime=${this.runtimeId} id=${sessionId} resumed=${resumed} persistence=${this.opts.sessionPersistence ?? 'ephemeral'}\n`
+        `[${new Date().toISOString()}] [session] runtime=${this.runtimeId} id=${sessionId} resumed=${resumed} persistence=${this.opts.sessionPersistence ?? 'ephemeral'} hostMcp=${this.hostMcpStatusValue ?? 'none'}\n`
       )
 
       const configOptions = Array.isArray(session?.configOptions)
@@ -1856,6 +1882,48 @@ export class DshAcpSession {
       processExited: false,
       detail: `host-owned ACP process did not exit within ${timeoutMs}ms`
     }
+  }
+
+  /**
+   * 有界等待宿主 MCP 服务观测到本会话凭据的 initialize + tools/list 证据。
+   * 超时/无观测回调/宿主尚未连接一律保持 'pending'（不抛错、不把会话 start 打挂），
+   * 由 service 的 hostToolsAttachedNow 按 'ready' 门槛退信封模式。
+   */
+  private async awaitHostMcpHandshakeEvidence(): Promise<void> {
+    if (this.hostMcpStatusValue !== 'pending') return
+    const read = this.opts.readHostMcpHandshake
+    const hasEvidence = (evidence: AcpHostMcpHandshakeEvidence | null): boolean =>
+      Boolean(evidence?.initializeSeen && evidence.toolsListSeen && Array.isArray(evidence.lastToolNames))
+    const probe = (): AcpHostMcpHandshakeEvidence | null => {
+      try {
+        return read ? read() : null
+      } catch {
+        return null
+      }
+    }
+    if (!read) {
+      this.log(`[${new Date().toISOString()}] [mcp] no host handshake observer; hostMcpStatus=pending\n`)
+      return
+    }
+    const timeoutMs = Math.max(0, this.opts.hostMcpHandshakeTimeoutMs ?? DEFAULT_HOST_MCP_HANDSHAKE_TIMEOUT_MS)
+    const pollMs = Math.max(5, this.opts.hostMcpHandshakePollMs ?? 25)
+    const startedAt = Date.now()
+    for (;;) {
+      if (this.closed || this.hostMcpStatusValue !== 'pending') return
+      if (hasEvidence(probe())) {
+        this.hostMcpStatusValue = 'ready'
+        this.log(`[${new Date().toISOString()}] [mcp] host MCP initialize + tools/list observed; hostMcpStatus=ready\n`)
+        return
+      }
+      if (Date.now() - startedAt >= timeoutMs) break
+      const remaining = timeoutMs - (Date.now() - startedAt)
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(pollMs, Math.max(1, remaining)))
+      })
+    }
+    this.log(
+      `[${new Date().toISOString()}] [mcp] host MCP handshake evidence not observed within ${timeoutMs}ms; hostMcpStatus=pending\n`
+    )
   }
 
   private requestWithTimeout<T>(request: Promise<T>, timeoutMs: number, label: string): Promise<T> {

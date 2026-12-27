@@ -7,6 +7,7 @@ import { AgentSessionService } from '../agent-session/service'
 import { AdeStore } from '../db/store'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
 import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_WORKFLOW_TOOL_NAMES } from '../mcp/bot-tools'
+import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import {
   ACP_LAUNCH_PROFILES,
   DSH_ACP_SESSION_ADAPTER_VERSION,
@@ -149,7 +150,12 @@ process.on('SIGTERM', () => process.exit(0))
       logPath: join(makeTempDir('agy-log-'), 'mcp.log'),
       resumeSessionId: 'sess-stale',
       commandOverride: commandFor(script),
-      mcpServers: HOST_MCP_SERVERS
+      mcpServers: HOST_MCP_SERVERS,
+      readHostMcpHandshake: () => ({
+        initializeSeen: true,
+        toolsListSeen: true,
+        lastToolNames: ['ade_work_order_read']
+      })
     })
     try {
       await session.start()
@@ -360,17 +366,22 @@ describe('Antigravity session adapter fingerprint', () => {
           mcpToolNames: [
             ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
             ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
+            ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
             ...ADE_BOT_WORKFLOW_TOOL_NAMES
           ]
         })
       )
-      // 对照：显式 0 时工具面与改动前逐字相同（agy 与 mcode 仍共享同一份摘要）
+      // 对照：显式 0 时工具面不含 Workflow、含 Team 工具（agy 与 mcode 仍共享同一份摘要）
       process.env.ADE_WORKFLOW_KIT_TOOLS = '0'
       try {
         const off = service.sessionAdapterFingerprint('cli_agy')!
         expect(off.configDigest).toBe(
           sessionAdapterConfigDigest({
-            mcpToolNames: [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].map((tool) => tool.name)
+            mcpToolNames: [
+              ...ADE_MCP_TOOL_DEFINITIONS,
+              ...ADE_BOT_TOOL_DEFINITIONS,
+              ...TEAM_MCP_TOOL_DEFINITIONS
+            ].map((tool) => tool.name)
           })
         )
         expect(service.sessionAdapterFingerprint('cli_mcode')!.configDigest).toBe(off.configDigest)

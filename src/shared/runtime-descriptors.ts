@@ -18,6 +18,7 @@ export type RuntimeSessionAttachment = 'persistent' | 'resumable_cli' | 'none'
 export type RuntimeDriverKind =
   | 'acp'
   | 'codex_app_server'
+  | 'zcode_app_server'
   | 'resume_cli'
   | 'structured_cli'
   | 'builtin'
@@ -31,11 +32,11 @@ export type RuntimeDriverKind =
 export type RuntimeToolChannel = 'session' | 'thread_config' | 'sdk' | 'none'
 
 export interface RuntimeDescriptor {
-  /** persistent = resident process; resumable_cli = one process per message with CLI resume; none = no Agent session. */
+  /** persistent = resident process (ACP / Codex app-server / ZCode app-server); resumable_cli = legacy union member, currently unused; none = no Agent session. */
   readonly sessionAttachment: RuntimeSessionAttachment
   /** Which host driver protocol carries an Agent session for this Runtime. */
   readonly driverKind: RuntimeDriverKind
-  /** Display/derivation order for session-capable Runtimes (persistent first, then resumable). */
+  /** Display/derivation order for session-capable Runtimes. */
   readonly sessionOrder?: number
   /** How host tools are mounted onto this Runtime's session protocol. */
   readonly toolChannel: RuntimeToolChannel
@@ -63,9 +64,10 @@ export const RUNTIME_DESCRIPTORS = Object.freeze({
   cli_dsh: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 1, toolChannel: 'session' },
   cli_mcode: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 2, toolChannel: 'session' },
   cli_zcode: {
-    sessionAttachment: 'resumable_cli',
-    driverKind: 'resume_cli',
-    sessionOrder: 4,
+    sessionAttachment: 'persistent',
+    driverKind: 'zcode_app_server',
+    // 排在末尾以保持原 AGENT_SESSION_RUNTIMES / NATIVE_SESSION_RUNTIME_IDS 候选遍历顺序不变
+    sessionOrder: 7,
     toolChannel: 'none'
   },
   cli_kimi: {
@@ -108,11 +110,11 @@ export type SessionDriverRuntime = {
     : never
 }[RuntimeProviderId]
 
-export type ResumableCliRuntime = {
-  [K in RuntimeProviderId]: (typeof RUNTIME_DESCRIPTORS)[K]['sessionAttachment'] extends 'resumable_cli'
-    ? K
-    : never
-}[RuntimeProviderId]
+/**
+ * @deprecated 保留导出类型兼容旧调用方；生产已无 resumable_cli Runtime（ZCode 为常驻 zcode_app_server），
+ * `CLI_RESUME_RUNTIMES` 为空、`isResumableCliRuntime` 恒返回 false。
+ */
+export type ResumableCliRuntime = 'cli_zcode'
 
 function runtimesWithAttachment(
   ...attachments: readonly RuntimeSessionAttachment[]
@@ -126,17 +128,17 @@ function runtimesWithAttachment(
     )
 }
 
-/** Runtimes with a resident session process (ACP / Codex app-server). */
+/** Runtimes with a resident session process (ACP / Codex app-server / ZCode app-server). */
 export const SESSION_DRIVER_RUNTIMES: readonly SessionDriverRuntime[] = Object.freeze(
   runtimesWithAttachment('persistent') as SessionDriverRuntime[]
 )
 
-/** Runtimes whose CLI can resume a previous session one process per message. */
+/** Legacy empty set (kept exported for import compatibility; ZCode uses persistent app-server). */
 export const CLI_RESUME_RUNTIMES: readonly ResumableCliRuntime[] = Object.freeze(
   runtimesWithAttachment('resumable_cli') as ResumableCliRuntime[]
 )
 
-/** All Runtimes the Agent session service can open (resident + resumable CLI). */
+/** All Runtimes the Agent session service can open. */
 export const AGENT_SESSION_RUNTIMES: readonly RuntimeProviderId[] = Object.freeze([
   ...SESSION_DRIVER_RUNTIMES,
   ...CLI_RESUME_RUNTIMES
@@ -160,6 +162,7 @@ export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionD
   return (SESSION_DRIVER_RUNTIMES as readonly string[]).includes(runtimeId)
 }
 
+/** @deprecated Always false for current descriptors; kept so legacy imports compile. */
 export function isResumableCliRuntime(runtimeId: string): runtimeId is ResumableCliRuntime {
   return (CLI_RESUME_RUNTIMES as readonly string[]).includes(runtimeId)
 }

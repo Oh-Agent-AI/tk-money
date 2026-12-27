@@ -51,6 +51,7 @@ import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-ver
 import { AgentSessionService } from '../agent-session/service'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
 import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_WORKFLOW_TOOL_NAMES } from '../mcp/bot-tools'
+import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 
 // A3 经接口层触发真实的管家回合：引擎用假的 CLI 桩，不发起任何真实模型调用。
 const cliStub = vi.hoisted(() => ({
@@ -444,7 +445,7 @@ describe('E 任务卡评论不变量', () => {
     expect(SCHEMA_VERSION).toBe(61)
   })
 
-  it('E2 团队工具不进会话适配器指纹：configDigest 与不含团队工具的名单一致；公式对名单敏感', () => {
+  it('E2 团队工具纳入会话适配器指纹（G15）：configDigest 与含全部 TEAM_MCP_TOOL_DEFINITIONS 的名单一致', () => {
     const store = track(new AdeStore(':memory:'))
     seedVerifiedCodexObservation(store)
     const dir = mkdtempSync(join(tmpdir(), 'tk-comment-reach-e2-'))
@@ -458,10 +459,18 @@ describe('E 任务卡评论不变量', () => {
       ...ADE_BOT_WORKFLOW_TOOL_NAMES
     ]
     const withoutTeam = sessionAdapterConfigDigest({ mcpToolNames: hostNames })
-    expect(fingerprint!.configDigest).toBe(withoutTeam)
-    // 公式本身对名单敏感：把团队工具名加进种子会得到不同摘要——指纹不变说明名单里没有它
-    const withTeam = sessionAdapterConfigDigest({ mcpToolNames: [...hostNames, 'ade_task_discussion_read'] })
-    expect(withTeam).not.toBe(withoutTeam)
+    const withAllTeam = sessionAdapterConfigDigest({
+      mcpToolNames: [...hostNames, ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)]
+    })
+    expect(fingerprint!.configDigest).toBe(withAllTeam)
+    expect(withAllTeam).not.toBe(withoutTeam)
+    for (const teamTool of TEAM_MCP_TOOL_DEFINITIONS) {
+      expect(fingerprint).not.toBeNull()
+      const partialTeam = sessionAdapterConfigDigest({
+        mcpToolNames: [...hostNames, teamTool.name]
+      })
+      expect(fingerprint!.configDigest).not.toBe(partialTeam)
+    }
   })
 
   it('E3 其它事件仍受 10 分钟频控：刚处理过的项目上 task_failed 不带 force 地 drain 得到 rate_limited', async () => {

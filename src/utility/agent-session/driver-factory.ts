@@ -8,6 +8,11 @@ import {
   CodexAppServerSession,
   type CodexAppServerSessionOptions
 } from './codex-app-server-session'
+import {
+  ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
+  ZCodeAppServerSession,
+  type ZCodeAppServerSessionOptions
+} from './zcode-app-server-session'
 import type { AgentSessionHandle } from './session-handle'
 import {
   isSessionDriverRuntime,
@@ -30,7 +35,7 @@ export type SessionDriverOptions = DshAcpSessionOptions | CodexAppServerSessionO
  * REL-04（规格「管家动作化与 Agent 通道」§7.2）：宿主签发的 MCP 声明按描述表的
  * `toolChannel` 挂载——`session`（ACP 开会话/续接的请求里带 mcpServers）和
  * `thread_config`（Codex 写进 thread/start 的线程配置）都算支持，函数名保留（调用方多）。
- * 怎么挂由 buildSessionDriver 按通道分；`sdk` / `none` 与 zcode 的 resume 适配器不支持。
+ * 怎么挂由 buildSessionDriver 按通道分；`sdk` / `none`（含 zcode app-server）不挂宿主 MCP。
  */
 export function sessionDriverSupportsAdeMcp(runtimeId: string): boolean {
   const channel = runtimeToolChannel(runtimeId)
@@ -67,16 +72,22 @@ export function createSessionDriver(
     'ephemeral'
   if (driverKind === 'codex_app_server') {
     return new CodexAppServerSession({
-      ...options,
+      ...(options as CodexAppServerSessionOptions),
       sessionPersistence: persistence,
       threadPersistence: persistence
     })
   }
-  // DSH、MiniMax Code 与 Antigravity 共用 ACP 驱动；显式传运行时，启动参数与模型/强度下发按它区分
+  if (driverKind === 'zcode_app_server') {
+    return new ZCodeAppServerSession({
+      ...(options as unknown as ZCodeAppServerSessionOptions),
+      sessionPersistence: persistence
+    })
+  }
+  // DSH、MiniMax Code、Antigravity 与 Kimi 共用 ACP 驱动；显式传运行时，启动参数与模型/强度下发按它区分
   return new DshAcpSession({
     ...(options as DshAcpSessionOptions),
     sessionPersistence: persistence,
-    runtimeId: runtimeId as Exclude<SessionDriverRuntime, 'cli_codex'>
+    runtimeId: runtimeId as Exclude<SessionDriverRuntime, 'cli_codex' | 'cli_zcode'>
   })
 }
 
@@ -87,7 +98,8 @@ export function createSessionDriver(
  * contract; bump the driver constant when its behavior changes.
  */
 export function sessionAdapterVersion(runtimeId: SessionDriverRuntime): string {
-  return RUNTIME_DESCRIPTORS[runtimeId].driverKind === 'codex_app_server'
-    ? CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
-    : DSH_ACP_SESSION_ADAPTER_VERSION
+  const driverKind = RUNTIME_DESCRIPTORS[runtimeId].driverKind
+  if (driverKind === 'codex_app_server') return CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
+  if (driverKind === 'zcode_app_server') return ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
+  return DSH_ACP_SESSION_ADAPTER_VERSION
 }

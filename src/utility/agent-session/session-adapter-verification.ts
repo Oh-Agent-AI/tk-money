@@ -11,13 +11,14 @@
  * adapter fingerprint the host expects.
  *
  * What each fingerprint field comes from:
- * - runtime: the bound session-driver runtime (cli_dsh / cli_mcode / cli_agy / cli_codex).
+ * - runtime: the bound session-driver runtime (cli_dsh / cli_mcode / cli_agy / cli_codex /
+ *   cli_kimi / cli_zcode).
  * - adapterVersion: the driver contract constant (driver-factory.ts), never a CLI
  *   semver; the probe requires the driver's own passport to declare the same value.
  * - os: process.platform.
  * - configDigest: sha256 over the host-side session config that changes what a
- *   native session can do (whether the ADE MCP tool surface is attached, and its
- *   tool names).
+ *   native session can do (whether the ADE MCP tool surface is attached, its tool
+ *   names including Team tools and workflow-gated bot tools, and ZCode modelSelection).
  *
  * A verified row only says `native_session`: the adapter starts and ends a native
  * session under the production configuration. When that configuration declares the
@@ -121,9 +122,11 @@ export interface SessionAdapterVerification {
 
 /**
  * Canonical content whose sha256 is the session adapter configDigest (no secrets, no paths).
- * `cliResume` only participates when the fingerprint is for a resumable-CLI adapter
- * (model selection changes what such a session can do); omitting it keeps the digest
- * byte-identical for the resident-driver fingerprints recorded before REL-06 covered them.
+ * `cliResume` only participates when the fingerprint includes ZCode's model selection
+ * (model selection changes what a ZCode app-server session can do; field name kept for
+ * digest compatibility); omitting it keeps the digest byte-identical for resident ACP /
+ * Codex fingerprints. `mcpToolNames` is sorted internally, so caller order never changes
+ * the digest.
  */
 export function sessionAdapterConfigDigest(input: {
   mcpToolNames: readonly string[] | null
@@ -217,7 +220,7 @@ export async function verifyAndRecordSessionAdapter(
     return {
       status: 'not_applicable',
       result: 'unverified',
-      reason: `Runtime ${runtimeId} 不是可验证的会话适配器（常驻驱动 dsh/mcode/agy/codex 或已配置模型选择的 resumable CLI），没有可握手/可探测的适配器`,
+      reason: `Runtime ${runtimeId} 不是可验证的会话适配器（会话驱动 dsh/mcode/agy/kimi/codex/zcode），没有可握手/可探测的适配器`,
       observation: null,
       probe: null
     }

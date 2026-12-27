@@ -37,6 +37,7 @@ import {
 } from '../agent-session/session-adapter-verification'
 import { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES } from '../mcp/bot-tools'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import { runManagerTurn } from '../bot/manager-turn'
 import type { ManagerCallModel } from '../bot/manager-turn'
 import {
@@ -357,18 +358,19 @@ function sessionRows(store: AdeStore, runtimeId = 'cli_dsh') {
     .filter((row) => row.source === SESSION_ADAPTER_VERIFICATION_SOURCE)
 }
 
-/** 升级前口径的指纹摘要（工具名单不含四个 Workflow 管家工具）。 */
+/** 不含四个 Workflow 工具、但含 G15 团队工具的指纹摘要。 */
 function legacyDigest(): string {
   return sessionAdapterConfigDigest({
     mcpToolNames: [
       ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
-      ...ADE_BOT_TOOL_NAMES
+      ...ADE_BOT_TOOL_NAMES,
+      ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
     ]
   })
 }
 
 describe('B · 指纹与自动重新握手', () => {
-  it('B1 默认（工具开关打开）指纹含四个工作流工具；显式 0 时与改动前口径逐字相同', () => {
+  it('B1 默认（工具开关打开）指纹含四个工作流工具与团队工具；显式 0 时与无 Workflow 口径逐字相同', () => {
     delete process.env.ADE_WORKFLOW_KIT_TOOLS
     const on = sessionFixture({}, { mcpEnabled: true })
     const onFingerprint = fingerprintOf(on.service)
@@ -376,6 +378,7 @@ describe('B · 指纹与自动重新握手', () => {
       mcpToolNames: [
         ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
         ...ADE_BOT_TOOL_NAMES,
+        ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
         ...ADE_BOT_WORKFLOW_TOOL_NAMES
       ]
     }))

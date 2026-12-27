@@ -403,7 +403,12 @@ rl.on('line', (line) => {
       logPath,
       resumeSessionId: 'sess-mcp-stale',
       mcpServers,
-      commandOverride: commandFor(script)
+      commandOverride: commandFor(script),
+      readHostMcpHandshake: () => ({
+        initializeSeen: true,
+        toolsListSeen: true,
+        lastToolNames: ['ade_work_order_read']
+      })
     })
 
     try {
@@ -422,6 +427,7 @@ rl.on('line', (line) => {
       expect(captured[2].params.mcpServers).toEqual(captured[0].params.mcpServers)
       expect(JSON.stringify(mcpServers)).toBe(before)
       expect(session.hostMcpStatus).toBe('ready')
+      // 已观测到证据前未置 ready（回调在核验阶段才返回证据的场景另由单测覆盖）
       const log = readFileSync(logPath, 'utf-8')
       expect(log).toContain('[resume] failed: session not found; opening a new session')
     } finally {
@@ -714,4 +720,87 @@ rl.on('line', (line) => {
       }
     }
   }, 30_000)
+})
+
+
+describe('DshAcpSession hostMcpStatus 真实握手核验（G13）', () => {
+  const readyEvidence = {
+    initializeSeen: true,
+    toolsListSeen: true,
+    lastToolNames: ['ade_work_order_read', 'ade_team_list_members'],
+    toolNamesCount: 2
+  }
+
+  async function runWithScript(body: string, extraOptions: Record<string, unknown> = {}) {
+    const dir = makeTempDir('dsh-mcp-handshake-')
+    const script = join(dir, 'agent.mjs')
+    writeFileSync(script, `${PREAMBLE}\n${body}\n`, 'utf-8')
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script),
+      mcpServers: mcpServersFixture(),
+      hostMcpHandshakeTimeoutMs: 150,
+      hostMcpHandshakePollMs: 10,
+      ...extraOptions
+    })
+    try {
+      const started = await session.start()
+      return { session, statusAtReturn: session.hostMcpStatus, started }
+    } finally {
+      session.close()
+      await session.waitForExit(3_000)
+    }
+  }
+
+  const plainNewScript = `
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-mcp-pending', configOptions: [] } })
+  }
+})`
+
+  it('session/new 成功但未观测到真实 MCP 证据（无观测回调）→ 保持 pending，不谎报 ready', async () => {
+    const { statusAtReturn, started } = await runWithScript(plainNewScript)
+    expect(started.sessionId).toBe('sess-mcp-pending')
+    expect(statusAtReturn).toBe('pending')
+  })
+
+  it('只有 initialize 没有 tools/list → 有界超时后仍 pending，start 正常返回', async () => {
+    const startedAt = Date.now()
+    const { statusAtReturn } = await runWithScript(plainNewScript, {
+      readHostMcpHandshake: () => ({
+        initializeSeen: true,
+        toolsListSeen: false,
+        lastToolNames: null
+      })
+    })
+    expect(statusAtReturn).toBe('pending')
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(120)
+    expect(Date.now() - startedAt).toBeLessThan(3_000)
+  })
+
+  it('延迟到达的 initialize + tools/list 证据在有界宽限内被捕获 → ready', async () => {
+    let ready = false
+    setTimeout(() => {
+      ready = true
+    }, 40)
+    const { statusAtReturn } = await runWithScript(plainNewScript, {
+      readHostMcpHandshake: () => (ready ? readyEvidence : { initializeSeen: false, toolsListSeen: false })
+    })
+    expect(statusAtReturn).toBe('ready')
+  })
+
+  it('mcpServers 为空时不读握手回调，hostMcpStatus 恒为 null', async () => {
+    const { statusAtReturn } = await runWithScript(plainNewScript, {
+      mcpServers: [],
+      readHostMcpHandshake: () => {
+        throw new Error('should not read handshake observer without mcpServers')
+      }
+    })
+    expect(statusAtReturn).toBeNull()
+  })
 })

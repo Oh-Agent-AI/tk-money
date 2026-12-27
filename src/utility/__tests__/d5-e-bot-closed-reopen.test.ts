@@ -148,20 +148,33 @@ describe('默认管家（surface=bot）closed 会话跨重启复用', () => {
 import readline from 'node:readline'
 const rl = readline.createInterface({ input: process.stdin })
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
+async function performMcpHandshake(servers) {
+  const server = Array.isArray(servers) ? servers[0] : null
+  if (!server || server.type !== 'http') return
+  const headers = { 'Content-Type': 'application/json', ...Object.fromEntries((server.headers || []).map((h) => [h.name, h.value])) }
+  await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }) })
+  await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) })
+  await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) })
+}
+let chain = Promise.resolve()
 rl.on('line', (line) => {
+  chain = chain.then(async () => {
   const msg = JSON.parse(line)
   if (msg.method) appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
   if (msg.method === 'initialize') {
     send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
   } else if (msg.method === 'session/new') {
+    await performMcpHandshake(msg.params?.mcpServers)
     send({ id: msg.id, result: { sessionId: 'native-acp-bot-1', configOptions: [] } })
   } else if (msg.method === 'session/resume') {
+    await performMcpHandshake(msg.params?.mcpServers)
     send({ id: msg.id, result: { configOptions: [] } })
   } else if (msg.method === 'session/close') {
     send({ id: msg.id, result: {} })
   } else if (msg.id !== undefined) {
     send({ id: msg.id, result: {} })
   }
+  }).catch((err) => { process.stderr.write(String(err) + '\\n') })
 })
 `,
       'utf-8'
