@@ -42,8 +42,8 @@
 | `cli_agy` | `acp` | `session` | `DshAcpSession`（`cli_agy` profile） | ✅ 协议支持（通用模型字符串 profile） |
 | `cli_mcode` | `acp` | `session` | `DshAcpSession`（`cli_mcode` profile） | ❌ **不支持**（sidecar 返回 `capability_unsupported`，E2E 已断言） |
 | `cli_zcode` | `zcode_app_server` | `none` | `ZCodeAppServerSession` | ❌ **不支持**（ZCode 私有 app-server 协议，未迁入 AIE） |
-| `cli_claude`、`cli_gemini` | `structured_cli` | `none` | 一次性 `cli-runner` + `RuntimeInteractionSpec`（`src/shared/runtime-interaction/specs.ts`） | ❌ 非 AIE 会话模型（One-shot CLI 规格明确留宿主） |
-| `cli_mmx`、`local_builtin` | `builtin` | `none` | 内置执行器（`executor/`、媒体/视频组装等） | ❌ 与 AIE 无关，永不属会话驱动迁移范围 |
+| `cli_claude`、`cli_gemini`（及其他 runtime 的 One-shot 分支） | `structured_cli` | `none` | 一次性 `runStructuredCli` / `cli-runner` + `RuntimeInteractionSpec`（`src/shared/runtime-interaction/specs.ts` 覆盖 `cli_agy`/`cli_codex`/`cli_claude`/`cli_gemini`/`cli_mcode`/`cli_zcode` 6 个 runtime） | ❌ 非 AIE 常驻会话模型；上游允许**第一阶段**留 legacy，**M5 可选扩展**（见 §4.4） |
+| `cli_mmx`、`local_builtin` | `builtin` | `none` | 本地内置/媒体执行器（`video_assembly` 等，`execution.ts:1240` 明确 `not agents`） | ❌ 非 Agent 引擎，**永久归宿主职责**，不属于“legacy 残留” |
 
 **关键结论 1**：`SESSION_DRIVER_RUNTIMES` 有 6 个 runtime，但 AIE 目前只覆盖其中 **4 个**（Codex、DSH、Kimi、AGY）；`cli_mcode` 和 `cli_zcode` 没有任何 AIE 实现。因此“业务会话切 AIE”必须与“ZCode / mcode 迁移”分开立项，否则一切就断。
 
@@ -172,6 +172,41 @@
    - 对管家（`surface === 'bot'`）在 AIE 后端上发送需要查历史的问题，**真实模型发起 `ade_context_search`（及至少一次 `ade_context_read`）调用**，宿主 MCP 审计/调用记账表出现对应工具调用记录，回执内容包含预置的非公开测试标记文本；
    - 核对参数篡改/越权拒绝路径在 AIE `host/approval` 与宿主 MCP 入口复检下仍 fail-closed（MCP 工具调用不信任 sidecar 放行结论）；
    - 断言检索回执中的测试 token（MCP 凭据）不出现在 sidecar stderr、桥后事件或会话诊断日志里。
+
+
+### 4.4 One-shot CLI（`runStructuredCli` / `cli-runner`）在业务中的真实覆盖面与迁移选项
+
+这一节回答用户追问：“One-shot CLI 和 builtin 按上游规格保留不迁？”——分两层澄清：
+
+#### A. `builtin`（`local_builtin` / `cli_mmx`）：不是 legacy 会话代码，永久归宿主
+
+- `src/shared/execution.ts:1240` 注释原文：`local_builtin and the media runtime are not agents`（`local_builtin` 与媒体 runtime 不是 Agent）；`generic-agent.ts:386`、`task-executor.ts:427` 同规则排除 `local_builtin`/`cli_mmx` 作为绑定大脑 CLI。
+- `video_assembly` 等 `mode: 'builtin'` 任务（`execution.ts:1190`、`:1260`）是宿主本地确定性/媒体执行器，不调用外部 Agent CLI 会话协议。**它们留在 TK-Money 是正常职责划分，不是迁移没做完的 legacy。**
+
+#### B. One-shot CLI（`runStructuredCli` / `cli-runner`）：承载面远大于 `cli_claude`/`cli_gemini`
+
+上游原文核对：
+- §11（`:546`）：`One-shot CLI | 第一阶段继续由 legacy RuntimeInteractionSpec 承载`；`:854` 重复“**第一阶段**允许……One-shot CLI 继续由 legacy 承载”。
+- §6 架构图（`:123`）：画出了 `D4[One-shot CLI Adapter] → E4[Structured CLIs]`（未来 One-shot 在 AIE 里的正式位置）。
+- §14 M5（`:663`）：标题即为 `M5：按引擎扩展（ACP、其他 ACP 引擎、ZCode、One-shot CLI）`。**结论：上游把 One-shot 迁移安排在 M5 可选项，而不是排除在外。**
+
+TK-Money 当前代码中，`cli-runner.ts`（导出 `runStructuredCli`）在非测试代码里被 **15 个文件 import**，其中直接调用 `runStructuredCli` 的执行/业务路径有：
+- **任务执行主链路**：`src/utility/executor/generic-agent.ts:41、:647`——`generic_agent` 的 `runtimeMode === 'native_session'` 才走 `AgentSessionService` 常驻会话；`runtimeMode === 'inference'`（纯推理）走 `runStructuredCli`，`runtimeMode === 'workspace'`（受控工作区）走 `src/utility/executor/workspace-agent.ts:30` 的 `runWorkspaceAgent`（同样基于 `cli-runner`）。`task-executor.ts:62` 也直接 import `runStructuredCli`。
+- **规划与预览**：`src/utility/coordinator/planner.ts:101`（Plan preview / 规划阶段模型调用）。
+- **管家与对话的非会话分支**：`src/utility/bot/manager-runtime.ts:35`（`:736` 选 `runStructuredCli`）与 `src/utility/bot/conversation.ts:14`（`:526` 注释“其余情况照旧 runStructuredCli……没有会话驱动的运行时行为不变”；有会话驱动的 runtime 走 `bot/turn.ts` 的 `sessions.send`，而 `bot/turn.ts:14` 仍复用 `cli-runner` 的 `extractJsonValue` 解析约定）。
+- **探测与实测**：`src/utility/runtime/cli-detector.ts:12`（Runtime 真机可用性探测）、`member-delivery-live-test.ts:26`（成员交付实测）、`codex-workspace-adapter-probe.ts:43`（Codex 工作区适配器工具暴露探测）。
+
+**关键业务含义**：`runtimeMode` 取值是 `inference` / `workspace`（模型与契约可见，`execution-contract.ts:58-60`）加宿主专用的 `native_session`（对模型不可见、由宿主写入，`execution-contract.ts:62-69`）。因此，**只切 `AgentSessionService` 常驻会话到 AIE，只会把走 `native_session` 的任务和会话型对话切过去；所有 `inference`、`workspace` 任务 Run、Plan preview 以及无会话分支的管家调用，仍然 100% 跑在 legacy `cli-runner` 上。** 若用户的“业务 legacy 移除”包含这些执行面，必须单独处理 One-shot 这条腿。
+
+#### C. One-shot 迁移三个选项对比
+
+| 选项 | 做法 | 业务去 legacy 效果 | 风险 / 前置条件 |
+|---|---|---|---|
+| **O1：第一阶段只切常驻会话**（上游 §11 字面允许） | 只按 T1～T4 切 `AgentSessionService` 驱动；`cli-runner` / `RuntimeInteractionSpec` 原样保留 | 会话入口去 legacy，但任务 `inference`/`workspace` Run 与 Plan preview 仍全走 legacy | 最小；需向 CEO/运营明确解释“任务执行还有一半在 legacy CLI” |
+| **O2：宿主侧用 AIE 临时会话包装单回合（渐进替代 `runStructuredCli`）** | 在宿主 `cli-runner` 的外层契约（输入 schema、Zod 解析、`extractJsonValue`、预算/账本、`StructuredCliNotStartedError` 语义）不动的前提下，为支持 runtime 增加 AIE 执行分支：开一个 `ephemeral` AIE 会话 → 带 `outputSchema`/`effort` 发单轮 → 收到 `turn.completed` 后 `closeSession`（`tree_cleared`）回收进程树，再走宿主原 JSON 提取与校验 | 能把支持 runtime 的 `inference` 任务、Plan preview 和部分管家非会话回合从 legacy `cli-runner` spawn 状态机切到 AIE，**而不必在 AIE 协议里立刻造一整套 One-shot 新协议** | ①依赖 T1 补齐 `outputSchema`/`effort` 与 `usage`；②**`workspace`（写工作区文件）模式不能直接切**：AIE Codex 当前强制 `sandbox: 'read-only'`，写文件任务会被沙箱拦截；③各 runtime 的 One-shot 特有 argv（如 `agy` 的 `--mode plan`/`--json-schema`、`cli_claude` 的 stream-json control 协议）在会话模式下行为不同，必须按 runtime 单独做假引擎+真机输出契约一致性测试（`bot/structured-repair.ts`、格式修复率、JSON 提取率对比） |
+| **O3：按上游 M5 正式迁移 One-shot Adapter**（AIE 协议增加 `one-shot/run` 或 D4 adapter） | 在 AIE 内实现正式 One-shot Adapter，承接 `RuntimeInteractionSpec` 的 `buildArgs`、`schemaPolicy`、`promptDelivery`、`readOnlyPolicy`、`errorMatchers` 迁移版，宿主 `runStructuredCli` 退化为薄 RPC 调用 | 最符合上游 §6 D4 终态图与 M5 蓝图，覆盖全部 `RUNTIME_INTERACTION_SPECS` 分支 | 工作量最大；`workspace` 沙箱同样受 H1 门禁约束；需逐 runtime 过 M2/M4 子集与 §16 性能对照（One-shot 每次新建 vs 常驻热会话的延迟权衡必须实测） |
+
+> SPEC 推荐：**若目标聚焦“常驻会话 backend 去 legacy”，先按 O1 推进 T1～T4，同时立项 O2 作为 T2 之后消除任务执行 legacy 的主路径**（先做 Codex `inference` 与 Plan preview 的 O2 灰度对照）；`workspace` 模式在沙箱与 H1 验收完成前保留宿主受控工作区执行链。
 
 ---
 
@@ -314,7 +349,7 @@ Electron Utility 进程（TK-Money 宿主）
    - **R2-B**：业务切 AIE 并在门禁通过后**立即物理删除 `codex-app-server-session.ts` 等对应源码文件**（放弃代码级 legacy 回退，回滚只能靠 `git revert`/发版）。代价是需同时改写/归档 7 个 `CodexAppServerSession` 测试文件与 `service.ts` 类型引用。
    - 推荐先按 **R2-A** 完成切流与真机验收，再做 **R2-B** 的物理清理。
 2. **未迁移 runtime 的处理**：`cli_mcode`（ACP 但 AIE 未支持，本机也没装 `mcode`）和 `cli_zcode`（ZCode 协议未迁 AIE）在各自迁入 AIE 前**保留各自 legacy 会话驱动**（推荐），还是要求同步立项迁移这两个引擎再统一删 legacy？（注意规格 §11/§14 M5 也是按引擎分批迁的。）
-3. **One-shot 与内置执行器**：`cli-runner` / `RuntimeInteractionSpec`（`cli_claude`、`cli_gemini` 等一次性 CLI）和 `local_builtin`/`cli_mmx` **不属 AIE 会话 backend**，按上游迁移规格 §11 明确保留在 TK-Money（除非用户要求另立 One-shot 迁移规格）。
+3. **One-shot 与内置执行器的范围选择（上游口径已核对修正）**：上游迁移规格 §11（`:546`、`:854`）只规定 One-shot CLI **“第一阶段”**继续由 legacy `RuntimeInteractionSpec` 承载，§6 架构图里本来就画了 `D4[One-shot CLI Adapter]`，§14 **M5 标题（`:663`）明确把 `One-shot CLI` 列为后续扩展目标**——因此上游从未规定“永远不迁”。请在 **O1（第一阶段只切常驻会话，One-shot 暂留 legacy）/ O2（宿主侧用 AIE 临时会话包装单回合替代部分 `runStructuredCli`）/ O3（按上游 M5 在 AIE 正式新增 One-shot Adapter 迁移 `RuntimeInteractionSpec`）** 中选一个（对比见新增 §4.4）。`local_builtin` / `cli_mmx` 不是 One-shot CLI：上游与代码注释（`execution.ts:1240`）明确它们是本地/媒体内置执行器，**永久归宿主、不进 AIE**。
 4. **回退策略与上游 M4/M6 门禁的关系**：本计划直接以“用户授权切业务流”推进到 T2，但 T2 门禁内仍保留真机 S9 与 AC-14 H1 实测作为**放行门槛**（测试不过就不切 `cli_codex` 默认），不拿用户指令当作跳过安全实测的理由。回退只发生在首次 dispatch 前由宿主显式切换配置，运行中绝不跨 backend 重发。
 
 ---
