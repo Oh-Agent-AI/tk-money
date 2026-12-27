@@ -73,7 +73,6 @@ import { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES, type AdeBotToolHandler
 import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import { codexHomeDir, readCodexHostToolsConflict } from './codex-host-tools'
-import type { CodexAppServerSessionOptions } from './codex-app-server-session'
 import type {
   AgentDriverEvent,
   AgentDriverStage,
@@ -160,7 +159,7 @@ import type {
   AgentSessionHandle,
   HostMcpAttachState,
   SessionPersistenceMode
-} from './session-handle'
+, CodexSessionDriverOptions } from './session-handle'
 
 export type { OpenAgentSessionInput, AgentSessionEventRecord } from '../../shared/contracts'
 
@@ -3405,7 +3404,7 @@ export class AgentSessionService {
         )
       } as unknown as SessionDriverOptions
     } else if (runtimeToolChannel(input.runtimeId) === 'thread_config') {
-      const codexOptions: CodexAppServerSessionOptions = {
+      const codexOptions: CodexSessionDriverOptions = {
         ...base,
         sessionPersistence: persistence,
         threadPersistence: persistence
@@ -3512,7 +3511,7 @@ export class AgentSessionService {
       throw new Error('cli_zcode 尚未迁入 agent-interaction-ts，不能选择 agent-interaction-ts backend')
     }
     const isCodex = input.runtimeId === 'cli_codex'
-    const hostMcpServer = (driverOptions.hostMcpServer as CodexAppServerSessionOptions['hostMcpServer']) ?? null
+    const hostMcpServer = (driverOptions.hostMcpServer as CodexSessionDriverOptions['hostMcpServer']) ?? null
     const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
     const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
@@ -3550,7 +3549,7 @@ export class AgentSessionService {
    */
   private async attachCodexHostTools(
     input: { mcpSessionId: string; logPath: string },
-    options: CodexAppServerSessionOptions
+    options: CodexSessionDriverOptions
   ): Promise<boolean> {
     if (!this.mcpEnabled) return false
     if (readCodexHostToolsConflict()) {
@@ -3591,6 +3590,9 @@ export class AgentSessionService {
    * 任一项变化都视为未验证，需要重新握手。
    */
   private resolveSessionBackendForRuntime(runtimeId: string): 'legacy' | 'agent-interaction-ts' {
+    // T2-c：cli_codex 唯一生产会话驱动已切为 AIE sidecar（零 legacy 回退分支）；
+    // 测试隔离统一由 options.createSession 注入 mock 句柄承担（退场 SPEC §7）。
+    if (runtimeId === 'cli_codex') return 'agent-interaction-ts'
     const policy = this.options.agentInteraction
     if (!policy) return 'legacy'
     return policy.runtimeBackends?.[runtimeId] ?? policy.defaultBackend ?? 'legacy'

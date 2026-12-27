@@ -11,7 +11,7 @@ import {
 } from '../../shared/runtime-adapter-capability'
 import { authorizeWorkspaceTask } from '../../shared/workspace-task-authorization'
 import type { ToolSpec } from '../../shared/contracts'
-import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
+import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/legacy/codex-app-server-session'
 import { driverPermissionBindingFromAcpToolCall, driverPermissionBindingFromCodexApproval } from '../agent-session/permission-binding'
 import { resolveSessionCapabilityPassport, sessionSupportsTurnCancel } from '../agent-session/session-capabilities'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'

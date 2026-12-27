@@ -1,12 +1,13 @@
-import { redactEngineFailureText, redactRuntimeLog } from '../runtime/engine-failure-observer'
-import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
-import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
-import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from '../runtime/process-supervisor'
+import type { CodexSessionDriverOptions } from '../session-handle'
+import { redactEngineFailureText, redactRuntimeLog } from '../../runtime/engine-failure-observer'
+import { codexContractPrompt, requiresPromptSchema } from '../../runtime/codex-output'
+import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../../runtime/codex-errors'
+import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from '../../runtime/process-supervisor'
 import {
   attachEngineFailure,
   classifyEngineFailure,
   ensureEngineFailureAttached
-} from '../../shared/engine-failure'
+} from '../../../shared/engine-failure'
 
 function codexSessionAttachedError(error: Error): Error {
   return attachEngineFailure(
@@ -22,14 +23,14 @@ function codexSessionTurnError(rawMessage: string | null | undefined, fallback: 
   }
   return codexSessionAttachedError(new Error(detail))
 }
-import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from '../runtime/codex-version'
-export { parseCodexVersionFromUserAgent } from '../runtime/codex-version'
+import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from '../../runtime/codex-version'
+export { parseCodexVersionFromUserAgent } from '../../runtime/codex-version'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
-import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
-import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
+import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../../runtime/cli-detector'
+import type { AcpMcpHttpServer } from '../../runtime/dsh-acp-client'
 import {
   captureProcessTree,
   captureProcessTreeAsync,
@@ -38,28 +39,28 @@ import {
   waitForProcessTreeExit,
   type CaptureProcessTreeAsyncOptions,
   type ProcessTreeSnapshot
-} from '../runtime/run-controller'
+} from '../../runtime/run-controller'
 import {
   createStopTimeoutError,
   type AgentStopResult
-} from './stop-result'
-import type { AgentTurnUsage } from '../../shared/contracts'
-import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
+} from '../stop-result'
+import type { AgentTurnUsage } from '../../../shared/contracts'
+import { normalizeAgentTurnUsage } from '../../../shared/usage-ledger'
 import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot
-} from '../../shared/agent-capabilities'
-import { ADE_MCP_SERVER_NAME } from '../mcp/ade-mcp-credentials'
-import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from './driver-events'
-import { driverPermissionBindingFromCodexApproval } from './permission-binding'
-import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState, SessionPersistenceMode } from './session-handle'
+} from '../../../shared/agent-capabilities'
+import { ADE_MCP_SERVER_NAME } from '../../mcp/ade-mcp-credentials'
+import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from '../driver-events'
+import { driverPermissionBindingFromCodexApproval } from '../permission-binding'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState, SessionPersistenceMode } from '../session-handle'
 import {
   codexHostMcpStateOf,
   codexHostMcpStatusEntryOf,
   codexHostMcpVerdictOf,
   codexHostToolsThreadConfig,
   codexMcpToolCountOf
-} from './codex-host-tools'
+} from '../codex-host-tools'
 import {
   asRecord,
   asString,
@@ -72,6 +73,7 @@ import {
 } from './codex-app-server-protocol'
 
 /**
+ * 【LEGACY 隔离区】`cli_codex` 业务驱动已切换为 AIE sidecar，本类仅供 legacy 基线测试对照，T4 删除。
  * Codex 的常驻会话驱动：一个 `codex app-server` 进程对应一个线程（thread），
  * 每条消息一次 `turn/start`，事件走 JSON-RPC 通知（stdio，一行一条）。
  *
@@ -202,35 +204,7 @@ export function codexAppServerSessionCapabilitySnapshot(
   })
 }
 
-export interface CodexAppServerSessionOptions {
-  workDir: string
-  modelOverride?: string | null
-  effort?: string | null
-  /** 已落库的 thread id；有则先 thread/resume，失败再新开 */
-  resumeSessionId?: string | null
-  logPath: string
-  onEvent?: (event: AgentDriverEvent) => void
-  onPermission?: (
-    request: DshPermissionRequest
-  ) => Promise<DshPermissionDecision> | DshPermissionDecision
-  /** 测试注入：跳过 resolveCliCommand */
-  commandOverride?: ResolvedCommand
-  /** 通用宿主持久化策略；默认 ephemeral */
-  sessionPersistence?: SessionPersistenceMode
-  /** 兼容别名（优先读取 sessionPersistence）；默认 ephemeral */
-  threadPersistence?: CodexThreadPersistence
-  /**
-   * 宿主签发的 HTTP MCP 声明（规格 §7.2）：thread/start 和 thread/resume 都写进线程配置
-   * （2026-12-19 真机实测：续接带 config 会生效，MCP 服务收到新令牌，与 ACP 同路径）。
-   * 令牌只存在于内存里的这份配置；undefined = 不挂（同名冲突退让或未启用）。
-   */
-  hostMcpServer?: AcpMcpHttpServer | null
-  /**
-   * 线程建立后等宿主 MCP 就绪的上限（默认 8 秒；测试可注入更短值）。到上限仍在
-   * starting 时保持 pending——挂载失败不让 start 失败（规格 §8.4：不换通道，退信封模式）。
-   */
-  hostMcpSettleTimeoutMs?: number
-}
+export type CodexAppServerSessionOptions = CodexSessionDriverOptions
 
 export class CodexAppServerSession implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const

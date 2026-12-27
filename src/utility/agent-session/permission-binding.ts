@@ -6,7 +6,7 @@
  */
 
 import type { DriverPermissionActionBinding } from '../../shared/execution-authorization'
-import type { CodexApprovalMethod } from './codex-app-server-protocol'
+import type { CodexApprovalMethod } from './legacy/codex-app-server-protocol'
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)

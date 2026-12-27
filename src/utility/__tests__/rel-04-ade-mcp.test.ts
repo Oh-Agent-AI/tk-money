@@ -12,7 +12,7 @@ import type { WorkOrderProposalContent } from '../../shared/work-order-contracts
 import type { AcpMcpHttpServer, AcpMcpServer } from '../runtime/dsh-acp-client'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
-import type { CodexAppServerSessionOptions } from '../agent-session/codex-app-server-session'
+import type { CodexSessionDriverOptions as CodexAppServerSessionOptions } from '../agent-session/session-handle'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AdeStore } from '../db/store'

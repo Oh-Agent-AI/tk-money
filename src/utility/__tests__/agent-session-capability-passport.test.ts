@@ -14,7 +14,7 @@ import {
   CodexAppServerSession,
   codexAppServerSessionCapabilitySnapshot,
   CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
-} from '../agent-session/codex-app-server-session'
+} from '../agent-session/legacy/codex-app-server-session'
 import {
   CliResumeSession,
   cliResumeSessionCapabilitySnapshot,

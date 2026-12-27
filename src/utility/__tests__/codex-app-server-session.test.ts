@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
   CodexAppServerSession
-} from '../agent-session/codex-app-server-session'
+} from '../agent-session/legacy/codex-app-server-session'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
 import { resolveAgentCapability } from '../../shared/agent-capabilities'

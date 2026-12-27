@@ -8,7 +8,8 @@ import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import {
   ensureSessionAdapterVerified,
-  freshSessionAdapterVerification
+  freshSessionAdapterVerification,
+  sessionAdapterConfigDigest
 } from '../agent-session/session-adapter-verification'
 import {
   loadAgentInteractionLock,
@@ -134,7 +135,7 @@ rl.on('line', (line) => {
   return script
 }
 
-describe('T2-a AgentSessionService × AIE sidecar integration (default stays legacy, sidecar opt-in verified)', () => {
+describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP opt-in verified)', () => {
   it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env legacy', () => {
     expect(agentInteractionPolicyFromEnv({})).toBeUndefined()
     expect(agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: '  ' })).toBeUndefined()
@@ -145,7 +146,7 @@ describe('T2-a AgentSessionService × AIE sidecar integration (default stays leg
     })
   })
 
-  it('default fingerprint remains byte-identical to legacy, and options.createSession mock wins over sidecar policy', async () => {
+  it('cli_codex defaults to AIE fingerprint (even if policy asks for legacy), and options.createSession mock still wins', async () => {
     const dir = makeTempDir('t2a-default-')
     const store = new AdeStore(':memory:')
     let mockCalls = 0
@@ -164,18 +165,26 @@ describe('T2-a AgentSessionService × AIE sidecar integration (default stays leg
         mockCalls += 1
         return fakeHandle as never
       },
-      // 即便策略写了 sidecar，显式 createSession 注入也必须优先（保护全量测试隔离）
-      agentInteraction: { runtimeBackends: { cli_codex: 'agent-interaction-ts' } }
+      // 显式策略也无法把已切默认的 cli_codex 退回 legacy；createSession mock 注入仍必须优先（SPEC §7）
+      agentInteraction: { runtimeBackends: { cli_codex: 'legacy' } }
     })
     try {
       const defaultService = new AgentSessionService(store, { dataDir: dir, createSession: () => fakeHandle as never })
-      const legacyOnly = new AgentSessionService(store, { dataDir: dir, createSession: () => fakeHandle as never })
-      expect(defaultService.sessionAdapterFingerprint('cli_codex')).toEqual(legacyOnly.sessionAdapterFingerprint('cli_codex'))
-      expect(defaultService.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(sessionAdapterVersion('cli_codex'))
-      // 显式配置 sidecar policy 时指纹变为 sidecar 指纹，但 createSession mock 注入仍优先于真正 sidecar 进程
+      const forcedLegacyPolicy = new AgentSessionService(store, {
+        dataDir: dir,
+        createSession: () => fakeHandle as never,
+        agentInteraction: { defaultBackend: 'legacy', runtimeBackends: { cli_codex: 'legacy' } }
+      })
+      const defaultFp = defaultService.sessionAdapterFingerprint('cli_codex')!
+      expect(defaultFp.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+      expect(defaultFp.adapterVersion).toBe(sessionAdapterVersion('cli_codex'))
+      // cli_codex 已切唯一生产驱动，指纹不受 legacy 策略字段影响（零运行时回退开关）
+      expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_codex')).toEqual(defaultFp)
+      // 未切 runtime（如 cli_kimi）仍保持 legacy 指纹与版本
+      expect(defaultService.sessionAdapterFingerprint('cli_kimi')!.adapterVersion).toBe(sessionAdapterVersion('cli_kimi', 'legacy'))
       expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       defaultService.closeAll()
-      legacyOnly.closeAll()
+      forcedLegacyPolicy.closeAll()
       expect(mockCalls).toBe(0)
 
       // 实际构建一次驱动验证 mock 被调用且不会走 sidecar
@@ -203,8 +212,8 @@ describe('T2-a AgentSessionService × AIE sidecar integration (default stays leg
       const sidecarService = new AgentSessionService(store, {
         dataDir: dir,
         mcpEnabled: true,
+        // 不传 runtimeBackends：直接验证 cli_codex 业务默认即 AIE sidecar
         agentInteraction: {
-          runtimeBackends: { cli_codex: 'agent-interaction-ts' },
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
@@ -213,14 +222,16 @@ describe('T2-a AgentSessionService × AIE sidecar integration (default stays leg
           }
         }
       })
-      const legacyService = new AgentSessionService(store, { dataDir: dir, createSession: () => ({} as never) })
 
       try {
         const sidecarFp = sidecarService.sessionAdapterFingerprint('cli_codex')!
-        const legacyFp = legacyService.sessionAdapterFingerprint('cli_codex')!
         expect(sidecarFp.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
-        expect(sidecarFp.adapterVersion).not.toBe(legacyFp.adapterVersion)
-        expect(sidecarFp.configDigest).not.toBe(legacyFp.configDigest)
+        // 模拟历史 legacy verified 记录键（旧 adapterVersion + 旧 configDigest）：绝不能命中 sidecar 的验证结果
+        const historicalLegacyFp = {
+          ...sidecarFp,
+          adapterVersion: 'codex-app-server-session/v3',
+          configDigest: sessionAdapterConfigDigest({ mcpToolNames: null })
+        }
 
         // 真 verifyAdapter：驱动构造与业务完全一致（真实签发宿主 MCP token），走真实 0.6.0 sidecar
         const probe = await sidecarService.verifyAdapter('cli_codex', { timeoutMs: 20_000 })
@@ -245,7 +256,7 @@ describe('T2-a AgentSessionService × AIE sidecar integration (default stays leg
         expect(verification.result).toBe('verified')
         const foundSidecar = freshSessionAdapterVerification(store, sidecarFp, Date.now())
         expect(foundSidecar?.result).toBe('verified')
-        expect(freshSessionAdapterVerification(store, legacyFp, Date.now())).toBeNull()
+        expect(freshSessionAdapterVerification(store, historicalLegacyFp, Date.now())).toBeNull()
 
         // 真实业务会话 open + send + closeSession 走 AIE sidecar（假引擎日志核对 turn/start 确实到达）
         const project = store.createProject({ name: 'AIE Codex 业务会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
@@ -261,8 +272,7 @@ describe('T2-a AgentSessionService × AIE sidecar integration (default stays leg
         await sidecarService.closeSession(session.id, { timeoutMs: 6_000 })
       } finally {
         await sidecarService.closeAllAndWait(6_000)
-        legacyService.closeAll()
-        store.close()
+                store.close()
       }
     },
     60_000

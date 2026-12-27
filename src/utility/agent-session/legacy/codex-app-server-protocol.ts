@@ -1,4 +1,4 @@
-import type { AgentDriverEvent } from './driver-events'
+import type { AgentDriverEvent } from '../driver-events'
 
 /**
  * Codex app-server 的协议消息与条目类型（JSON-RPC 2.0 over stdio，一行一条）。

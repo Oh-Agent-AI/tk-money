@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   CodexAppServerSession
-} from '../agent-session/codex-app-server-session'
+} from '../agent-session/legacy/codex-app-server-session'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
 import type { AgentPromptOptions, AgentPromptResult, HostMcpAttachState } from '../agent-session/session-handle'
 import { mustHoldResourcesForRunStop, type AgentStopResult } from '../agent-session/stop-result'

@@ -54,7 +54,8 @@ function resolveLockedSidecarEntry(): string | null {
 }
 
 const SIDECAR_ENTRY = resolveLockedSidecarEntry()
-const LOCKED_BUNDLE_NAME = loadAgentInteractionLock(join(findRepoRoot(), 'packaging/agent-interaction-lock.json')).entryFile
+const LOCK = loadAgentInteractionLock(join(findRepoRoot(), 'packaging/agent-interaction-lock.json'))
+const LOCKED_BUNDLE_NAME = LOCK.entryFile
 
 interface PsRow { pid: number; ppid: number; args: string }
 function listProcesses(): PsRow[] {
@@ -108,8 +109,8 @@ describe.sequential('T2-b real-machine gates: AgentSessionService on AIE sidecar
       const service = new AgentSessionService(store, {
         dataDir,
         mcpEnabled: true,
+        // T2-c 后不传任何 backend 策略，直接验证生产默认路径；processManagerOptions 仅固定锁定 entry 与 codex 路径
         agentInteraction: {
-          runtimeBackends: { cli_codex: 'agent-interaction-ts' },
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
@@ -239,8 +240,8 @@ describe.sequential('T2-b real-machine gates: AgentSessionService on AIE sidecar
       const service = new AgentSessionService(store, {
         dataDir,
         mcpEnabled: true,
+        // T2-c 后不传任何 backend 策略，直接验证生产默认路径；processManagerOptions 仅固定锁定 entry 与 codex 路径
         agentInteraction: {
-          runtimeBackends: { cli_codex: 'agent-interaction-ts' },
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
@@ -362,8 +363,8 @@ describe.sequential('T2-b real-machine gates: AgentSessionService on AIE sidecar
       const service = new AgentSessionService(store, {
         dataDir,
         mcpEnabled: true,
+        // T2-c 后不传任何 backend 策略，直接验证生产默认路径；processManagerOptions 仅固定锁定 entry 与 codex 路径
         agentInteraction: {
-          runtimeBackends: { cli_codex: 'agent-interaction-ts' },
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,

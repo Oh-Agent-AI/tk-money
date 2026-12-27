@@ -11,7 +11,7 @@ import {
 import type { AgentSession, Task } from '../../shared/contracts'
 import { genericDocumentExecution } from '../../shared/execution'
 import { CODEX_WORKSPACE_ADAPTER_VERSION } from '../../shared/runtime-adapter-capability'
-import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
+import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/legacy/codex-app-server-session'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
 import { AgentSessionService } from '../agent-session/service'

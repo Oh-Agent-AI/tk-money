@@ -1,7 +1,7 @@
 # TK-Money 业务 Legacy 退场与 AIE 切换规格 V1.1
 
 > **正文版本**：V1.1（2026-12-27 增补“业务层/引擎层分维护、接入新 Agent 在引擎层插件化适配”架构契约，含 AIE 核心去 `runtimeId` 分支重构）  
-> 状态：**实施中**——T1（薄层通用驱动/护照/`RuntimePlugin` 分维护契约）、T2-a（`AgentSessionService` 接入 sidecar 策略路由、指纹隔离，默认 `legacy`）已完成；T2-b（`cli_codex` 隔离真模型冒烟、管家真实调 `ade_context_search`、AC-14 H1 shell 隔离、真实 Electron S9 九项含回放）已实测通过，验证记录见 [`AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md`](./AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md)；T2-c（切业务默认、legacy 隔离区与物理删除）尚未执行。  
+> 状态：**实施中**——T1（薄层通用驱动/护照/`RuntimePlugin` 分维护契约）、T2-a（`AgentSessionService` 接入 sidecar 策略路由、指纹隔离）、T2-b（`cli_codex` 隔离真模型冒烟、管家真实调 `ade_context_search`、AC-14 H1 shell 隔离、真实 Electron S9 九项含回放，已全量 `pnpm test` 绿并推送 `c4fe338`）均已完成（验证记录：[`AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md`](./AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md)）。T2-c 代码改动已落地（`cli_codex` 生产恒走 AIE 零回退、`codex-app-server-session`/`protocol` 移入 `legacy/` 隔离区并建台账与 `check-legacy-boundary` 守卫，补充取消与 MCP 每调用鉴权真机实测已过），验证记录见 [`AGENT_INTERACTION_T2C_SWITCH_AND_QUARANTINE_VERIFICATION.md`](./AGENT_INTERACTION_T2C_SWITCH_AND_QUARANTINE_VERIFICATION.md)；切默认后全量 `pnpm test` 已全绿（427 文件过 / 7 跳过，4381 测试过 / 15 跳过，0 失败）。T3（ACP 逐 runtime 切）与 T4（观察期后物理删文件）未执行。  
 > 日期：2026-12-27  
 > TK-Money worktree：`feat/engine-interaction-v0.2-phase2`（本规格基线 `f98eb0f`；实施后续提交见分支 log）  
 > 关联引擎仓：`agent-interaction-engine` `agent-interaction-ts@0.6.4`（HEAD `9fc2f6d221bedec9211c7d5f00d9f0a80ba85f55`，CI run `52119709344` `success`，线协议仍为 `agent-interaction/v1`）  
@@ -369,8 +369,9 @@ export interface RuntimePlugin {
 
 ### 阶段 T2：`cli_codex` 业务唯一驱动切到 AIE（零静默回退）并真机验收
 
-> 执行顺序实际落地为三个子步：**T2-a** 在 `service.ts` `buildSessionDriver` 接入策略路由（默认仍 `legacy`，`createSession` mock 优先级最高，指纹按 backend 隔离）——已完成并验证；**T2-b** 在默认不切的前提下，用显式 `agentInteraction.runtimeBackends` 或 `TK_MONEY_AGENT_INTERACTION_RUNTIMES` 在隔离项目跑真模型与 S9/AC-14 门禁——已实测通过（见 `AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md`），全量 `pnpm test` 为其最后一道门禁；**T2-c** 在 T2-b 全过后才把 `cli_codex` 业务默认切到 `agent-interaction-ts`（零静默 legacy 回退），并进入隔离区与物理清理流程。  
-> T2-b 已覆盖：AIE `verifyAdapter`、私聊多轮记忆与原生/契约 schema、原生 MCP `ade_context_search` 调用（含宿主放行审计）、S9 成员派工/失败/替补交付/核验全链（含结构化 `model_unavailable`）、AC-14 H1 原生 shell 读写隔离、真实 token `usage`。T2-b 未单独用真模型逐项重复跑：显式工具审批「允许/拒绝各一次」与 Stop Run 取消确认的专项脚本（对应语义已由 AC-13 H5-1/H5-6/H5-9 在 sidecar 参数化测试中覆盖并通过）；在 T2-c 切默认前或随 T2-c 首轮验收补齐复测。
+> 执行顺序实际落地为三个子步：**T2-a** 在 `service.ts` `buildSessionDriver` 接入策略路由（默认仍 `legacy`，`createSession` mock 优先级最高，指纹按 backend 隔离）——已完成并验证；**T2-b** 在默认不切的前提下，用显式策略或 `TK_MONEY_AGENT_INTERACTION_RUNTIMES` 在隔离项目跑真模型与 S9/AC-14 门禁——已实测通过且全量 `pnpm test` 绿（见 `AGENT_INTERACTION_T2B_REAL_GATE_VERIFICATION.md`，推送至 `c4fe338`）；**T2-c** 已将 `cli_codex` 业务默认切为 AIE 唯一生产会话驱动（`resolveSessionBackendForRuntime` 对 `cli_codex` 恒返回 AIE，忽略 legacy 策略值；`createSessionDriver('cli_codex')` 抛错；仅 `options.createSession` 测试 mock 优先），并把 `codex-app-server-session.ts` / `codex-app-server-protocol.ts` 移入 `legacy/` 隔离区、挂 `legacy/README.md` 台账与 `scripts/check-legacy-boundary.mjs` 守卫（接入 `pnpm test` 前置）。详见 `AGENT_INTERACTION_T2C_SWITCH_AND_QUARANTINE_VERIFICATION.md`。  
+> T2-b 已覆盖：AIE `verifyAdapter`、私聊多轮记忆与原生/契约 schema、原生 MCP `ade_context_search` 调用（含宿主放行审计）、S9 成员派工/失败/替补交付/核验全链（含结构化 `model_unavailable`）、AC-14 H1 原生 shell 读写隔离、真实 token `usage`。  
+> T2-c 补充实测已覆盖：宿主 `AbortSignal` 中途取消（`stopReason: 'cancelled'`、`closeSession` 确认、0 残留 app-server 进程）与 H1 下的双层工具控制（原生沙箱允许 cwd 内读/拒绝越界读写 + 宿主 MCP 活动回合内同一令牌只读工具放行 / bot-only 工具 `code:'forbidden'` 拒绝并写 `blocked` 审计 / 假 Bearer HTTP 401）。物理删除 `legacy/` 文件属于 T4 里程碑。
 
 - `service.ts` 的 `buildSessionDriver` 在切默认后仅对 `cli_codex` 构造 `AgentInteractionSessionDriver`（`legacy` 类源码进入 `legacy/` 隔离区直至 T4 删除，业务代码无静默回退分支）。
 - `service.ts` 的 `buildSessionDriver` 仍复用同一 `attachCodexHostTools`（签发 `hostMcpServer`）与 `onPermission` 回调，确保 REL-04 令牌重签与审批回调口径完全不变。

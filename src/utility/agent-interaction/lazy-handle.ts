@@ -16,7 +16,7 @@ import {
 import type { AgentInteractionProcessManagerOptions } from './process-manager'
 
 export interface AgentInteractionServiceBackendOptions {
-  /** 默认 backend 仍为 'legacy'；只有显式 policy 指定才走 sidecar */
+  /** `cli_codex` 已固定走 sidecar（不受此项控制）；其余待迁 runtime 默认 'legacy'，显式 policy 可指定 sidecar */
   defaultBackend?: 'legacy' | 'agent-interaction-ts'
   runtimeBackends?: Record<string, 'legacy' | 'agent-interaction-ts'>
   /** sidecar 进程参数（entryPath / codexExecutable / extraEnv 等） */
@@ -26,7 +26,7 @@ export interface AgentInteractionServiceBackendOptions {
 /**
  * 从环境变量解析显式 AIE runtime 路由（用于隔离验收与灰度配置）：
  * TK_MONEY_AGENT_INTERACTION_RUNTIMES="cli_codex,cli_kimi" → 这些 runtime 走 AIE，其余仍为 legacy。
- * 未设置或空串返回 undefined，保持业务默认 legacy 不变。
+ * 未设置或空串返回 undefined（`cli_codex` 默认仍为 AIE sidecar，其它 runtime 默认 legacy）。
  */
 export function agentInteractionPolicyFromEnv(
   env: NodeJS.ProcessEnv = process.env
