@@ -11,9 +11,11 @@ import { freshSessionAdapterVerification, ensureSessionAdapterVerified } from '.
 const target = process.env.ADE_REAL_D5E_ACCEPTANCE
 const resources: Array<() => Promise<void> | void> = []
 
-afterAll(async () => {
-  for (const dispose of resources.reverse()) await dispose()
-})
+async function disposeResources(): Promise<void> {
+  while (resources.length) await resources.pop()!()
+}
+
+afterAll(disposeResources)
 
 function makeService(store: AdeStore, dataDir: string): AgentSessionService {
   const service = new AgentSessionService(store, { dataDir })
@@ -62,8 +64,7 @@ describe.skipIf(target !== 'codex')('D5-E real Codex persistent direct conversat
     }
     const nativeBefore = store.getAgentSession(opened.session!.id)?.nativeSessionId
     expect(nativeBefore).toBeTruthy()
-    await service.closeAllAndWait(500)
-    store.close()
+    await disposeResources()
 
     const reopenedStore = new AdeStore(dbPath, dataDir)
     resources.push(() => reopenedStore.close())
@@ -79,7 +80,7 @@ describe.skipIf(target !== 'codex')('D5-E real Codex persistent direct conversat
     if (second.sendState !== 'completed') throw new Error(second.message)
     expect(second.text).toContain(token)
     console.log(JSON.stringify({
-      runtime: 'codex-cli 0.178.0', continuity: resumed.continuity.continuityMode,
+      runtime: 'cli_codex', continuity: resumed.continuity.continuityMode,
       adeSessionId: resumed.session!.id, nativeIdMatched: resumed.session?.nativeSessionId === nativeBefore,
       tokenRoundTrip: true, modelUsed: second.modelUsed ?? null
     }))
