@@ -1,6 +1,6 @@
 # TK-Money 业务 Legacy 退场与 AIE 切换规格 V1.1
 
-> **正文版本**：V1.1（2026-12-27 按用户“历史代码彻底清理干净、架构更干净”的目标修订：确立物理清理终态、legacy 隔离区管理与架构边界守卫）  
+> **正文版本**：V1.1（2026-12-27 增补“业务层/引擎层分维护、接入新 Agent 在引擎层插件化适配”架构契约，含 AIE 核心去 `runtimeId` 分支重构）  
 > 状态：研究分析与实施规格（**本文件只做代码调研与方案定义，本批次未改动任何 `src/` 代码**）  
 > 日期：2026-12-27  
 > TK-Money worktree：`feat/engine-interaction-v0.2-phase2`（基线 `f98eb0f`）  
@@ -287,6 +287,62 @@ Electron Utility 进程（TK-Money 宿主）
 | `packaging/agent-interaction-lock.json` | 更新 | 锁新版本 bundle SHA-256 与 schema SHA-256；`scripts/stage-agent-interaction.mjs` 不变 |
 | `src/utility/agent-interaction/contracts` 与 `src/shared/agent-interaction-contracts.ts` | 同步 | schema 字段与来源 commit/哈希同步 |
 
+
+### 5.4 业务层 / 引擎层分维护与“接入新 Agent 只在引擎层适配”的落地架构
+
+用户确认架构方向：**后续业务层（TK-Money）和引擎层（AIE）分开维护；接入更多 Agent 在引擎层做适配。** 这正是上游迁移规格 §6.3（Adapter 职责只含 launch profile、wire 协议、请求/响应翻译、事件翻译、特有错误 matcher、能力声明）与 §11（“公共核心不得出现 `if runtimeId === 'cli_codex'` 形式的业务分支。协议差异应位于 adapter 和显式 capabilities”）的本意。
+
+#### A. 现状自查：AIE `0.5.0` 核心层还残留 runtime 硬编码分支（T1 必须收敛）
+
+诚实核对当前已推送的引擎代码：`SidecarSessionManager` 与 `SidecarServer` 里存在 `SUPPORTED_SIDECAR_ACP_RUNTIMES` 硬编码集合、`open`/`recover` 里按 `runtimeId` 字符串判断分支、`toCodexMcpServers` vs `openAcp` 专用分支，以及 `server.ts` 里分别为 Kimi/AGY 手写 `AGENT_INTERACTION_KIMI_EXECUTABLE` / `AGENT_INTERACTION_AGY_EXECUTABLE` 环境变量解析函数。**照这个结构，每加一个新引擎都要改 sidecar 核心好几个文件，违背分维护目标。** 因此在 T1 把 AIE sidecar 核心重构为**插件注册表分发**：
+
+```ts
+// 引擎仓 ts/src/runtime-plugin.ts（核心通用接口；业务核心不含任何具体 runtime 名称）
+export interface RuntimePlugin {
+  readonly runtimeId: string                     // 例如 'cli_codex'、'cli_kimi'、未来新引擎 id
+  readonly family: 'codex_app_server' | 'acp'     // 传输协议族，核心只按 family 管公共生命周期
+  readonly binaryName: string                    // 默认 CLI 名（宿主可覆盖 launch）
+  readonly defaultArgs: string[]                 // 例如 ['app-server'] 或 ['acp']
+  readonly mcpChannel: 'thread_config' | 'session' | 'none'
+  readonly modelStrategy: 'codex' | 'dsh-tuple' | 'generic-string'
+  readonly effortOptionIds: readonly string[]
+  readonly defaultFallbackModel: string | null
+  readonly envKeyPrefix: string                  // 兼容单引擎 env 前缀，如 AGENT_INTERACTION_KIMI
+  capabilities(coreVersion: string, adapterVersion: string): RuntimeCapabilitiesDescriptor
+}
+```
+
+- 在引擎仓建 `ts/src/adapters/<engine>/profile.ts`（每个引擎一个自包含目录，放 profile、launch/config 构造、特有错误 matcher）和 `ts/src/adapters/registry.ts`（唯一注册处，聚合所有内置插件）。
+- `SidecarSessionManager` 持有 `Map<string, RuntimePlugin>`，会话记录存 `runtimeId`/`family`：`open`/`send`/`cancel`/`close`/`recover`/`processStop` 统一按 `family` 路由到 Codex 族适配器或 ACP 族适配器（两个族适配器实现统一内部接口 `SessionBackendAdapter`），`initialize` 的 `capabilities.runtimes` 与 `runtime/capabilities` 由注册表 `map` 动态生成。**核心代码里不再出现 `cli_codex`/`cli_kimi` 字面量 if 分支**（可加一条引擎仓单测断言 `session-manager.ts`/`server.ts` 源码不含具体 runtimeId 字面量比较，防回潮）。
+
+#### B. H1 统一启动描述（去掉按引擎新增 env 解析函数的膨胀）
+
+- 新增单一宿主启动环境变量 **`AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON`**：JSON 对象，键为 `runtimeId`，值为 `{ executable: string, args: string[], env?: Record<string,string>, envPolicy?: 'inherit'|'isolated' }`（zod 严格校验非空 executable/args 字符串数组，拒绝 `NODE_OPTIONS` 注入风险由 `envPolicy: 'isolated'` 默认白名单兜底）。
+- 宿主 `process-manager` / `runtime-host` 统一从 TK-Money 自己的 `cli-detector` 解析各 runtime 可执行文件路径与 Node 前缀参数后，一次打包进这个 JSON 传给 sidecar。`resolveXxxLaunchSpecFromEnv` 专属函数收敛为一个通用 `resolveRuntimeLaunchesFromEnv()`；旧单引擎 env 变量仅作向后兼容回退读取。`session/open` 会话参数里依然**绝不接收** `executable`/`launchSpec`（H1 底线不变）。
+
+#### C. 业务层通用驱动去方言化（TK-Money 不再写任何引擎专用会话类）
+
+- TK-Money 的 `AgentInteractionSessionDriver` 改造为**完全 runtime 无关的通用 AIE 协议驱动**：
+  - 启动时从 sidecar `initialize`（或 `runtime/capabilities`）缓存的能力描述读取该 runtime 的 `sandboxModes`、`steer`、`models`、`nativeApprovalInterceptable`、`resumeProofSupported`、`mcpChannel`、`structuredOutput` 等能力位，不在宿主代码里写死“Codex 怎样、Kimi 怎样”；
+  - MCP 挂载按能力位 `mcpChannel` 适配：`thread_config` 传 `hostMcpServers` 由 sidecar 核工具列表，`session` 传 `hostMcpServers` 且经 `host/mcp/handshake` 桥核握手证据；
+  - `driver-factory.ts` 对走 AIE backend 的所有 runtime **只构造这一个通用驱动类**。业务主干不再出现按引擎 new 不同会话类的代码。
+
+#### D. 新增一个 Agent 的标准操作流程（两仓分维护契约）
+
+明确两类场景，对“业务层零改动”给出诚实边界：
+
+1. **场景一：某现有 runtime 换 AIE 承载，或扩展 AIE 已支持的引擎版本/参数**
+   - **TK-Money 会话代码零改动**：业务只通过 `lock` 文件升级 AIE bundle 版本与 SHA-256，跑 TK-Money 侧协议兼容测试（对锁定 bundle 跑参数化用例）即可发布。AIE 仓内部独立改 adapter、跑引擎仓 CI 发版。
+2. **场景二：接入一个全新的 Agent 引擎（新 `runtimeId`）**
+   - **引擎仓（AIE）**：新增 `ts/src/adapters/<engine>/`（profile、launch/model/effort 翻译、错误 matcher、能力声明）+ 在 `adapters/registry.ts` 注册一行 + 新增假引擎 fixture 与 adapter/conformance 测试 + 声明 `capabilities`（含 H1 沙箱、原生审批可拦截、resumeProof、steer、models 等）→ 独立过引擎 CI 与真机冒烟发布。**不触碰 TK-Money 业务代码。**
+   - **业务仓（TK-Money）**：只在**声明式产品描述表**里登记产品元数据（`src/shared/runtime-descriptors.ts` 与 `src/shared/runtime-cli-descriptors.ts`：runtimeId、中文显示名、安装器来源、`driverKind`/`sessionAttachment`/`toolChannel` 标为走 AIE 的声明、模型目录项若需要静态兜底则填 `agent-model-catalog.ts`）——**不写新的会话类、不写 wire RPC 解析、不写进程 spawn 状态机**。宿主通用驱动与 `runtime-host` 自动按 `runtimeId` 接通 AIE。
+   - 若新 Agent 只是用户本机自定义命令、无需内置进产品目录，后续还可以再开放“宿主自定义 ACP 命令配置项”经 `AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON` 下发——连描述表都不用改（这是可选后续能力，不在本轮范围）。
+
+#### E. 独立版本与兼容承诺
+
+- 引擎仓 `agent-interaction-ts` semver 独立演进；线协议主版本固定 `agent-interaction/v1`，新增 runtime/可选字段不破坏旧宿主。
+- TK-Money 继续只消费 `packaging/agent-interaction-lock.json` 锁定 SHA-256 的发布 bundle；协议契约类型同步记录来源 commit（现有机制已有）。引擎仓 CI 跑自身全量与 conformance；TK-Money 升级 lock 时跑“参数化宿主兼容测试 + 全量 `pnpm test`”。这保证两仓**维护解耦、节奏解耦、部署物哈希可验**。
+
 ---
 
 ## 6. 分阶段实施门禁与 legacy 退役路线
@@ -402,6 +458,6 @@ src/utility/agent-session/
 | **SA-2：AIE ACP adapter 握手回调参数化与测试** | 引擎仓独占：`ts/src/adapters/acp/`（`acp-session-adapter.ts`、`types.ts`、测试）与 `ts/src/sidecar/dsh-sidecar-e2e.test.ts`、`kimi-sidecar-e2e.test.ts`、`agy-sidecar-e2e.test.ts` | 与 SA-1 约定 `readHostMcpHandshake` 回调签名 `(sessionId?: string, nativeSessionId?: string) => unknown | Promise<unknown>` | `read(session.sessionId, session.nativeSessionId)` 调用更新，DSH/Kimi/AGY adapter 单测全绿，`modelUsed` 已在 `AcpOpenSessionReceipt` 中 |
 | **SA-3：TK-Money 薄层 client / 驱动 / runtime-host 改造（纯新增与薄层文件）** | TK-Money worktree 独占：`src/utility/agent-interaction/*`、`src/shared/agent-interaction-contracts.ts`（**不碰 `packaging/agent-interaction-lock.json`**，测试新 bundle 时用环境变量 `TK_MONEY_AGENT_INTERACTION_TS_ENTRY` 指定路径） | SA-1 的协议字段名契约（按本 SPEC §5.2 先定死字段名即可并行开工） | `session-driver.ts` 补护照/`mcpServers`/`runtimeId`/`effort`/`usage`，`runtime-host.ts` 新增，`client.ts` 支持 `onMcpHandshake`；薄层自身单测全绿（用真实 `0.6.0` bundle 联调） |
 | **SA-4：宿主参数化测试基线与 legacy 测试梳理（只写测试/不改生产）** | TK-Money worktree 独占：新建 `src/utility/__tests__/agent-interaction-session-service-contract.test.ts` 及辅助 fixture（不改任何已有 `.test.ts`） | 无 | 用 `AgentSessionService` 参数化跑 legacy 与 sidecar（通过工厂注入点预留 seam），覆盖 `verifyAdapter`、MCP `ready`、发送/取消/迟到事件、Stop Run、跨指纹隔离；先把当前未切流基线跑绿，SA-3 交付后直接切参数 |
-| **主会话（不外包）** | 独占修改 `service.ts`、`driver-factory.ts`、`session-adapter-verification.ts`、最终 lock 版本、两仓 git commit / push / CI 跟踪 | SA-1～SA-4 全部完成并本地合并后 | 串行集成、解冲突、跑全量 `pnpm test`（标准 PATH）+ 真机隔离 S9/AC-14，按 §6 门禁放行切流 |
+| **主会话（不外包）** | 独占修改引擎仓 `ts/src/sidecar/session-manager.ts`（`RuntimePlugin` 注册表路由集成）、`server.ts` 注册表聚合、`ts/src/adapters/registry.ts`，以及 TK-Money 侧 `service.ts`、`driver-factory.ts`、`session-adapter-verification.ts`、最终 lock 版本、两仓 git commit / push / CI 跟踪 | SA-1～SA-4 全部完成并本地合并后 | 串行集成、解冲突、跑全量 `pnpm test`（标准 PATH）+ 真机隔离 S9/AC-14，按 §6 门禁放行切流 |
 
 > 注意 SA-1 与 SA-2 都在引擎仓但文件不重叠：`session-manager.ts` 由主会话在集成时统一接 `host/mcp/handshake` 的 stdio 转发与 `effort`/`outputSchema` 传递，避免 SA-1/SA-2 争抢同一个文件。
