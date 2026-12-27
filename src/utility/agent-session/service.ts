@@ -98,6 +98,7 @@ import {
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
+import { appendOutputContractPrompt } from '../runtime/output-contract'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import {
   decideExecutionAuthorization,
@@ -2452,6 +2453,11 @@ export class AgentSessionService {
           })
           if (quoteExcerpt) promptText = `${promptText}\n\n${quoteExcerpt}`
         }
+      }
+      // ACP / ZCode / resume CLI 等驱动忽略 options.outputSchema；统一在会话服务把完整契约拼进 prompt
+      // 末尾（首次与 repair 回合都生效），user 事件仍只记录上面的原话 text。Codex 自处理双路径，不重复拼。
+      if (options.outputSchema && session.capabilities.structuredOutput !== true) {
+        promptText = appendOutputContractPrompt(promptText, options.outputSchema)
       }
       hooks?.beforeModelDispatch?.()
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)

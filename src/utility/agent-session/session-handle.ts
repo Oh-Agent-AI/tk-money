@@ -12,12 +12,12 @@ import type { AgentStopResult } from './stop-result'
  * - `CliResumeSession`：按消息一个进程的 resume 型适配器（zcode）。
  */
 
-/** 一回合里交给驱动的选项；驱动不支持的部分（如输出结构）原样忽略 */
+/** 一回合里交给驱动的选项；驱动不支持的部分（如原生 outputSchema 参数）由会话服务转成 prompt 契约 */
 export interface AgentPromptOptions {
   timeoutMs?: number
   signal?: AbortSignal
   onEvent?: (event: AgentDriverEvent) => void
-  /** 驱动支持时下发给 Agent 的输出结构；不支持时忽略 */
+  /** 驱动支持时下发给 Agent 的输出结构；不支持时由会话服务把 JSON Schema 拼进 prompt 文本 */
   outputSchema?: Record<string, unknown>
   /**
    * 这一次发送是同一条会话上对前一次（不合格输出）的格式修复（spec 5.3）。
