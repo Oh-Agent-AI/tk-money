@@ -1,4 +1,5 @@
 import { codexContractPrompt, requiresPromptSchema } from './codex-output'
+import { appendOutputContractPrompt } from './output-contract'
 import { CODEX_QUOTA_EXCEEDED_HINT, isCodexQuotaExceededMessage } from './codex-errors'
 import { codexAuthFailed, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { spawn } from 'node:child_process'
@@ -1346,8 +1347,13 @@ async function executeStructuredCli<T>(
 
   const imagePaths = (req.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
   const codexPromptSchema = req.runtimeId === 'cli_codex' && requiresPromptSchema(req.jsonSchema)
+  const cliPromptOnlySchema = req.runtimeId === 'cli_zcode' || req.runtimeId === 'cli_gemini'
   const text = augmentPromptWithImages(req.runtimeId, req.prompt, imagePaths)
-  const effectivePrompt = codexPromptSchema ? codexContractPrompt(text, req.jsonSchema) : text
+  const effectivePrompt = codexPromptSchema
+    ? codexContractPrompt(text, req.jsonSchema)
+    : cliPromptOnlySchema
+      ? appendOutputContractPrompt(text, req.jsonSchema)
+      : text
   if (imagePaths.length > 0 && !runtimeHandlesImagesNatively(req.runtimeId)) {
     safeAppendLog(
       req.logPath,

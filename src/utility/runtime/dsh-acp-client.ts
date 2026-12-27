@@ -114,7 +114,7 @@ export function dshAcpSessionCapabilitySnapshot(
     runtimeId,
     adapterVersion: DSH_ACP_SESSION_ADAPTER_VERSION,
     claims: [
-      // ACP prompt 只收 text，outputSchema 在驱动里被原样忽略。
+      // ACP prompt 只收 text，驱动不消费原生 outputSchema（会话服务会把 JSON Schema 契约拼进 prompt）。
       { key: 'structured_output', state: 'unsupported' },
       { key: 'native_session', state: 'unverified' },
       { key: 'session.resume', state: 'unverified' },
@@ -1381,7 +1381,7 @@ export class DshAcpSession {
     }
   }
 
-  /** 一回合；options.onEvent 与构造时的 onEvent 并存，outputSchema 忽略 */
+  /** 一回合；options.onEvent 与构造时的 onEvent 并存，原生 outputSchema 参数忽略（契约已由会话服务拼进 text） */
   async prompt(text: string, options: DshAcpPromptOptions = {}): Promise<DshAcpPromptResult> {
     if (!this.started) {
       throw new Error('DSH ACP session has not started')
