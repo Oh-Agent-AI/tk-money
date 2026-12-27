@@ -455,6 +455,7 @@ export class AgentInteractionClient {
     ephemeral?: boolean
     hostMcpSettleTimeoutMs?: number
     expectedTools?: string[]
+    dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionSessionOpenResult> {
     return this.request('session/open', {
@@ -501,6 +502,8 @@ export class AgentInteractionClient {
     allowRecreate?: boolean
     hostMcpSettleTimeoutMs?: number
     expectedTools?: string[]
+    runtimeId?: string
+    dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionRecoverResult> {
     return this.request('session/recover', params, { timeoutMs, schema: sessionRecoverResultSchema })
