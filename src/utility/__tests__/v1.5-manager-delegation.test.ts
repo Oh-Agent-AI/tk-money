@@ -1,3 +1,5 @@
+import { ConversationMessageReader } from '../chat/conversation-message-reader'
+import { setAgentSessionMemberBinding } from '../db/team-contexts'
 /**
  * V1.5 管家自主运营 · 包 C（规格 §5.4 / §5.5 / §5.6）：真实委派、成员回复与群聊动态。
  *
@@ -464,6 +466,19 @@ describe('D 真实委派', () => {
     const prompts: string[] = []
     setMemberWorkDriver({
       async dispatch(input) {
+        const session = store.createAgentSession({ projectId, runtimeId: 'cli_codex', agentRole: 'research', surface: 'panel' })
+        setAgentSessionMemberBinding(store, session.id, memberId, input.contextKey)
+        input.onSessionReady!(session.id)
+        store.appendAgentSessionEvent(session.id, 'tool', { text: 'SECRET_TOOL_ARGUMENT' })
+        store.appendAgentSessionEvent(session.id, 'thought', { text: 'PRIVATE_THOUGHT' })
+        expect(getMemberWorkTurn(store, input.deliveryId)?.sessionId).toBe(session.id)
+        const reader = new ConversationMessageReader(store)
+        const ref = { kind: 'member_direct' as const, projectId, memberId, conversationId: `direct:${projectId}:${memberId}` as const }
+        const options = { memberWork: { limit: 10 } }
+        const history = reader.read(ref, options).memberWork!
+        expect(history[0]).toMatchObject({ status: 'running', activity: [{ type: 'tool' }] })
+        expect(JSON.stringify(history)).not.toContain('SECRET_TOOL_ARGUMENT')
+        expect(() => reader.read(ref, { ...options, viewer: { memberId } })).toThrow()
         prompts.push(input.prompt)
         return { turnRef: 'turn-ref-1', replyText: '可以发布，标题没有违规词', stopReason: null }
       }

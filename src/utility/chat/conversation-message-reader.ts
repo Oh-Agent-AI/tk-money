@@ -37,6 +37,7 @@ import { parseMessageAudience } from '../../shared/orchestrator-audience'
 import { parseWorkBrief } from '../../shared/work-brief'
 import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { readMemberWork } from './member-workspace-reader'
 import { redactFailureDetail } from '../../shared/chat/engine-failure-copy'
 import {
   attachPresentationAnchors,
@@ -1015,6 +1016,10 @@ export class ConversationMessageReader {
         }
       }
     })
+    for (const item of items) {
+      const turn = batchFacts.turnsByDelegationMessageId.get(item.id)?.[0]
+      if (turn) item.delegatedWork = { id: turn.id, status: turn.status }
+    }
     attachPresentationAnchors(items, hintByItemId, batchFacts)
     applyDeliveryDeduplication(items)
     return { items, linkedBotMessages, linkedHandoffs, quotes, unlinkedSummaries }
@@ -1257,6 +1262,16 @@ export class ConversationMessageReader {
       env.viewer.memberId !== ref.memberId
     ) {
       throw new ConversationReadError('CONVERSATION_FORBIDDEN', '成员无权读取其他成员的私聊会话')
+    }
+
+    if (options.memberWork) {
+      if (env.viewer.memberId !== null || memberRow.kind !== 'agent') {
+        throw new ConversationReadError('CONVERSATION_FORBIDDEN', '仅项目操作者可查看成员工作记录')
+      }
+      return {
+        ...this.emptyPage(env, latestChangeSeq),
+        memberWork: readMemberWork(this.store, env.projectId, ref.memberId, options.memberWork)
+      }
     }
 
     if (options.sessionId) {

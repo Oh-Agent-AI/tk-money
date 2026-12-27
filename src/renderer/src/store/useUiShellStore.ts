@@ -25,6 +25,7 @@ export function resolveMainView(view: MainWorkspaceView): MainWorkspaceView {
 export type CreateModalKind = 'project' | 'account' | 'sku' | null
 
 export interface MemberChatTarget {
+  workTurnId?: string
   projectId: string
   memberId: string
   displayName: string

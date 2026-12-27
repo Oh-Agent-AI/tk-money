@@ -190,6 +190,7 @@ export interface ChatMessage {
   /** 回合归属锚点；仅 agent_session 投影填写，缺省/null 表示旧数据或无法核对 */
   turnAnchor?: ChatTurnAnchor | null
   /** 展示聚合锚点：只读内存/IPC 投影，不写回事实表 */
+  delegatedWork?: { id: string; status: string }
   presentationAnchor?: ChatPresentationAnchor | null
   /** 同义务逐字完整重复正文的展示替换提示；事实正文不变 */
   deliveryDeduplicated?: { copy: ChatCopy; targetMessageId: string } | null
@@ -207,7 +208,20 @@ export interface ChatViewerContext {
   boundTaskId?: string | null
 }
 
+export interface MemberWorkView {
+  id: string
+  title: string
+  taskId: string | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
+  instruction: string
+  result: string
+  blocker: string
+  updatedAt: string
+  activity: { type: 'user' | 'tool' | 'plan' | 'permission' | 'text' | 'error' | 'turn-end'; at: string }[]
+}
+
 export interface ConversationReadOptions {
+  memberWork?: { focusId?: string; limit: number }
   cursor?: string | null
   limit?: number
   /** 无游标时是否取最新一页（默认 true，返回顺序始终按时间正序）。 */
@@ -222,6 +236,7 @@ export interface ConversationReadOptions {
 }
 
 export interface ConversationPageResult {
+  memberWork?: MemberWorkView[]
   items: ChatMessage[]
   linkedBotMessages: Record<string, BotMessage>
   linkedHandoffs: Record<string, TaskHandoffRecordView>

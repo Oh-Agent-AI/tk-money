@@ -46,6 +46,7 @@ import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
 import { coordinatorHasAgent, findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '../chat/agent-switcher-helpers'
+import { workStatusLabel } from '../agent-session/MemberWorkHistory'
 import { sessionRuntimeLabel } from '../agent-session/runtime-options'
 import {
   filterProjectGroupMessages,
@@ -942,6 +943,21 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           memberMetaById,
           replyPreviewsById,
           memberReceiptsById: receiptsById,
+          renderMessageFooter: (message) => {
+            const work = message.delegatedWork
+            if (!work) return null
+            const member = members.find((m) => m.projectId === projectId && m.kind === 'agent' && m.id === message.mentionIds[0])
+            if (!member) return null
+            return (
+              <button type="button" data-testid="open-delegated-work"
+                className="mt-1 cursor-pointer text-xs text-info-fg hover:underline"
+                onClick={() => useUiShellStore.getState().openMemberChat({
+                  ...buildMemberChatTargetFromMember(member), workTurnId: work.id
+                })}>
+                {member.displayName} · {workStatusLabel(work.status)} · 查看工作进度
+              </button>
+            )
+          },
           messageMetaById,
           liveTurnSlot,
           onReply: (msg) => {

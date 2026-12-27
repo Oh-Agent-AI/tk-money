@@ -748,6 +748,7 @@ function replyTextNonEmpty(text: string): boolean {
 }
 
 export interface TeamDeliveryDispatchInput {
+  onSessionReady?: (sessionId: string) => void
   temporaryRuntimeId?: import('../../shared/runtime-descriptors').RuntimeProviderId
   deliveryId: string
   projectId: string
@@ -1968,6 +1969,7 @@ export function createSessionTeamDeliveryDriver(
         }
       }
       assertGate()
+      input.onSessionReady?.(opened.session.id)
       const prefix = opened.continuity.continuityMode === 'rebuilt' && opened.summaryText ? `${opened.summaryText}\n\n` : ''
       const boundRunId =
         input.runId ??

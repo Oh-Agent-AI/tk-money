@@ -573,3 +573,13 @@ describe('direct 私聊在途入队', () => {
   })
 })
 
+
+it('查看工作历史不连接引擎，首次发送才恢复成员线程', async () => {
+  const { controller, openCalls, sendCalls } = makeHarness({})
+  await controller.open(target('writer'), { historyOnly: true })
+  expect(openCalls).toHaveLength(0)
+  controller.setDraft('请修改第二条')
+  await controller.send()
+  expect(openCalls).toHaveLength(1)
+  expect(sendCalls[0]).toMatchObject({ sessionId: 'sess-writer', text: '请修改第二条' })
+})

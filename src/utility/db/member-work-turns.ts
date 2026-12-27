@@ -808,6 +808,16 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         projectId,
         memberId: turn.memberId,
         contextKey: `member-work:${turn.id}`,
+        onSessionReady(sessionId) {
+          const bound = store.db.prepare(`
+            UPDATE member_work_turns SET session_id = ?, updated_at = ?
+             WHERE id = ? AND project_id = ? AND member_id = ? AND status = 'running'
+               AND EXISTS (SELECT 1 FROM agent_sessions WHERE id = ? AND project_id = ?
+                 AND member_id = ? AND context_key = ?)
+          `).run(sessionId, nowIso(), turn.id, projectId, turn.memberId,
+            sessionId, projectId, turn.memberId, `member-work:${turn.id}`)
+          if (!bound.changes) throw new TeamDeliveryDispatchError('before_send', '委派已结束或工作会话归属发生变化')
+        },
         messageId: turn.id,
         rootMessageId: turn.id,
         attempt: 1,
