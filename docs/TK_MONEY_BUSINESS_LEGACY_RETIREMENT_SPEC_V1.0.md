@@ -43,7 +43,8 @@
 | `cli_mcode` | `acp` | `session` | `DshAcpSession`（`cli_mcode` profile） | ❌ **不支持**（sidecar 返回 `capability_unsupported`，E2E 已断言） |
 | `cli_zcode` | `zcode_app_server` | `none` | `ZCodeAppServerSession` | ❌ **不支持**（ZCode 私有 app-server 协议，未迁入 AIE） |
 | `cli_claude`、`cli_gemini`（及其他 runtime 的 One-shot 分支） | `structured_cli` | `none` | 一次性 `runStructuredCli` / `cli-runner` + `RuntimeInteractionSpec`（`src/shared/runtime-interaction/specs.ts` 覆盖 `cli_agy`/`cli_codex`/`cli_claude`/`cli_gemini`/`cli_mcode`/`cli_zcode` 6 个 runtime） | ❌ 非 AIE 常驻会话模型；上游允许**第一阶段**留 legacy，**M5 可选扩展**（见 §4.4） |
-| `cli_mmx`、`local_builtin` | `builtin` | `none` | 本地内置/媒体执行器（`video_assembly` 等，`execution.ts:1240` 明确 `not agents`） | ❌ 非 Agent 引擎，**永久归宿主职责**，不属于“legacy 残留” |
+| `local_builtin` | `builtin` | `none` | 纯本地非 Agent 执行器（如 `video_assembly` 本地合成，`execution.ts:1240`） | ❌ 非 Agent 引擎，**永久归宿主职责**，不属于 legacy 残留 |
+| `cli_mmx` | `builtin`（`runtime-cli-descriptors.ts:262` 标 `kind: 'media'`） | `none` | 外部 `mmx-cli`（底层同时支持 LLM 文本 `mmx text chat` 与图/视频/语音），但 TK-Money 当前硬编码为**纯媒体 runtime**，只调 `video generate` / `speech synthesize`（`mmx-media-adapter.ts`） | ❌ 不属 AIE 常驻会话；**媒体生成永久留宿主**，其 LLM 文本能力当前未接线（启用属独立新增通道决策，见 §4.4） |
 
 **关键结论 1**：`SESSION_DRIVER_RUNTIMES` 有 6 个 runtime，但 AIE 目前只覆盖其中 **4 个**（Codex、DSH、Kimi、AGY）；`cli_mcode` 和 `cli_zcode` 没有任何 AIE 实现。因此“业务会话切 AIE”必须与“ZCode / mcode 迁移”分开立项，否则一切就断。
 
@@ -180,8 +181,13 @@
 
 #### A. `builtin`（`local_builtin` / `cli_mmx`）：不是 legacy 会话代码，永久归宿主
 
-- `src/shared/execution.ts:1240` 注释原文：`local_builtin and the media runtime are not agents`（`local_builtin` 与媒体 runtime 不是 Agent）；`generic-agent.ts:386`、`task-executor.ts:427` 同规则排除 `local_builtin`/`cli_mmx` 作为绑定大脑 CLI。
-- `video_assembly` 等 `mode: 'builtin'` 任务（`execution.ts:1190`、`:1260`）是宿主本地确定性/媒体执行器，不调用外部 Agent CLI 会话协议。**它们留在 TK-Money 是正常职责划分，不是迁移没做完的 legacy。**
+- **`local_builtin`**：`src/shared/execution.ts:1240` 注释原文 `local_builtin and the media runtime are not agents`，指本地确定性/媒体执行器（如 `video_assembly` 本地合成，`mode: 'builtin'`），不是 LLM Agent CLI，永久归宿主。
+- **`cli_mmx`（`mmx-cli`）需区分“二进制产品能力”与“TK-Money 当前接线状态”**：
+  - 底层产品能力（已核对 MiniMax 官方仓库 [`MiniMax-AI/cli`](https://github.com/MiniMax-AI/cli) README）：`mmx` 确实同时支持 **LLM 文本**（`mmx text chat` / `text repl`，默认 `MiniMax-M3.1-Flash`，支持多轮 `--message`/`--messages-file`、`--stream`、`--output json`）、`image`、`video generate`、`speech synthesize`/`transcribe`、`vision`、`search`；认证用 `~/.mmx/config.json`（可 `MMX_CONFIG_DIR` 覆盖）或 API Key/OAuth。用户的纠正成立。
+  - **TK-Money 当前代码接线状态**：`src/shared/runtime-cli-descriptors.ts:259-264` 把 `cli_mmx` 显式登记为 `kind: 'media'`、`driverKind: 'builtin'`；`runtime-capability-profile.ts:165`（`NON_REASONING_RUNTIME_IDS = ['local_builtin', 'cli_mmx']`）、`team-member-lifecycle.ts:1057`、`planner.ts:261`（“`local_builtin`、`cli_mmx` 不是 Agent”）、`generic-agent.ts:386`、`task-executor.ts:427`、`cli-runner.ts:75`（`BrainCliRuntimeId` 排除 `cli_mmx`）等十余处硬编码禁止它作为成员推理引擎。它实际只通过 `mmx-media-adapter.ts:78`（`['video','generate',...]`）和 `:119`（`['speech','synthesize',...]`）以及 `four-a-bridge.ts:384`（Hailuo 视频生成）被调用。**TK-Money 已接线的 MiniMax LLM 会话引擎是 `cli_mcode`（MiniMax Code，`mcode acp`），不是 `cli_mmx`。**
+  - 对 legacy 退场与 AIE 的影响：
+    1. **生视频/语音（`mmx-media-adapter.ts`）永久留 TK-Money**：它们是按次扣费的外部媒体生成调用（与 `stop-result.ts` 的 `paidRequestInFlight` 付费在途保护联动），不属 LLM 会话协议；迁移 legacy 会话驱动不应触碰它们，也不应交给 AIE 沙箱外 shell 调用。
+    2. **`mmx text chat` 目前业务未用，启用它属于“新增推理通道”而非“清理 legacy”**：注意 `mmx text chat` 是**无状态单次文本调用 CLI**（多轮需调用方传 `--messages-file` 或多次 `--message`），不是 ACP/app-server 常驻会话协议，若接入应走 **One-shot / `inference` 文本执行通道**（上游 AIE 架构图的 One-shot D4 或宿主 `RuntimeInteractionSpec`），而不是常驻会话 `AgentSessionHandle`。且其 README 未声明自带工具执行循环（MiniMax 官方把 `mmx agent setup` 用于给其他 Agent 配模型），能力位应按纯文本推理如实声明。SPEC 默认不在本轮擅自放开 `cli_mmx` 为推理 runtime；是否启用列为单独决策项。
 
 #### B. One-shot CLI（`runStructuredCli` / `cli-runner`）：承载面远大于 `cli_claude`/`cli_gemini`
 
@@ -349,7 +355,7 @@ Electron Utility 进程（TK-Money 宿主）
    - **R2-B**：业务切 AIE 并在门禁通过后**立即物理删除 `codex-app-server-session.ts` 等对应源码文件**（放弃代码级 legacy 回退，回滚只能靠 `git revert`/发版）。代价是需同时改写/归档 7 个 `CodexAppServerSession` 测试文件与 `service.ts` 类型引用。
    - 推荐先按 **R2-A** 完成切流与真机验收，再做 **R2-B** 的物理清理。
 2. **未迁移 runtime 的处理**：`cli_mcode`（ACP 但 AIE 未支持，本机也没装 `mcode`）和 `cli_zcode`（ZCode 协议未迁 AIE）在各自迁入 AIE 前**保留各自 legacy 会话驱动**（推荐），还是要求同步立项迁移这两个引擎再统一删 legacy？（注意规格 §11/§14 M5 也是按引擎分批迁的。）
-3. **One-shot 与内置执行器的范围选择（上游口径已核对修正）**：上游迁移规格 §11（`:546`、`:854`）只规定 One-shot CLI **“第一阶段”**继续由 legacy `RuntimeInteractionSpec` 承载，§6 架构图里本来就画了 `D4[One-shot CLI Adapter]`，§14 **M5 标题（`:663`）明确把 `One-shot CLI` 列为后续扩展目标**——因此上游从未规定“永远不迁”。请在 **O1（第一阶段只切常驻会话，One-shot 暂留 legacy）/ O2（宿主侧用 AIE 临时会话包装单回合替代部分 `runStructuredCli`）/ O3（按上游 M5 在 AIE 正式新增 One-shot Adapter 迁移 `RuntimeInteractionSpec`）** 中选一个（对比见新增 §4.4）。`local_builtin` / `cli_mmx` 不是 One-shot CLI：上游与代码注释（`execution.ts:1240`）明确它们是本地/媒体内置执行器，**永久归宿主、不进 AIE**。
+3. **One-shot 与内置执行器的范围选择（上游口径已核对修正）**：上游迁移规格 §11（`:546`、`:854`）只规定 One-shot CLI **“第一阶段”**继续由 legacy `RuntimeInteractionSpec` 承载，§6 架构图里本来就画了 `D4[One-shot CLI Adapter]`，§14 **M5 标题（`:663`）明确把 `One-shot CLI` 列为后续扩展目标**——因此上游从未规定“永远不迁”。请在 **O1（第一阶段只切常驻会话，One-shot 暂留 legacy）/ O2（宿主侧用 AIE 临时会话包装单回合替代部分 `runStructuredCli`）/ O3（按上游 M5 在 AIE 正式新增 One-shot Adapter 迁移 `RuntimeInteractionSpec`）** 中选一个（对比见新增 §4.4）。`local_builtin` 是纯本地执行器永久归宿主；`cli_mmx` 的**生视频/语音媒体调用**永久留宿主（付费媒体适配器），而它自带的 `mmx text chat` LLM 能力当前未接线——是否要把它新增启用为文本推理 runtime 属单独产品/通道决策（见 §4.4，默认不动）。
 4. **回退策略与上游 M4/M6 门禁的关系**：本计划直接以“用户授权切业务流”推进到 T2，但 T2 门禁内仍保留真机 S9 与 AC-14 H1 实测作为**放行门槛**（测试不过就不切 `cli_codex` 默认），不拿用户指令当作跳过安全实测的理由。回退只发生在首次 dispatch 前由宿主显式切换配置，运行中绝不跨 backend 重发。
 
 ---
