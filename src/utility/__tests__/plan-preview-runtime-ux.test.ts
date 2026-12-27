@@ -151,7 +151,10 @@ describe('UX-01 确认失败可重试（不是 actedAt 已执行）', () => {
     const dataDir = makeTempDir()
     try {
       const projectId = setupProject(store)
-      const preview = buildPreview(store, projectId, [baseItem()])
+      // G14：角色绑定驱动的草稿（runtimeId 不钉死），改绑 local_builtin 后预检与执行端一致拒绝
+      const preview = buildPreview(store, projectId, [
+        baseItem({ execution: { ...genericExecution(), runtimeId: null } })
+      ])
       const message = postPlanMessage(store, projectId, preview)
       const bot = makeBot(store, dataDir, async () => preview)
 

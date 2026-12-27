@@ -496,7 +496,10 @@ describe('INT-14 预览后变化必须阻断（UX-02）', () => {
   it('预览后 Runtime 绑定被撤（INT-13 确认校验接入）：整单拒绝 RUNTIME_UNAVAILABLE', () => {
     const { store, projectId } = setup()
     try {
-      const preview = buildPreview(store, projectId, [baseItem()])
+      // G14：未钉死 execution.runtimeId 的草稿随角色绑定解析，预检与执行端一致判断撤销后的绑定
+      const preview = buildPreview(store, projectId, [
+        baseItem({ execution: { ...genericExecution(), runtimeId: null } })
+      ])
       store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'local_builtin', projectId })
       const caught = expectConfirmCode(
         () => confirmPlan(store, { previewToken: preview.previewToken, projectId }),

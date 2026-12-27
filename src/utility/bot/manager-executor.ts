@@ -1156,6 +1156,18 @@ function resolveDelegateSourceMessageId(
 ): { ok: true; sourceMessageId: string } | { ok: false; code: string; reason: string } {
   const teamMessageExists = (id: string): boolean =>
     Boolean(store.db.prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?').get(id, projectId))
+  // 显式传参也可能是 ceo_request.ref（bot 消息 id）：与省略 sourceMessageId 的回退分支同口径按 source_id 映射
+  const findTeamMessageIdByIdOrSource = (idOrSource: string): string | null => {
+    if (teamMessageExists(idOrSource)) return idOrSource
+    const row = store.db
+      .prepare(
+        `SELECT id FROM team_messages
+          WHERE project_id = ? AND source_id = ? AND source_kind IN ('message', 'bot_message')
+          ORDER BY CASE WHEN source_kind = 'message' THEN 0 ELSE 1 END ASC, seq ASC LIMIT 1`
+      )
+      .get(projectId, idOrSource) as { id?: string } | undefined
+    return row?.id ? String(row.id) : null
+  }
   if (payload.sourceMessageId !== undefined) {
     const given = payload.sourceMessageId.trim()
     if (!given) {
@@ -1165,14 +1177,15 @@ function resolveDelegateSourceMessageId(
         reason: '缺少来源 CEO 消息：sourceMessageId 为空，且本回合没有可用的 ceo_request 来源消息'
       }
     }
-    if (!teamMessageExists(given)) {
+    const resolvedId = findTeamMessageIdByIdOrSource(given)
+    if (!resolvedId) {
       return {
         ok: false,
         code: 'SOURCE_MESSAGE_NOT_FOUND',
         reason: `来源消息不存在或不属于当前项目：${given}`
       }
     }
-    return { ok: true, sourceMessageId: given }
+    return { ok: true, sourceMessageId: resolvedId }
   }
   if (turnId) {
     const event = store.db

@@ -10,6 +10,7 @@ import {
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import {
   classifyEngineFailure,
+  readAttachedEngineFailure,
   toEngineFailureSummary,
   type EngineFailureSummary
 } from '../../shared/engine-failure'
@@ -798,7 +799,15 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
           sessionId: receipt.adeSessionId ?? null,
           selfReportNotApplicable: true
         })
-      } else if (stop === 'error' || stop === 'timeout' || stop === 'unknown' || !receipt.replyText?.trim()) {
+      } else if (stop === 'error') {
+        // 驱动明确回报 error 是已确认的回合失败（区别于 timeout/unknown 的停止未确认），按 failed 收尾
+        finishMemberWorkTurn(store, turn.id, {
+          status: 'failed',
+          resultSummary: receipt.replyText?.trim() || '问询失败：引擎回合返回 error',
+          sessionId: receipt.adeSessionId ?? null,
+          selfReportNotApplicable: true
+        })
+      } else if (stop === 'timeout' || stop === 'unknown' || !receipt.replyText?.trim()) {
         finishMemberWorkTurn(store, turn.id, {
           status: 'uncertain',
           resultSummary: receipt.replyText?.trim() || `问询结果未确认（${stop ?? '空回复'}）`,
@@ -816,9 +825,31 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
     } catch (err) {
       const notSent = err instanceof TeamDeliveryDispatchError && err.phase === 'before_send'
       if (spend) recordTeamDeliveryCallResult(store, spend, { outcome: notSent ? 'not_charged' : 'unknown' })
+      const failure = readAttachedEngineFailure(err) ?? classifyEngineFailure({
+        message: err instanceof Error ? err.message : String(err),
+        error: err,
+        source: 'member_work_inquiry'
+      })
+      // 模型不存在、缺登录、额度尽、限流、引擎未安装/不可用、schema/权限拒绝都是确定的调用失败（没有已执行
+      // 而结果不明的外部副作用），必须落 failed 才能走 canRetryInquiry 的 retryOfTurnId 替补接手；
+      // timeout / result_unknown / unknown / agent_execution_failed 仍保守落 uncertain 先对账。
+      const deterministicEngineFailure =
+        failure.kind === 'model_unavailable' ||
+        failure.kind === 'auth_required' ||
+        failure.kind === 'quota_exhausted' ||
+        failure.kind === 'rate_limited' ||
+        failure.kind === 'engine_not_installed' ||
+        failure.kind === 'engine_unavailable' ||
+        failure.kind === 'schema_incompatible' ||
+        failure.kind === 'permission_denied'
+      const failedTurn = notSent || deterministicEngineFailure
       finishMemberWorkTurn(store, turn.id, {
-        status: notSent ? 'failed' : 'uncertain',
-        blockerText: err instanceof TeamDeliveryDispatchError ? err.reasonCode ?? err.message : null,
+        status: failedTurn ? 'failed' : 'uncertain',
+        blockerText: err instanceof TeamDeliveryDispatchError
+          ? err.reasonCode ?? err.message
+          : failedTurn
+            ? failure.kind
+            : null,
         resultSummary: err instanceof Error ? err.message : String(err),
         selfReportNotApplicable: true
       })

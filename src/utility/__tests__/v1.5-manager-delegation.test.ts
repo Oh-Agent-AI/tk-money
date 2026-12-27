@@ -17,6 +17,7 @@ import {
   type ManagerPolicy
 } from '../../shared/manager-contracts'
 import { genericDocumentExecution } from '../../shared/execution'
+import { attachEngineFailure } from '../../shared/engine-failure'
 import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
 import { computeEngineIdentityKey } from '../runtime/runtime-engine-identity'
 import { parseManagerAction } from '../bot/manager-actions'
@@ -42,6 +43,7 @@ import {
 } from '../db/member-work-turns'
 import {
   addObligationLink,
+  canRetryInquiry,
   ensureObligationForSourceMessage,
   getObligationById,
   listObligationLinks,
@@ -239,6 +241,7 @@ function delegateEnvelope(
     taskVersion?: number
     memberVersion?: number
     sourceMessageId?: string
+    retryOfTurnId?: string
     instruction?: string
     expectedResult?: string
     replyToConversation?: boolean
@@ -255,6 +258,7 @@ function delegateEnvelope(
       payload: {
         memberId: input.memberId,
         ...(input.sourceMessageId !== undefined ? { sourceMessageId: input.sourceMessageId } : {}),
+        ...(input.retryOfTurnId !== undefined ? { retryOfTurnId: input.retryOfTurnId } : {}),
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
         instruction: input.instruction ?? '写一条 30 秒口播文案',
         expectedResult: input.expectedResult ?? '一份可直接发布的文案',
@@ -1071,5 +1075,154 @@ describe('H 群聊动态', () => {
       .get(projectId) as { n?: number }
     expect(Number(turns.n ?? 0)).toBe(0)
     void memberId
+  })
+})
+
+
+describe('V0.2 P2 问询失败分类与替补接手（真机根因回归）', () => {
+  it('确定性模型不可用错误落 failed，管家可用 retryOfTurnId 委派替补、交付后义务 satisfied 且回放幂等', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const writerId = addAgentMember(store, projectId, '原文案写手')
+    const subId = addAgentMember(store, projectId, '替补文案写手')
+    const ceoMessageId = createCeoMessage(store, projectId, '@原文案写手 请给我个文案')
+
+    let calls = 0
+    setMemberWorkDriver({
+      async dispatch(input) {
+        calls += 1
+        if (input.memberId === writerId) {
+          const message = "The 'gpt-nonexistent-tk-test-999' model is not supported when using Codex with a ChatGPT account."
+          throw attachEngineFailure(new Error(message), {
+            runtime: 'cli_codex',
+            kind: 'model_unavailable',
+            retryable: true,
+            message,
+            source: 'codex_session'
+          })
+        }
+        return { turnRef: 'sub-turn', replyText: '替补成稿：把烦恼捏扁，快乐回弹。', stopReason: 'end_turn' }
+      }
+    })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const first = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'act-orig-writer',
+      memberId: writerId,
+      sourceMessageId: ceoMessageId
+    }))
+    expect(first.status).toBe('applied')
+    const firstTurnId = (first.data as { turnId: string }).turnId
+    const origTurn = getMemberWorkTurn(store, firstTurnId)!
+    expect(origTurn.status).toBe('failed')
+    expect(canRetryInquiry(store, projectId, ceoMessageId, firstTurnId)).toBe(true)
+
+    const rowByRef = store.db
+      .prepare("SELECT event_id, payload_json FROM manager_events WHERE type = 'member_turn_finished' AND ref = ?")
+      .get(firstTurnId) as { event_id: string; payload_json: string } | undefined
+    expect(rowByRef).toBeTruthy()
+    const payload = JSON.parse(rowByRef!.payload_json) as { failureKind?: string; failure?: { kind: string } }
+    expect(payload.failureKind).toBe('model_unavailable')
+    expect(payload.failure?.kind).toBe('model_unavailable')
+
+    const secondEnvelope = delegateEnvelope(projectId, {
+      actionId: 'act-sub-writer-takeover',
+      memberId: subId,
+      sourceMessageId: ceoMessageId,
+      retryOfTurnId: firstTurnId,
+      instruction: '接手写这条解压玩具文案'
+    })
+    const second = await tool.execute(secondEnvelope)
+    expect(second.status).toBe('applied')
+    const subTurnId = (second.data as { turnId: string }).turnId
+    expect(getMemberWorkTurn(store, subTurnId)!.status).toBe('succeeded')
+    const obligationId = (second.data as { obligationId: string }).obligationId
+    expect(getObligationById(store, obligationId)?.state).toBe('satisfied')
+    expect(canRetryInquiry(store, projectId, ceoMessageId, firstTurnId)).toBe(false)
+
+    const delegationsBefore = store.db
+      .prepare("SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND source_kind = 'manager_delegation'")
+      .get(projectId) as { n: number }
+    expect(Number(delegationsBefore.n)).toBe(2)
+
+    // 同一失败事件重放与同一 actionId 动作重放均不产生第二个成员回合或第二条群 @ 消息
+    const dupEvent = enqueueManagerEvent(
+      store,
+      projectId,
+      {
+        eventId: rowByRef!.event_id,
+        type: 'member_turn_finished',
+        ref: firstTurnId,
+        occurredAt: new Date().toISOString(),
+        stateVersion: 0
+      },
+      payload
+    )
+    expect(dupEvent.duplicate).toBe(true)
+    const replay = await tool.execute(secondEnvelope)
+    expect(replay).toEqual(second)
+    const turnsAfter = store.db
+      .prepare('SELECT COUNT(*) AS n FROM member_work_turns WHERE project_id = ?')
+      .get(projectId) as { n: number }
+    expect(Number(turnsAfter.n)).toBe(2)
+    expect(calls).toBe(2)
+  })
+
+  it('超时/结果不明仍保持 uncertain 且不能被 retryOfTurnId 直接接手（先对账不盲重）', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const writerId = addAgentMember(store, projectId, '超时写手')
+    const subId = addAgentMember(store, projectId, '候选替补')
+    const ceoMessageId = createCeoMessage(store, projectId)
+
+    setMemberWorkDriver({
+      async dispatch() {
+        throw new Error('DSH ACP prompt timed out after 90000ms')
+      }
+    })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const first = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'act-timeout-orig',
+      memberId: writerId,
+      sourceMessageId: ceoMessageId
+    }))
+    expect(first.status).toBe('applied')
+    const turnId = (first.data as { turnId: string }).turnId
+    expect(getMemberWorkTurn(store, turnId)!.status).toBe('uncertain')
+    expect(canRetryInquiry(store, projectId, ceoMessageId, turnId)).toBe(false)
+
+    const rejected = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'act-timeout-takeover',
+      memberId: subId,
+      sourceMessageId: ceoMessageId,
+      retryOfTurnId: turnId
+    }))
+    expect(rejected.status).toBe('rejected')
+    expect(rejected.reason).toContain('INVALID_INQUIRY_RETRY')
+  })
+
+  it('显式 sourceMessageId 传 bot 消息 id（ceo_request.ref）时映射回真实团队消息 id', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案成员')
+    const ceoMessageId = createCeoMessage(store, projectId)
+    const botMsgId = 'msg_bot_ceo_source_test_1'
+    store.db
+      .prepare('UPDATE team_messages SET source_id = ? WHERE id = ?')
+      .run(botMsgId, ceoMessageId)
+
+    setMemberWorkDriver({
+      async dispatch() {
+        return { turnRef: 't-ok', replyText: '收到文案要求', stopReason: 'end_turn' }
+      }
+    })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const receipt = await tool.execute(delegateEnvelope(projectId, {
+      actionId: 'act-source-map',
+      memberId,
+      sourceMessageId: botMsgId
+    }))
+    expect(receipt.status).toBe('applied')
+    const turnId = (receipt.data as { turnId: string }).turnId
+    expect(getMemberWorkTurn(store, turnId)!.sourceMessageId).toBe(ceoMessageId)
   })
 })

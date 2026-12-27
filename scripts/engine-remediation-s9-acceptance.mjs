@@ -181,12 +181,14 @@ async function main() {
     await callAde(page, async (_a, ade) => ade.projects.setManagerEnabled(_a.projectId, true), { projectId }).catch((e) => logStep('setManagerEnabled-warn', String(e)))
     await callAde(page, async (_a, ade) => ade.manager.updateSettings({
       projectId: _a.projectId,
-      enabled: true,
-      policy: {
-        autoTeamMemberLifecycle: true,
-        autoRecoverFailedTasks: true,
-        autoConfirmPlan: true,
-        autoReassignTasks: true
+      patch: {
+        enabled: true,
+        policy: {
+          autoTeamMemberLifecycle: true,
+          autoRecoverFailedTasks: true,
+          autoConfirmPlan: true,
+          autoReassignTasks: true
+        }
       }
     }), { projectId }).catch((e) => logStep('updateSettings-warn', String(e)))
 
@@ -255,7 +257,20 @@ async function main() {
       throw new Error(`失效注入未生效：成员 model_override=${JSON.stringify(prefRows[0]?.model_override)}`)
     }
 
-    // 3. 打开项目聊天界面并从 UI 发送（失败则如实回退真实 team.send IPC）
+    // 3. 关闭新手引导弹窗（三步均已完成：建项目、协议验证+实测、进入聊天），刷新渲染层载入新项目
+    await callAde(page, async (_a, ade) => ade.runtimes.completeOnboarding({ projectId: _a.projectId, runtimeId: 'cli_codex' }), { projectId })
+      .then(() => logStep('onboarding-completed', true))
+      .catch((e) => logStep('completeOnboarding-warn', String(e?.message ?? e).slice(0, 200)))
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => Boolean(window.ade && window.ade.team), null, { timeout: 60_000 })
+    await sleep(4000)
+    // 关掉可能残留的引导/遮罩按钮（仅当存在时点击）
+    for (const label of ['稍后再说', '×']) {
+      try {
+        const b = page.locator('button:visible').filter({ hasText: label }).first()
+        if (await b.isVisible({ timeout: 800 })) await b.click({ timeout: 1500 })
+      } catch {}
+    }
     await findProjectChatUi(page)
     await shot(page, '01-project-chat-before-send')
 
@@ -414,7 +429,15 @@ async function main() {
     )
     const finalMembers = queryDb('SELECT id, display_name, kind, status FROM team_members WHERE project_id = ?', [projectId])
     const finalLedger = queryDb('SELECT action_id, action_kind, envelope_json, receipt_json, created_at FROM manager_action_ledger WHERE project_id = ? ORDER BY created_at ASC', [projectId])
-    const finalMessages = queryDb('SELECT id, author_kind, author_member_id, body, source_id, created_at FROM team_messages WHERE project_id = ? ORDER BY seq ASC', [projectId])
+    const finalMessages = queryDb(
+      `SELECT tm.id, tm.author_kind, tm.author_member_id,
+              COALESCE(NULLIF(tm.body, ''), bm.text, '') AS body,
+              tm.source_id, tm.created_at
+         FROM team_messages tm
+         LEFT JOIN bot_messages bm ON bm.id = tm.source_id AND tm.source_kind = 'bot_message'
+        WHERE tm.project_id = ? ORDER BY tm.seq ASC`,
+      [projectId]
+    )
     const failureEvents = queryDb(
       "SELECT event_id, type, ref, payload_json, created_at FROM manager_events WHERE project_id = ? AND type IN ('member_turn_finished', 'task_failed') ORDER BY received_at ASC",
       [projectId]
