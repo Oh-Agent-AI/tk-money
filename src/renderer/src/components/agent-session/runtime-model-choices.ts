@@ -9,6 +9,8 @@ export interface SessionModelChoice {
   id: string
   label: string
   description?: string
+  /** 哨兵行（如 'default'）：点选表示用引擎默认（留空 ''），不把该 id 写进模型参数 */
+  doNotPassAsFlag?: boolean
 }
 
 export interface ResolvedRuntimeModelChoices {
@@ -22,7 +24,8 @@ export function catalogModelChoices(runtimeId: RuntimeProviderId): SessionModelC
   return getAgentModelChoices(runtimeId).map((choice) => ({
     id: choice.id,
     label: choice.label,
-    ...(choice.description ? { description: choice.description } : {})
+    ...(choice.description ? { description: choice.description } : {}),
+    ...(choice.doNotPassAsFlag ? { doNotPassAsFlag: true } : {})
   }))
 }
 
@@ -45,7 +48,8 @@ export function resolveRuntimeModelChoices(
       models: view.models.map((model) => ({
         id: model.id,
         label: model.label,
-        ...(model.description ? { description: model.description } : {})
+        ...(model.description ? { description: model.description } : {}),
+        ...(model.doNotPassAsFlag ? { doNotPassAsFlag: true } : {})
       })),
       error
     }

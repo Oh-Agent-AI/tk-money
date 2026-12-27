@@ -25,6 +25,11 @@ export interface AgentModelChoice {
    * 缺省 = 不支持 effort；模型不在目录里时按运行时的完整档位处理。
    */
   effortCeiling?: string
+  /**
+   * 仅作「引擎默认模型」哨兵展示（如 'default'）：不得作为 `--model` 参数原样下发，
+   * 选择器点选时应写回空模型（留空）。
+   */
+  doNotPassAsFlag?: boolean
 }
 
 export interface AgentEffortChoice {
@@ -105,8 +110,29 @@ export const AGENT_MODEL_CATALOG: Partial<
       description: '官方 DSH 账号登录路由；需要已有账号登录态（静态目录兜底，实际可用性以运行时实测列表为准）',
       effortCeiling: 'max'
     }
+  ],
+  // Kimi ACP 探测失败时的静态兜底：default 只表示 Kimi 自身配置默认（不作为 --model default 下发），
+  // 其余模型 id 保持 provider/model 格式。均不设 isDefault，让留空保持 null。
+  cli_kimi: [
+    {
+      id: 'default',
+      label: 'Kimi 默认模型',
+      description: '使用 Kimi Code 当前配置的默认模型（仅作哨兵，不作为 --model 下发）',
+      doNotPassAsFlag: true
+    },
+    { id: 'kimi-code/kimi-for-coding', label: 'Kimi K2.6' },
+    { id: 'kimi-code/k3', label: 'Kimi K3' }
+  ],
+  // agy 探测失败时的静态兜底：default 表示 agy 自身配置默认，不作为 --model default 下发。
+  cli_agy: [
+    {
+      id: 'default',
+      label: 'Antigravity 默认模型',
+      description: '由 agy 自身配置决定（仅作哨兵，不作为 --model 下发）',
+      doNotPassAsFlag: true
+    }
   ]
-  // cli_agy / cli_kimi / cli_mmx / local_builtin：模型由账号、CLI 配置或媒体任务决定，不提供种子
+  // cli_zcode / cli_mcode / cli_mmx / local_builtin：不提供静态模型 id（zcode 手填/Provider Config，mcode 以 ACP 宣告或手填为准）
 }
 
 /** 某个运行时的可选模型；没有目录的返回空数组（界面只显示自由输入） */

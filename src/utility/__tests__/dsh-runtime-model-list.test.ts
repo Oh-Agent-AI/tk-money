@@ -206,11 +206,13 @@ process.on('SIGTERM', () => process.exit(0))
     expect(result.models.length).toBeGreaterThan(0)
   }, 20_000)
 
-  it('非 DSH 运行时保持静态目录行为', async () => {
-    const result = await listRuntimeModels('cli_codex')
-    expect(result.source).toBe('catalog')
-    expect(result.error).toBeNull()
-    expect(result.models).toEqual(listCatalogModels('cli_codex').models)
+  it('不探测的运行时（zcode/gemini）保持静态目录行为', async () => {
+    for (const runtimeId of ['cli_zcode', 'cli_gemini'] as const) {
+      const result = await listRuntimeModels(runtimeId)
+      expect(result.source).toBe('catalog')
+      expect(result.error).toBeNull()
+      expect(result.models).toEqual(listCatalogModels(runtimeId).models)
+    }
   })
 
   it('探测超时后报错并回收子进程', async () => {

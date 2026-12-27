@@ -23,9 +23,23 @@ describe('agent model catalog', () => {
   })
 
   it('returns an empty list for runtimes whose models are account-decided', () => {
-    expect(getAgentModelChoices('cli_agy')).toEqual([])
+    // cli_agy 静态兜底只有 Config default 哨兵（不作为 --model 下发）；cli_mmx / local_builtin 无种子
+    expect(getAgentModelChoices('cli_agy').map((choice) => choice.id)).toEqual(['default'])
+    expect(getAgentModelChoices('cli_agy')[0]?.doNotPassAsFlag).toBe(true)
+    expect(getAgentModelChoices('cli_mcode')).toEqual([])
     expect(getAgentModelChoices('cli_mmx')).toEqual([])
     expect(getAgentModelChoices('local_builtin')).toEqual([])
+  })
+
+  it('keeps the kimi static fallback in provider/model form without flag-sending default', () => {
+    const kimi = getAgentModelChoices('cli_kimi')
+    expect(kimi.map((choice) => choice.id)).toEqual([
+      'default',
+      'kimi-code/kimi-for-coding',
+      'kimi-code/k3'
+    ])
+    expect(kimi[0]?.doNotPassAsFlag).toBe(true)
+    expect(kimi.some((choice) => choice.isDefault)).toBe(false)
   })
 
   it('filters by id and label case-insensitively, ignoring separators', () => {
