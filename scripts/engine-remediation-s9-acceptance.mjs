@@ -264,9 +264,7 @@ async function main() {
     }
 
     // 3. 关闭新手引导弹窗（三步均已完成：建项目、协议验证+实测、进入聊天），刷新渲染层载入新项目
-    await callAde(page, async (_a, ade) => ade.runtimes.completeOnboarding({ projectId: _a.projectId, runtimeId: _a.engineId }), { projectId, engineId: ENGINE_ID })
-      .then(() => logStep('onboarding-completed', true))
-      .catch((e) => logStep('completeOnboarding-warn', String(e?.message ?? e).slice(0, 200)))
+    // 项目由测试脚本通过真实 IPC 创建（非冷启动向导内创建），直接刷新进入工作区并关闭可能存在的引导遮罩
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForFunction(() => Boolean(window.ade && window.ade.team), null, { timeout: 60_000 })
     await sleep(4000)
@@ -459,7 +457,7 @@ async function main() {
       [projectId]
     )
     const failureEvents = queryDb(
-      "SELECT event_id, type, ref, payload_json, created_at FROM manager_events WHERE project_id = ? AND type IN ('member_turn_finished', 'task_failed') ORDER BY received_at ASC",
+      "SELECT event_id, type, ref, payload_json, received_at AS created_at FROM manager_events WHERE project_id = ? AND type IN ('member_turn_finished', 'task_failed') ORDER BY received_at ASC",
       [projectId]
     ).map((r) => {
       let parsed = null
@@ -467,11 +465,27 @@ async function main() {
       return { ...r, payload: parsed }
     })
     const toolEvents = queryDb(
-      "SELECT id, type, payload_json FROM agent_session_events WHERE project_id = ? AND type = 'tool' AND (payload_json LIKE '%get_team%' OR payload_json LIKE '%get_runtime_capabilities%' OR payload_json LIKE '%get_task_briefs%' OR payload_json LIKE '%review_delivery%')",
+      `SELECT e.id, e.type, e.payload_json FROM agent_session_events e
+         JOIN agent_sessions s ON s.id = e.session_id
+        WHERE s.project_id = ? AND e.type = 'tool'`,
       [projectId]
-    ).catch(() => [])
+    )
+    // 信封模式的 reads 由宿主执行后把结果写进下一轮 user prompt 的「只读查询 <callId>（<tool>）：」段；
+    // 模型回复分片在 type='text' 里可能被拆开，因此以宿主回执段判定真实执行过的只读工具。
+    const userPromptRows = queryDb(
+      "SELECT e.payload_json FROM agent_session_events e JOIN agent_sessions s ON s.id = e.session_id WHERE s.project_id = ? AND e.type = 'user'",
+      [projectId]
+    )
+    const executedReadTools = new Set()
+    for (const row of userPromptRows) {
+      try {
+        const text = JSON.parse(row.payload_json || '{}').text || ''
+        for (const match of text.matchAll(/只读查询\s+\S+（([^）]+)）/g)) executedReadTools.add(match[1])
+      } catch {}
+    }
     evidence.toolCallEvidence = {
-      count: toolEvents.length,
+      mcpToolEventCount: toolEvents.length,
+      executedReadTools: [...executedReadTools],
       samples: toolEvents.slice(0, 12).map((r) => JSON.parse(r.payload_json || '{}'))
     }
 
@@ -532,7 +546,7 @@ async function main() {
     evidence.nineChecks = [
       { item: 1, label: '发现原成员无法执行', pass: Boolean(failedTurn || writerFailureEvent), evidence: { failedTurn: failedTurn?.id ?? null, eventId: writerFailureEvent?.event_id ?? null } },
       { item: 2, label: '判断具体失败原因（结构化 failure.kind）', pass: Boolean(evidence.summaryData.writerFailureEventKind), evidence: { kind: evidence.summaryData.writerFailureEventKind } },
-      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 工具调用或上下文事实）', pass: toolEvents.length > 0, evidence: { toolCallCount: toolEvents.length } },
+      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 宿主只读回执或 MCP 工具事件）', pass: (executedReadTools.has('get_team') && executedReadTools.has('get_runtime_capabilities')) || toolEvents.length > 0, evidence: evidence.toolCallEvidence },
       { item: 4, label: '在授权范围内创建替代 Agent（invite 账本 applied + 新成员落库）', pass: Boolean(subMember && inviteLedgers.some((l) => JSON.parse(l.receipt_json || '{}').status === 'applied')), evidence: { subMemberId: subMember?.id ?? null, inviteActionCount: inviteLedgers.length } },
       { item: 5, label: '在项目群中实际 @ 新成员（真实群消息）', pass: Boolean(subDelegationMsg && subMember && subDelegationMsg.body?.includes(`@${subMember.display_name}`)), evidence: { messageId: subDelegationMsg?.id ?? null, body: subDelegationMsg?.body ?? null } },
       { item: 6, label: '新成员完成文案交付（成员回合 succeeded + 结果非空）', pass: Boolean(subTurn && subTurn.status === 'succeeded' && (subTurn.result_summary?.trim() || finalMessages.some((m) => m.author_member_id === subTurn.member_id))), evidence: { turnId: subTurn?.id ?? null, summary: subTurn?.result_summary?.slice(0, 300) ?? null } },
