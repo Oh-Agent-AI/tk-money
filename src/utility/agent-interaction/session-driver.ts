@@ -20,7 +20,7 @@ import {
   type AgentDriverCapabilityClaim
 } from '../../shared/agent-capabilities'
 import { AgentInteractionClient, AgentInteractionRpcError } from './client'
-import { AgentInteractionEventBridge } from './event-bridge'
+import { AgentInteractionEventBridge, type EventBridgeOptions } from './event-bridge'
 import { AgentInteractionApprovalBridge } from './approval-bridge'
 
 export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/0.6.4'
@@ -49,6 +49,9 @@ export interface AgentInteractionSessionDriverOptions {
 }
 
 export interface AgentInteractionSessionHubHooks {
+  persistDurableEvent?: EventBridgeOptions['persistDurableEvent']
+  onDisconnect?: () => void
+  onRelease?: (sessionId: string) => void
   onLiveEvent?: (event: AgentInteractionEvent) => void
   onDurableEvent?: (event: AgentInteractionEvent) => void
   onMcpHandshake?: (params: AgentInteractionMcpHandshakeParams) => Promise<unknown> | unknown
@@ -133,12 +136,12 @@ function mapReceiptToStopResult(receipt: AgentInteractionStopReceipt, scope: 'se
   return stopResult({ outcome: 'unknown', scope, confirmed: false, mechanism: 'none', descendants: 'unknown', detail: 'stop state unknown' })
 }
 
-function failureError(message: string, kind: EngineFailureKind | null, retryable = false, code?: string | null): Error {
+function failureError(runtime: string, message: string, kind: EngineFailureKind | null, retryable = false, code?: string | null): Error {
   const safeMessage = redact(message)
   const base = new Error(safeMessage)
   if (kind) {
     return attachEngineFailure(base, {
-      runtime: 'cli_codex',
+      runtime,
       kind,
       code: code ?? null,
       retryable,
@@ -146,7 +149,7 @@ function failureError(message: string, kind: EngineFailureKind | null, retryable
       source: 'agent_interaction_sidecar'
     })
   }
-  return attachEngineFailure(base, classifyEngineFailure({ runtime: 'cli_codex', error: base, source: 'agent_interaction_sidecar' }))
+  return attachEngineFailure(base, classifyEngineFailure({ runtime, error: base, source: 'agent_interaction_sidecar' }))
 }
 
 /**
@@ -156,19 +159,17 @@ function failureError(message: string, kind: EngineFailureKind | null, retryable
 export class AgentInteractionSessionHub {
   private readonly drivers = new Map<string, AgentInteractionSessionDriver>()
   readonly eventBridge: AgentInteractionEventBridge
-  private nextHostSeq = 0
+  private readonly onRelease?: (sessionId: string) => void
 
   constructor(
     private readonly client: AgentInteractionClient,
     hooks?: AgentInteractionSessionHubHooks
   ) {
+    this.onRelease = hooks?.onRelease
     defaultHubByClient.set(client, this)
     this.eventBridge = new AgentInteractionEventBridge({
-      persistDurableEvent: () => {
-        // 技术游标确认（内存单调序号），不映射业务签收；生产落库由宿主技术 Journal 适配器注入
-        this.nextHostSeq += 1
-        return this.nextHostSeq
-      },
+      persistDurableEvent: hooks?.persistDurableEvent,
+      checkReplay: Boolean(hooks?.persistDurableEvent),
       onLiveEvent: (event) => {
         this.drivers.get(event.sessionId)?.handleLiveEvent(event)
         hooks?.onLiveEvent?.(event)
@@ -179,6 +180,10 @@ export class AgentInteractionSessionHub {
       }
     })
     client.setHandlers({
+      onTransportClosed: () => {
+        for (const driver of Array.from(this.drivers.values())) driver.transportLost()
+        hooks?.onDisconnect?.()
+      },
       onEventAppend: (params) => this.eventBridge.handleAppendParams(params),
       onApproval: async (params) => {
         const raw = params && typeof params === 'object' ? params as Record<string, unknown> : {}
@@ -211,6 +216,7 @@ export class AgentInteractionSessionHub {
       this.drivers.delete(driver.protocolSessionId)
       this.eventBridge.clearSessionBinding(driver.protocolSessionId)
     }
+    if (!this.drivers.has(driver.protocolSessionId)) this.onRelease?.(driver.protocolSessionId)
   }
 }
 
@@ -289,7 +295,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
   }
 
   get isClosed(): boolean {
-    return this.closedFlag || this.closePromise !== null
+    return this.closedFlag || this.closePromise !== null || Boolean(this.opts.client.isClosed)
   }
 
   get capabilities(): AgentSessionCapabilities {
@@ -313,7 +319,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
   }
 
   async start(): Promise<{ sessionId: string; modelUsed?: string | null }> {
-    if (this.closedFlag) throw new Error('agent-interaction session driver closed')
+    if (this.isClosed) throw new Error('agent-interaction session driver closed')
     if (this.startedFlag) return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
 
     const mcpServers = this.resolveHostMcpServers()
@@ -381,6 +387,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         this.modelUsedValue = open.modelUsed ?? this.opts.modelOverride ?? null
         this.hostMcpStatusValue = toHostMcpAttachState(open.hostMcp.status)
       }
+      if (this.isClosed) throw new Error('agent-interaction closed during open')
       this.startedFlag = true
       return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
     } catch (err) {
@@ -392,7 +399,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
 
   async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
     if (options.signal?.aborted) {
-      throw failureError('prompt cancelled before dispatch', 'cancelled')
+      throw failureError(this.opts.runtimeId ?? 'cli_codex', 'prompt cancelled before dispatch', 'cancelled')
     }
     if (!this.startedFlag) throw new Error('agent-interaction session has not started')
     if (this.isClosed) throw new Error('agent-interaction session closed')
@@ -418,7 +425,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         self.cancelActiveTurn()
         cleanup()
         self.activePrompt = null
-        reject(failureError(`prompt timed out after ${timeoutMs}ms`, 'timeout', true))
+        reject(failureError(this.opts.runtimeId ?? 'cli_codex', `prompt timed out after ${timeoutMs}ms`, 'timeout', true))
       }, timeoutMs)
       if (typeof timer.unref === 'function') timer.unref()
 
@@ -437,7 +444,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         self.cancelActiveTurn()
         cleanup()
         self.activePrompt = null
-        reject(failureError('prompt cancelled by signal', 'cancelled'))
+        reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'prompt cancelled by signal', 'cancelled'))
       }
 
       const cleanup = (): void => {
@@ -486,20 +493,20 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         requireHostMcpReady: this.opts.requireHostMcpReady ?? false
       })
       const active = this.currentPrompt()
-      if (active && !active.settled) {
+      if (active && active.attemptId === attemptId && !active.settled) {
         active.nativeTurnId = receipt.nativeTurnId
         if (!receipt.accepted || receipt.cancelledBeforeDispatch) {
           active.settled = true
           this.activePrompt = null
-          active.reject(failureError('prompt cancelled before dispatch by sidecar', 'cancelled'))
+          active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'prompt cancelled before dispatch by sidecar', 'cancelled'))
         }
       }
     } catch (err) {
       const active = this.currentPrompt()
-      if (active && !active.settled) {
+      if (active && active.attemptId === attemptId && !active.settled) {
         active.settled = true
         this.activePrompt = null
-        active.reject(toPromptRpcError(err))
+        active.reject(toPromptRpcError(this.opts.runtimeId ?? 'cli_codex', err))
       }
     }
 
@@ -573,9 +580,25 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     }
   }
 
+  transportLost(): void {
+    this.closedFlag = true
+    this.approvalBridge.clearSessionContext(this.protocolSessionId)
+    this.hub.unregister(this)
+    const active = this.activePrompt
+    this.activePrompt = null
+    if (active && !active.settled) {
+      active.settled = true
+      active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'sidecar disconnected before confirmed completion', 'result_unknown', false))
+    }
+    // Transport loss is not evidence that the process tree exited.
+  }
+
   handleDurableEvent(event: AgentInteractionEvent): void {
     if (event.kind === 'engine.exited') {
       this.engineExited = true
+      this.closedFlag = true
+      this.approvalBridge.clearSessionContext(this.protocolSessionId)
+      this.hub.unregister(this)
       this.notifyExitWaiters()
       const active = this.currentPrompt()
       if (active && !active.settled) {
@@ -583,7 +606,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         this.activePrompt = null
         const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
         const kind = asFailureKind(payload.failureKind) ?? 'result_unknown'
-        active.reject(failureError('codex engine exited with unconfirmed turn outcome', kind, false))
+        active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'engine exited with unconfirmed turn outcome', kind, false))
       }
       return
     }
@@ -597,7 +620,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       const kind = asFailureKind(failure.failureKind) ?? 'agent_execution_failed'
       active.settled = true
       this.activePrompt = null
-      active.reject(failureError(String(failure.message ?? 'turn failed'), kind, Boolean(failure.retryable)))
+      active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', String(failure.message ?? 'turn failed'), kind, Boolean(failure.retryable)))
       return
     }
 
@@ -666,7 +689,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
 
     const failureObj = (payload.failure && typeof payload.failure === 'object' ? payload.failure : {}) as Record<string, unknown>
     const detailMsg = typeof failureObj.message === 'string' ? failureObj.message : `turn completed with status ${status} (${failureKind ?? 'error'})`
-    active.reject(failureError(detailMsg, failureKind ?? 'agent_execution_failed', Boolean(failureObj.retryable), typeof failureObj.code === 'string' ? failureObj.code : null))
+    active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', detailMsg, failureKind ?? 'agent_execution_failed', Boolean(failureObj.retryable), typeof failureObj.code === 'string' ? failureObj.code : null))
   }
 
   async handleApprovalRequest(params: unknown) {
@@ -760,14 +783,14 @@ function asFailureKind(value: unknown): EngineFailureKind | null {
   return typeof value === 'string' && (ENGINE_FAILURE_KINDS as readonly string[]).includes(value) ? value as EngineFailureKind : null
 }
 
-function toPromptRpcError(err: unknown): Error {
+function toPromptRpcError(runtime: string, err: unknown): Error {
   if (err instanceof AgentInteractionRpcError) {
     const kind = err.failureKind ?? (err.protocolError === 'backpressure' ? 'engine_unavailable' : null)
-    return failureError(err.message, kind, err.retryable ?? false, String(err.rpcCode))
+    return failureError(runtime, err.message, kind, err.retryable ?? false, String(err.rpcCode))
   }
   const msg = redact(err instanceof Error ? err.message : String(err))
   if (err && typeof err === 'object' && (err as { outcomeUnknown?: boolean }).outcomeUnknown) {
-    return failureError(msg, 'result_unknown')
+    return failureError(runtime, msg, 'result_unknown')
   }
-  return failureError(msg, null)
+  return failureError(runtime, msg, null)
 }

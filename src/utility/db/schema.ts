@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 61
+export const SCHEMA_VERSION = 62
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3167,6 +3167,28 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateManagerAutonomousOperationsV61(db)
     }
+  },
+  {
+    version: 62,
+    name: 'agent_interaction_receipts_v62',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS agent_interaction_receipts (
+          host_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          generation TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          attempt_id TEXT,
+          runtime_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          event_digest TEXT NOT NULL,
+          recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(session_id, generation, event_id),
+          UNIQUE(session_id, generation, seq)
+        );
+      `)
+    }
   }
 ]
 
@@ -3806,7 +3828,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' },
       { exists: hasSchema, version: 59, suffix: 'member-work-brief-v59' },
       { exists: hasSchema, version: 60, suffix: 'context-search-index-v60' },
-      { exists: hasSchema, version: 61, suffix: 'manager-obligations-v61' }
+      { exists: hasSchema, version: 61, suffix: 'manager-obligations-v61' },
+      { exists: hasSchema, version: 62, suffix: 'agent-interaction-receipts-v62' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

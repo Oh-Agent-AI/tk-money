@@ -7,6 +7,7 @@ import {
 import {
   AgentInteractionSessionDriver,
   AgentInteractionSessionHub,
+  type AgentInteractionSessionHubHooks,
   type AgentInteractionSessionDriverOptions
 } from './session-driver'
 
@@ -21,6 +22,7 @@ export type AgentInteractionRuntimeHostDriverOptions = Omit<AgentInteractionSess
 }
 
 export interface AgentInteractionRuntimeHostOptions {
+  persistDurableEvent?: AgentInteractionSessionHubHooks['persistDurableEvent']
   processManagerOptions?: AgentInteractionProcessManagerOptions
   createProcessManager?: (options: AgentInteractionProcessManagerOptions) => AgentInteractionRuntimeHostProcessManager
   onMcpHandshake?: (mcpSessionId: string, params: AgentInteractionMcpHandshakeParams) => Promise<unknown> | unknown
@@ -62,6 +64,7 @@ export class AgentInteractionRuntimeHost {
     await Promise.all(hosts.map((host) => host.stop()))
   }
 
+  private readonly persistDurableEvent: AgentInteractionRuntimeHostOptions['persistDurableEvent']
   private readonly processManagerOptions: AgentInteractionProcessManagerOptions
   private readonly createProcessManagerFn?: (options: AgentInteractionProcessManagerOptions) => AgentInteractionRuntimeHostProcessManager
   private readonly onLiveEventHook?: (event: AgentInteractionEvent) => void
@@ -77,6 +80,7 @@ export class AgentInteractionRuntimeHost {
   private readonly mcpSessionIdByProtocolSessionId = new Map<string, string>()
 
   constructor(options: AgentInteractionRuntimeHostOptions = {}) {
+    this.persistDurableEvent = options.persistDurableEvent
     this.processManagerOptions = options.processManagerOptions ?? {}
     this.createProcessManagerFn = options.createProcessManager
     this.mcpHandshakeHandler = options.onMcpHandshake
@@ -104,29 +108,44 @@ export class AgentInteractionRuntimeHost {
   }
 
   start(): Promise<AgentInteractionClient> {
+    if (this.stopPromise) return this.stopPromise.then(() => this.start())
     if (this.clientInstance && !this.clientInstance.isClosed && this.hub) {
       return Promise.resolve(this.clientInstance)
     }
     if (this.startPromise) return this.startPromise
 
     const promise = (async (): Promise<AgentInteractionClient> => {
-      const pm = this.processManager ?? this.createProcessManager()
+      if (this.processManager) {
+        const stale = this.processManager
+        this.clientInstance = null
+        this.hub = null
+        this.mcpSessionIdByProtocolSessionId.clear()
+        await stale.stop()
+      }
+      const pm = this.createProcessManager()
       this.processManager = pm
       await pm.start()
       const client = pm.client
+      if (client.isClosed) throw new Error('sidecar closed during startup')
       const hub = new AgentInteractionSessionHub(client, {
+        persistDurableEvent: this.persistDurableEvent,
+        onRelease: (id) => {
+          if (this.clientInstance === client) this.unbindMcpSession(id)
+        },
+        onDisconnect: () => {
+          if (this.clientInstance === client) this.mcpSessionIdByProtocolSessionId.clear()
+        },
         ...(this.onLiveEventHook ? { onLiveEvent: this.onLiveEventHook } : {}),
         ...(this.onDurableEventHook ? { onDurableEvent: this.onDurableEventHook } : {}),
-        onMcpHandshake: (params) => this.handleMcpHandshake(params)
+        onMcpHandshake: (params) => this.clientInstance === client && !client.isClosed ? this.handleMcpHandshake(params) : Promise.resolve(null)
       })
       this.clientInstance = client
       this.hub = hub
       return client
     })()
 
-    const tracked = promise.catch((err) => {
+    const tracked = promise.finally(() => {
       if (this.startPromise === tracked) this.startPromise = null
-      throw err
     })
     this.startPromise = tracked
     return tracked
@@ -139,10 +158,11 @@ export class AgentInteractionRuntimeHost {
   async createDriver(opts: AgentInteractionRuntimeHostDriverOptions): Promise<AgentInteractionSessionDriver> {
     const client = await this.start()
     const hub = this.hub
-    if (!hub) throw new Error('agent-interaction runtime host hub not initialized')
-    if (opts.mcpSessionId) this.bindMcpSession(opts.hostSessionId, opts.mcpSessionId)
+    if (!hub || client !== this.clientInstance || client.isClosed || this.stopPromise) throw new Error('agent-interaction runtime host hub not initialized')
     const { client: _ignored, ...rest } = opts
-    return new AgentInteractionSessionDriver({ ...rest, client }, hub)
+    const driver = new AgentInteractionSessionDriver({ ...rest, client }, hub)
+    if (opts.mcpSessionId) this.bindMcpSession(opts.hostSessionId, opts.mcpSessionId)
+    return driver
   }
 
   bindMcpSession(protocolSessionId: string, mcpSessionId: string): void {

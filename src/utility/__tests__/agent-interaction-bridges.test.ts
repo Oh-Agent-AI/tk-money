@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { openDatabase } from '../db/schema'
+import { receiptWriter } from '../agent-interaction/receipts'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentInteractionEventBridge } from '../agent-interaction/event-bridge'
 import { AgentInteractionApprovalBridge, type HostApprovalVerdict } from '../agent-interaction/approval-bridge'
@@ -213,4 +218,42 @@ describe('stop state display rule (H5)', () => {
       expect(isSafeStopReceiptForDisplay({ state: s, openToolCalls: [], lastConfirmedTurnId: null, lastConfirmedTurnStatus: null })).toBe(false)
     }
   })
+})
+
+it('replays the original durable ack after reopening SQLite and rejects conflicts and uncommitted writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'host-ack-'))
+  const path = join(dir, 'ade.sqlite')
+  let db = openDatabase(path)
+  const deliver = vi.fn()
+  const connect = () => {
+    const bridge = new AgentInteractionEventBridge({
+      persistDurableEvent: receiptWriter(db), checkReplay: true, onDurableEvent: deliver
+    })
+    bridge.setSessionBinding({ sessionId: 's1', generation: 'g1' })
+    return bridge
+  }
+  try {
+    const record = { eventId: 'event-1', event: makeEvent({ payload: { text: 'private-content' } }) }
+    const ack = await connect().handleAppendParams(record)
+    expect(ack.accepted).toBe(true)
+    expect(ack.hostSeq).toBeGreaterThan(0)
+    db.close()
+    db = openDatabase(path)
+    const bridge = connect()
+    expect(await bridge.handleAppendParams(record)).toEqual({ ...ack, deduplicated: true })
+    const other = { ...record, event: { ...record.event, attemptId: 'wrong' } }
+    expect((await bridge.handleAppendParams(other)).accepted).toBe(false)
+    expect(deliver).toHaveBeenCalledTimes(1)
+    db.exec('BEGIN')
+    const next = { eventId: 'event-2', event: makeEvent({ seq: 2 }) }
+    expect((await bridge.handleAppendParams(next)).accepted).toBe(false)
+    db.exec('ROLLBACK')
+    expect((await bridge.handleAppendParams(next)).accepted).toBe(true)
+    const rows = db.prepare('SELECT * FROM agent_interaction_receipts').all()
+    expect(rows).toHaveLength(2)
+    expect(JSON.stringify(rows)).not.toContain('private-content')
+  } finally {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
