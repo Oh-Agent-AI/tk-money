@@ -6,14 +6,24 @@ import { createAbortError } from '../runtime/run-controller'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { attachEngineFailure, classifyEngineFailure, type EngineFailureKind, ENGINE_FAILURE_KINDS } from '../../shared/engine-failure'
 import {
+  agentInteractionTokenUsageSchema,
   type AgentInteractionEvent,
   type AgentInteractionJournalAck,
+  type AgentInteractionMcpHandshakeParams,
   type AgentInteractionStopReceipt,
-  type AgentInteractionStopState
+  type AgentInteractionStopState,
+  type AgentInteractionWireTokenUsage
 } from '../../shared/agent-interaction-contracts'
+import {
+  createAgentDriverCapabilitySnapshot,
+  type AgentCapabilitySnapshot,
+  type AgentDriverCapabilityClaim
+} from '../../shared/agent-capabilities'
 import { AgentInteractionClient, AgentInteractionRpcError } from './client'
 import { AgentInteractionEventBridge } from './event-bridge'
 import { AgentInteractionApprovalBridge } from './approval-bridge'
+
+export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/0.6.0'
 
 export interface AgentInteractionSessionDriverOptions {
   client: AgentInteractionClient
@@ -21,22 +31,34 @@ export interface AgentInteractionSessionDriverOptions {
   generation: string
   workDir: string
   runtimeId?: string
+  adapterVersion?: string
   modelOverride?: string | null
+  effort?: string | null
   resumeSessionId?: string | null
   sessionPersistence?: 'ephemeral' | 'persistent'
   hostMcpServer?: AcpMcpHttpServer | null
+  mcpServers?: Array<{ name: string; url: string; token?: string }>
+  mcpSessionId?: string
   hostMcpSettleTimeoutMs?: number
   expectedTools?: string[]
   requireHostMcpReady?: boolean
+  structuredOutput?: boolean
   sandboxMode?: 'read-only' | 'workspace-write'
   onPermission?: (request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision
   onEvent?: (event: AgentDriverEvent) => void
+}
+
+export interface AgentInteractionSessionHubHooks {
+  onLiveEvent?: (event: AgentInteractionEvent) => void
+  onDurableEvent?: (event: AgentInteractionEvent) => void
+  onMcpHandshake?: (params: AgentInteractionMcpHandshakeParams) => Promise<unknown> | unknown
 }
 
 interface ActivePrompt {
   attemptId: string
   nativeTurnId: string | null
   chunks: string[]
+  usage?: AgentInteractionWireTokenUsage
   settled: boolean
   onEvent?: (event: AgentDriverEvent) => void
   resolve: (result: AgentPromptResult) => void
@@ -60,6 +82,39 @@ function toHostMcpServers(server: AcpMcpHttpServer | null | undefined): Array<{ 
   const rawValue = authHeader?.value ?? ''
   const token = rawValue.replace(/^Bearer\s+/i, '').trim()
   return [{ name: server.name, url: server.url, ...(token ? { token } : {}) }]
+}
+
+const defaultHubByClient = new WeakMap<AgentInteractionClient, AgentInteractionSessionHub>()
+
+export function aieSessionDriverCapabilitySnapshot(input: {
+  runtimeId: string
+  adapterVersion?: string
+  structuredOutput: boolean
+  supportsTurnCancel?: boolean
+  hostMcpConfigured?: boolean
+}): AgentCapabilitySnapshot {
+  const isCodex = input.runtimeId === 'cli_codex'
+  const supportsTurnCancel = input.supportsTurnCancel !== false
+  const claims: AgentDriverCapabilityClaim[] = [
+    { key: 'structured_output', state: input.structuredOutput ? 'unverified' : 'unsupported' },
+    { key: 'native_session', state: 'unverified' },
+    { key: 'session.resume', state: 'unverified' },
+    { key: 'events.stream', state: 'unverified' },
+    { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: 'turn' },
+    { key: 'cancel.descendants', state: isCodex ? 'unverified' : 'unsupported' },
+    { key: 'usage.turn', state: 'unverified' },
+    { key: 'usage.tree', state: 'unsupported' },
+    { key: 'usage.cost', state: 'unsupported' },
+    { key: 'mcp.stdio', state: 'unsupported' },
+    { key: 'mcp.http', state: input.hostMcpConfigured ? 'unverified' : 'unsupported' },
+    { key: 'tools.workspace', state: 'unverified' },
+    { key: 'attachments.image', state: 'unsupported' }
+  ]
+  return createAgentDriverCapabilitySnapshot({
+    runtimeId: input.runtimeId,
+    adapterVersion: input.adapterVersion ?? AIE_SESSION_DRIVER_ADAPTER_VERSION,
+    claims
+  })
 }
 
 function mapReceiptToStopResult(receipt: AgentInteractionStopReceipt, scope: 'session' | 'process'): AgentStopResult {
@@ -105,11 +160,9 @@ export class AgentInteractionSessionHub {
 
   constructor(
     private readonly client: AgentInteractionClient,
-    hooks?: {
-      onLiveEvent?: (event: AgentInteractionEvent) => void
-      onDurableEvent?: (event: AgentInteractionEvent) => void
-    }
+    hooks?: AgentInteractionSessionHubHooks
   ) {
+    defaultHubByClient.set(client, this)
     this.eventBridge = new AgentInteractionEventBridge({
       persistDurableEvent: () => {
         // 技术游标确认（内存单调序号），不映射业务签收；生产落库由宿主技术 Journal 适配器注入
@@ -140,6 +193,10 @@ export class AgentInteractionSessionHub {
           }
         }
         return driver.handleApprovalRequest(params)
+      },
+      onMcpHandshake: async (params) => {
+        if (!hooks?.onMcpHandshake) return null
+        return hooks.onMcpHandshake(params)
       }
     })
   }
@@ -160,7 +217,7 @@ export class AgentInteractionSessionHub {
 export class AgentInteractionSessionDriver implements AgentSessionHandle {
   readonly protocolSessionId: string
   readonly generation: string
-  readonly capabilities: AgentSessionCapabilities = { streams: true, structuredOutput: false }
+  readonly capabilityPassport: AgentCapabilitySnapshot
   readonly supportsTurnCancel = true
   resumedNativeSession = false
 
@@ -181,8 +238,16 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
   constructor(private readonly opts: AgentInteractionSessionDriverOptions, hub?: AgentInteractionSessionHub) {
     this.protocolSessionId = opts.hostSessionId
     this.generation = opts.generation
-    this.hub = hub ?? new AgentInteractionSessionHub(opts.client)
-    this.hostMcpStatusValue = opts.hostMcpServer ? 'pending' : null
+    this.hub = hub ?? defaultHubByClient.get(opts.client) ?? new AgentInteractionSessionHub(opts.client)
+    const mcpServers = this.resolveHostMcpServers()
+    this.hostMcpStatusValue = mcpServers && mcpServers.length > 0 ? 'pending' : null
+    this.capabilityPassport = aieSessionDriverCapabilitySnapshot({
+      runtimeId: opts.runtimeId ?? 'cli_codex',
+      adapterVersion: opts.adapterVersion,
+      structuredOutput: this.capabilities.structuredOutput,
+      supportsTurnCancel: this.supportsTurnCancel,
+      hostMcpConfigured: Boolean(mcpServers && mcpServers.length > 0)
+    })
     this.approvalBridge = new AgentInteractionApprovalBridge({
       decide: async (req) => {
         if (!this.opts.onPermission) return 'reject'
@@ -216,8 +281,20 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     return this.closedFlag || this.closePromise !== null
   }
 
+  get capabilities(): AgentSessionCapabilities {
+    return {
+      streams: true,
+      structuredOutput: this.opts.structuredOutput ?? (this.opts.runtimeId === undefined || this.opts.runtimeId === 'cli_codex')
+    }
+  }
+
   get hostMcpStatus(): HostMcpAttachState | null {
     return this.hostMcpStatusValue
+  }
+
+  private resolveHostMcpServers(): Array<{ name: string; url: string; token?: string }> | undefined {
+    if (this.opts.mcpServers !== undefined) return this.opts.mcpServers
+    return toHostMcpServers(this.opts.hostMcpServer)
   }
 
   get client(): AgentInteractionClient {
@@ -228,7 +305,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     if (this.closedFlag) throw new Error('agent-interaction session driver closed')
     if (this.startedFlag) return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
 
-    const mcpServers = toHostMcpServers(this.opts.hostMcpServer)
+    const mcpServers = this.resolveHostMcpServers()
+    const effortParams = this.opts.effort ? { effort: this.opts.effort } : {}
     this.approvalBridge.setSessionContext({
       sessionId: this.protocolSessionId,
       generation: this.generation,
@@ -241,9 +319,11 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         const recover = await this.opts.client.recoverSession({
           sessionId: this.protocolSessionId,
           generation: this.generation,
+          runtimeId: this.opts.runtimeId ?? 'cli_codex',
           attemptId: `open_${randomUUID().slice(0, 8)}`,
           nativeSessionId: this.opts.resumeSessionId,
           resumeToken: this.opts.resumeSessionId,
+          ...effortParams,
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           cwd: this.opts.workDir,
           model: this.opts.modelOverride ?? null,
@@ -265,9 +345,10 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           sandbox: { mode: this.opts.sandboxMode ?? 'read-only', approvalPolicy: 'never' },
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           model: this.opts.modelOverride ?? null,
-          ephemeral: this.opts.sessionPersistence !== 'persistent'
+          ephemeral: this.opts.sessionPersistence !== 'persistent',
+          ...effortParams
         })
-        this.modelUsedValue = this.opts.modelOverride ?? null
+        this.modelUsedValue = openInfo.modelUsed ?? this.opts.modelOverride ?? null
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
         const open = await this.opts.client.openSession({
@@ -280,12 +361,13 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           model: this.opts.modelOverride ?? null,
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
-          ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {})
+          ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {}),
+          ...effortParams
         })
         this.nativeSessionIdValue = open.nativeSessionId ?? ''
         if (!this.nativeSessionIdValue) throw new Error('agent-interaction session/open returned no nativeSessionId')
         this.resumedNativeSession = false
-        this.modelUsedValue = this.opts.modelOverride ?? null
+        this.modelUsedValue = open.modelUsed ?? this.opts.modelOverride ?? null
         this.hostMcpStatusValue = toHostMcpAttachState(open.hostMcp.status)
       }
       this.startedFlag = true
@@ -388,6 +470,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         attemptId,
         idempotencyKey: attemptId,
         text,
+        ...(this.opts.effort ? { effort: this.opts.effort } : {}),
+        ...(this.capabilities.structuredOutput && options.outputSchema ? { outputSchema: options.outputSchema } : {}),
         requireHostMcpReady: this.opts.requireHostMcpReady ?? false
       })
       const active = this.currentPrompt()
@@ -487,6 +571,16 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       return
     }
 
+    if (event.kind === 'usage') {
+      const active = this.activePrompt
+      if (!active || active.settled) return
+      if (event.attemptId && event.attemptId !== active.attemptId) return
+      const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+      const parsed = agentInteractionTokenUsageSchema.safeParse(payload.usage ?? payload)
+      if (parsed.success) active.usage = parsed.data
+      return
+    }
+
     if (event.kind !== 'turn.completed') return
     const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
     const status = typeof payload.status === 'string' ? payload.status : ''
@@ -505,12 +599,14 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     active.settled = true
     this.activePrompt = null
     const text = typeof payload.text === 'string' && payload.text.length > 0 ? payload.text : active.chunks.join('')
+    const parsedUsage = agentInteractionTokenUsageSchema.safeParse(payload.usage)
+    const usage = parsedUsage.success ? parsedUsage.data : active.usage
 
     if (status === 'interrupted' || status === 'cancelled' || failureKind === 'cancelled') {
       const ev: AgentDriverEvent = { type: 'turn-end', stopReason: 'cancelled', attemptId: active.attemptId }
       this.opts.onEvent?.(ev)
       active.onEvent?.(ev)
-      active.resolve({ stopReason: 'cancelled', text })
+      active.resolve({ stopReason: 'cancelled', text, ...(usage ? { usage } : {}) })
       return
     }
 
@@ -518,7 +614,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       const ev: AgentDriverEvent = { type: 'turn-end', stopReason: 'end_turn', attemptId: active.attemptId }
       this.opts.onEvent?.(ev)
       active.onEvent?.(ev)
-      active.resolve({ stopReason: 'end_turn', text })
+      active.resolve({ stopReason: 'end_turn', text, ...(usage ? { usage } : {}) })
       return
     }
 

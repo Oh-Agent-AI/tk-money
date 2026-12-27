@@ -2,17 +2,22 @@
   "lockVersion": 1,
   "protocolVersion": "agent-interaction/v1",
   "implementation": "agent-interaction-ts",
-  "version": "0.5.0",
-  "coreVersion": "0.5.0",
-  "adapterVersion": "0.5.0",
+  "version": "0.6.0",
+  "coreVersion": "0.6.0",
+  "adapterVersion": "0.6.0",
   "repository": "https://github.com/Oh-Agent-AI/agent-interaction-engine",
-  "sourceCommit": "a5cdd13974a98ea4458b863ee7cb1623d79bf3ff",
-  "entryFile": "agent-interaction-ts-0.5.0.cjs",
+  "sourceCommit": "ec3dead69c294dfbe4f0c5df0487c547ec32fc9e",
+  "entryFile": "agent-interaction-ts-0.6.0.cjs",
   "schemaFile": "protocol-v1.schema.json",
   "artifacts": {
+    "agent-interaction-ts-0.6.0.cjs": {
+      "sha256": "3544a4115d7a949e1b7925364bcf317605f0ee7b3befd2d80f5d286434848a48",
+      "sizeBytes": 1034618,
+      "mode": "0755"
+    },
     "protocol-v1.schema.json": {
-      "sha256": "465ec8b5db03bd3b9816f17e8d869a0f004bfbaa65eba7aae0db9758584444c3",
-      "sizeBytes": 28204,
+      "sha256": "1d176b0f110b354feab7d671591dc68da4b355202dcaa77b15187c6295db5e8f",
+      "sizeBytes": 29531,
       "mode": "0644"
     },
     "THIRD_PARTY_NOTICES": {
@@ -24,11 +29,6 @@
       "sha256": "ff1b611f80580d49f4b97e93a97b24eb050b0671b26b8afe16341fab699112f3",
       "sizeBytes": 1070,
       "mode": "0644"
-    },
-    "agent-interaction-ts-0.5.0.cjs": {
-      "sha256": "b2ab4bb2f5fd7c7c8781b09abe6b46e65f17b51cd141bcd43533d48e32b10a08",
-      "sizeBytes": 1025686,
-      "mode": "0755"
     }
   }
 }

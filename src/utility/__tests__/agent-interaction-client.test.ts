@@ -8,6 +8,7 @@ import {
 } from '../agent-interaction/client'
 import {
   MAX_CONTROL_FRAME_BYTES,
+  sessionOpenResultSchema,
   type AgentInteractionEvent
 } from '../../shared/agent-interaction-contracts'
 
@@ -207,5 +208,93 @@ describe('AgentInteractionClient', () => {
     expect(written).toBe(0)
     expect(h.client.isClosed).toBe(false)
     expect(MAX_CONTROL_FRAME_BYTES).toBe(8_388_608)
+  })
+
+  it('answers inbound host/mcp/handshake with the callback result verbatim (including null)', async () => {
+    const handshake = {
+      initializeSeen: true,
+      initializedNotificationSeen: true,
+      toolsListSeen: true,
+      initializeAt: '2026-12-27T00:00:00.000Z',
+      initializedNotificationAt: null,
+      toolsListAt: null,
+      toolNamesCount: 3,
+      lastToolNames: ['a'],
+      lastSeenAt: null,
+      methods: ['initialize']
+    }
+    const onMcpHandshake = vi.fn(async (params: { sessionId: string }) =>
+      params.sessionId === 's-handshake' ? handshake : null
+    )
+    const h = harness({ handlers: { onMcpHandshake } })
+
+    h.sidecarOut.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'e_hs1',
+      method: 'host/mcp/handshake',
+      params: { sessionId: 's-handshake', nativeSessionId: 'n-1' }
+    })}\n`)
+    const hit = await nextHostLine(h.hostReceived, (o) => o.id === 'e_hs1')
+    expect(hit).toEqual({ jsonrpc: '2.0', id: 'e_hs1', result: handshake })
+    expect(onMcpHandshake).toHaveBeenCalledWith({ sessionId: 's-handshake', nativeSessionId: 'n-1' })
+
+    h.sidecarOut.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'e_hs2',
+      method: 'host/mcp/handshake',
+      params: { sessionId: 's-unknown' }
+    })}\n`)
+    const miss = await nextHostLine(h.hostReceived, (o) => o.id === 'e_hs2')
+    expect(miss).toEqual({ jsonrpc: '2.0', id: 'e_hs2', result: null })
+  })
+
+  it('answers inbound host/mcp/handshake with result:null instead of -32601 when no handler is registered', async () => {
+    const h = harness()
+    h.sidecarOut.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'e_hs_none',
+      method: 'host/mcp/handshake',
+      params: { sessionId: 's1' }
+    })}\n`)
+    const resp = await nextHostLine(h.hostReceived, (o) => o.id === 'e_hs_none')
+    expect(resp).toEqual({ jsonrpc: '2.0', id: 'e_hs_none', result: null })
+    expect(resp.error).toBeUndefined()
+  })
+
+  it('accepts modelUsed in sessionOpenResultSchema and passes effort / outputSchema on the wire', async () => {
+    const baseOpen = {
+      sessionId: 's1',
+      generation: 'g1',
+      nativeSessionId: 'n1',
+      backend: 'agent-interaction-ts' as const,
+      coreVersion: '0.6.0',
+      adapterVersion: '0.6.0',
+      engineVersion: null,
+      hostMcp: { status: 'not_configured' as const, toolCount: null }
+    }
+    expect(sessionOpenResultSchema.safeParse(baseOpen).success).toBe(true)
+    expect(sessionOpenResultSchema.safeParse({ ...baseOpen, modelUsed: null }).success).toBe(true)
+    expect(sessionOpenResultSchema.safeParse({ ...baseOpen, modelUsed: 'gpt-x' }).success).toBe(true)
+    expect(sessionOpenResultSchema.safeParse({ ...baseOpen, modelUsed: 123 }).success).toBe(false)
+
+    const h = harness()
+    const openP = h.client.openSession({ sessionId: 's1', runtimeId: 'cli_dsh', generation: 'g1', cwd: '/tmp', effort: 'high' })
+    const openReq = await nextHostLine(h.hostReceived, (o) => o.method === 'session/open')
+    expect((openReq.params as Record<string, unknown>).effort).toBe('high')
+    h.sidecarOut.write(`${JSON.stringify({ jsonrpc: '2.0', id: openReq.id, result: { ...baseOpen, modelUsed: 'model-open' } })}\n`)
+    expect((await openP).modelUsed).toBe('model-open')
+
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } } }
+    const sendP = h.client.sendSession({
+      sessionId: 's1', generation: 'g1', attemptId: 'a1', idempotencyKey: 'k1', text: 'go',
+      effort: 'medium', outputSchema: schema
+    })
+    const sendReq = await nextHostLine(h.hostReceived, (o) => o.method === 'session/send')
+    expect(sendReq.params).toMatchObject({ effort: 'medium', outputSchema: schema })
+    h.sidecarOut.write(`${JSON.stringify({
+      jsonrpc: '2.0', id: sendReq.id,
+      result: { sessionId: 's1', generation: 'g1', attemptId: 'a1', accepted: true, nativeTurnId: 't1' }
+    })}\n`)
+    await sendP
   })
 })

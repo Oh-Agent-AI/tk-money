@@ -7,12 +7,12 @@ export type AgentInteractionBackend = 'legacy' | 'agent-interaction-ts' | 'agent
 
 export const AGENT_INTERACTION_PROTOCOL_SOURCE = {
   repository: 'https://github.com/Oh-Agent-AI/agent-interaction-engine',
-  commit: 'a5cdd13974a98ea4458b863ee7cb1623d79bf3ff',
+  commit: 'ec3dead69c294dfbe4f0c5df0487c547ec32fc9e',
   schemaFile: 'protocol/v1.schema.json',
-  schemaSha256: '465ec8b5db03bd3b9816f17e8d869a0f004bfbaa65eba7aae0db9758584444c3',
-  schemaGitBlobSha1: 'cbe94e774d3e57e069cb35d9ff2817138fc805d8',
-  coreVersion: '0.5.0',
-  adapterVersion: '0.5.0',
+  schemaSha256: '1d176b0f110b354feab7d671591dc68da4b355202dcaa77b15187c6295db5e8f',
+  schemaGitBlobSha1: 'd197056e0d227cab36daa4cbc460e8dc94311e17',
+  coreVersion: '0.6.0',
+  adapterVersion: '0.6.0',
   compatibility: 'backward-compatible within agent-interaction/v1; verified against sidecar server.ts and schema.ts at sourceCommit'
 } as const
 
@@ -188,9 +188,25 @@ export const sessionOpenResultSchema = z.object({
   hostMcp: z.object({
     status: z.enum(['not_configured', 'ready', 'pending', 'failed']),
     toolCount: z.number().int().nonnegative().nullable()
-  })
+  }),
+  modelUsed: z.string().nullable().optional()
 })
 export type AgentInteractionSessionOpenResult = z.infer<typeof sessionOpenResultSchema>
+
+export const agentInteractionTokenUsageSchema = z.object({
+  inputTokens: z.number().int().nonnegative().optional(),
+  cachedInputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  reasoningOutputTokens: z.number().int().nonnegative().optional(),
+  totalTokens: z.number().int().nonnegative().optional(),
+  contextWindow: z.number().int().nonnegative().optional()
+})
+export type AgentInteractionWireTokenUsage = z.infer<typeof agentInteractionTokenUsageSchema>
+
+export type AgentInteractionMcpHandshakeParams = {
+  sessionId: string
+  nativeSessionId?: string
+}
 
 export const sessionSendResultSchema = z.object({
   sessionId: z.string().min(1),

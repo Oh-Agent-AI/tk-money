@@ -15,6 +15,7 @@ import {
   type AgentInteractionApprovalDecision,
   type AgentInteractionInitializeResult,
   type AgentInteractionJournalAck,
+  type AgentInteractionMcpHandshakeParams,
   type AgentInteractionProtocolErrorCode,
   type AgentInteractionFailureKind,
   type AgentInteractionRecoverResult,
@@ -95,6 +96,7 @@ export class AgentInteractionTimeoutError extends Error {
 export interface AgentInteractionClientHandlers {
   onEventAppend?: (params: unknown) => Promise<AgentInteractionJournalAck> | AgentInteractionJournalAck
   onApproval?: (params: unknown) => Promise<AgentInteractionApprovalDecision> | AgentInteractionApprovalDecision
+  onMcpHandshake?: (params: AgentInteractionMcpHandshakeParams) => Promise<unknown> | unknown
   onLog?: (params: Record<string, unknown>) => void
   onAudit?: (params: Record<string, unknown>) => void
   onNotification?: (method: string, params: Record<string, unknown>) => void
@@ -269,6 +271,15 @@ export class AgentInteractionClient {
           }
         } else {
           result = rejectResponseFor(params)
+        }
+      } else if (method === 'host/mcp/handshake') {
+        if (this.handlers.onMcpHandshake) {
+          result = await this.handlers.onMcpHandshake({
+            sessionId: typeof params.sessionId === 'string' ? params.sessionId : '',
+            ...(typeof params.nativeSessionId === 'string' ? { nativeSessionId: params.nativeSessionId } : {})
+          })
+        } else {
+          result = null
         }
       } else if (method === 'host/log' || method === 'host/audit') {
         const cb = method === 'host/log' ? this.handlers.onLog : this.handlers.onAudit
@@ -455,6 +466,7 @@ export class AgentInteractionClient {
     ephemeral?: boolean
     hostMcpSettleTimeoutMs?: number
     expectedTools?: string[]
+    effort?: string
     dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionSessionOpenResult> {
@@ -471,6 +483,8 @@ export class AgentInteractionClient {
     attemptId: string
     idempotencyKey: string
     text: string
+    effort?: string
+    outputSchema?: Record<string, unknown>
     requireHostMcpReady?: boolean
     deadlineMs?: number
   }, timeoutMs = 120_000): Promise<AgentInteractionSessionSendResult> {
@@ -503,6 +517,7 @@ export class AgentInteractionClient {
     hostMcpSettleTimeoutMs?: number
     expectedTools?: string[]
     runtimeId?: string
+    effort?: string
     dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionRecoverResult> {

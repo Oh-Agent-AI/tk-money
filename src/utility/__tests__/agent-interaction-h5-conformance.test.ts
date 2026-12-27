@@ -658,6 +658,6 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
 describe('AC-13 environment check', () => {
   it('locates the lock-verified agent-interaction-ts bundle in this checkout environment', () => {
     expect(LOCKED_SIDECAR_ENTRY).toBeTruthy()
-    expect(LOCKED_SIDECAR_ENTRY!).toContain('agent-interaction-ts-0.5.0.cjs')
+    expect(LOCKED_SIDECAR_ENTRY!).toContain('agent-interaction-ts-0.6.0.cjs')
   })
 })
