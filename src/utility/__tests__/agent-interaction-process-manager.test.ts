@@ -124,7 +124,7 @@ describe('AgentInteractionProcessManager + staging', () => {
     const lock = loadAgentInteractionLock(join(REPO_ROOT, 'packaging', 'agent-interaction-lock.json'))
     expect(lock.protocolVersion).toBe('agent-interaction/v1')
     expect(lock.implementation).toBe('agent-interaction-ts')
-    expect(lock.entryFile).toBe('agent-interaction-ts-0.4.0.cjs')
+    expect(lock.entryFile).toBe('agent-interaction-ts-0.5.0.cjs')
     expect(lock.artifacts[lock.entryFile]!.sha256).toMatch(/^[0-9a-f]{64}$/)
   })
 
