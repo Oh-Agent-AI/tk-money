@@ -19,6 +19,8 @@ pnpm dev
 
 ## 独立交互引擎
 
+详见[双仓库维护手册](docs/DUAL_REPO_MAINTENANCE.md)，包含发布、选版、验收和回退流程。
+
 Codex 会话及桌面打包需要 [Agent Interaction Engine](https://github.com/Oh-Agent-AI/agent-interaction-engine) 的锁定发布产物。引擎独立维护 CLI 通信、会话和进程。TK-Money 通过 `agent-interaction/v1` 管道对接，负责项目、成员、任务、记忆、授权、工具、预算与业务验收。日常开发无需检出引擎仓库。
 
 - 已发布对应 GitHub Release 时，使用具有该仓库读取权限的 GitHub CLI 运行 `pnpm run fetch:agent-interaction`。命令固定下载锁中的版本，不追踪 latest。
