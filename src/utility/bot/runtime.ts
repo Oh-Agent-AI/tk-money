@@ -1012,6 +1012,15 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           .slice(0, 300)
         if (excerpt) {
           lines.push(`【回复群消息 ${planOptions.replyToId}】${excerpt}`)
+          if (parentRow.source_kind === 'manager_delegation') {
+            const work = store.db.prepare(`
+              SELECT id, member_id, task_id, status FROM member_work_turns
+               WHERE project_id = ? AND delegation_message_id = ? AND 'member_work_turn:' || id = ?
+            `).get(projectId, planOptions.replyToId, String(parentRow.source_id))
+            if (work) {
+              lines.push(`【所回复的委派】${JSON.stringify(work)}。补充要求尚未传达给执行成员。请依据当前状态核实是否需要调整委派或提交计划变更，按实际回执说明进度。`)
+            }
+          }
         }
       }
     }

@@ -206,6 +206,8 @@ export interface AgentSessionServiceOptions {
 }
 
 export interface AgentSendOptions {
+  /** 宿主委派标识，用于从共享线程中读取本次工作事件。 */
+  memberWorkTurnId?: string
   timeoutMs?: number
   outputSchema?: Record<string, unknown>
   onEvent?: (event: AgentDriverEvent) => void
@@ -2365,6 +2367,7 @@ export class AgentSessionService {
       } else {
         const userEvent = this.recordEvent(sessionId, 'user', {
           text,
+          ...(options.memberWorkTurnId ? { memberWorkTurnId: options.memberWorkTurnId } : {}),
           ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {}),
           ...(options.replyToId ? { replyToId: options.replyToId } : {})
         })

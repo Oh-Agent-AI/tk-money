@@ -1,5 +1,5 @@
 import { ConversationMessageReader } from '../chat/conversation-message-reader'
-import { setAgentSessionMemberBinding } from '../db/team-contexts'
+import { setAgentSessionMemberBinding, setTeamWorkMemoryEnabled } from '../db/team-contexts'
 /**
  * V1.5 管家自主运营 · 包 C（规格 §5.4 / §5.5 / §5.6）：真实委派、成员回复与群聊动态。
  *
@@ -555,6 +555,46 @@ describe('D 真实委派', () => {
     const satisfied = getObligationById(store, data.obligationId)
     expect(satisfied?.state).toBe('satisfied')
     expect(satisfied?.satisfiedAt).not.toBeNull()
+  })
+
+  it('公开问询复用同一工作线程，工作记录按回合隔离，关闭工作记忆后恢复独立上下文', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    setTeamWorkMemoryEnabled(store, projectId, true)
+    const memberId = addAgentMember(store, projectId, '研究员')
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const session = store.createAgentSession({ projectId, runtimeId: 'cli_codex', agentRole: 'research', surface: 'panel' })
+    const contexts: string[] = []
+    setMemberWorkDriver({
+      async dispatch(input) {
+        contexts.push(input.contextKey)
+        if (contexts.length <= 2) {
+          setAgentSessionMemberBinding(store, session.id, memberId, input.contextKey)
+          input.onSessionReady!(session.id)
+          store.appendAgentSessionEvent(session.id, 'user', { memberWorkTurnId: input.deliveryId })
+          store.appendAgentSessionEvent(session.id, contexts.length === 1 ? 'tool' : 'plan', {})
+        }
+        return { turnRef: input.deliveryId, replyText: '已回复', stopReason: null }
+      }
+    })
+    const ids: string[] = []
+    for (let index = 0; index < 3; index++) {
+      if (index === 2) setTeamWorkMemoryEnabled(store, projectId, false)
+      const receipt = await tool.execute(delegateEnvelope(projectId, {
+        actionId: `memory-${index}`, memberId, sourceMessageId: createCeoMessage(store, projectId, `核对标题${index}`),
+        instruction: `核对标题${index}`, expectedResult: '核对结果', replyToConversation: true
+      }))
+      expect(receipt.status, receipt.reason).toBe('applied')
+      ids.push((receipt.data as { turnId: string }).turnId)
+    }
+    expect(contexts).toEqual(['member-work:team', 'member-work:team', `member-work:${ids[2]}`])
+    const page = new ConversationMessageReader(store).read({
+      kind: 'member_direct', projectId, memberId, conversationId: `direct:${projectId}:${memberId}`
+    }, { memberWork: { limit: 10 } })
+    const events = (id: string) => page.memberWork?.find((row) => row.id === id)?.activity.map((event) => event.type)
+    expect(events(ids[0]!)).toEqual(['user', 'tool'])
+    expect(events(ids[1]!)).toEqual(['user', 'plan'])
+    expect(events(ids[2]!)).toEqual([])
   })
 
   it('D3 校验失败：回执 rejected，team_messages / member_work_turns / 义务与链接都不新增', async () => {

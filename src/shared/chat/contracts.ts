@@ -209,6 +209,7 @@ export interface ChatViewerContext {
 }
 
 export interface MemberWorkView {
+  delegationMessageId: string | null
   id: string
   title: string
   taskId: string | null

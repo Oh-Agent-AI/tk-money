@@ -388,7 +388,9 @@ function resolveDeliveryContextKey(
   runId: string | null
 ): string {
   // 群任务/定向投递绝不回退进成员私聊 'direct' 上下文（避免把群消息与私聊会话混用）
-  const contexts = listTeamContexts(store, projectId, memberId).filter((c) => c.contextKey !== 'direct')
+  const contexts = listTeamContexts(store, projectId, memberId).filter((c) =>
+    c.contextKey !== 'direct' && !c.contextKey.startsWith('member-work:')
+  )
   if (runId) {
     const byRun = contexts.find((c) => c.runId === runId)
     if (byRun) return normalizeTeamContextKey(byRun.contextKey)
@@ -1979,7 +1981,11 @@ export function createSessionTeamDeliveryDriver(
       const result = await sessions.send(
         opened.session.id,
         `${prefix}${input.prompt}`,
-        { ...(boundRunId ? { runId: boundRunId } : {}), beforePrompt: assertGate }
+        {
+          ...(boundRunId ? { runId: boundRunId } : {}),
+          ...(input.onSessionReady ? { memberWorkTurnId: input.deliveryId } : {}),
+          beforePrompt: assertGate
+        }
       )
       const sessionRow = (sessions as unknown as { store?: AdeStore }).store?.getAgentSession(opened.session.id) ?? opened.session
       return {
