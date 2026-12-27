@@ -755,7 +755,10 @@ function mergeCheckpointExternalRequests(
 }
 
 export function createManagerEventDispatcher(options: ManagerEventDispatcherOptions): {
-  drain(projectId: string, drainOptions?: { force?: boolean; nowMs?: number }): Promise<ManagerEventDrainResult>
+  drain(
+    projectId: string,
+    drainOptions?: { force?: boolean; nowMs?: number; ignoreWindowMs?: boolean }
+  ): Promise<ManagerEventDrainResult>
   pendingCount(projectId: string): number
 } {
   const { store } = options
@@ -768,7 +771,7 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
 
   async function drainNow(
     projectId: string,
-    drainOptions: { force?: boolean; nowMs?: number }
+    drainOptions: { force?: boolean; nowMs?: number; ignoreWindowMs?: boolean }
   ): Promise<ManagerEventDrainResult> {
     if (!store.getProject(projectId)) {
       return { status: 'empty', eventIds: [], remainingPending: 0, error: '项目不存在' }
@@ -784,7 +787,8 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
     }
     const eventIds = events.map((event) => event.eventId)
     const lastProcessedAt = getLastManagerEventProcessedAt(store, projectId)
-    if (!force && windowMs > 0 && lastProcessedAt) {
+    // ignoreWindowMs：只跳过窗口合并频控（用于成员回合完成后的即时接续唤醒），仍不忽略 next_attempt_at 退避
+    if (!force && drainOptions.ignoreWindowMs !== true && windowMs > 0 && lastProcessedAt) {
       const lastMs = Date.parse(lastProcessedAt)
       if (Number.isFinite(lastMs) && nowMs - lastMs < windowMs) {
         return {

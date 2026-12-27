@@ -124,6 +124,42 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
     }
   })
 
+  it('ignoreWindowMs 只跳过合并窗口，不忽略退避中的 next_attempt_at，也不改 force 语义', async () => {
+    const { store, projectId } = setup()
+    try {
+      const base = Date.parse('2026-12-15T10:00:00.000Z')
+      const windowMs = 10 * 60 * 1000
+      let calls = 0
+      const dispatcher = createManagerEventDispatcher({
+        store,
+        windowMs,
+        runTurn: async () => {
+          calls += 1
+          return turnResult()
+        }
+      })
+      enqueueManagerEvent(store, projectId, event({ eventId: 'win-1', type: 'task_failed', ref: 'task-w1' }))
+      expect((await dispatcher.drain(projectId, { nowMs: base })).status).toBe('processed')
+
+      enqueueManagerEvent(store, projectId, event({ eventId: 'win-2', type: 'member_turn_finished', ref: 'turn-w2' }))
+      expect((await dispatcher.drain(projectId, { nowMs: base + 1000 })).status).toBe('rate_limited')
+      expect(calls).toBe(1)
+
+      const backedOff = enqueueManagerEvent(store, projectId, event({ eventId: 'win-backoff', type: 'task_failed', ref: 'task-backoff' }))
+      void backedOff
+      store.db.prepare('UPDATE manager_events SET next_attempt_at = ? WHERE event_id = ?')
+        .run(new Date(base + windowMs * 2).toISOString(), 'win-backoff')
+
+      const woken = await dispatcher.drain(projectId, { ignoreWindowMs: true, nowMs: base + 2000 })
+      expect(woken.status).toBe('processed')
+      expect(woken.eventIds).toEqual(['win-2'])
+      expect(calls).toBe(2)
+      expect(getManagerEvent(store, 'win-backoff')?.status).toBe('pending')
+    } finally {
+      store.close()
+    }
+  })
+
   it('A5 member_turn_finished 与 task_failed 的事件提示含「继续解决」职责句；其它事件不带', () => {
     const { store, projectId } = setup()
     try {

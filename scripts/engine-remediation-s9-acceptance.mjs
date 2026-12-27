@@ -187,7 +187,6 @@ async function main() {
       projectId: _a.projectId,
       expectedRevision: cur?.revision ?? 0,
       patch: {
-        expectedRevision: (cur?.revision ?? 0) + 1,
         enabled: true,
         policy: {
           autoTeamMemberLifecycle: true,
@@ -227,7 +226,7 @@ async function main() {
       allowedRuntimeIds: [_a.engineId],
       extraSpendCapUsd: 0,
       currency: 'USD',
-      subscriptionSource: ENGINE_ID === 'cli_agy' ? 'CEO Antigravity subscription (S9 acceptance)' : 'CEO subscription',
+      subscriptionSource: _a.engineId === 'cli_agy' ? 'CEO Antigravity subscription (S9 acceptance)' : 'CEO subscription',
       subscriptionDailyCallLimit: null,
       note: 'S9 验收测试预授权（仅限订阅额度内授权引擎调用）'
     }), { projectId, engineId: ENGINE_ID }).then((r) => logStep('cost-auth-confirmed', { status: r?.status, mode: r?.billingMode }))

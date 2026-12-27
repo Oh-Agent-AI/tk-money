@@ -1,7 +1,7 @@
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
-import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver } from './db/member-work-turns'
+import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver, setMemberTurnFinishedWake } from './db/member-work-turns'
 import { wakeManagerForTaskComment } from './bot/task-comment-wake'
 import {
   listActualCosts,
@@ -436,6 +436,12 @@ export function createUtilityRuntime(options?: {
   // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send，装配 Runtime/预算/Scope 门禁）
   const teamDeliveryDriver = createSessionTeamDeliveryDriver(agentSessions)
   setMemberWorkDriver(teamDeliveryDriver)
+
+  // 问询委派 wakeWorkflow=false 不走工作流收尾回调：成员回合终态入队 member_turn_finished 后需主动唤醒管家
+  // 消费这批新事件（ignoreWindowMs 仅跳过 10 分钟合并窗口，退避 next_attempt_at 与 ManagerTurnGate 串行不变）。
+  setMemberTurnFinishedWake((projectId) => {
+    void bot.processManagerEvents(projectId, { ignoreWindowMs: true }).catch(() => undefined)
+  })
   const teamDeliveryEngine = new TeamDeliveryEngine(store, {
     driver: teamDeliveryDriver,
     runtimeCheck: ({ projectId, runtimeId }) => {

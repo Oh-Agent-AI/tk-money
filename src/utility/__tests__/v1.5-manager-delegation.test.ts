@@ -39,7 +39,8 @@ import {
   createMemberWorkTurn,
   finishMemberWorkTurn,
   getMemberWorkTurn,
-  setMemberWorkDriver
+  setMemberWorkDriver,
+  setMemberTurnFinishedWake
 } from '../db/member-work-turns'
 import {
   addObligationLink,
@@ -81,6 +82,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setMemberWorkDriver(null)
+  setMemberTurnFinishedWake(null)
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 20 })
   }
@@ -1252,5 +1254,32 @@ describe('V0.2 P2 问询失败分类与替补接手（真机根因回归）', ()
     expect(receipt.status).toBe('applied')
     const turnId = (receipt.data as { turnId: string }).turnId
     expect(getMemberWorkTurn(store, turnId)!.sourceMessageId).toBe(ceoMessageId)
+  })
+})
+
+
+describe('问询回合终态主动唤醒回调', () => {
+  it('终态迁移发出事件后防抖触发一次回调，重复幂等收口不重复触发', async () => {
+    const { store, projectId } = setupProject()
+    const memberId = addAgentMember(store, projectId, '被观察成员')
+    const ceoMessageId = createCeoMessage(store, projectId)
+    const t1 = createMemberWorkTurn(store, {
+      projectId, memberId, managerActionId: 'wake-t1', kind: 'inquiry', title: '问1', instructionText: '答1', sourceMessageId: ceoMessageId
+    })
+    const t2 = createMemberWorkTurn(store, {
+      projectId, memberId, managerActionId: 'wake-t2', kind: 'inquiry', title: '问2', instructionText: '答2', sourceMessageId: ceoMessageId
+    })
+    const wokenProjects: string[] = []
+    setMemberTurnFinishedWake((pid) => { wokenProjects.push(pid) })
+
+    finishMemberWorkTurn(store, t1.id, { status: 'succeeded', resultSummary: '答1' })
+    finishMemberWorkTurn(store, t2.id, { status: 'failed', resultSummary: '失败2' })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(wokenProjects).toEqual([projectId])
+
+    // 幂等重入同状态直接早退，不重新排定唤醒
+    finishMemberWorkTurn(store, t1.id, { status: 'succeeded', resultSummary: '答1' })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(wokenProjects).toEqual([projectId])
   })
 })

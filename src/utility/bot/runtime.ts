@@ -595,7 +595,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   async function processManagerEvents(
     projectId: string,
-    drainOptions?: { force?: boolean; nowMs?: number }
+    drainOptions?: { force?: boolean; nowMs?: number; ignoreWindowMs?: boolean }
   ): Promise<ManagerEventDrainResult> {
     if (!store.getProject(projectId)) {
       return { status: 'empty', eventIds: [], remainingPending: 0, error: '项目不存在' }

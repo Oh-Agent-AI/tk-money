@@ -97,6 +97,33 @@ export function setMemberWorkDriver(driver: TeamDeliveryDriver | null): void {
   memberWorkDriver = driver
 }
 
+type MemberTurnFinishedWake = (projectId: string) => void
+let memberTurnFinishedWake: MemberTurnFinishedWake | null = null
+const memberTurnWakeTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/** 成员问询回合终态后的宿主唤醒回调（生产接 bot.processManagerEvents）；传 null 注销并清理未触发定时器。 */
+export function setMemberTurnFinishedWake(wake: MemberTurnFinishedWake | null): void {
+  memberTurnFinishedWake = wake
+  if (wake === null) {
+    for (const timer of memberTurnWakeTimers.values()) clearTimeout(timer)
+    memberTurnWakeTimers.clear()
+  }
+}
+
+function scheduleMemberTurnFinishedWake(projectId: string): void {
+  if (!memberTurnFinishedWake || memberTurnWakeTimers.has(projectId)) return
+  const timer = setTimeout(() => {
+    memberTurnWakeTimers.delete(projectId)
+    try {
+      memberTurnFinishedWake?.(projectId)
+    } catch {
+      // 唤醒失败不改变已提交的回合终态，周期兜底轮询仍会处理
+    }
+  }, 100)
+  timer.unref?.()
+  memberTurnWakeTimers.set(projectId, timer)
+}
+
 export function memberTurnFinishedEventId(turnId: string): string {
   return `member_turn_finished:${turnId}`
 }
@@ -539,7 +566,8 @@ export function finishMemberWorkTurn(
     failure?: EngineFailureSummary | null
   }
 ): MemberWorkTurn {
-  return withTransaction(store, () => {
+  let notifyWake = false
+  const result = withTransaction(store, () => {
     const current = getMemberWorkTurn(store, turnId)
     if (!current) throw new Error(`成员回合不存在：${turnId}`)
     if (TERMINAL.has(current.status)) {
@@ -609,9 +637,14 @@ export function finishMemberWorkTurn(
     postConversationOutcome(store, finished, finished.blockerText ?? '')
     advanceObligationOnTurnClosure(store, finished)
     const shouldEmit = finished.kind === 'inquiry' || input.emitInquiryEvent === true
-    if (shouldEmit) enqueueTurnFinished(store, finished, input.failure)
+    if (shouldEmit) {
+      enqueueTurnFinished(store, finished, input.failure)
+      notifyWake = true
+    }
     return finished
   })
+  if (notifyWake) scheduleMemberTurnFinishedWake(result.projectId)
+  return result
 }
 
 export function noteTaskMemberWork(store: AdeStore, task: Task, memberBrief?: SanitizedWorkBriefSelfReport | null): void {
