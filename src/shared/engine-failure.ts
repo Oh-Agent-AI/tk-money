@@ -392,6 +392,7 @@ const GENERIC_PATTERNS = {
     /超时/
   ],
   schema: [
+    /\binvalid_json_schema\b/i,
     /\bZodError\b|\binvalid_type\b|\bStructuredCliJsonError\b/i,
     /Failed to extract valid JSON|expected JSON payload|not valid JSON|Unexpected token[^\n]{0,40}\bJSON\b|JSON\.parse/i,
     /\bInvalid schema\b|\bjson schema\b|\bJSON Schema\b|\bresponse_format\b[^\n]{0,80}\bschema\b|\bschema\b[^\n]{0,60}\bresponse_format\b/i,

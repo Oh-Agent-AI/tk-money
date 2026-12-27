@@ -71,6 +71,15 @@ function handle(message) {
   }
   if (message.method === 'session/send') {
     send({ id: message.id, result: { accepted: true, sessionId: message.params.sessionId } });
+    if (message.params.content.includes('SECOND')) {
+      send({ method: 'computer-use/operation-event', params: { kind: 'turn-started', turnId: 'new' } });
+      send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'old' } });
+      setTimeout(() => {
+        send({ method: 'model.streaming', params: { kind: 'text_delta', delta: 'NEW', turnId: 'new' } });
+        send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'new' } });
+      }, 30);
+      return;
+    }
     if (message.params.content.includes('HANG')) {
       return;
     }
@@ -151,6 +160,19 @@ afterEach(async () => {
 })
 
 describe('ZCodeAppServerSession', () => {
+  it('does not submit an already cancelled turn or reuse stale history/terminal events', async () => {
+    const dir = tempDir()
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+      env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl') }
+    })))
+    await session.start()
+    await expect(session.prompt('pre', { signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(readCapturedMethods(dir).map(m => m.method)).not.toContain('session/send')
+    expect((await session.prompt('first')).text).toBe('OK')
+    expect((await session.prompt('SECOND')).text).toBe('NEW')
+    session.close()
+  })
+
   it('creates a native session, sends content, streams text and reads the completed turn', async () => {
     const dir = tempDir()
     const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))

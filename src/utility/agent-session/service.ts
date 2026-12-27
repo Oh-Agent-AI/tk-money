@@ -91,7 +91,7 @@ import {
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
 import { classifyEngineFailure, ensureEngineFailureAttached, toEngineFailureSummary } from '../../shared/engine-failure'
-import { appendEngineFailureLog, recordEngineFailureAudit, redactEngineFailureText } from '../runtime/engine-failure-observer'
+import { appendEngineFailureLog, recordEngineFailureAudit, redactEngineFailureText, redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { recordRuntimeRealRunFailure } from '../runtime/real-run-registry'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
 import { appendOutputContractPrompt } from '../runtime/output-contract'
@@ -263,6 +263,7 @@ export interface MemberRunInquiryResult {
 }
 
 interface SessionStartInfo {
+  resumedNativeSession?: boolean
   createdNew: boolean
   previousNativeId: string | null
   startedNativeId: string
@@ -1186,6 +1187,7 @@ export class AgentSessionService {
   private deriveStartContinuity(info: SessionStartInfo): { mode: TeamContinuityMode; reason: string } {
     if (!info.createdNew) return { mode: 'live', reason: 'resident_thread_reused' }
     if (!info.previousNativeId) return { mode: 'live', reason: 'initial_new_thread' }
+    if (info.resumedNativeSession === false) return { mode: 'rebuilt', reason: 'native_session_recreated' }
     if (info.startedNativeId && info.startedNativeId === info.previousNativeId) {
       return { mode: 'resumed', reason: 'native_resume_id_verified' }
     }
@@ -3291,6 +3293,7 @@ export class AgentSessionService {
     })
     this.sessionStartInfo.set(record.id, {
       createdNew,
+      resumedNativeSession: handle.resumedNativeSession,
       previousNativeId: previousNativeIdForInfo,
       startedNativeId: startedNativeIdForInfo || handle.sessionId,
       noticeRecorded: noticeRecordedForInfo
@@ -3428,7 +3431,7 @@ export class AgentSessionService {
   /** 会话日志写一行（与驱动同文件）；只写原因，不带令牌与地址 */
   private appendSessionLog(logPath: string, line: string): void {
     try {
-      appendFileSync(logPath, `[${new Date().toISOString()}] ${line}\n`, 'utf-8')
+      appendFileSync(logPath, `[${new Date().toISOString()}] ${redactRuntimeLog(line)}\n`, 'utf-8')
     } catch {
       // 日志失败不影响主流程
     }
@@ -3757,7 +3760,7 @@ export class AgentSessionService {
       this.flushBuffered('text', sessionId)
     }
     if (type === 'error') {
-      // 复用既有 'error' 类型（不改 schema/TS 联合类型），在 payload 上附加分类字段；原 message/error 字段保持原样
+      // 复用既有 'error' 类型（不改 schema/TS 联合类型），在 payload 上附加分类字段；原 message/error 字段也在持久化前脱敏
       const sessionRuntime = this.store.getAgentSession(sessionId)?.runtimeId ?? null
       const rawText = event.type === 'closed'
         ? (event.error ?? '')
@@ -3850,6 +3853,10 @@ export class AgentSessionService {
   ): AgentSessionEvent {
     const active =
       turnOverride === undefined ? (this.turns.get(sessionId) ?? null) : turnOverride
+    if (type === 'error' && payload && typeof payload === 'object') {
+      payload = Object.fromEntries(Object.entries(payload).map(([key, value]) =>
+        [key, typeof value === 'string' ? redactRuntimeLog(value) : value]))
+    }
     const event = this.store.appendAgentSessionEvent(sessionId, type, payload)
     const record = this.recordOf(sessionId)
     if (record) {

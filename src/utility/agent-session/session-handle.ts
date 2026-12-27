@@ -70,6 +70,8 @@ export type HostMcpAttachState = 'pending' | 'ready' | 'failed'
 export type SessionPersistenceMode = 'ephemeral' | 'persistent'
 
 export interface AgentSessionHandle {
+  /** Driver evidence from the actual resume RPC. Older drivers report only the native ID. */
+  readonly resumedNativeSession?: boolean
   /** 常驻驱动在此 spawn 并建立/续接原生会话；只有 legacy CliResumeSession 延后到首条消息后建会话 */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
   prompt(text: string, options?: AgentPromptOptions): Promise<AgentPromptResult>

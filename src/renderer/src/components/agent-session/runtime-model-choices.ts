@@ -10,6 +10,8 @@ export interface SessionModelChoice {
   label: string
   description?: string
   /** 哨兵行（如 'default'）：点选表示用引擎默认（留空 ''），不把该 id 写进模型参数 */
+  effortOptions?: string[]
+  defaultEffort?: string | null
   doNotPassAsFlag?: boolean
 }
 
@@ -48,6 +50,8 @@ export function resolveRuntimeModelChoices(
       models: view.models.map((model) => ({
         id: model.id,
         label: model.label,
+        ...(model.effortOptions ? { effortOptions: [...model.effortOptions] } : {}),
+        ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
         ...(model.description ? { description: model.description } : {}),
         ...(model.doNotPassAsFlag ? { doNotPassAsFlag: true } : {})
       })),

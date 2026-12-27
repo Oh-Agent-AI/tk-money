@@ -1,3 +1,4 @@
+import { useProbedModels } from '../agent-session/useProbedModels'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, CircleAlert, Cpu, Loader2 } from 'lucide-react'
 import { getAgentEffortChoices } from '@shared/agent-model-catalog'
@@ -64,9 +65,10 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
     setEffortDraft(binding?.effort ?? '')
   }, [binding?.runtimeId, binding?.modelOverride, binding?.effort])
 
+  const probed = useProbedModels(currentRuntimeId)
   const effortChoices = useMemo(
-    () => (currentRuntimeId === null ? [] : getAgentEffortChoices(currentRuntimeId, modelDraft)),
-    [currentRuntimeId, modelDraft]
+    () => (currentRuntimeId === null ? [] : getAgentEffortChoices(currentRuntimeId, modelDraft, probed)),
+    [currentRuntimeId, modelDraft, probed]
   )
 
   const handleSelectRuntime = (option: AgentRuntimeOption): void => {
@@ -77,7 +79,7 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
   /** 换模型时校准强度：新模型不支持当前档位就退回默认 */
   const commitModel = (model: string): void => {
     if (saving || currentRuntimeId === null) return
-    const allowed = getAgentEffortChoices(currentRuntimeId, model)
+    const allowed = getAgentEffortChoices(currentRuntimeId, model, probed)
     const nextEffort = allowed.some((choice) => choice.id === effortDraft) ? effortDraft : ''
     void save(currentRuntimeId, model, nextEffort || null)
   }

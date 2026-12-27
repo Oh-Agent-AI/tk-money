@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { inviteTeamMember } from '../db/team-member-lifecycle'
-import { setAgentSessionMemberBinding } from '../db/team-contexts'
+import { verifyAndRecordSessionAdapter } from '../agent-session/session-adapter-verification'
+import { setTeamWorkMemoryEnabled, setAgentSessionMemberBinding } from '../db/team-contexts'
 import { AdeStore } from '../db/store'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import { AgentSessionService } from '../agent-session/service'
@@ -193,6 +194,12 @@ rl.on('line', (line) => {
     const store1 = new AdeStore(dbPath)
     const projectId = store1.createProject({ name: 'ACP 重启', category: 'SaaS' }).id
     const s1 = makeAcpService(store1)
+    expect(s1.resolveSessionPersistence({ projectId, runtimeId: 'cli_dsh', purpose: 'interactive' })).toBe('ephemeral')
+    setTeamWorkMemoryEnabled(store1, projectId, true)
+    expect(s1.resolveSessionPersistence({ projectId, runtimeId: 'cli_dsh', purpose: 'interactive' })).toBe('ephemeral')
+    const verified = await verifyAndRecordSessionAdapter(s1, store1, 'cli_dsh')
+    expect(verified.status, verified.reason ?? '').toBe('verified')
+    writeFileSync(callsFile, '') // separate the probe from the two business sessions
     const first = await s1.open(botOpenInput(projectId))
     expect(first.nativeSessionId).toBe('native-acp-bot-1')
     await s1.closeAllAndWait()

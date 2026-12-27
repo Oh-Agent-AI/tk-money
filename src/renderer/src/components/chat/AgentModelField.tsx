@@ -1,3 +1,4 @@
+import { useProbedModels } from '../agent-session/useProbedModels'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { Check, ChevronDown, Cpu } from 'lucide-react'
@@ -8,7 +9,7 @@ import { filterAgentModelChoices, getAgentModelChoices } from '@shared/agent-mod
  * 「模型」一栏：可搜索的模型选择器 + 自由输入。
  * 对话页切换面板与 Bot 设置面板的主 Agent 共用这一块：
  * - 留空 = 交给 CLI 自己的默认模型（DSH 例外：宿主先试目录里的默认模型，它自己的默认路由要 API Key）；
- * - 列表来自 @shared/agent-model-catalog 的静态目录，点选即明确指定；
+ * - 优先读取引擎返回的模型，静态目录兜底，点选即明确指定；
  * - 目录里没有的模型仍可直接输入（原样传给 CLI --model）。
  */
 export function AgentModelField({
@@ -31,7 +32,8 @@ export function AgentModelField({
   /** 底部说明的自定义版本：调用方对「留空」的解释和内置文案不同时传（如会话选择器把留空当目录默认模型） */
   hint?: ReactNode
 }) {
-  const choices = getAgentModelChoices(currentRuntimeId)
+  const probed = useProbedModels(currentRuntimeId)
+  const choices = probed ?? getAgentModelChoices(currentRuntimeId)
   const [open, setOpen] = useState(false)
   const [highlighted, setHighlighted] = useState(-1)
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -265,7 +267,7 @@ export function AgentModelField({
       )}
 
       <p className="text-[10px] text-fg-muted leading-relaxed">
-        {hint ??
+        {hint ?? (probed ? '模型列表由当前引擎提供，留空使用默认模型。' : undefined) ??
           (currentRuntimeId === 'cli_dsh'
             ? `留空用默认模型「${choices.find((choice) => choice.isDefault)?.label ?? 'API Key 路由'}」（API Key 路由，可在密钥设置里配置 Base URL）；需要账号路由时选 deepseek-account/…，也可手填 provider/model。`
             : currentRuntimeId === 'cli_mcode'

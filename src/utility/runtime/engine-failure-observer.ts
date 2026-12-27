@@ -33,6 +33,8 @@ const LOG_MESSAGE_MAX_CHARS = 400
 const AUDIT_REASON_MAX_CHARS = 200
 
 const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
+  { pattern: /(https?:\/\/)[^\s/@]+@/gi, replacement: '$1***@' },
+  { pattern: /([?&](?:key|token|signature|sig|access_token|api_key)=)[^&#\s"']+/gi, replacement: '$1***' },
   // Authorization 头或 JSON 字段（含 "Authorization": "Bearer xxx"）
   {
     pattern: /((?:"|')?authorization(?:"|')?\s*[:=]\s*(?:"|')?)(?:Bearer\s+)?[^"',\r\n}]+/gi,
@@ -56,7 +58,7 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
   // api_key / token / secret / password 等 JSON 或 key=value 字段
   {
     pattern:
-      /((?:"|')?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret)(?:"|')?\s*[:=]\s*(?:"|')?)[^"',\s\r\n}]+/gi,
+      /((?:"|')?(?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret)(?:"|')?\s*[:=]\s*(?:"|')?)[^"',\s\r\n}]+/gi,
     replacement: '$1***'
   }
 ]
@@ -64,11 +66,16 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
 /**
  * 脱敏（先替换密钥模式）并截断（后截断，避免把长密钥切一半留在日志里）。
  */
-export function redactEngineFailureText(text: string, maxChars = LOG_MESSAGE_MAX_CHARS): string {
+export function redactRuntimeLog(text: string): string {
   let out = String(text ?? '')
   for (const { pattern, replacement } of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement)
   }
+  return out
+}
+
+export function redactEngineFailureText(text: string, maxChars = LOG_MESSAGE_MAX_CHARS): string {
+  let out = redactRuntimeLog(text)
   out = out.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim()
   const limit = Math.max(1, maxChars)
   return out.length > limit ? `${out.slice(0, limit - 1)}…` : out

@@ -64,7 +64,7 @@ describe('P5 会话失败可观测（复用 error 事件 + 单次 engine_failure
     expect(Number(cancelAudits.n)).toBe(0)
   }, 20_000)
 
-  it('驱动 closed/error 事件写入 type=error 记录时附加 failureKind/failure 摘要且不破坏原文', async () => {
+  it('驱动 closed/error 事件写入 type=error 记录时附加 failureKind/failure 摘要并脱敏完整事件', async () => {
     const fx = setup(async () => ({ stopReason: 'end_turn', text: 'ok' }))
     const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', surface: 'bot' })
     fx.emit({ type: 'closed', error: 'Authentication required: token expired for api_key="sk-livekey1234567890"' })
@@ -73,7 +73,7 @@ describe('P5 会话失败可观测（复用 error 事件 + 单次 engine_failure
     const p = rows[rows.length - 1].payload
     expect(p.type).toBe('closed')
     expect(p.failureKind).toBe('auth_required')
-    expect(JSON.stringify(p.failure)).not.toContain('sk-livekey1234567890')
+    expect(JSON.stringify(p)).not.toContain('sk-livekey1234567890')
     // 日志中的 engine_failure 行也脱敏
     const sessionLog = readFileSync(join(fx.dir, 'agent-sessions', session.id, 'session.log'), 'utf8')
     expect(sessionLog).toContain('[engine_failure]')

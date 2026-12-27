@@ -1,7 +1,8 @@
+import { probeCodexModelList } from './model-probes/codex-model-probe'
 import { codexContractPrompt, requiresPromptSchema } from './codex-output'
 import { appendOutputContractPrompt } from './output-contract'
 import { withCodexHomeExecLock, CODEX_HOME_LOCK_TIMEOUT_CODE } from './codex-home-lock'
-import { appendEngineFailureLog } from './engine-failure-observer'
+import { appendEngineFailureLog, redactRuntimeLog } from './engine-failure-observer'
 import {
   recordRuntimeRealRunFailure,
   recordRuntimeRealRunSuccess
@@ -159,7 +160,7 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
 
 function safeAppendLog(logPath: string, chunk: string): void {
   try {
-    appendFileSync(logPath, chunk, 'utf-8')
+    appendFileSync(logPath, redactRuntimeLog(chunk), 'utf-8')
   } catch {
     // Ignore transient log append errors
   }
@@ -999,7 +1000,8 @@ export async function runStructuredCli<T>(
 }
 
 async function executeStructuredCli<T>(
-  req: StructuredCliRequest<T>
+  req: StructuredCliRequest<T>,
+  recovery?: 'prompt' | 'declared_default'
 ): Promise<StructuredCliResult<T>> {
   const startedAt = Date.now()
 
@@ -1185,7 +1187,7 @@ async function executeStructuredCli<T>(
   if (isStructuredCliRuntimeId(req.runtimeId)) {
     const schemaPolicy = getRuntimeInteractionSpec(req.runtimeId).schemaPolicy
     if (schemaPolicy.kind === 'codex_dual_output_schema') {
-      codexPromptSchema = requiresPromptSchema(req.jsonSchema)
+      codexPromptSchema = recovery === 'prompt' || requiresPromptSchema(req.jsonSchema)
       if (codexPromptSchema) effectivePrompt = codexContractPrompt(text, req.jsonSchema)
     } else if (schemaPolicy.kind === 'prompt_only') {
       effectivePrompt = appendOutputContractPrompt(text, req.jsonSchema)
@@ -1434,7 +1436,7 @@ async function executeStructuredCli<T>(
       if (stdoutBuf.length < MAX_CAPTURE_BYTES) {
         stdoutBuf += text
       }
-      safeAppendLog(req.logPath, text)
+      // Never persist raw provider chunks (credentials may span chunks).
       if (monitorCodexTools && !violationError) {
         codexEventLineBuffer += text
         let newline = codexEventLineBuffer.indexOf('\n')
@@ -1452,7 +1454,7 @@ async function executeStructuredCli<T>(
       if (stderrBuf.length < MAX_CAPTURE_BYTES) {
         stderrBuf += text
       }
-      safeAppendLog(req.logPath, text)
+      // Never persist raw provider chunks (credentials may span chunks).
     })
 
     child.on('error', (err) => {
@@ -1515,20 +1517,59 @@ async function executeStructuredCli<T>(
         })
       : await spawnAndRunOneShot()
 
-  if (exitCode !== 0) {
-    const detail = (stderr.trim() || stdout.trim() || `signal=${exitSignal ?? 'none'}`).slice(-800)
+  // Project complete protocol events only. Raw provider streams may include credentials.
+  const codexEvents = req.runtimeId === 'cli_codex' ? parseNdjsonObjects(stdout) : []
+  for (const event of codexEvents) {
+    if (event.type === 'progress' && typeof event.message === 'string') {
+      safeAppendLog(req.logPath, `[progress] ${event.message}\n`)
+    }
+  }
+  const terminal = codexEvents.slice().reverse().find(event =>
+    event.type === 'turn.failed' || event.type === 'turn.completed')
+  if (exitCode !== 0 || terminal?.type === 'turn.failed') {
+    const error = terminal?.error as { code?: unknown; message?: unknown } | undefined
+    const code = typeof error?.code === 'string' ? error.code : ''
+    const message = typeof error?.message === 'string' ? error.message : ''
+    const diagnostic = [code, message].filter(Boolean).join(' ')
+    const detail = redactRuntimeLog(diagnostic || stderr.trim() || stdout.trim() || `signal=${exitSignal ?? 'none'}`).slice(-800)
     safeAppendLog(
       req.logPath,
       `\n[${new Date().toISOString()}] [failed] exitCode=${exitCode ?? 'null'} signal=${exitSignal ?? 'null'}\n`
     )
-    if (req.runtimeId === 'cli_codex' && codexAuthFailed(stdout, stderr)) {
+    if (req.runtimeId === 'cli_codex' && (diagnostic ? codexAuthFailed(JSON.stringify(terminal), '') : codexAuthFailed(stdout, stderr))) {
       throw attachCliRunnerFailure(new Error(CODEX_AUTH_REQUIRED), req.runtimeId)
     }
     if (req.runtimeId === 'cli_codex') {
-      const failed = parseNdjsonObjects(stdout).find(event => event.type === 'turn.failed')
-      const message = (failed?.error as { message?: unknown } | undefined)?.message
-      if (typeof message === 'string' && isCodexQuotaExceededMessage(message)) {
-        throw codexQuotaExceededError(message, { source: 'cli_runner' })
+      if (isCodexQuotaExceededMessage(message)) {
+        throw codexQuotaExceededError(redactRuntimeLog(message), { source: 'cli_runner' })
+      }
+      // One shared recovery attempt, only on an explicit pre-execution rejection.
+      const remaining = () => timeoutMs - (Date.now() - startedAt)
+      if (!recovery && !req.signal?.aborted && remaining() > 0 &&
+          !codexEvents.some(event => String(event.type).startsWith('item.'))) {
+        let retry: 'prompt' | 'declared_default' | undefined
+        let modelOverride = req.modelOverride
+        if (code === 'invalid_json_schema' && !codexPromptSchema) {
+          retry = 'prompt'
+        } else if (code === 'model_not_found' && !modelOverride?.trim() && !req.hostToolsOnly) {
+          // No explicit override: only the same engine's unique advertised default is in scope.
+          const models = await probeCodexModelList({
+            commandOverride: resolved, signal: req.signal, timeoutMs: Math.min(remaining(), 5000)
+          }).catch(() => [])
+          const defaults = models.filter(model => model.isDefault)
+          if (defaults.length === 1 && (!req.effort || defaults[0].effortOptions?.includes(req.effort))) {
+            modelOverride = defaults[0].id
+            retry = 'declared_default'
+          }
+        }
+        const budget = remaining()
+        if (retry && budget > 0 && !req.signal?.aborted) {
+          safeAppendLog(req.logPath, `[recovery] ${code} -> ${retry} (once)\n`)
+          const retried = await executeStructuredCli({
+            ...req, commandOverride: resolved, modelOverride, timeoutMs: budget
+          }, retry)
+          return { ...retried, durationMs: Date.now() - startedAt }
+        }
       }
     }
     const baseMessage = `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`

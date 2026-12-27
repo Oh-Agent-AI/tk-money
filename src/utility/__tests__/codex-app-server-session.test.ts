@@ -157,8 +157,10 @@ rl.on('line', (line) => {
     startParams = msg.params
     appendFileSync(${JSON.stringify(paramsPath)}, JSON.stringify({ kind: 'start', params: msg.params }) + '\\n')
     THREAD_ID = 'thread-fresh'
+    process.stdout.cork()
     send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
     notifyStartup()
+    process.stdout.uncork()
   } else if (msg.method === 'mcpServerStatus/list') {
     send({ id: msg.id, result: ${JSON.stringify(listAnswer)} })
   } else if (msg.method === 'turn/start') {

@@ -1,3 +1,4 @@
+import { useProbedModels } from '../agent-session/useProbedModels'
 import { useEffect, useMemo, useRef } from 'react'
 import { Cpu, RotateCcw } from 'lucide-react'
 import { getAgentEffortChoices } from '@shared/agent-model-catalog'
@@ -51,9 +52,10 @@ export function MemberRuntimeSection({
     }
   }, [runtimes.length, detectingRuntimes, detectRuntimes])
 
+  const probed = useProbedModels(currentRuntimeId)
   const effortChoices = useMemo(
-    () => (currentRuntimeId === null ? [] : getAgentEffortChoices(currentRuntimeId, modelDraft)),
-    [currentRuntimeId, modelDraft]
+    () => (currentRuntimeId === null ? [] : getAgentEffortChoices(currentRuntimeId, modelDraft, probed)),
+    [currentRuntimeId, modelDraft, probed]
   )
 
   const handleSelectRuntime = (option: AgentRuntimeOption): void => {
@@ -68,7 +70,7 @@ export function MemberRuntimeSection({
 
   const calibrateEffort = (model: string, effort: string): string => {
     if (!currentRuntimeId) return ''
-    const allowed = getAgentEffortChoices(currentRuntimeId, model)
+    const allowed = getAgentEffortChoices(currentRuntimeId, model, probed)
     return allowed.some((choice) => choice.id === effort) ? effort : ''
   }
 

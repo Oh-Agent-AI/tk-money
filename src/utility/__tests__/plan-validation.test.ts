@@ -18,6 +18,8 @@ import type { ManagerPlanItem } from '../../shared/manager-contracts'
 import { DEFAULT_MANAGER_POLICY } from '../../shared/manager-contracts'
 import { bindManagerActionProposal, parseManagerTurn } from '../bot/manager-actions'
 import { createManagerActionTool } from '../bot/manager-executor'
+import { inviteTeamMember } from '../db/team-member-lifecycle'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 import { AdeStore } from '../db/store'
 import { listManagerActionLedger } from '../db/manager-state'
 import { createManualTask } from '../coordinator/manual-task'
@@ -374,6 +376,25 @@ describe('INT-13 同一组反例在所有入口得到一致结果', () => {
 })
 
 describe('INT-13 确认阶段重读当前状态', () => {
+  it('preserves the selected member through preview and confirmation even with two agents in the role', async () => {
+    const { store, projectId } = await setup()
+    try {
+      seedPassedMemberDeliveryTest(store, 'cli_codex')
+      const ids = ['甲', '乙'].map(displayName => inviteTeamMember(store, {
+        projectId, displayName, role: 'research', responsibility: '拆解竞品', runtimeId: 'cli_codex', separateIdentity: true
+      }).memberId)
+      const preview = (id: string) => buildPlanPreviewFromManagerProposal({
+        store, projectId, prompt: PROMPT, skills: SKILLS,
+        proposal: { summary: '指派调研', items: [baseItem({ assigneeMemberId: id })] as unknown as ManagerPlanItem[] }
+      })
+      expect(() => preview('unknown')).toThrow()
+      const plan = preview(ids[1])
+      expect(plan.items[0].assigneeMemberId).toBe(ids[1])
+      const result = confirmPlan(store, { previewToken: plan.previewToken, projectId })
+      expect(result.createdTasks[0].assigneeMemberId).toBe(ids[1])
+    } finally { store.close() }
+  })
+
   function previewOf(fixture: Fixture, summary: string): string {
     return buildPlanPreviewFromManagerProposal({
       store: fixture.store,

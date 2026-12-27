@@ -1,3 +1,4 @@
+import { useProbedModels } from '../agent-session/useProbedModels'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, ChevronDown } from 'lucide-react'
 import type { RuntimeProviderId } from '@shared/contracts'
@@ -100,10 +101,11 @@ export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'comp
   }, [open, binding?.runtimeId, binding?.modelOverride, binding?.effort])
 
   // 当前运行时（+ 已选模型）可用的强度档位；模型换了上限可能变低，见 commitModel
+  const probed = useProbedModels(open ? currentRuntimeId : null)
   const effortChoices = useMemo(
     () =>
-      currentRuntimeId === null ? [] : getAgentEffortChoices(currentRuntimeId, modelDraft),
-    [currentRuntimeId, modelDraft]
+      currentRuntimeId === null ? [] : getAgentEffortChoices(currentRuntimeId, modelDraft, probed),
+    [currentRuntimeId, modelDraft, probed]
   )
 
   // 点击面板外部或按 Esc 关闭；卸载时移除监听
@@ -137,7 +139,7 @@ export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'comp
    */
   const commitModel = (model: string): void => {
     if (saving || currentRuntimeId === null) return
-    const allowed = getAgentEffortChoices(currentRuntimeId, model)
+    const allowed = getAgentEffortChoices(currentRuntimeId, model, probed)
     const nextEffort = allowed.some((choice) => choice.id === effortDraft) ? effortDraft : ''
     void save(currentRuntimeId, model, nextEffort || null)
   }

@@ -165,6 +165,7 @@ const ManagerPlanItemSchema = z
     description: z.string(),
     taskType: TaskTypeSchema,
     agentRole: AgentRoleSchema,
+    assigneeMemberId: z.string().trim().min(1).nullish(),
     accountTrackId: z.string().nullable(),
     // 以下展示字段由宿主按真实账号 / SKU / 执行契约重算；模型可以省略，省略与显式 null 等价。
     accountName: z.string().nullable().default(null),

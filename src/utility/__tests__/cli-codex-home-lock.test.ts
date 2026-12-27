@@ -161,8 +161,63 @@ process.stdin.on('end', () => {
     const logContent = readFileSync(logPath, 'utf8')
     const failureLines = logContent.split('\n').filter((line) => line.includes('[engine_failure]'))
     expect(failureLines).toHaveLength(1)
-    expect(failureLines[0]).not.toContain('sk-supersecret123456')
+    expect(logContent).not.toContain('sk-supersecret123456')
   }, 20_000)
+
+  it('prefers Codex terminal errors over stderr and only retries a rejected native contract once', async () => {
+    const root = tempDir('contract-recovery-')
+    const script = join(root, 'reject.mjs')
+    const logPath = join(root, 'work', 'run.log')
+    writeFileSync(script, `
+      process.stdin.resume()
+      process.stdin.on('end', () => {
+        console.error('warning https://example.com?a=1&token=fixture-secret')
+        console.log(JSON.stringify({ type:'turn.failed', error:{code:'invalid_json_schema', message:'bad contract'} }))
+        process.exitCode = 1
+      })
+    `)
+    await expect(runStructuredCli({
+      runtimeId: 'cli_codex', prompt: 'test', jsonSchema: STRICT_SCHEMA, zodSchema: ZOD,
+      workDir: join(root, 'work'), logPath,
+      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
+    })).rejects.toThrow('invalid_json_schema')
+    const log = readFileSync(logPath, 'utf8')
+    expect(log.match(/\[recovery\]/g)).toHaveLength(1)
+    expect(log).toContain('kind=schema_incompatible')
+    expect(log).not.toContain('fixture-secret')
+  })
+
+  it('uses only the advertised Codex default after model_not_found and preserves a pinned model', async () => {
+    const root = tempDir('model-recovery-')
+    const script = join(root, 'codex.mjs')
+    writeFileSync(script, `
+      import readline from 'node:readline'
+      if (process.argv.includes('app-server')) {
+        readline.createInterface({input:process.stdin}).on('line', line => {
+          const req = JSON.parse(line)
+          if (req.id != null) console.log(JSON.stringify({id:req.id, result:req.method === 'model/list'
+            ? {data:[{id:'available', isDefault:true}]} : {}}))
+        })
+      } else {
+        process.stdin.resume()
+        process.stdin.on('end', () => {
+          if (process.argv.includes('available')) {
+            console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'{"ok":true}'}}))
+          } else {
+            console.log(JSON.stringify({type:'turn.failed',error:{code:'model_not_found',message:'missing model'}}))
+            process.exitCode = 1
+          }
+        })
+      }
+    `)
+    const run = (modelOverride?: string) => runStructuredCli({
+      runtimeId: 'cli_codex', prompt: 'test', jsonSchema: STRICT_SCHEMA, zodSchema: ZOD,
+      workDir: root, logPath: join(root, 'run.log'), modelOverride,
+      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
+    })
+    await expect(run('pinned')).rejects.toThrow('model_not_found')
+    expect((await run()).data.ok).toBe(true)
+  }, 20000)
 
   it('cli_agy 的 default 哨兵模型不作为 --model default 下发', () => {
     const inv = buildCliInvocation({

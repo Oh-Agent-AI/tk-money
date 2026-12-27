@@ -34,6 +34,7 @@ export function createManualTask(
       title: input.title ?? '',
       taskType,
       agentRole: input.agentRole,
+      assigneeMemberId: input.assigneeMemberId,
       accountTrackId: input.accountTrackId ?? null,
       skuId: input.skuId ?? null,
       skills: input.skills ?? [],

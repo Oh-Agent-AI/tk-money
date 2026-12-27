@@ -1,3 +1,4 @@
+import { getTeamMemberRow } from '../db/team-member-lifecycle'
 /**
  * 统一计划校验（TK-Money V1.3 · INT-13）。
  *
@@ -154,6 +155,7 @@ export interface PlanItemDraft {
 
 /** 通过校验后的任务：账号 / SKU 归属与展示信息、执行契约都由宿主重算。 */
 export interface NormalizedPlanItem {
+  assigneeMemberId?: string
   key: string
   title: string
   taskType: TaskType
@@ -228,6 +230,14 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
   }
 
   const agentRole = draft.agentRole
+  const memberId = draft.assigneeMemberId?.trim()
+  if (draft.assigneeMemberId != null) {
+    const member = memberId && getTeamMemberRow(store, projectId, memberId)
+    if (!member || member.status !== 'active' || (member.kind !== 'agent' && member.kind !== 'manager')) {
+      add(PLAN_ISSUE_CODES.PLAN_PROPOSAL_INVALID, 'assigneeMemberId', '指定成员不可用或不属于本项目', '选择本项目的活跃 Agent。')
+      return { issues, item: null }
+    }
+  }
   const isPublishTask = draft.taskType === 'publish'
   const accountRow = draft.accountTrackId ? store.getAccountTrack(draft.accountTrackId) : null
   const account =
@@ -508,6 +518,7 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
   return {
     issues,
     item: {
+      ...(memberId ? { assigneeMemberId: memberId } : {}),
       key,
       title,
       taskType: draft.taskType,

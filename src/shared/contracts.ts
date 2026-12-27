@@ -1203,6 +1203,7 @@ export interface PlanScope {
 }
 
 export interface PlanPreviewItem {
+  assigneeMemberId?: string | null
   key: string
   title: string
   deliverable: string

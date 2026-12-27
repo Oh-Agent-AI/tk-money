@@ -94,3 +94,9 @@ describe('agent effort catalog', () => {
     ])
   })
 })
+
+it('prefers actual model effort options over static ceilings and honors an empty declaration', () => {
+  const options = [{ id: 'future', label: 'Future', effortOptions: ['low', 'high'] }]
+  expect(getAgentEffortChoices('cli_codex', 'future', options).map(c => c.id)).toEqual(['low', 'high'])
+  expect(getAgentEffortChoices('cli_codex', 'future', [{ ...options[0], effortOptions: [] }])).toEqual([])
+})

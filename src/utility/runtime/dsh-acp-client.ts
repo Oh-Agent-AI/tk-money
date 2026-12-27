@@ -1,3 +1,4 @@
+import { redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -696,6 +697,7 @@ export class DshAcpSession {
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
   >()
   private nextId = 1
+  resumedNativeSession = false
   private started = false
   private closed = false
   private failure: Error | null = null
@@ -737,7 +739,7 @@ export class DshAcpSession {
     mkdirSync(dirname(opts.logPath), { recursive: true })
     this.log = (line: string): void => {
       try {
-        appendFileSync(opts.logPath, line, 'utf-8')
+        appendFileSync(opts.logPath, redactRuntimeLog(line), 'utf-8')
       } catch {
         // 日志失败不影响主流程
       }
@@ -1056,7 +1058,7 @@ export class DshAcpSession {
       this.child.stderr?.on('data', (chunk: Buffer | string) => {
         const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
         this.stderrTail = (this.stderrTail + text).slice(-4000)
-        this.log(text)
+        // Keep stderr in memory only.
       })
 
       this.rl = createInterface({ input: this.child.stdout })
@@ -1323,6 +1325,7 @@ export class DshAcpSession {
           )
         }
       }
+      this.resumedNativeSession = resumed
       return { sessionId, modelUsed: this.modelUsedValue }
     } catch (error) {
       if (timer) clearTimeout(timer)

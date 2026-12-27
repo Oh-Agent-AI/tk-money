@@ -1,3 +1,4 @@
+import { redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
 import { createSessionProcessSupervisor, supervisorVerdictToAgentStopResult, type SessionProcessSupervisor } from '../runtime/process-supervisor'
@@ -248,10 +249,12 @@ export class CodexAppServerSession implements AgentSessionHandle {
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
   >()
   private nextId = 1
+  resumedNativeSession = false
   private started = false
   private closed = false
   private failure: Error | null = null
   private stderrTail = ''
+  private readonly earlyHostStates = new Map<string, HostMcpAttachState>()
   private sessionIdValue = ''
   private modelUsedValue: string | null = null
   private activeTurn: CodexActiveTurn | null = null
@@ -278,7 +281,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     this.hostMcpStatusValue = this.opts.hostMcpServer != null ? 'pending' : null
     this.log = (line: string): void => {
       try {
-        appendFileSync(opts.logPath, line, 'utf-8')
+        appendFileSync(opts.logPath, redactRuntimeLog(line), 'utf-8')
       } catch {
         // 日志失败不影响主流程
       }
@@ -407,7 +410,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     this.child.stderr?.on('data', (chunk: Buffer | string) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
       this.stderrTail = (this.stderrTail + text).slice(-4000)
-      this.log(text)
+      // Keep stderr in memory only.
     })
 
     this.rl = createInterface({ input: this.child.stdout })
@@ -465,6 +468,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
               ...(hostMcpServer ? { config: codexHostToolsThreadConfig(hostMcpServer) } : {})
             })
           )
+          this.resumedNativeSession = true
         } catch (error) {
           // 会话已失效/ephemeral 线程不能续接：退回新开，不阻塞聊天
           this.log(
@@ -486,6 +490,8 @@ export class CodexAppServerSession implements AgentSessionHandle {
         throw new Error('Codex thread/start did not return a thread id')
       }
       this.sessionIdValue = threadId
+      this.hostMcpStatusValue = this.earlyHostStates.get(threadId) ?? this.hostMcpStatusValue
+      this.earlyHostStates.clear()
       this.modelUsedValue = asString(threadResult?.model)
       // mcp=yes 只说明配置交给了这条线程；日志不带地址和令牌
       this.log(
@@ -956,11 +962,15 @@ export class CodexAppServerSession implements AgentSessionHandle {
   private handleHostMcpServerNotification(params: Record<string, unknown> | null): void {
     if (!this.opts.hostMcpServer) return
     const threadId = asString(params?.threadId)
-    if (threadId && threadId !== this.sessionIdValue) return
     const name = asString(params?.name)
     if (name && name !== ADE_MCP_SERVER_NAME) return
     const state = codexHostMcpStateOf(asString(params?.status) ?? asString(params?.state))
     if (!state) return
+    // readline may dispatch this notification before await thread/start resumes.
+    if (threadId && threadId !== this.sessionIdValue) {
+      if (!this.sessionIdValue && this.earlyHostStates.size < 32) this.earlyHostStates.set(threadId, state)
+      return
+    }
     this.hostMcpStatusValue = state
     if (this.hostMcpSettling) return
     this.log(`[${new Date().toISOString()}] [mcp] ${ADE_MCP_SERVER_NAME} state=${state}\n`)

@@ -210,9 +210,14 @@ const AGENT_EFFORT_CATALOG: Partial<Record<RuntimeProviderId, readonly AgentEffo
  */
 export function getAgentEffortChoices(
   runtimeId: RuntimeProviderId,
-  modelId?: string | null
+  modelId?: string | null,
+  probed?: readonly import('./runtime-models').RuntimeModelOption[]
 ): readonly AgentEffortChoice[] {
   const levels = AGENT_EFFORT_CATALOG[runtimeId]
+  const offered = probed?.find(m => modelId?.trim() ? m.id === modelId.trim() : m.isDefault)?.effortOptions
+  if (offered) {
+    return [...new Set(offered)].map(id => levels?.find(level => level.id === id) ?? { id, label: id })
+  }
   if (!levels) return []
   const model = modelId?.trim()
   if (!model) return levels

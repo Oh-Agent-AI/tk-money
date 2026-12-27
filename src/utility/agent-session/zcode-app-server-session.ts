@@ -1,3 +1,4 @@
+import { redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -108,7 +109,7 @@ function asRecord(value: unknown): JsonRecord | null {
 
 function safeAppendLog(logPath: string, chunk: string): void {
   try {
-    appendFileSync(logPath, chunk, 'utf-8')
+    appendFileSync(logPath, redactRuntimeLog(chunk), 'utf-8')
   } catch {
     // 日志失败不能影响会话
   }
@@ -148,20 +149,25 @@ function textFromBlocks(value: unknown): string {
   return parts.map(textFromBlocks).filter(Boolean).join('')
 }
 
-function latestAssistantText(result: unknown): string {
+function transcriptMessages(result: unknown): unknown[] | null {
   const record = asRecord(result)
   const messages = record?.messages ?? record?.items ?? result
-  if (!Array.isArray(messages)) return ''
+  return Array.isArray(messages) ? messages : null
+}
+
+function latestAssistantText(messages: unknown[], turnId: string | null): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = asRecord(messages[i])
     if (!message) continue
     const info = asRecord(message.info)
+    const id = message.turnId ?? info?.turnId
+    if (id && id !== turnId) continue
     const role = typeof message.role === 'string'
       ? message.role
       : typeof info?.role === 'string'
         ? info.role
         : ''
-    if (role && role !== 'assistant' && role !== 'agent') continue
+    if (role !== 'assistant' && role !== 'agent') continue
     const text = textFromBlocks(message.content ?? message.parts ?? message)
     if (text.trim()) return text.trim()
   }
@@ -179,6 +185,7 @@ interface PendingRequest {
 }
 
 interface ActiveTurn {
+  sent: boolean
   id: string | null
   chunks: string[]
   errorMessage: string | null
@@ -213,12 +220,15 @@ export class ZCodeAppServerSession {
 
   private currentSessionId: string | null
   private closed = false
+  resumedNativeSession = false
   private started = false
   private child: ChildProcessWithoutNullStreams | null = null
   private supervisor: SessionProcessSupervisor | null = null
   private reader: Interface | null = null
   private nextRequestId = 1
   private readonly pending = new Map<string, PendingRequest>()
+  private freshTranscript = false
+  private readonly finishedTurns = new Set<string>()
   private activeTurn: ActiveTurn | null = null
   private exitPromise: Promise<void> | null = null
   private lastStopDiagnostic: AgentStopResult | null = null
@@ -284,9 +294,7 @@ export class ZCodeAppServerSession {
     child.stdin.on('error', () => {
       // 进程退出期间的管道 EPIPE 由 close 事件统一收尾
     })
-    child.stderr.on('data', (chunk) => {
-      safeAppendLog(this.opts.logPath, String(chunk))
-    })
+    child.stderr.resume() // drain untrusted diagnostics without persisting raw chunks
     this.reader = createInterface({ input: child.stdout })
     this.reader.on('line', (line) => this.handleLine(line))
     safeAppendLog(
@@ -338,6 +346,8 @@ export class ZCodeAppServerSession {
           DEFAULT_START_TIMEOUT_MS
         )
       }
+      this.resumedNativeSession = !usedCreate
+      this.freshTranscript = usedCreate
       const sessionId = sessionIdFromResult(result)
       if (!sessionId) throw new Error('ZCode app-server 未返回有效 sessionId')
       const available = asRecord(asRecord(result)?.settings)?.model
@@ -389,6 +399,7 @@ export class ZCodeAppServerSession {
   }
 
   async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
+    if (options.signal?.aborted) throw createAbortError('ZCode prompt cancelled before send')
     if (this.closed) throw new Error('ZCode app-server session already closed')
     if (!this.started || !this.currentSessionId) {
       throw new Error('ZCode app-server session has not started')
@@ -407,6 +418,7 @@ export class ZCodeAppServerSession {
     void promise.catch(() => undefined)
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
     const turn: ActiveTurn = {
+      sent: false,
       id: null,
       chunks: [],
       errorMessage: null,
@@ -424,6 +436,10 @@ export class ZCodeAppServerSession {
     this.lastStopDiagnostic = null
 
     const onAbort = (): void => {
+      if (!turn.sent) {
+        this.settleTurnError(turn, createAbortError('ZCode prompt cancelled before send'))
+        return
+      }
       void this.stopActiveTurn(turn, 'cancel')
     }
     if (options.signal) {
@@ -434,12 +450,22 @@ export class ZCodeAppServerSession {
       }
     }
     turn.timer = setTimeout(() => {
+      if (!turn.sent) {
+        this.settleTurnError(turn, createStopTimeoutError('ZCode timed out before send'))
+        return
+      }
       void this.stopActiveTurn(turn, 'timeout')
     }, timeoutMs)
     turn.timer.unref()
 
     try {
-      if (!turn.settled) {
+      // History can lag a completed turn. Only use an appended suffix as a fallback.
+      const before = this.freshTranscript ? [] : await this.request('session/messages', { sessionId: this.currentSessionId },
+        Math.min(timeoutMs, DEFAULT_TRANSCRIPT_TIMEOUT_MS)).then(transcriptMessages, () => null)
+      if (options.signal?.aborted) onAbort()
+      if (!turn.settled && !turn.stopPromise) {
+        this.freshTranscript = false
+        turn.sent = true
         await this.request('session/send', {
           sessionId: this.currentSessionId,
           content: trimmed
@@ -464,16 +490,19 @@ export class ZCodeAppServerSession {
         throw createAbortError('ZCode app-server prompt cancelled')
       }
 
-      let transcriptText = ''
-      try {
+      let responseText = turn.chunks.join('').trim()
+      if (!responseText && before) {
         const transcript = await this.request('session/messages', {
           sessionId: this.currentSessionId
         }, DEFAULT_TRANSCRIPT_TIMEOUT_MS)
-        transcriptText = latestAssistantText(transcript)
-      } catch {
-        // 回合已结束，读取历史失败时保留流式正文，不伪造成功内容
+        const after = transcriptMessages(transcript)
+        if (after && after.length > before.length &&
+            before.every((msg, i) => JSON.stringify(msg) === JSON.stringify(after[i]))) {
+          responseText = latestAssistantText(after.slice(before.length), turn.id)
+        }
       }
-      const responseText = transcriptText || turn.chunks.join('').trim()
+      if (!responseText) throw new Error('ZCode 未取得可归属本轮的回复')
+      if (options.signal?.aborted) throw createAbortError('ZCode prompt cancelled')
       const eventOptions = options.onEvent ?? this.opts.onEvent
       eventOptions?.({ type: 'turn-end', stopReason, ...(options.attemptId ? { attemptId: options.attemptId } : {}) })
       safeAppendLog(
@@ -484,6 +513,10 @@ export class ZCodeAppServerSession {
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
       if (turn.timer) clearTimeout(turn.timer)
+      if (turn.id) {
+        this.finishedTurns.add(turn.id)
+        if (this.finishedTurns.size > 128) this.finishedTurns.delete(this.finishedTurns.values().next().value!)
+      }
       if (this.activeTurn === turn) this.activeTurn = null
     }
   }
@@ -869,8 +902,13 @@ export class ZCodeAppServerSession {
 
   private handleNotification(message: JsonRecord): void {
     const turn = this.activeTurn
-    if (!turn) return
+    if (!turn?.sent || turn.settled || turn.stopPromise) return
     const params = asRecord(message.params) ?? {}
+    if (params.sessionId && params.sessionId !== this.currentSessionId) return
+    if (typeof params.turnId === 'string') {
+      if (this.finishedTurns.has(params.turnId) || (turn.id && turn.id !== params.turnId)) return
+      turn.id = params.turnId
+    }
 
     if (message.method === 'model.streaming') {
       const kind = typeof params.kind === 'string' ? params.kind : ''
@@ -888,9 +926,7 @@ export class ZCodeAppServerSession {
 
     if (message.method === 'computer-use/operation-event') {
       const kind = typeof params.kind === 'string' ? params.kind : ''
-      if (kind === 'turn-started') {
-        turn.id = typeof params.turnId === 'string' ? params.turnId : turn.id
-      } else if (kind === 'turn-completed') {
+      if (kind === 'turn-completed') {
         this.settleTurn(turn, 'completed')
       } else if (kind === 'turn-failed') {
         turn.errorMessage = typeof params.errorMessage === 'string' ? params.errorMessage : turn.errorMessage
