@@ -29,7 +29,8 @@ const ARTIFACT_DIR =
   process.env.S9_ARTIFACT_DIR ||
   '/Users/em/project/tk-money/artifacts/engine-remediation-v0.2-s9'
 const TIMEOUT_MS = Number(process.env.S9_TIMEOUT_MS || 12 * 60_000)
-const INVALID_MODEL = 'gpt-nonexistent-tk-s9-test-999'
+const ENGINE_ID = process.env.S9_ENGINE || 'cli_agy'
+const INVALID_MODEL = process.env.S9_INVALID_MODEL || 'gpt-nonexistent-tk-s9-test-999'
 const PROJECT_NAME = 'S9 管家替补验收'
 const WRITER_NAME = '文案写手'
 
@@ -41,6 +42,7 @@ const evidence = {
   runDir: RUN_DIR,
   projectName: PROJECT_NAME,
   invalidModel: INVALID_MODEL,
+  engineId: ENGINE_ID,
   steps: [],
   milestones: {},
   screenshots: [],
@@ -179,9 +181,13 @@ async function main() {
     logStep('project-created', projectId)
 
     await callAde(page, async (_a, ade) => ade.projects.setManagerEnabled(_a.projectId, true), { projectId }).catch((e) => logStep('setManagerEnabled-warn', String(e)))
-    await callAde(page, async (_a, ade) => ade.manager.updateSettings({
+    await callAde(page, async (_a, ade) => {
+      const cur = await ade.manager.getSettings(_a.projectId)
+      return ade.manager.updateSettings({
       projectId: _a.projectId,
+      expectedRevision: cur?.revision ?? 0,
       patch: {
+        expectedRevision: (cur?.revision ?? 0) + 1,
         enabled: true,
         policy: {
           autoTeamMemberLifecycle: true,
@@ -190,14 +196,15 @@ async function main() {
           autoReassignTasks: true
         }
       }
-    }), { projectId }).catch((e) => logStep('updateSettings-warn', String(e)))
+      })
+    }, { projectId }).catch((e) => logStep('updateSettings-warn', String(e).slice(0, 200)))
 
     await callAde(page, async (_a, ade) => ade.runtimes.detect({ force: true }), null)
-    const codexVerify = await callAde(page, async (_a, ade) => ade.runtimes.verify('cli_codex', 'protocol'), null)
-    logStep('codex-protocol-verify', { protocol: codexVerify?.protocol, status: codexVerify?.status ?? null })
+    const codexVerify = await callAde(page, async (a, ade) => ade.runtimes.verify(a.engineId, 'protocol'), { engineId: ENGINE_ID })
+    logStep('protocol-verify', { engineId: ENGINE_ID, protocol: codexVerify?.protocol, status: codexVerify?.status ?? null })
 
-    const codexLiveProbe = await callAde(page, async (_a, ade) => ade.runtimes.runRealProbe('cli_codex'), null)
-    logStep('codex-live-probe', {
+    const codexLiveProbe = await callAde(page, async (a, ade) => ade.runtimes.runRealProbe(a.engineId), { engineId: ENGINE_ID })
+    logStep('live-probe', {
       liveTest: codexLiveProbe?.liveTest,
       protocol: codexLiveProbe?.protocol,
       install: codexLiveProbe?.install
@@ -210,20 +217,20 @@ async function main() {
     await callAde(page, async (_a, ade) => ade.runtimes.setBinding({
       projectId: _a.projectId,
       agentRole: 'coordinator',
-      runtimeId: 'cli_codex',
+      runtimeId: _a.engineId,
       modelOverride: null,
       effort: null
-    }), { projectId })
+    }), { projectId, engineId: ENGINE_ID })
     await callAde(page, async (_a, ade) => ade.projects.confirmCostAuthorization({
       projectId: _a.projectId,
       billingMode: 'subscription',
-      allowedRuntimeIds: ['cli_codex', 'cli_agy'],
+      allowedRuntimeIds: [_a.engineId],
       extraSpendCapUsd: 0,
       currency: 'USD',
-      subscriptionSource: 'CEO ChatGPT subscription (S9 acceptance)',
+      subscriptionSource: ENGINE_ID === 'cli_agy' ? 'CEO Antigravity subscription (S9 acceptance)' : 'CEO subscription',
       subscriptionDailyCallLimit: null,
-      note: 'S9 验收测试预授权（仅限订阅额度内 Codex/agy 调用）'
-    }), { projectId }).then((r) => logStep('cost-auth-confirmed', { status: r?.status, mode: r?.billingMode }))
+      note: 'S9 验收测试预授权（仅限订阅额度内授权引擎调用）'
+    }), { projectId, engineId: ENGINE_ID }).then((r) => logStep('cost-auth-confirmed', { status: r?.status, mode: r?.billingMode }))
       .catch((e) => logStep('cost-auth-warn', String(e?.message ?? e)))
 
     // 邀请原文案写手：runtimeId = cli_codex（默认模型 null）
@@ -231,10 +238,10 @@ async function main() {
       projectId: _a.projectId,
       displayName: '文案写手',
       role: 'creative',
-      runtimeId: 'cli_codex',
+      runtimeId: _a.engineId,
       reason: 'S9 验收原文案写手',
       requestId: 's9-original-writer-invite-1'
-    }), { projectId })
+    }), { projectId, engineId: ENGINE_ID })
     const writerId = invite?.memberId ?? invite?.member?.id ?? invite?.id
     evidence.writerMemberId = writerId
     logStep('original-writer-invited', { writerId, runtimeId: invite?.runtimeId, disposition: invite?.disposition })
@@ -244,10 +251,10 @@ async function main() {
     const prefSave = await callAde(page, async (_a, ade) => ade.member.saveRuntimePreference({
       projectId: _a.projectId,
       memberId: _a.writerId,
-      runtimeId: 'cli_codex',
+      runtimeId: _a.engineId,
       modelOverride: _a.invalidModel,
       effort: null
-    }), { projectId, writerId, invalidModel: INVALID_MODEL }).then((r) => ({ ok: true, revision: r?.runtimePreference?.revision ?? r?.runtime?.revision ?? null }))
+    }), { projectId, writerId, invalidModel: INVALID_MODEL, engineId: ENGINE_ID }).then((r) => ({ ok: true, revision: r?.runtimePreference?.revision ?? r?.runtime?.revision ?? null }))
       .catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
     logStep('fault-injected-invalid-model', prefSave)
 
@@ -258,7 +265,7 @@ async function main() {
     }
 
     // 3. 关闭新手引导弹窗（三步均已完成：建项目、协议验证+实测、进入聊天），刷新渲染层载入新项目
-    await callAde(page, async (_a, ade) => ade.runtimes.completeOnboarding({ projectId: _a.projectId, runtimeId: 'cli_codex' }), { projectId })
+    await callAde(page, async (_a, ade) => ade.runtimes.completeOnboarding({ projectId: _a.projectId, runtimeId: _a.engineId }), { projectId, engineId: ENGINE_ID })
       .then(() => logStep('onboarding-completed', true))
       .catch((e) => logStep('completeOnboarding-warn', String(e?.message ?? e).slice(0, 200)))
     await page.reload({ waitUntil: 'domcontentloaded' })
@@ -502,6 +509,7 @@ async function main() {
     evidence.summaryDataExtra = { postDeliveryBotMessages, subFinishEventStatus: subFinishEventRows.map((r) => r.status) }
 
     evidence.summaryData = {
+      engineId: ENGINE_ID,
       timedOut: Boolean(evidence.timedOut),
       obligationFinal,
       failedWriterTurn: failedTurn ? { id: failedTurn.id, status: failedTurn.status, blocker: failedTurn.blocker_text, summary: failedTurn.result_summary } : null,

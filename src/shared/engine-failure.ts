@@ -414,7 +414,7 @@ const GENERIC_PATTERNS = {
     /\bmodel[\s_-]?not[\s_-]?found\b|\bmodel\s+is\s+not\s+found\b|\bmodel_not_found_error\b/i,
     /\bLLM\s+not\s+set\b|\bis\s+not\s+a\s+valid\s+model\b|\bnot\s+a\s+valid\s+model\b/i,
     /\bmodel\b[^\n]{0,60}\bdoes\s+not\s+exist\b|\bdoes\s+not\s+exist\b[^\n]{0,40}\bmodel\b/i,
-    /\bmodel\b[^\n]{0,40}(?:not\s+supported|unsupported|is\s+disabled|unavailable)|\bunsupported\s+model\b/i,
+    /\bmodel\b[^\n]{0,40}(?:not\s+supported|unsupported|is\s+disabled|unavailable)|\bunsupported\s+model\b|\bunknown\s+model\s+id\b|\bunknown\s+model\b/i,
     /模型[^\n]{0,20}(?:不存在|未找到|不可用|未开通)|找不到模型/i
   ],
   engineNotInstalled: [

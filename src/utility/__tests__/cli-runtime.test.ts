@@ -100,6 +100,8 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
         '--mode',
         'plan',
         '--sandbox',
+        '--settings',
+        '{"permissions":{"deny":["command(*)"]}}',
         '--print-timeout',
         '180s',
         '--add-dir',

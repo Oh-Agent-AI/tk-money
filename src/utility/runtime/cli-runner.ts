@@ -228,6 +228,8 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--mode',
         'plan',
         '--sandbox',
+        '--settings',
+        '{"permissions":{"deny":["command(*)"]}}',
         '--print-timeout',
         `${timeoutSec}s`,
         ...addDirs.flatMap((d) => ['--add-dir', d]),

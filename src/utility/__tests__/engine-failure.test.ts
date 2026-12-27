@@ -229,6 +229,7 @@ const SAMPLES: Sample[] = [
   },
 
   // model_unavailable
+  { name: 'agy Unknown model ID', input: { runtime: 'cli_agy', message: 'Unknown model ID: gpt-nonexistent-tk-s9-test-999' }, kind: 'model_unavailable', retryable: true },
   {
     name: 'ZCode LLM not set',
     kind: 'model_unavailable',
