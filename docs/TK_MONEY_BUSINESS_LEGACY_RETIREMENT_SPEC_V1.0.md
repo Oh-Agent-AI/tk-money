@@ -1,0 +1,299 @@
+# TK-Money 业务 Legacy 退场与 AIE 切换规格 V1.0
+
+> 状态：研究分析与实施规格（**本文件只做代码调研与方案定义，本批次未改动任何 `src/` 代码**）  
+> 日期：2026-12-27  
+> TK-Money worktree：`feat/engine-interaction-v0.2-phase2`（基线 `f98eb0f`）  
+> 关联引擎仓：`agent-interaction-engine` `agent-interaction-ts@0.5.0`（HEAD `16af06b`）  
+> 上游规格：`docs/TK_MONEY_V1.5_CEO_CHAT_PRESENTATION_AND_CODEX_PARITY_SPEC_V1.0.md`（V1.1 正文，§16.0 H1～H5、AC-13、AC-14）与 `docs/TK_MONEY_AGENT_INTERACTION_TS_TO_RUST_MIGRATION_SPEC_V1.0.md`（V1.1 正文，§6～§15、M0～M7）
+
+---
+
+## 1. 背景、目标与关键概念区分
+
+用户目标：**TK-Money 业务 legacy 移除**（业务会话不再跑在 legacy 驱动上）。
+
+本规格先把三个经常被混为一谈的动作拆清楚，避免“删了文件但业务断链”或“号称切了实际还在 legacy 上跑”：
+
+| 动作 | 含义 | 本规格的态度 |
+|---|---|---|
+| **A. 业务切流（Cutover）** | `AgentSessionService` / `driver-factory` 为指定 runtime 创建会话时，只创建 AIE sidecar 驱动；创建失败或运行失败显式报错，**绝不静默回退到 legacy 重跑**（除非发生在首次 dispatch 前且由宿主显式配置选择） | **本次实施的核心目标** |
+| **B. 退出默认回退路径（Disable fallback）** | 移除代码中的“sidecar 不可用就自动退回 legacy”或“失败后换 backend 重发”逻辑 | **支持**（这也本来就是迁移规格 §13 的要求） |
+| **C. 物理删除源码文件与测试（Delete files）** | 从仓库删除 `codex-app-server-session.ts`、`dsh-acp-client.ts` 等文件 | **分阶段有门禁执行**；现在就全删会直接破坏多个运行时、宿主类型引用与测试套件（证据见 §3.2、§4） |
+
+### 1.1 方案选项（供用户拍板，推荐 R2）
+
+| 方案 | 内容 | 代价 / 风险 | 适用时点 |
+|---|---|---|---|
+| **R1（最小止血）** | 仅把 `driver-factory` 默认改走 AIE，legacy 文件全部原样保留 | **不推荐**：P0 缺口未补会导致 `verifyAdapter` 失败、`native_session` 任务准入被卡、ACP MCP 挂不上、ACP recover 走错 Codex 分支（见 §4） | 不可直接执行 |
+| **R2（推荐：先补齐再切流，最后按门禁删文件）** | 先补 P0 协议与宿主接入缺口（含指纹隔离、护照、`host/mcp/handshake` 桥、usage/effort）→ 分 runtime 把业务唯一驱动切到 AIE（**零静默 legacy 回退**）→ 真机验收后按文件边界物理删除已替代驱动代码 | 工作量集中在协议小补齐与护照/指纹对齐；安全门禁与测试不破 | **推荐立即按此路线实施** |
+| **R3（激进全删）** | 一次性删除全部 legacy 驱动、ACP/ZCode 会话文件、One-shot CLI 与相关测试 | 直接打断 `cli_mcode`、`cli_zcode`、`cli_claude`/`cli_gemini`/`local_builtin`、模型列表探测和 `cli-runner`；AIE 无对应实现，非测试代码多处直接引用（§3.2） | 不可执行（除非把 One-shot、ZCode、mcode 也全部重写进 AIE，超出“切 backend”范畴） |
+
+---
+
+## 2. 术语与 runtime 分类（源码事实）
+
+`src/shared/runtime-descriptors.ts:48-79` 的 `RUNTIME_DESCRIPTORS` 把 11 个 runtime 分成 4 种连接形态（`driverKind`），只有 `sessionAttachment === 'persistent'` 的 6 个属于常驻会话驱动（`SESSION_DRIVER_RUNTIMES`，`:132-134`）：
+
+| runtime | `driverKind` | `toolChannel` | 当前生产会话实现 | AIE `0.5.0` 支持状态 |
+|---|---|---|---|---|
+| `cli_codex` | `codex_app_server` | `thread_config` | `CodexAppServerSession`（`codex-app-server-session.ts`） | ✅ 支持（Codex 专用 adapter） |
+| `cli_dsh` | `acp` | `session` | `DshAcpSession`（`dsh-acp-client.ts`） | ✅ 协议支持（ACP adapter DSH profile） |
+| `cli_kimi` | `acp` | `session` | `DshAcpSession`（同文件，`cli_kimi` profile） | ✅ 协议支持（通用模型字符串 profile） |
+| `cli_agy` | `acp` | `session` | `DshAcpSession`（`cli_agy` profile） | ✅ 协议支持（通用模型字符串 profile） |
+| `cli_mcode` | `acp` | `session` | `DshAcpSession`（`cli_mcode` profile） | ❌ **不支持**（sidecar 返回 `capability_unsupported`，E2E 已断言） |
+| `cli_zcode` | `zcode_app_server` | `none` | `ZCodeAppServerSession` | ❌ **不支持**（ZCode 私有 app-server 协议，未迁入 AIE） |
+| `cli_claude`、`cli_gemini` | `structured_cli` | `none` | 一次性 `cli-runner` + `RuntimeInteractionSpec`（`src/shared/runtime-interaction/specs.ts`） | ❌ 非 AIE 会话模型（One-shot CLI 规格明确留宿主） |
+| `cli_mmx`、`local_builtin` | `builtin` | `none` | 内置执行器（`executor/`、媒体/视频组装等） | ❌ 与 AIE 无关，永不属会话驱动迁移范围 |
+
+**关键结论 1**：`SESSION_DRIVER_RUNTIMES` 有 6 个 runtime，但 AIE 目前只覆盖其中 **4 个**（Codex、DSH、Kimi、AGY）；`cli_mcode` 和 `cli_zcode` 没有任何 AIE 实现。因此“业务会话切 AIE”必须与“ZCode / mcode 迁移”分开立项，否则一切就断。
+
+**关键结论 2**：`cli_dsh` / `cli_kimi` / `cli_agy` 虽然共用 legacy 的 `DshAcpSession` 一个类，但 AIE 侧只有 `cli_dsh` 和 `cli_kimi` 过了真实 CLI 握手（Kimi 与 AGY 另过了真实模型单轮文本），DSH 仅过真实非模型会话。
+
+---
+
+## 3. Legacy 代码地图与耦合面（非测试代码行级事实）
+
+### 3.1 常驻会话驱动与入口
+
+| 文件 | 规模/角色 | 非测试引用方（已用 grep 核对） | 物理删除直接后果 |
+|---|---|---|---|
+| `src/utility/agent-session/codex-app-server-session.ts`（1,420+ 行） | `CodexAppServerSession` 类 + `CODEX_APP_SERVER_SESSION_ADAPTER_VERSION` + `CodexAppServerSessionOptions` | `driver-factory.ts`；`service.ts:67`（`import type CodexAppServerSessionOptions`） | 被 `driver-factory` 替代后可解耦；被 7 个测试文件引用（含 AC-13 的 `legacy` 对照实现） |
+| `src/utility/agent-session/codex-app-server-protocol.ts` | Codex app-server 线协议类型/常量 | 主要被 `codex-app-server-session.ts` 使用（删除前须再 grep 确认） | 随 Codex legacy 驱动文件一起处理 |
+| `src/utility/runtime/dsh-acp-client.ts`（2,082 行） | `DshAcpSession` **以及**共享 ACP 类型 `AcpMcpServer` / `AcpMcpHttpServer` / `DshSessionEvent` 和一次性入口 **`runDshAcp`** | `cli-runner.ts:38`（`runDshAcp`）、`model-list.ts:11`（`DshAcpSession`、`explainDshAcpError`、`DshModelOffer`）、`driver-factory.ts`，以及 `ade-mcp-host.ts`、`ade-mcp-credentials.ts`、`codex-host-tools.ts`、`service.ts`、`session-driver.ts`、`zcode-app-server-session.ts`、`cli-resume-session.ts` 等 7 处 `import type` | **绝不能整体删文件**：它被宿主 MCP 类型层和一次性 `cli-runner` 复用。最多退役 `DshAcpSession` 常驻类，并先把共享类型/`runDshAcp` 拆到独立模块 |
+| `src/utility/agent-session/zcode-app-server-session.ts` | `ZCodeAppServerSession` 类 + 一次性入口 **`runZcodeAppServer`** | `cli-runner.ts:39`（`runZcodeAppServer`）、`driver-factory.ts` | **未迁 AIE 前不能删**；即便未来迁了会话，也要先拆出 `runZcodeAppServer` |
+| `src/utility/agent-session/cli-resume-session.ts` | `CliResumeSession`（注释声明生产不再实例化）+ `CliResumeSessionOptions` 类型 | `service.ts:41`（type）、`zcode-app-server-session.ts:35`（type）、`cli-resume-session.ts` 自身 | 属于可优先清理的半退役候选，但需先清掉两处 `import type` |
+
+### 3.2 `AgentSessionService` 与业务链对会话驱动的 10 个硬耦合点
+
+以下行号均基于 worktree 当前 `src/utility/agent-session/service.ts`（4,106+ 行）：
+
+1. **唯一会话构造入口 `buildSessionDriver`（`:3332-3414`）**：
+   - 所有业务常驻会话与 `verifyAdapter` 探测都走这里（注释明确“保证被验证的就是生产配置”）。
+   - 测试通过 `AgentSessionServiceOptions.createSession`（`:175`）注入替身驱动——**大量单测依赖这个注入点**，如果绕开它直接实例化 sidecar 管理器会让几十上百个测试变成真 spawn 子进程而失控或失败。
+   - Codex 分支调用 `attachCodexHostTools`（`:3416-3435`）→ `this.adeMcp.issueSessionConfig(mcpSessionId)` 把 `hostMcpServer` 写入 `CodexAppServerSessionOptions.hostMcpServer`。
+   - ACP 分支（`:3390-3404`）通过 `withHostMcpServers` 把 `mcpServers` 塞进 options，并在 options 上挂 **`readHostMcpHandshake: () => this.adeMcp.readClientHandshake(input.mcpSessionId)`**（闭包捕获 `mcpSessionId`）。
+2. **`verifyAdapter` 护照硬门禁（`:3565-3586`）**：
+   - `const passport = driver.capabilityPassport` —— **没有护照直接判 `outcome: 'unverified'` 失败**；
+   - 要求 `passport.runtimeId === runtimeId`；
+   - 要求 `passport.adapterVersion === fingerprint.adapterVersion`（即 `sessionAdapterVersion(runtimeId)` 返回值）。
+3. **`verifyAdapter` 其余四步（`:3590-3670`）**：
+   - `start`：`driver.start()` 返回非空 `sessionId`；
+   - `mcp_attach`：若 `hostToolsSupported(runtimeId)`（`mcpEnabled` 且 `toolChannel` 为 `session`/`thread_config`）则必须 `hostMcpStatus === 'ready'` 且 `hostToolsAttachedNow` 为真（`:3446-3452` 只看 `handle.hostMcpStatus === 'ready'`），否则验证失败；
+   - `close`：调 `closeSession`（优先）或 `stopOwnedProcess`，要求 `isConfirmedStop(close)` 且 **`close.scope !== 'root_turn'`**（即必须是会话级/进程级确认，不能只是根回合 `cancelled`）；
+   - `process_exit`：`waitForExitConfirmed`（或 `waitForExit` + `isClosed`）必须返回 `true`。
+4. **指纹隔离缺陷（`sessionAdapterConfigDigest` 与 `inFlight` 键）**：
+   - `service.ts:3460-3488` 的 `sessionAdapterFingerprint` 由 `adapterVersion`、`os`、`configDigest` 组成；`session-adapter-verification.ts:131-146` 的 `configDigest` **只含 `adeMcp` 工具名与 ZCode `modelSelection`，不含 backend 标识**。
+   - `session-capabilities.ts:80-90` 按 `driverPassport.adapterVersion === entry.adapterVersion` 过滤宿主观测记录——因此**只要 sidecar 护照的 `adapterVersion` 用独立字符串（如 `'agent-interaction-ts@0.5.0'`）就不串库**；但如果只复用 `sessionAdapterVersion` 的旧常量而不改值，就会把 legacy 的 verified 记录套到 sidecar 上（直接违反迁移规格 §13“旧验证记录不能跨 backend 复用”）。
+   - 另外 `ensureSessionAdapterVerified` 的 `inFlight` 去重键为 `` `${expected.runtime}@${expected.configDigest}` ``（`session-adapter-verification.ts:338`）——**不含 `adapterVersion`**。若新旧 backend 的 `configDigest` 相同而 `adapterVersion` 不同，并发探测会复用同一个 inFlight Promise。把 backend/adapterVersion 纳入 `sessionAdapterConfigDigest` 可一并根治。
+5. **`resolveSessionCapabilityPassport`（`:3229-3244` 与 `session-capabilities.ts:38-104`）**：
+   - 驱动 `capabilityPassport` 为 `undefined` 时返回 `{ passport: null }`（注释写明 fail-closed 按全 unverified 处理）；
+   - 驱动 `runtimeId` 不匹配时抛 `runtimeMismatch` 错误并拒绝启动；
+   - 宿主会把驱动声明里的 `verified` 全部降级为 `unverified`，只把宿主验证观测记录合成为 `verified`——所以新 sidecar 驱动护照应使用 `createAgentDriverCapabilitySnapshot` 生成，声明里只用 `unverified` / `unsupported`。
+6. **适配器验证的业务准入位置（不验证会不会挡业务）**：
+   - `service.ts:3192-3199`：长期交互线程且项目开工作记忆时开会话前自动 `ensureSessionAdapterVerified`，失败只退 `ephemeral` 不挡会话（`:3310-3322` `resolveSessionPersistence` 查 `freshSessionAdapterVerification`）。
+   - `task-executor.ts:852-866`：任务为 `runtimeMode === 'native_session'` 时执行前跑 `ensureSessionAdapterVerified`；随后按宿主护照/验证记录准入（`task-executor.ts:169` 注释与 `:925-940` 明确 `native_session` **绝不退回一次性 CLI**，缺 `agentSessions` 直接把任务转 `needs_you` 并抛错）。
+   - `planner.ts:1607`（规划预检 `ensureSessionAdapterVerified`）、`workflow-agent-delegation.ts:626`（工作流委托查 `freshSessionAdapterVerification`）。
+   - **结论**：`native_session` 任务准入高度依赖 `verifyAdapter` 能通过；当前 sidecar 驱动没有 `capabilityPassport`，一旦切过去 `native_session` 任务将全部验证失败并被准入拦截。
+7. **Prompt 契约与结构化输出兜底（`:2420-2452`）**：
+   - 宿主传给 `session.prompt(promptText, promptOptions)` 的参数含 `timeoutMs`、`outputSchema`、`onEvent`、`signal`、`attemptId`、`repair`。
+   - 第 `:2449-2451` 行：**`if (options.outputSchema && session.capabilities.structuredOutput !== true) promptText = appendOutputContractPrompt(promptText, options.outputSchema)`**。即只要 sidecar 驱动如实声明 `structuredOutput: false`，宿主会自动把 JSON Schema 拼进 prompt 文本，不会因为没有原生 `outputSchema` 就丢结构约束（但失去 Codex 原生 outputSchema 约束强度，需在真机验收里观察格式修复率）。
+   - 第 `:2474` 行：`enrichAgentTurnUsage(result.usage ?? turn.usage, { source: 'root_turn' })`——消费 `AgentPromptResult.usage`。
+8. **停止能力与资源释放（`resolveStopCapabilities`，`:2698-2726`）**：
+   - `legacyTurnCancel = session.supportsTurnCancel === true`；
+   - `rootTurnCancelScope` 要求护照 `cancel.turn.state !== 'unsupported'`；
+   - `descendantsStopAvailable` **只有宿主验证记录里 `cancel.descendants.verified === true` 才为真**（驱动自报不算）——与 AIE ACP `cancelDescendants: false` 不冲突，设计自洽。
+   - `stopOwnedProcess` / `closeSession` 在共享 sidecar 模型下必须**只杀该会话自己的引擎子进程/原生会话**，绝不能停掉整个共享 sidecar 进程。
+9. **回合事件归属（`eventBelongsToTurn`，`:3680+`）**：
+   - 事件带 `attemptId` 必须等于当前 `turn.attemptId`；带 `turnId` 且当前已知 `driverTurnId` 时必须一致。
+   - AIE sidecar Codex 驱动发出的 `message.delta`/`turn.completed` 带真实 `attemptId` 和原生 `turnId`；AIE ACP 驱动的 `turnId` 目前等于 `attemptId`（因为 ACP 无原生 turnId），需要在接入 `service.ts` 时验证 `driverTurnId` 记录兼容（不会误过滤正常文本）。
+10. **持久化记录回写（`:2464-2480` 与 `start` 后 `:3250+`）**：
+    - `start()` 返回的 `started.modelUsed` 写入 `this.models` 作为发送回执的 `modelUsed`；`session.sessionId`（原生 sessionId）回写 `agent_sessions.nativeSessionId` 供下次 `resumeSessionId` 使用。
+    - `AgentInteractionSessionDriver` 的 `start()` 对 Codex 返回的 `modelUsed` 目前只是 `opts.modelOverride ?? null`（而 `session/open` 返回里没有 `modelUsed`；ACP adapter 内部其实计算了 `modelUsed` 但 `SidecarSessionManager.toAcpOpenResult` 丢弃了它——需补齐字段或在 schema 透出）。
+
+---
+
+## 4. AIE `0.5.0` 与现有薄接入层的差距清单（切流阻断项）
+
+下面按严重级别列出“直接把业务切到 sidecar 会发生什么问题”。每条都经过源码或测试核实。
+
+### 4.1 P0 阻断项（不补就切会导致门禁失败、数据/协议错误或引擎断链）
+
+| 编号 | 缺口与代码证据 | 直接后果 | 修复方向与验收标准 |
+|---|---|---|---|
+| **P0-1** | **Sidecar 驱动缺 `capabilityPassport`**（`src/utility/agent-interaction/session-driver.ts` 未实现该字段） | `verifyAdapter` 在 passport 步直接返回 `unverified`；`native_session` 任务被准入拦截；持久交互记忆全部退成 `ephemeral` | 按 runtime 用 `createAgentDriverCapabilitySnapshot` 生成护照：`adapterVersion` 用独立 sidecar 契约标识（如 `agent-interaction-ts-sidecar/0.5.0`），声明只用 `unverified`/`unsupported`（Codex `cancel.turn` 声明 `unverified`；ACP `cancel.descendants` 声明 `unsupported`）。`sessionAdapterVersion()` 对 AIE 管理的 runtime 返回同一值；`sessionAdapterConfigDigest` 纳入 `backend`/`adapterVersion` 并修 `inFlight` 键。测试：`service.verifyAdapter` 在隔离配置下通过并写库，legacy 与 sidecar 指纹互不复用 |
+| **P0-2** | **Sidecar 驱动 `session/recover` 未传 `runtimeId`**（`session-driver.ts:241-253` 的 `client.recoverSession({...})` 参数里没有 `runtimeId`） | sidecar `0.5.0` 对未在内存打开的 sessionId 默认按 `cli_codex` 恢复；ACP 会话 `recover` 会走错 Codex 分支报错或错建 Codex 线程 | `recoverSession` 调用补传 `runtimeId: this.opts.runtimeId ?? 'cli_codex'`；`AgentInteractionSessionDriver` 明确支持 `cli_codex`/`cli_dsh`/`cli_kimi`/`cli_agy`。测试：ACP 会话关闭后 reopen 走 `session/resume` 返回 `resumed` 且事件 `runtimeId` 正确 |
+| **P0-3** | **ACP `host/mcp/handshake` 没有跨进程桥**（AIE 独立 sidecar 由 `index.ts` 启动，未给 `SidecarServer` 传 `readHostMcpHandshake`；`AcpSessionAdapter` `doProbeHostMcpStatusOnce` 无参调用 `read()`，宿主闭包跨不过 stdio） | AIE 进程内挂 `mcpServers` 时 `hostMcp.status` 永远停在 `pending` → `verifyAdapter` 的 `mcp_attach` 步失败（`service.ts:3611`），业务 ACP 会话全退信封模式丢工具 | 新增 sidecar→host 请求 `host/mcp/handshake`（参数 `{ sessionId, nativeSessionId? }`，返回宿主 `AdeMcpClientHandshake` JSON）。宿主侧维护 `protocolSessionId → mcpSessionId` 映射（driver open/recover/close 时注册与清理），由 `AgentInteractionClient` 的 host request handler 调 `adeMcp.readClientHandshake(mcpSessionId)` 返回。AIE adapter `read` 签名改为可选参数 `(sessionId?: string, nativeSessionId?: string)` 并传 `session.sessionId`——返回字段 `initializeSeen`/`toolsListSeen`/`toolNamesCount` 与 AIE `evidenceShapeA`（`acp-session-adapter.ts:1215`）**完全匹配**（已核对），无需改判定字段。测试：假 ACP 引擎在 `session/new` 携带 `mcpServers` 后模拟握手，跨真实 sidecar 子进程验证 `hostMcpStatus` 变 `ready` 且 `verifyAdapter` 的 `mcp_attach` 通过 |
+| **P0-4** | **Sidecar 驱动不支持 ACP `mcpServers` 数组与宿主 `readHostMcpHandshake` 传递**（`session-driver.ts` 只有 `hostMcpServer?: AcpMcpHttpServer | null` 单 Codex 形态） | ACP 宿主声明是 `AcpMcpServer[]`（`service.ts:3394-3403`），当前驱动收不到也传不进 `session/open.hostMcpServers` | 给驱动 options 增加 `mcpServers?: AcpMcpServer[]`（或统一的 `{name,url,headers}` 数组），`service.ts` 的 AIE 分支把 `adeMcp.issueSessionConfig(mcpSessionId)` 转成协议 `hostMcpServers: [{ name, url, token }]`（token 从 `Authorization: Bearer ...` header 提取，与 Codex 相同）；协议 `session/open`/`session/recover` 的 `hostMcpServers` 已支持，不需改 schema 字段名。测试：令牌每次 open/recover 重签且只在 `thread/resume`/`session/new`/`session/resume` 配置里下发，不出现在日志/事件 |
+| **P0-5** | **Codex 推理强度 `effort` 在 sidecar 协议与 adapter 中完全缺失**（`ts/src/client-protocol/schema.ts` `session/open`、`session/send` 均无 `effort`；`thread-config.ts:79-92` `buildTurnStartParams` 只有 `model`、`summary: 'auto'`，无 `effort`） | 用户在 TK-Money 设置的 Codex 推理强度（如 `high`/`xhigh`）被静默丢弃——这属于“宿主配置未生效还无报错”，违反协议不伪造原则 | 在 `session/open` 或 `session/send` 增加可选 `effort`（v1 向后兼容可选字段），`session-manager` 透传到 Codex adapter，`buildTurnStartParams` 在有 `effort` 时写 `effort` 到 `turn/start`；ACP 侧复用 adapter 已有的 `effort` 参数在 open 时下发。若引擎不支持 `effort` 按 adapter 规则显式报错或如实声明不支持。测试：wire 假引擎收到 `turn/start.params.effort === 指定值` |
+| **P0-6** | **业务默认改 AIE 时测试注入路径与 sidecar 进程生命周期冲突**（`service.ts:3360-3364` 测试通过 `options.createSession` 注入 mock；`service.ts:3090 closeAll()` 只关 session manager 的句柄） | 若 `driver-factory` 内部自建 `AgentInteractionProcessManager` 且测试 mock 旁路它，生产 `dataDir` 下会出现测试真 spawn sidecar 或共享 sidecar 无人回收 | 新增宿主侧 `AgentInteractionRuntimeHost`（按 `dataDir` 单例管理一个常驻 `AgentInteractionProcessManager` + 一个共享 `AgentInteractionClient` + 一个 `AgentInteractionSessionHub` + `host/mcp/handshake` 路由表）。它只在没有 `options.createSession` 测试注入的生产默认分支被 `createSessionDriver` 调用；`AgentSessionService.closeAll()` / 宿主 utility 退出钩子里调用 `runtimeHost.stop()`（先 `closeAllSessions`/`shutdown` 再停 sidecar 进程）。测试：注入 `createSession` 的旧测试零 sidecar 进程启动；生产集成测试结束后无孤儿 sidecar/引擎进程 |
+
+### 4.2 P1 对齐项（切流前必须确认口径或补齐，允许有计划的降级但须显式可见）
+
+| 编号 | 缺口与事实 | 影响 | 处理建议 |
+|---|---|---|---|
+| **P1-1** | **Codex token 用量事件缺失**：AIE `codex-session-adapter.ts` 全文无 `tokenUsage`/`usage` 处理，`turn.completed` payload 只有 `{ text, status, stopReason, failureKind?, failure? }` | `AgentPromptResult.usage` 为空，`service.ts:2474` 走 `turn.usage`（本轮已累计部分也没有）→ 上下文占用、token 统计与成本账本口径损失 | 在 AIE Codex adapter 处理 Codex `tokenUsage/updated`（或 `thread/tokenUsage/updated`，以真机 `codex 0.178.0` 事件名为准先做日志采样确认）映射到 `turn.completed.usage` 或独立 `usage` 事件；宿主 `AgentInteractionSessionDriver` 聚合成 `AgentTurnUsage`（`costUsd` 未知保持 null，不拿 0 顶替，符合 AGENTS.md 约定） |
+| **P1-2** | **原生 `outputSchema` 不透传**：AIE `session/send` 只有 `text`；legacy Codex 走原生 `turn/start.outputSchema` | 宿主 `service.ts:2450` 因 `structuredOutput: false` 自动把 schema 拼进 prompt（功能不丢），但丢失 Codex 原生 JSON Schema 强约束 | 把 `outputSchema?: Record<string, unknown>` 加入 `session/send`（可选），透传到 Codex `buildTurnStartParams` 的 `outputSchema`；完成后驱动 `structuredOutput` 改为 `true`，避免宿主重复拼 prompt。附带测试：`turn/start.params.outputSchema` 透传且宿主不重复拼接 |
+| **P1-3** | **`models: false` / ACP 模型列表探测依赖 `DshAcpSession`**：`model-list.ts:130` `probeDshModelList` 直接 `new DshAcpSession`（不走 `createSessionDriver`）；`model-list.ts` 还有 `cli_kimi`/`cli_mcode`/`cli_agy` 的 ACP `session/new` 探测（需核实同样路径） | **只切 `createSessionDriver` 不影响模型列表探测**（它根本不用 driver-factory）；但若“物理删除 `dsh-acp-client.ts` 里的 `DshAcpSession` 类”会直接打断模型探测 | 保留 `DshAcpSession` 用于模型探测直到 AIE 提供 `runtime/models`；或者在 AIE 实现 ACP `runtime/models`（从 `session/new.configOptions` 返回标准化模型列表，`adapter` 内已经解析 `configOptions` 已有基础），再让 `model-list.ts` 改走宿主模型探测端口。分两阶段，不一刀切 |
+| **P1-4** | **Codex Home 锁跨 backend 并发与路径解析**：AIE `CodexSessionAdapter` 从 `AGENT_INTERACTION_CODEX_BINARY` 启动 `codex`；TK-Money `resolveCliCommand('cli_codex')` 返回的 `ResolvedCommand` 可能带 `prefixArgs`（例如 `node codex.js`） | 若把带 `prefixArgs` 的 `executable` 直接当 binary 路径传给 `process-manager.codexExecutable`，AIE 会丢掉 `prefixArgs` 导致 spawn 错命令 | `runtime-host.ts` 解析 Codex binary 时：macOS 优先用可执行入口脚本路径（`/usr/local/bin/codex` 是指向 `codex.js` 的 `#!/usr/bin/env node` symlink，可直接 spawn）；若 `resolved.prefixArgs` 非空且非脚本自身执行，需给 AIE Codex launch 支持 `argsPrefix`（同 DSH 的 launchSpec 一样，但仅来自宿主环境）。同时保证 `CODEX_HOME` 与 legacy 一致（传 `codexHome` 给 `session/open` 触发 `.tk-money-exec.lock` 共享锁） |
+| **P1-5** | **ACP 沙箱与 H1 隔离空白**：DSH/Kimi/AGY 在 AIE 的 `sandboxModes` 均为 `[]`，`cancelDescendants: false` | 切到 AIE 不会比 legacy 更差（legacy ACP 也没有 OS 沙箱），但**也不满足 AC-14 H1 原生 shell 隔离标准**；`sandbox: 'read-only'` 在 `session/open` 里只是兼容字段，被 ACP adapter 忽略 | 业务切 ACP 时必须确认业务任务默认有 `nativeApprovalInterceptable: true` 审批桥 + 宿主工具裁剪（原生工具未拦截验证前按 H2 默认约束），并在 AC-14 中针对 ACP 引擎重新评估 H1 达标口径；在 SPEC 与 UI 技术详情中如实展示 `sandboxModes: []`，不显示“沙箱隔离已开启” |
+| **P1-6** | **`AgentInteractionSessionDriver` 的 `close()` 与 `stopOwnedProcess()` 语义映射需过 `service.ts` 全量停止测试**：当前驱动 `close()` 只是 `void closeSession()` 异步触发，`doCloseSession` 在 `session_not_found` 时返回 `outcome: 'unknown', confirmed: false` | `service.ts` 的 `close()` 后立即 `waitForExitConfirmed` 在某些异常分支可能因 `engineExited` 只在 `closeSession` 返回 `tree_cleared` 时置 true 而超时 | 给 sidecar 驱动补 `engine.exited` 事件与 `close` 后立即本地标记句柄关闭、并透传已确认进程树退出证据的状态机单测（对照 `agent-session-cancel.test.ts` 的相同场景参数化跑一遍 sidecar 驱动） |
+
+---
+
+## 5. 目标架构与协议/接口变更设计
+
+### 5.1 进程与会话所有权模型（对齐迁移规格 §8.1，绝不破例）
+
+```text
+Electron Utility 进程（TK-Money 宿主）
+└── AgentSessionService
+    ├── createSessionDriver(runtimeId, options)   [driver-factory.ts]
+    │     ├── cli_codex（AIE 强制）：AgentInteractionSessionDriver ──┐
+    │     ├── cli_dsh / cli_kimi / cli_agy（按阶段切）：同上          │
+    │     ├── cli_mcode / cli_zcode（未迁移）：保留现有 legacy 会话驱动│
+    │     └── options.createSession 测试注入：优先注入 mock 句柄       │
+    └── 生命周期钩子：closeAll() / utility 退出 → runtimeHost.stop() │
+                                                                     ▼
+                             AgentInteractionRuntimeHost（按 dataDir 单例，宿主侧薄层）
+                               - 1 个 AgentInteractionProcessManager（常驻 sidecar 进程）
+                               - 1 个 AgentInteractionClient（h_ 请求，处理 e_ 反向请求）
+                               - 1 个 AgentInteractionSessionHub（event/approval 按 sessionId 路由）
+                               - mcpSessionIdByProtocolSessionId 映射（供 host/mcp/handshake 查握手证据）
+                               - 启动参数：lock 校验后的 .cjs bundle、AGENT_INTERACTION_CODEX_BINARY、
+                                 各 ACP 引擎 executable 解析结果、AGENT_INTERACTION_JOURNAL_DB（可选）
+                                                                     │ stdio JSONL（agent-interaction/v1）
+                                                                     ▼
+                             AIE Sidecar 进程（agent-interaction-ts 0.6.0+）
+                               ├── CodexSessionAdapter（每会话一个 codex app-server 子进程）
+                               └── AcpSessionAdapter（每会话一个 ACP CLI 子进程；cli_dsh/cli_kimi/cli_agy）
+```
+
+关键不变量：
+- 每个业务会话仍对应一个独立的引擎子进程（Codex app-server 或 ACP CLI），sidecar 只是多路复用协议宿主；关闭会话只杀该会话的引擎进程树，不动其它会话与 sidecar 本身。
+- `sessionAdapterVersion(runtimeId)` 与 sidecar 驱动 `capabilityPassport.adapterVersion` 严格相等，并使用**独立于 legacy 的新字符串**（例如 `'aie-ts-session/0.6.0'`），使所有按 `adapterVersion` 查库的旧验证记录天然失效、必须重新 `verifyAdapter`（不产生跨 backend 借用）。
+- `sessionAdapterConfigDigest` 增加 `backend` 与 `adapterVersion` 入参并纳入 `payload`，同时修 `ensureSessionAdapterVerified` 的 `inFlight` key 为 `` `${expected.runtime}@${expected.adapterVersion}@${expected.configDigest}` ``。
+- **零静默 legacy 回退**：切流后 `cli_codex` 等已切换 runtime 在 `createSessionDriver` 中不再实例化 legacy 会话类；sidecar 未启动/握手失败/sidecar 未安装时直接抛出明确错误（`engine_not_installed`/`engine_unavailable`），绝不偷偷 new 一个 legacy 驱动重跑。在途错误按 `result_unknown` / 对账处理（迁移规格 §13）。
+
+### 5.2 `agent-interaction/v1` 协议新增项（全部向后兼容，协议主版本保持 `agent-interaction/v1`）
+
+| 变更 | 方向 | 字段与约束 |
+|---|---|---|
+| `host/mcp/handshake`（新增宿主侧方法，由 sidecar 以 `e_` 请求调用） | sidecar → host | 请求 `{ sessionId: string, nativeSessionId?: string }`；宿主返回 `AdeMcpClientHandshake | null`（JSON 对象含 `initializeSeen`、`toolsListSeen`、`toolNamesCount`、`lastToolNames` 等；AIE adapter 已识别 `initializeSeen && toolsListSeen` 为 ready）。`AgentInteractionClient` 的 `handlers` 增加 `onMcpHandshake?: (params) => Promise<unknown> | unknown`；未注册 handler 时 sidecar 视为证据 `null`（保持 `pending`，绝不伪造 ready） |
+| `session/open` 增可选 `effort` | host → sidecar | `effort: z.string().min(1).optional()`：Codex 传给 `turn/start` 默认 `effort`（或线程级支持位置），ACP 传 `AcpOpenSessionInput.effort` |
+| `session/send` 增可选 `effort` 与 `outputSchema` | host → sidecar | `effort?: string`（可选覆盖本轮 `turn/start.effort`）；`outputSchema?: z.record(z.unknown())`（Codex 写入 `turn/start.outputSchema`；ACP adapter 不支持原生 schema 返回 `capability_unsupported` 或由宿主拼 prompt 时就不传） |
+| `sessionOpenResultSchema` / AIE `toAcpOpenResult` 透出 `modelUsed`（可选字段） | sidecar → host | 增加可选 `modelUsed: z.string().nullable().optional()`，把 ACP adapter 已算出的 `modelUsed` 带回宿主（Codex 也可回传实际 thread 生效模型或保持 null） |
+| Codex `usage` 事件 / `turn.completed` payload 增加 `usage` | sidecar → host | `usage?: { inputTokens?, outputTokens?, cachedInputTokens?, totalTokens?, modelContextWindow? }`（字段名在实现前用真实 `codex 0.178.0` 的 `tokenUsage` 帧采样对齐，再做宿主 `AgentTurnUsage` 映射） |
+
+### 5.3 TK-Money 侧改动落点（精确到文件）
+
+| 文件 | 改动性质 | 说明 |
+|---|---|---|
+| `src/utility/agent-interaction/runtime-host.ts`（新增） | 新增薄接入模块 | 管理按 `dataDir` 隔离的 sidecar 进程单例、`AgentInteractionSessionHub` 复用、`host/mcp/handshake` 回调分发与 `protocolSessionId ↔ mcpSessionId` 映射、`stop()` 幂等回收 |
+| `src/utility/agent-interaction/session-driver.ts` | 修改 | 补 `capabilityPassport`、ACP `mcpServers` 支持、`recover` 传 `runtimeId`、`effort`/`outputSchema` 支持、`usage` 汇总与返回、`waitForExitConfirmed` 语义对齐 |
+| `src/utility/agent-interaction/client.ts` | 修改 | `AgentInteractionClientHandlers` 增 `onMcpHandshake`；`host/mcp/handshake` 入站请求分发（在 `client.ts` 的 `handleIncomingRequest` 里加分支，未知方法仍 `-32601`）；`openSession`/`sendSession` 类型补 `effort`/`outputSchema` |
+| `src/utility/agent-session/driver-factory.ts` | 修改（切流核心） | 引入 `resolveSessionBackendForRuntime` 或配置项；`cli_codex` 默认只构造 `AgentInteractionSessionDriver`（不再 new `CodexAppServerSession`）；`sessionAdapterVersion` 对已切 runtime 返回新 sidecar 标识；`sessionDriverSupportsAdeMcp`/`withHostMcpServers` 兼容新 options |
+| `src/utility/agent-session/service.ts` | 修改（小切口） | `buildSessionDriver` 为 sidecar 驱动透传 ACP `mcpServers` / `readHostMcpHandshake` 关联（或统一由 `runtime-host` 按 `mcpSessionId` 映射握手证据，减少 `service.ts` 分支改动）；`sessionAdapterFingerprint` 把 `backend` 传入 `sessionAdapterConfigDigest`；`closeAll()` 时关闭 sidecar runtime host（注意测试多实例共享时不要互相误杀——用引用计数或仅在生产单例路径关闭，SPEC 实施时加测试锁定） |
+| `src/utility/agent-session/session-adapter-verification.ts` | 修改（小切口） | `sessionAdapterConfigDigest` 增可选 `backend` / `adapterVersion` 字段纳入哈希；`inFlight` 键补 `adapterVersion` |
+| `packaging/agent-interaction-lock.json` | 更新 | 锁新版本 bundle SHA-256 与 schema SHA-256；`scripts/stage-agent-interaction.mjs` 不变 |
+| `src/utility/agent-interaction/contracts` 与 `src/shared/agent-interaction-contracts.ts` | 同步 | schema 字段与来源 commit/哈希同步 |
+
+---
+
+## 6. 分阶段实施门禁与 legacy 退役路线
+
+严格把“切业务流量”和“删源码文件”分开，任何一步失败立即停在当前阶段，**不把未验证 runtime 强行切过去**。
+
+### 阶段 T0：研究定稿（本次交付，只产本文档）
+
+- 交付本 SPEC；未改 `src/` 代码。
+- 确认用户对以下两项的选择（见 §8 决策清单）：①目标是否只针对 6 个常驻会话 runtime（不含 One-shot `cli_claude`/`cli_gemini` 与 `builtin`）；②`cli_mcode`、`cli_zcode` 在 AIE 无实现期间是否允许暂时保留 legacy 会话驱动（推荐允许，绝不让这两个 runtime 断链）。
+
+### 阶段 T1：协议与 sidecar 驱动 P0 补齐（引擎仓 `0.6.0` + TK-Money 薄层同步，生产默认仍 `legacy`）
+
+工作包（可在确认 SPEC 后按 §9 并行子代理拆活）：
+1. 引擎仓实现 `host/mcp/handshake`（侧发请求）、`effort`、`outputSchema`、ACP `modelUsed` 回传、Codex `usage` 归一化（先用真机/假帧确认 Codex usage 事件名）；补 `AcpSessionAdapter` `read(session.sessionId)` 传参；全部 schema 双校验与假引擎 E2E。
+2. 真实验证回归：Codex（`verify-real-codex.mjs`）、Kimi、Antigravity、内置 DSH 冒烟在 `0.6.0` 全过。
+3. TK-Money 侧更新 lock 到 `0.6.0`，补 `AgentInteractionSessionDriver` 护照（`adapterVersion = 'aie-ts-session/0.6.0'`）、ACP `mcpServers`、recover `runtimeId`、`effort`/`outputSchema`/`usage` 映射，新增 `AgentInteractionRuntimeHost`。
+
+门禁（T1 → T2 必过）：
+- 引擎仓 `typecheck` + 全量 `pnpm test` + 远端 CI 绿。
+- TK-Money 侧在不切默认的前提下写**参数化测试**：同一组 `AgentSessionService` 集成测试（可注入的 mock Codex binary 指向共享假 app-server 脚本）分别以 legacy 与 sidecar 驱动运行 `verifyAdapter`、`resolveSessionPersistence`、发送/取消/迟到事件、Stop Run、`closeAll` 后无残留进程。
+- `verifyAdapter` 对 `cli_codex`（挂 MCP）返回 `ok: true, outcome: 'verified'`，且落库指纹与 legacy 指纹完全隔离（旧 legacy verified 记录不会被新 sidecar 指纹命中，反之亦然）。
+
+### 阶段 T2：`cli_codex` 业务唯一驱动切到 AIE（零静默回退）并真机验收
+
+- 在 `driver-factory.ts` 将 `cli_codex` 业务创建切到 `AgentInteractionSessionDriver`（保留 `CodexAppServerSession` 源码仅作为测试参考与 `legacy` 对照，不再被业务构造）。
+- `service.ts` 的 `buildSessionDriver` 仍复用同一 `attachCodexHostTools`（签发 `hostMcpServer`）与 `onPermission` 回调，确保 REL-04 令牌重签与审批回调口径完全不变。
+- 真机隔离项目验证（不得用插库假数据）：
+  - `verifyAdapter` 真机握手探测通过；
+  - 私聊普通对话、跨轮记忆、`native_session` 任务派工、工具调用双层审批（允许与拒绝各一次）、Stop Run（取消到确认）；
+  - **真实 S9 九项自主替补**在隔离项目全过（H5/AC-14 要求）；
+  - AC-14 H1 原生 shell 读业务库/越界写实测在 AIE Codex 上通过；
+  - Codex 账号额度与成本账本核对（`usage` 若 P1-1 尚未完成，必须确认账本 `costUsd`/token 口径按“未知保持未知”如实记录而非丢账静默算错）。
+
+门禁（T2 → T3）：上述真机验收全过 + TK-Money `typecheck`、相关定向测试、全量 `pnpm test`（用带 `/tmp/tk-test-bin` 的标准 PATH）全过。
+
+### 阶段 T3：ACP 引擎逐个业务切 AIE（`cli_dsh` → `cli_kimi` → `cli_agy`，严禁一起盲切）
+
+对每个 ACP runtime 单独完成：
+1. 阶段 T1 的 `host/mcp/handshake` 已通，`verifyAdapter`（含 MCP `ready` 断言）通过；
+2. AIE `session/recover` 对该 runtime 真实 `session/resume` 成功，`resumedNativeSession` 仅在 RPC 成功时为真；
+3. 业务切到 sidecar 驱动后，隔离项目跑该引擎的真实模型多轮、MCP 工具调用（允许/拒绝/参数篡改拒绝）、取消（确认 `turn_ended` 不冒充 `tree_cleared`）、Close/Stop Run；
+4. H1 隔离说明与 AC-14 针对该引擎的口径结论落文档（`sandboxModes: []` 下原生 shell 风险必须有宿主工具白名单/审批阻断证据）。
+
+### 阶段 T4：物理删除已退役 legacy 代码（按文件可拆边界执行）
+
+只有对应 runtime 在 T2/T3 通过且稳定运行满约定的观察窗口后，才执行“删除源码文件”：
+
+| 文件 | 何时可以删 / 怎么删 | 同步必须处理的引用与测试 |
+|---|---|---|
+| `codex-app-server-session.ts` 与 `codex-app-server-protocol.ts` | `cli_codex` 业务切 AIE 过 T2 门禁，且决定放弃 legacy Codex 回退开关时 | `driver-factory.ts` 移除 import；`service.ts` 的 `CodexAppServerSessionOptions` type 引用改到中立 options 类型；重写/迁移 7 个引用它的测试文件（见 §7）。若保留 `legacy` 回退开关（M6 原文建议保留管理开关），则**不删文件** |
+| `dsh-acp-client.ts` 中的 `DshAcpSession` 类 | **不能整删文件**（§3.1 证明 `cli-runner.ts` 用 `runDshAcp`、`model-list.ts` 用 `DshAcpSession` 和类型） | 先把共享类型（`AcpMcpServer`/`AcpMcpHttpServer`/`DshSessionEvent`）移到独立类型文件；若要删 `DshAcpSession` 会话类，须先把 `probeDshModelList` 和 `cli_kimi`/`cli_mcode`/`cli_agy` 的 ACP 模型探测改走 AIE 或独立探测函数，并确认 `runDshAcp` 是否保留在精简后的 `dsh-headless.ts` 中。`cli_mcode` 未迁 AIE 前 `DshAcpSession` 根本不能删 |
+| `zcode-app-server-session.ts` / `cli-resume-session.ts` | 本次范围外（ZCode 未迁 AIE） | 只允许把纯类型 `CliResumeSessionOptions` 抽离后清理生产已无实例化的 `CliResumeSession` 类本体（仍需单独小 commit 并跑相关 6 个测试文件） |
+
+---
+
+## 7. 测试影响与迁移策略（防“删文件导致一堆红测试”）
+
+已核实的测试依赖数量（`grep` 统计 `src/**/*.test.ts`）：
+
+| 符号 | 引用它的测试文件数 | 处理策略 |
+|---|---|---|
+| `CodexAppServerSession` | 7 个测试文件 | T2 期间**保留类作 `legacy` 测试对照与 AC-13 基线**；T4 物理删除类时必须重写这 7 个文件的被测对象（或明确归档删除纯 legacy 内部实现细节测试，把跨 backend 共性断言移入参数化 conformance 套件，不允许悄悄把测试删掉假装通过） |
+| `DshAcpSession` | 15 个测试文件 | 数量大且含 DSH-02 能力验收基线；说明只要 `DshAcpSession` 类保留在代码中，大部分测试可继续跑。全删 15 个测试文件的代价极高且会丢协议回归保护，不建议在业务切流阶段同步删测试 |
+| `ZCodeAppServerSession` | 3 个测试文件 | 本次不动（ZCode 未迁 AIE） |
+| `CliResumeSession` | 6 个测试文件 | 若要清理半退役 `CliResumeSession`，需同步清理/迁移这 6 个测试，建议作为独立技术债工作包，不与 AIE 切流捆绑 |
+| `createSessionDriver` | 3 个测试文件直接 import；大量测试通过 `new AgentSessionService({ createSession: mock })` 注入 | **切流代码必须保留 `options.createSession` 优先级**：当调用方传了 `createSession` 注入时一律走注入的 mock 句柄（这正是现有单测的隔离机制），生产默认（未注入 `createSession`）才走 AIE sidecar。否则全量 `pnpm test` 里会真启动几十个 sidecar 进程 |
+
+验收纪律（继承交接与 AGENTS.md）：
+- 每个工作包提交前：`pnpm run typecheck`、`pnpm run build`、对应定向测试（`set -o pipefail`，禁止测试失败仍继续 commit/push——引擎仓 0.5.0 初次推送已踩过一次并修复）。
+- 节点验收：带标准 PATH（含 `/tmp/tk-test-bin` 的 ffmpeg）跑全量 `pnpm test` 并报告通过/失败/跳过原始数字。
+- 真机验收：隔离项目真实发送并等数据库终态，证据 JSON + 报告存 `artifacts/`（沿用 CP-3 证据规范），不手插假数据截图。
+
+---
+
+## 8. 需要用户在实施前拍板的决策点
+
+1. **“业务 legacy 移除”的终态口径选哪一个**（对应 §1.1 方案表）：
+   - **R2-A**：业务切 AIE 后，已切换 runtime **不再实例化 legacy 会话驱动**（零 legacy 回退路径），但物理源码文件（`CodexAppServerSession` 等）暂时保留给测试对照，等稳定后再删文件。
+   - **R2-B**：业务切 AIE 并在门禁通过后**立即物理删除 `codex-app-server-session.ts` 等对应源码文件**（放弃代码级 legacy 回退，回滚只能靠 `git revert`/发版）。代价是需同时改写/归档 7 个 `CodexAppServerSession` 测试文件与 `service.ts` 类型引用。
+   - 推荐先按 **R2-A** 完成切流与真机验收，再做 **R2-B** 的物理清理。
+2. **未迁移 runtime 的处理**：`cli_mcode`（ACP 但 AIE 未支持，本机也没装 `mcode`）和 `cli_zcode`（ZCode 协议未迁 AIE）在各自迁入 AIE 前**保留各自 legacy 会话驱动**（推荐），还是要求同步立项迁移这两个引擎再统一删 legacy？（注意规格 §11/§14 M5 也是按引擎分批迁的。）
+3. **One-shot 与内置执行器**：`cli-runner` / `RuntimeInteractionSpec`（`cli_claude`、`cli_gemini` 等一次性 CLI）和 `local_builtin`/`cli_mmx` **不属 AIE 会话 backend**，按上游迁移规格 §11 明确保留在 TK-Money（除非用户要求另立 One-shot 迁移规格）。
+4. **回退策略与上游 M4/M6 门禁的关系**：本计划直接以“用户授权切业务流”推进到 T2，但 T2 门禁内仍保留真机 S9 与 AC-14 H1 实测作为**放行门槛**（测试不过就不切 `cli_codex` 默认），不拿用户指令当作跳过安全实测的理由。回退只发生在首次 dispatch 前由宿主显式切换配置，运行中绝不跨 backend 重发。
+
+---
+
+## 9. 批准后并行子代理实施拆包建议（文件所有权互斥）
+
+若用户确认按 **R2-A → T4** 实施，建议按以下互不重叠的文件边界派子代理并发执行，主会话统一做 `service.ts` / `driver-factory.ts` 集成与 git 提交推送（严禁子代理自行 push 或改 lock 共享同一版本号）：
+
+| 子代理工作包 | 仓库与独占文件边界 | 前置依赖 | 交付验收 |
+|---|---|---|---|
+| **SA-1：AIE 协议与 Codex 字段补齐** | 引擎仓独占：`ts/src/client-protocol/schema.ts`、`ts/src/adapters/codex/`、`protocol/v1.schema.json`、`protocol/compatibility.md`、`ts/src/sidecar/server.ts`、`ts/src/sidecar/index.ts`、`conformance/fixtures/fake-codex-app-server.mjs` | 无 | `effort`、`outputSchema`、Codex `usage` 事件、`host/mcp/handshake` 在 `server.ts`/`client-protocol` 的分派支持（不碰 `session-manager.ts` 中 ACP 分支以外的公共签名，或先约定接口签名由主会话定死） |
+| **SA-2：AIE ACP adapter 握手回调参数化与测试** | 引擎仓独占：`ts/src/adapters/acp/`（`acp-session-adapter.ts`、`types.ts`、测试）与 `ts/src/sidecar/dsh-sidecar-e2e.test.ts`、`kimi-sidecar-e2e.test.ts`、`agy-sidecar-e2e.test.ts` | 与 SA-1 约定 `readHostMcpHandshake` 回调签名 `(sessionId?: string, nativeSessionId?: string) => unknown | Promise<unknown>` | `read(session.sessionId, session.nativeSessionId)` 调用更新，DSH/Kimi/AGY adapter 单测全绿，`modelUsed` 已在 `AcpOpenSessionReceipt` 中 |
+| **SA-3：TK-Money 薄层 client / 驱动 / runtime-host 改造（纯新增与薄层文件）** | TK-Money worktree 独占：`src/utility/agent-interaction/*`、`src/shared/agent-interaction-contracts.ts`（**不碰 `packaging/agent-interaction-lock.json`**，测试新 bundle 时用环境变量 `TK_MONEY_AGENT_INTERACTION_TS_ENTRY` 指定路径） | SA-1 的协议字段名契约（按本 SPEC §5.2 先定死字段名即可并行开工） | `session-driver.ts` 补护照/`mcpServers`/`runtimeId`/`effort`/`usage`，`runtime-host.ts` 新增，`client.ts` 支持 `onMcpHandshake`；薄层自身单测全绿（用真实 `0.6.0` bundle 联调） |
+| **SA-4：宿主参数化测试基线与 legacy 测试梳理（只写测试/不改生产）** | TK-Money worktree 独占：新建 `src/utility/__tests__/agent-interaction-session-service-contract.test.ts` 及辅助 fixture（不改任何已有 `.test.ts`） | 无 | 用 `AgentSessionService` 参数化跑 legacy 与 sidecar（通过工厂注入点预留 seam），覆盖 `verifyAdapter`、MCP `ready`、发送/取消/迟到事件、Stop Run、跨指纹隔离；先把当前未切流基线跑绿，SA-3 交付后直接切参数 |
+| **主会话（不外包）** | 独占修改 `service.ts`、`driver-factory.ts`、`session-adapter-verification.ts`、最终 lock 版本、两仓 git commit / push / CI 跟踪 | SA-1～SA-4 全部完成并本地合并后 | 串行集成、解冲突、跑全量 `pnpm test`（标准 PATH）+ 真机隔离 S9/AC-14，按 §6 门禁放行切流 |
+
+> 注意 SA-1 与 SA-2 都在引擎仓但文件不重叠：`session-manager.ts` 由主会话在集成时统一接 `host/mcp/handshake` 的 stdio 转发与 `effort`/`outputSchema` 传递，避免 SA-1/SA-2 争抢同一个文件。
