@@ -1,3 +1,4 @@
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -124,7 +125,7 @@ describe('AgentInteractionProcessManager + staging', () => {
     const lock = loadAgentInteractionLock(join(REPO_ROOT, 'packaging', 'agent-interaction-lock.json'))
     expect(lock.protocolVersion).toBe('agent-interaction/v1')
     expect(lock.implementation).toBe('agent-interaction-ts')
-    expect(lock.entryFile).toBe('agent-interaction-ts-0.6.4.cjs')
+    expect(lock.entryFile).toBe('agent-interaction-ts-' + lock.version + '.cjs')
     expect(lock.artifacts[lock.entryFile]!.sha256).toMatch(/^[0-9a-f]{64}$/)
   })
 
@@ -285,8 +286,8 @@ describe('AgentInteractionProcessManager + staging', () => {
     expect(existsSync(join(dir, 'out2'))).toBe(false)
   })
 
-  it.runIf(Boolean(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY))('real sidecar interop via TK_MONEY_AGENT_INTERACTION_TS_ENTRY (skipped when env unset)', async () => {
-    const entry = process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY!
+  it.runIf(Boolean(resolveLockedSidecarEntry()))('locked sidecar interop', async () => {
+    const entry = resolveLockedSidecarEntry()!
     const codexBin = process.env.TK_MONEY_TEST_CODEX_BINARY || '/usr/local/bin/codex'
     const hasCodex = spawnSync(codexBin, ['--version'], { encoding: 'utf8' }).status === 0
 

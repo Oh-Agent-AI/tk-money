@@ -1,8 +1,9 @@
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { AdeStore } from '../db/store'
 import { sendTeamMessage } from '../db/team-collaboration'
@@ -10,7 +11,7 @@ import { AgentSessionService } from '../agent-session/service'
 import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
 import { createBotToolHandlers } from '../bot/tool-handlers'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
-import { loadAgentInteractionLock, verifyLockFileIntegrity } from '../agent-interaction/process-manager'
+import { loadAgentInteractionLock } from '../agent-interaction/process-manager'
 
 /**
  * T2-b 真机门禁（默认 skip；仅 ADE_REAL_AIE_T2B=1 时运行，会真实调用 Codex 订阅模型）：
@@ -21,40 +22,8 @@ import { loadAgentInteractionLock, verifyLockFileIntegrity } from '../agent-inte
  */
 const REAL_T2B_ENABLED = process.env.ADE_REAL_AIE_T2B === '1'
 
-function findRepoRoot(): string {
-  let dir = process.cwd()
-  for (let i = 0; i < 6; i += 1) {
-    if (existsSync(join(dir, 'packaging', 'agent-interaction-lock.json'))) return dir
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return process.cwd()
-}
-
-function resolveLockedSidecarEntry(): string | null {
-  const repoRoot = findRepoRoot()
-  const lock = loadAgentInteractionLock(join(repoRoot, 'packaging', 'agent-interaction-lock.json'))
-  const expected = lock.artifacts[lock.entryFile]
-  if (!expected) return null
-  const candidates: string[] = []
-  if (process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY) candidates.push(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY)
-  let dir = repoRoot
-  for (let i = 0; i < 5; i += 1) {
-    candidates.push(join(dir, 'agent-interaction-engine', 'ts', 'dist', lock.entryFile))
-    dir = dirname(dir)
-  }
-  for (const c of candidates) {
-    try {
-      verifyLockFileIntegrity(c, expected)
-      return c
-    } catch { /* next */ }
-  }
-  return null
-}
-
 const SIDECAR_ENTRY = resolveLockedSidecarEntry()
-const LOCK = loadAgentInteractionLock(join(findRepoRoot(), 'packaging/agent-interaction-lock.json'))
+const LOCK = loadAgentInteractionLock()
 const LOCKED_BUNDLE_NAME = LOCK.entryFile
 
 interface PsRow { pid: number; ppid: number; args: string }
@@ -89,7 +58,7 @@ afterAll(async () => {
   }
 })
 
-describe.sequential('T2-b real-machine gates: AgentSessionService on AIE sidecar 0.6.4 (Codex)', () => {
+describe.sequential('T2-b real-machine gates: AgentSessionService on AIE sidecar (Codex)', () => {
   it.skipIf(!REAL_T2B_ENABLED || !SIDECAR_ENTRY)(
     'real Codex model turns over AIE: verified adapter, MCP ready, multi-turn memory, native outputSchema, usage, H1 process facts',
     async (ctx) => {

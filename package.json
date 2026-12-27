@@ -20,6 +20,7 @@
     "package:win": "node scripts/package-windows.mjs",
     "package:darwin": "node scripts/package-darwin.mjs",
     "db:maintenance": "node scripts/ade-db-maintenance.mjs",
+    "fetch:agent-interaction": "node scripts/fetch-agent-interaction.mjs",
     "stage:agent-interaction": "node scripts/stage-agent-interaction.mjs",
     "verify:agent-interaction": "node scripts/stage-agent-interaction.mjs --verify-only",
     "check:legacy-boundary": "node scripts/check-legacy-boundary.mjs"

@@ -1,5 +1,6 @@
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { PassThrough } from 'node:stream'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -274,9 +275,9 @@ describe('AgentInteractionRuntimeHost', () => {
     expect(factory.instances[1]!.stop).toHaveBeenCalledTimes(1)
   })
 
-  it('real 0.6.0 bundle smoke: host manages sidecar and Codex turn returns usage / sends effort & outputSchema', async (ctx) => {
-    const entry = process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY
-    if (!entry || !existsSync(entry)) return ctx.skip()
+  it('locked bundle smoke: host manages sidecar and Codex turn returns usage / sends effort & outputSchema', async (ctx) => {
+    const entry = resolveLockedSidecarEntry()
+    if (!entry) return ctx.skip()
 
     const dir = mkdtempSync(join(tmpdir(), 'aie-runtime-host-smoke-'))
     const workDir = join(dir, 'work')
@@ -352,7 +353,7 @@ process.stdin.on('end', () => process.exit(0))
       const started = await driver.start()
       expect(started.sessionId).toBeTruthy()
 
-      const outputSchema = { type: 'object', properties: { smoke: { type: 'boolean' } }, required: ['smoke'] }
+      const outputSchema = { type: 'object', properties: { smoke: { type: 'boolean' } }, required: ['smoke'], additionalProperties: false }
       const result = await driver.prompt('smoke please', { outputSchema, timeoutMs: 20_000 })
       expect(result.stopReason).toBe('end_turn')
       expect(result.text).toContain('smoke')

@@ -1,7 +1,8 @@
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   CodexAppServerSession
@@ -9,7 +10,7 @@ import {
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
 import type { AgentPromptOptions, AgentPromptResult, HostMcpAttachState } from '../agent-session/session-handle'
 import { mustHoldResourcesForRunStop, type AgentStopResult } from '../agent-session/stop-result'
-import { loadAgentInteractionLock, verifyLockFileIntegrity, AgentInteractionProcessManager } from '../agent-interaction/process-manager'
+import { loadAgentInteractionLock, AgentInteractionProcessManager } from '../agent-interaction/process-manager'
 import { AgentInteractionSessionDriver, AgentInteractionSessionHub } from '../agent-interaction/session-driver'
 import { BackendSelector } from '../agent-interaction/backend-selector'
 import {
@@ -38,43 +39,6 @@ import {
 type BackendId = 'legacy' | 'agent-interaction-ts'
 const BACKENDS: BackendId[] = ['legacy', 'agent-interaction-ts']
 const MCP_SERVER_NAME = 'tk-money-ade'
-
-function findRepoRoot(): string {
-  let cur = process.cwd()
-  for (let i = 0; i < 5; i += 1) {
-    if (existsSync(join(cur, 'packaging', 'agent-interaction-lock.json'))) return cur
-    const parent = dirname(cur)
-    if (parent === cur) break
-    cur = parent
-  }
-  return process.cwd()
-}
-
-function resolveLockedSidecarEntry(): string | null {
-  const repoRoot = findRepoRoot()
-  const lock = loadAgentInteractionLock(join(repoRoot, 'packaging', 'agent-interaction-lock.json'))
-  const expected = lock.artifacts[lock.entryFile]
-  if (!expected) return null
-
-  const candidates: string[] = []
-  if (process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY) {
-    candidates.push(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY)
-  }
-  let dir = repoRoot
-  for (let i = 0; i < 4; i += 1) {
-    candidates.push(join(dir, 'agent-interaction-engine', 'ts', 'dist', lock.entryFile))
-    dir = dirname(dir)
-  }
-  candidates.push(join(repoRoot, 'resources', 'agent-interaction', lock.entryFile))
-
-  for (const candidate of candidates) {
-    try {
-      verifyLockFileIntegrity(candidate, expected)
-      return candidate
-    } catch { /* not staged or hash mismatch; try next candidate */ }
-  }
-  return null
-}
 
 const LOCKED_SIDECAR_ENTRY = resolveLockedSidecarEntry()
 
@@ -214,7 +178,7 @@ async function createHarness(backend: BackendId, init: HarnessInit = {}): Promis
   }
 
   if (!LOCKED_SIDECAR_ENTRY) throw new Error('locked agent-interaction-ts bundle not available')
-  const lock = loadAgentInteractionLock(join(findRepoRoot(), 'packaging', 'agent-interaction-lock.json'))
+  const lock = loadAgentInteractionLock()
   const pm = new AgentInteractionProcessManager({
     entryPath: LOCKED_SIDECAR_ENTRY,
     enforceHashForEntryPath: true,
@@ -658,6 +622,6 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
 describe('AC-13 environment check', () => {
   it('locates the lock-verified agent-interaction-ts bundle in this checkout environment', () => {
     expect(LOCKED_SIDECAR_ENTRY).toBeTruthy()
-    expect(LOCKED_SIDECAR_ENTRY!).toContain('agent-interaction-ts-0.6.4.cjs')
+    expect(LOCKED_SIDECAR_ENTRY!).toContain(loadAgentInteractionLock().entryFile)
   })
 })

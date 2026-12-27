@@ -17,6 +17,7 @@ describe('UtilityBridge DSH resource environment', () => {
       utilityPath: '/app/out/main/utility.js',
       dataDir: '/data',
       skillsDir: '/app/skills',
+      packagedResources: '/resources',
       dshRuntimeDir: '/resources/dsh-runtime',
       dshNodeExecutable: '/resources/node/bin/node'
     })
@@ -27,6 +28,7 @@ describe('UtilityBridge DSH resource environment', () => {
       env: expect.objectContaining({
         ADE_DATA_DIR: '/data',
         ADE_SKILLS_DIR: '/app/skills',
+        ADE_PACKAGED_RESOURCES: '/resources',
         ADE_DSH_RUNTIME_DIR: '/resources/dsh-runtime',
         ADE_DSH_NODE_EXECUTABLE: '/resources/node/bin/node'
       }),

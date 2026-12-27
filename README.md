@@ -17,6 +17,16 @@ pnpm dev
 
 `pnpm dev` 启动 Electron 开发窗口。使用主 Agent 对话前，先在本机安装并登录所选 Agent 的 CLI。视频处理任务还需要可用的 FFmpeg 和 ffprobe。
 
+## 独立交互引擎
+
+Codex 会话及桌面打包需要 [Agent Interaction Engine](https://github.com/Oh-Agent-AI/agent-interaction-engine) 的锁定发布产物。引擎独立维护 CLI 通信、会话和进程。TK-Money 通过 `agent-interaction/v1` 管道对接，负责项目、成员、任务、记忆、授权、工具、预算与业务验收。日常开发无需检出引擎仓库。
+
+- 已发布对应 GitHub Release 时，使用具有该仓库读取权限的 GitHub CLI 运行 `pnpm run fetch:agent-interaction`。命令固定下载锁中的版本，不追踪 latest。
+- 离线或尚无对应 Release 时，取得引擎 CI 的 sidecar 工件并解压，运行 `pnpm run stage:agent-interaction --from /path/to/unpacked`。目录直接包含 CJS、协议 Schema 和许可文件。
+- 运行 `pnpm run verify:agent-interaction` 和 `pnpm test agent-interaction utility-bridge`。本地缓存位于 `resources/agent-interaction/`，不提交 Git。Windows 与 macOS 打包会再次校验并复制这些文件。安装后无需再下载引擎。
+
+升级时单独审核发布清单的仓库、提交、协议、版本与摘要，确认来源后再替换 `packaging/agent-interaction-lock.json`。若协议 Schema 有变化，同步审核 `src/shared/agent-interaction-contracts.ts` 与授权、取消、恢复测试。重新暂存、执行回归并重建安装包。回退时恢复上一个已验收的宿主版本及配套锁和产物。不要通过关闭完整性校验解决版本冲突。
+
 ## 第一次使用
 
 1. 在左侧选择 **新建项目**，填写项目资料，进入项目对话。

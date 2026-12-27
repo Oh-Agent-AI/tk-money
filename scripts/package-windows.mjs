@@ -20,6 +20,7 @@
  *   node scripts/package-windows.mjs [--out <dir>] [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance] [--zip]
  */
 
+import { loadAgentInteractionLock, stageAgentInteraction } from './stage-agent-interaction.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -366,6 +367,12 @@ function assemble(options, facts) {
   renameSync(oldExe, join(outDir, exeName))
 
   info('2/4 写入 resources/app（构建产物 + 生产依赖）')
+  const agentInteraction = loadAgentInteractionLock()
+  const stagedEngine = stageAgentInteraction({
+    fromDir: join(REPO_ROOT, 'resources', 'agent-interaction'),
+    outDir: join(join(outDir, 'resources'), 'agent-interaction'),
+    lock: agentInteraction
+  })
   const appDir = join(outDir, 'resources', 'app')
   mkdirSync(appDir, { recursive: true })
   copyDir(join(REPO_ROOT, 'out'), join(appDir, 'out'))
@@ -416,6 +423,7 @@ function assemble(options, facts) {
     sharedNodeTargetPath: sharedNodeTarget
   })
   const buildInfo = {
+    agentInteraction,
     schemaVersion: 1,
     artifactKind: 'windows-x64-portable-directory',
     installer: false,
@@ -462,6 +470,8 @@ function assemble(options, facts) {
 
   // 打包后自检：关键路径存在
   const expected = [
+    stagedEngine.entryFile,
+    join(dirname(stagedEngine.entryFile), 'manifest.json'),
     join(outDir, exeName),
     join(outDir, 'resources', 'app', 'out', 'main', 'index.js'),
     join(outDir, 'resources', 'app', 'out', 'main', 'utility.js'),

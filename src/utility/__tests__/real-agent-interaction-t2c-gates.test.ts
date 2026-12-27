@@ -1,12 +1,13 @@
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { AdeStore } from '../db/store'
 import { AgentSessionService } from '../agent-session/service'
 import { createBotToolHandlers } from '../bot/tool-handlers'
-import { loadAgentInteractionLock, verifyLockFileIntegrity } from '../agent-interaction/process-manager'
+import { loadAgentInteractionLock } from '../agent-interaction/process-manager'
 
 /**
  * T2-c 切默认门禁补齐真机实测（默认 skip；仅 ADE_REAL_AIE_T2C=1 运行）：
@@ -15,40 +16,8 @@ import { loadAgentInteractionLock, verifyLockFileIntegrity } from '../agent-inte
  */
 const REAL_T2C_ENABLED = process.env.ADE_REAL_AIE_T2C === '1'
 
-function findRepoRoot(): string {
-  let dir = process.cwd()
-  for (let i = 0; i < 6; i += 1) {
-    if (existsSync(join(dir, 'packaging', 'agent-interaction-lock.json'))) return dir
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return process.cwd()
-}
-
-function resolveLockedSidecarEntry(): string | null {
-  const repoRoot = findRepoRoot()
-  const lock = loadAgentInteractionLock(join(repoRoot, 'packaging', 'agent-interaction-lock.json'))
-  const expected = lock.artifacts[lock.entryFile]
-  if (!expected) return null
-  const candidates: string[] = []
-  if (process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY) candidates.push(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY)
-  let dir = repoRoot
-  for (let i = 0; i < 5; i += 1) {
-    candidates.push(join(dir, 'agent-interaction-engine', 'ts', 'dist', lock.entryFile))
-    dir = dirname(dir)
-  }
-  for (const c of candidates) {
-    try {
-      verifyLockFileIntegrity(c, expected)
-      return c
-    } catch { /* next */ }
-  }
-  return null
-}
-
 const SIDECAR_ENTRY = resolveLockedSidecarEntry()
-const LOCKED_BUNDLE_NAME = loadAgentInteractionLock(join(findRepoRoot(), 'packaging/agent-interaction-lock.json')).entryFile
+const LOCKED_BUNDLE_NAME = loadAgentInteractionLock().entryFile
 
 function listProcessArgs(): string {
   return execFileSync('ps', ['-axo', 'args='], { encoding: 'utf-8' })

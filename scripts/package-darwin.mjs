@@ -27,6 +27,7 @@
  *   node scripts/package-darwin.mjs --check [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance]
  *   node scripts/package-darwin.mjs [--out <dir>] [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance] [--zip] [--dmg]
  */
+import { loadAgentInteractionLock, stageAgentInteraction } from './stage-agent-interaction.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -337,6 +338,12 @@ function assemble(options, facts) {
   info('3/6 写入 Resources/app（构建产物 + 生产依赖 + skills）')
   const defaultAppAsar = join(resourcesDir, 'default_app.asar')
   if (existsSync(defaultAppAsar)) rmSync(defaultAppAsar, { force: true })
+  const agentInteraction = loadAgentInteractionLock()
+  const stagedEngine = stageAgentInteraction({
+    fromDir: join(REPO_ROOT, 'resources', 'agent-interaction'),
+    outDir: join(resourcesDir, 'agent-interaction'),
+    lock: agentInteraction
+  })
   const appDir = join(resourcesDir, 'app')
   mkdirSync(appDir, { recursive: true })
   copyDir(join(REPO_ROOT, 'out'), join(appDir, 'out'))
@@ -410,6 +417,7 @@ function assemble(options, facts) {
     resourcesSharedNodeRelativePath: 'node/bin/node'
   })
   const buildInfo = {
+    agentInteraction,
     schemaVersion: 1,
     artifactKind: 'darwin-x64-portable-app-bundle',
     installer: false,
@@ -452,6 +460,8 @@ function assemble(options, facts) {
 
   // 打包后自检：关键路径存在、plist 字段一致、签名有效
   const expected = [
+    stagedEngine.entryFile,
+    join(dirname(stagedEngine.entryFile), 'manifest.json'),
     join(contentsDir, 'MacOS', EXE_NAME),
     join(resourcesDir, 'app', 'out', 'main', 'index.js'),
     join(resourcesDir, 'app', 'out', 'main', 'utility.js'),

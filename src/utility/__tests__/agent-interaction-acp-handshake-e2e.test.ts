@@ -1,33 +1,10 @@
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AgentInteractionRuntimeHost } from '../agent-interaction/runtime-host'
-import { loadAgentInteractionLock } from '../agent-interaction/process-manager'
 import type { AdeMcpClientHandshake } from '../mcp/ade-mcp-host'
-
-function findUpRepoFile(rel: string): string | null {
-  let dir = process.cwd()
-  for (let i = 0; i < 5; i += 1) {
-    const candidate = join(dir, rel)
-    if (existsSync(candidate)) return candidate
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return null
-}
-
-function findRepoRoot(): string {
-  let dir = process.cwd()
-  for (let i = 0; i < 6; i += 1) {
-    if (existsSync(join(dir, 'packaging', 'agent-interaction-lock.json'))) return dir
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return process.cwd()
-}
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -37,13 +14,11 @@ afterEach(() => {
 })
 
 describe('TK-Money AgentInteractionRuntimeHost ↔ real AIE sidecar ACP host/mcp/handshake loop', () => {
-  it.runIf(Boolean(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY))(
+  it.runIf(Boolean(resolveLockedSidecarEntry()))(
     'binds protocolSessionId to business mcpSessionId, answers ACP handshake evidence and reaches hostMcpStatus ready',
-    async (ctx) => {
-      const entry = process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY!
-      if (!existsSync(entry)) return ctx.skip()
-      const fakeAcp = findUpRepoFile('agent-interaction-engine/conformance/fixtures/fake-dsh-acp-agent.mjs')
-      if (!fakeAcp) throw new Error('sibling fake-dsh-acp-agent.mjs not found for real handshake test')
+    async () => {
+      const entry = resolveLockedSidecarEntry()!
+      const fakeAcp = join(__dirname, 'helpers', 'handshake-acp.mjs')
 
       const dir = mkdtempSync(join(tmpdir(), 'tk-aie-acp-hs-'))
       tempDirs.push(dir)
@@ -90,10 +65,6 @@ describe('TK-Money AgentInteractionRuntimeHost ↔ real AIE sidecar ACP host/mcp
       })
 
       try {
-        // Lock hash enforcement verifies bundle matches packaging/agent-interaction-lock.json (0.6.0)
-        const lock = loadAgentInteractionLock(join(findRepoRoot(), 'packaging', 'agent-interaction-lock.json'))
-        expect(lock.version).toBe('0.6.4')
-
         const driver = await runtimeHost.createDriver({
           hostSessionId: 'dsh-hs-host-1',
           generation: 'g1',
@@ -120,6 +91,7 @@ describe('TK-Money AgentInteractionRuntimeHost ↔ real AIE sidecar ACP host/mcp
         expect(close.descendants).toBe('released')
 
         const fakeWire = existsSync(fakeLog) ? readFileSync(fakeLog, 'utf8') : ''
+        expect(fakeWire).toContain('session/new')
         expect(fakeWire).not.toContain('host-only-unrelated')
       } finally {
         await runtimeHost.stop()

@@ -6,6 +6,7 @@ import { createAbortError } from '../runtime/run-controller'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { attachEngineFailure, classifyEngineFailure, type EngineFailureKind, ENGINE_FAILURE_KINDS } from '../../shared/engine-failure'
 import {
+  AGENT_INTERACTION_PROTOCOL_SOURCE,
   agentInteractionTokenUsageSchema,
   type AgentInteractionEvent,
   type AgentInteractionJournalAck,
@@ -23,7 +24,7 @@ import { AgentInteractionClient, AgentInteractionRpcError } from './client'
 import { AgentInteractionEventBridge } from './event-bridge'
 import { AgentInteractionApprovalBridge } from './approval-bridge'
 
-export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/0.6.4'
+export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/' + AGENT_INTERACTION_PROTOCOL_SOURCE.adapterVersion
 
 export interface AgentInteractionSessionDriverOptions {
   client: AgentInteractionClient

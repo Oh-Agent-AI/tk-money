@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -11,47 +12,9 @@ import {
   freshSessionAdapterVerification,
   sessionAdapterConfigDigest
 } from '../agent-session/session-adapter-verification'
-import {
-  loadAgentInteractionLock,
-  verifyLockFileIntegrity
-} from '../agent-interaction/process-manager'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import { agentInteractionPolicyFromEnv } from '../agent-interaction/lazy-handle'
 import { createSharedFakeCodex, readFakeLog } from './helpers/shared-fake-codex-app-server'
-
-function findRepoRoot(): string {
-  let dir = process.cwd()
-  for (let i = 0; i < 6; i += 1) {
-    if (existsSync(join(dir, 'packaging', 'agent-interaction-lock.json'))) return dir
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return process.cwd()
-}
-
-function resolveLockedSidecarEntry(): string | null {
-  const repoRoot = findRepoRoot()
-  const lock = loadAgentInteractionLock(join(repoRoot, 'packaging', 'agent-interaction-lock.json'))
-  const expected = lock.artifacts[lock.entryFile]
-  if (!expected) return null
-  const candidates: string[] = []
-  if (process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY) {
-    candidates.push(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY)
-  }
-  let dir = repoRoot
-  for (let i = 0; i < 4; i += 1) {
-    candidates.push(join(dir, 'agent-interaction-engine', 'ts', 'dist', lock.entryFile))
-    dir = dirname(dir)
-  }
-  for (const candidate of candidates) {
-    try {
-      verifyLockFileIntegrity(candidate, expected)
-      return candidate
-    } catch { /* try next */ }
-  }
-  return null
-}
 
 const SIDECAR_ENTRY = resolveLockedSidecarEntry()
 
