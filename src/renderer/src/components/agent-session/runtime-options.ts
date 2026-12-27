@@ -69,7 +69,11 @@ export function resolveSessionModel(
 ): string | null {
   if (runtimeId === 'cli_zcode') return null
   const typed = (model ?? '').trim()
-  if (typed) return typed
+  if (typed) {
+    const sentinel = getAgentModelChoices(runtimeId).find((choice) => choice.id === typed)
+    if (sentinel?.doNotPassAsFlag) return null
+    return typed
+  }
   return defaultAgentModelId(runtimeId)
 }
 

@@ -99,7 +99,8 @@ export function SessionModelField({
     if (e.key === 'Enter') {
       e.preventDefault()
       if (open && highlighted >= 0 && filtered[highlighted]) {
-        pickModel(filtered[highlighted].id)
+        const target = filtered[highlighted]
+        pickModel(target.doNotPassAsFlag ? '' : target.id)
       } else {
         commitDraft()
       }
@@ -117,7 +118,8 @@ export function SessionModelField({
     label: string,
     description: string | undefined,
     selected: boolean,
-    active: boolean
+    active: boolean,
+    targetValue?: string
   ): ReactNode => (
     <button
       key={modelId}
@@ -126,7 +128,7 @@ export function SessionModelField({
       aria-selected={selected}
       disabled={saving}
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => pickModel(modelId)}
+      onClick={() => pickModel(targetValue ?? modelId)}
       className={
         'w-full text-left px-2 py-1.5 rounded-md flex items-start gap-1.5 transition-colors cursor-pointer disabled:cursor-default ' +
         (selected
@@ -276,7 +278,8 @@ export function SessionModelField({
               choice.label,
               choice.description,
               choice.id === query,
-              index === highlighted
+              index === highlighted,
+              choice.doNotPassAsFlag ? '' : choice.id
             )
           )}
 

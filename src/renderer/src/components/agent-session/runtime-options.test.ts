@@ -51,4 +51,15 @@ describe('session runtime options', () => {
     // ZCode headless 不接受模型参数，填了也不传
     expect(resolveSessionModel('cli_zcode', 'any-model')).toBeNull()
   })
+
+  it('treats the kimi/agy default sentinel as empty rather than a model flag value', () => {
+    expect(resolveSessionModel('cli_kimi', 'default')).toBeNull()
+    expect(resolveSessionModel('cli_agy', 'default')).toBeNull()
+    expect(resolveSessionModel('cli_kimi', '')).toBeNull()
+    expect(resolveSessionModel('cli_agy', '  default  ')).toBeNull()
+    expect(resolveSessionModel('cli_kimi', 'kimi-code/k3')).toBe('kimi-code/k3')
+    expect(resolveSessionModel('cli_kimi', 'kimi-code/kimi-for-coding')).toBe(
+      'kimi-code/kimi-for-coding'
+    )
+  })
 })
