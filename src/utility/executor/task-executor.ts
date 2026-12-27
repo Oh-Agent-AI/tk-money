@@ -41,6 +41,12 @@ import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-v
 import { buildChildSessionContext } from '../db/session-lineage'
 import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
 import { resolveTaskRuntime, TaskRuntimeUnavailable } from '../members/task-runtime'
+import {
+  attachEngineFailure,
+  classifyEngineFailure,
+  ensureEngineFailureAttached,
+  type EngineFailureKind
+} from '../../shared/engine-failure'
 export type { NativeAgentSessionPort } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import {
@@ -115,6 +121,19 @@ import {
 
 /** 所选 Runtime 不可用或缺登录授权时，执行器在抛错与任务原因里用的原因前缀（项目级失败，蜂群调度包 B §5.2）。 */
 export const RUNTIME_UNAVAILABLE_ERROR_PREFIX = 'RUNTIME_UNAVAILABLE'
+
+function attachTaskExecutorFailure<E>(
+  error: E,
+  runtimeId: string | null,
+  fallbackKind?: EngineFailureKind
+): E {
+  const classified = classifyEngineFailure({ runtime: runtimeId, error, source: 'task_executor' })
+  const failure =
+    fallbackKind && classified.kind === 'unknown'
+      ? { ...classified, kind: fallbackKind, retryable: false }
+      : classified
+  return attachEngineFailure(error, failure)
+}
 
 
 /** 续跑闸门需要的输入（新增进展 / 对账 / 外部回执）；省略时只按原检查点确定性判定。 */
@@ -861,9 +880,25 @@ export async function runTaskExecutor(
       summary: reason
     })
     if (taskRuntimeResolution.runtimeId) {
-      throw new TaskRuntimeUnavailable(taskRuntimeResolution.runtimeId, taskRuntimeResolution.source, reason)
+      const targetRuntime = taskRuntimeResolution.runtimeId
+      // 优先按内部不可用原因给精确 kind（如缺 key → auth_required、未安装 → engine_not_installed），
+      // 只有判不出具体原因时才落 engine_unavailable；外层 message 的 RUNTIME_UNAVAILABLE 前缀保持不变。
+      const inner = classifyEngineFailure({
+        runtime: targetRuntime,
+        message: taskRuntimeResolution.reason ?? reason,
+        code: 'RUNTIME_UNAVAILABLE',
+        source: 'task_executor'
+      })
+      const failure =
+        inner.kind === 'unknown' || inner.kind === 'agent_execution_failed'
+          ? { ...inner, kind: 'engine_unavailable' as const, retryable: false }
+          : { ...inner, retryable: false }
+      throw attachEngineFailure(
+        new TaskRuntimeUnavailable(targetRuntime, taskRuntimeResolution.source, reason),
+        failure
+      )
     }
-    throw new Error(reason)
+    throw attachTaskExecutorFailure(new Error(reason), binding.runtimeId, 'engine_unavailable')
   }
 
   // The resolved runtime still passes capability passport, workspace and session gates below;
@@ -883,7 +918,7 @@ export async function runTaskExecutor(
       reason,
       summary: reason
     })
-    throw new Error(reason)
+    throw attachTaskExecutorFailure(new Error(reason), binding.runtimeId, 'engine_unavailable')
   }
   if (
     dispatch.kind === 'run' &&
@@ -899,7 +934,7 @@ export async function runTaskExecutor(
       reason,
       summary: reason
     })
-    throw new Error(reason)
+    throw attachTaskExecutorFailure(new Error(reason), binding.runtimeId, 'engine_unavailable')
   }
 
   let executorId = dispatch.executorId
@@ -1639,6 +1674,7 @@ export async function runTaskExecutor(
     }
 
     const errMsg = err instanceof Error ? err.message : String(err)
+    ensureEngineFailureAttached(err, { runtime: binding.runtimeId, source: 'task_executor' })
     appendExecutorLog(logPath, `[executor] failed run=${run.id} error=${errMsg}`)
     const failedRun = store.updateAgentRun(run.id, {
       status: 'failed',

@@ -92,6 +92,18 @@ import {
   readManagerFailureFacts,
   type ManagerFailureFacts
 } from './manager-failure-facts'
+import {
+  AUTH_FAILURE_TEXT_PATTERN,
+  AUTH_FAILURE_TYPE_TOKENS,
+  ENGINE_FAILURE_KINDS,
+  HTTP_AUTH_STATUS_PATTERNS,
+  TRANSIENT_FAILURE_TYPE_TOKENS,
+  classifyEngineFailure,
+  engineRecoveryHint,
+  normalizedFailureToken,
+  toEngineFailureSummary,
+  type EngineFailureSummary
+} from '../../shared/engine-failure'
 
 export const DEFAULT_MANAGER_EVENT_WINDOW_MS = 10 * 60 * 1000
 
@@ -121,8 +133,8 @@ export class ManagerTurnGate {
 
 export type ManagerTurnOutcome =
   | { kind: 'completed' }
-  | { kind: 'retryable'; reason: string }
-  | { kind: 'manual'; reason: string }
+  | { kind: 'retryable'; reason: string; failure?: EngineFailureSummary }
+  | { kind: 'manual'; reason: string; failure?: EngineFailureSummary }
 
 /** 一次没完成的回合：要么排定重试，要么交给人工。 */
 export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed' }>
@@ -135,104 +147,11 @@ export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed'
  * 认证失败优先看异常自带的结构化事实（HTTP 状态、错误类型/错误码），读不到才回退文案。
  */
 const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
-  /quota|额度|计费|billing|余额不足/i,
+  /quota|额度|计费|billing|余额不足|\busage\s+limit\b|insufficient_quota/i,
   /绑定|binding|未开启|已关闭|disabled|未授权|权限|permission/i,
-  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent|尚未配置 Manager 引擎|不能用于推理回合/i
+  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent|尚未配置 Manager 引擎|不能用于推理回合/i,
+  /\bENOENT\b|RUNTIME_UNAVAILABLE/i
 ]
-
-/**
- * 认证失效的文案兜底（没有结构化事实时使用）。
- * - 不再写裸 `auth`：`author` 等普通单词不能被当成认证异常；
- * - 401/403 必须带 HTTP / 状态语义（见 HTTP_AUTH_STATUS_PATTERNS），
- *   `request timed out after 401 ms` 这类耗时不能触发认证失败。
- */
-const AUTH_FAILURE_TEXT_PATTERN =
-  /登录|log[ -]?in\b|认证|鉴权|\bauth(?:entication|orization|n|z)?\b|\boauth2?\b|credential|unauthori[sz]ed|unauthenticated|forbidden|(?:authentication|authorization)[\s_-]+(?:failed|failure|fails|error|expired|required|denied|invalid)|(?:invalid|expired|missing|bad|rejected|revoked)[\s_-]+(?:api[\s_-]?key|token|credentials?)|(?:api[\s_-]?key|token|credentials?)[\s_-]+(?:expired|invalid|missing|rejected|revoked)|(?:凭证|令牌|密钥)(?:失效|过期|无效|错误)/i
-
-const HTTP_AUTH_STATUS_PATTERNS: readonly RegExp[] = [
-  /(?:\bhttp(?:\/\d(?:\.\d+)?)?(?:\s+(?:error|status))?(?:[\s_-]*code)?|\b(?:status|response)(?:\s+status)?(?:[\s_-]*code)?|\berror(?:[\s_-]*code)?|\bapi\s+error|状态码|状态|错误码|返回码|响应码|响应|返回)[\s"'“”:：=#-]*(?:401|403)\b(?!\s*(?:ms|msec|milliseconds?|毫秒|sec(?:onds?)?|s\b|秒))/i,
-  /\b401\b[^\n]{0,24}\b(?:unauthori[sz]ed|unauthenticated)\b/i,
-  /\b403\b[^\n]{0,24}\bforbidden\b/i,
-  /\b(?:unauthori[sz]ed|unauthenticated)\b[^\n]{0,24}\b401\b/i,
-  /\bforbidden\b[^\n]{0,24}\b403\b/i
-]
-
-const AUTH_FAILURE_TYPE_TOKENS: ReadonlySet<string> = new Set([
-  'auth',
-  'authentication',
-  'authorization',
-  'authenticationerror',
-  'authorizationerror',
-  'authenticationfailed',
-  'authorizationfailed',
-  'authenticationfailure',
-  'authorizationfailure',
-  'authfailed',
-  'authfailure',
-  'autherror',
-  'authexpired',
-  'authenticationexpired',
-  'authorizationexpired',
-  'unauthorized',
-  'unauthorizederror',
-  'unauthenticated',
-  'unauthenticatederror',
-  'forbidden',
-  'forbiddenerror',
-  'tokenexpired',
-  'tokenexpirederror',
-  'expiredtoken',
-  'invalidtoken',
-  'invalidtokenerror',
-  'invalidcredentials',
-  'invalidcredentialserror',
-  'credentialsexpired',
-  'invalidapikey',
-  'apikeyinvalid',
-  'loginfailed',
-  'loginrequired',
-  'sessionexpired',
-  'notauthenticated',
-  'missingcredentials',
-  '401',
-  '403',
-  'http401',
-  'http403',
-  'status401',
-  'status403'
-])
-
-const TRANSIENT_FAILURE_TYPE_TOKENS: ReadonlySet<string> = new Set([
-  'timeout',
-  'timeouterror',
-  'requesttimeout',
-  'requesttimeouterror',
-  'connecttimeout',
-  'connecttimeouterror',
-  'aborterror',
-  'networkerror',
-  'fetcherror',
-  'connectionerror',
-  'etimedout',
-  'esockettimedout',
-  'econnreset',
-  'econnrefused',
-  'econnaborted',
-  'enotfound',
-  'eaiagain',
-  'ehostunreach',
-  'enetunreach',
-  'epipe',
-  'underrconnecttimeout',
-  'underrheaderstimeout',
-  'underrbodytimeout',
-  'underrsocket',
-  'errsocketconnectiontimeout'
-])
-
-function normalizedFailureToken(value: string | undefined): string {
-  return (value ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '')
-}
 
 type StructuredAuthDecision = 'manual' | 'not-auth' | 'unknown'
 
@@ -270,13 +189,17 @@ function failureKind(message: string, facts: ManagerFailureFacts = { messages: [
 export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcome {
   if (result.error) {
     const reason = `${result.error.code}: ${result.error.reason}`
+    const failure = toEngineFailureSummary(
+      classifyEngineFailure({ error: result.error, message: reason, source: 'manager_turn' })
+    )
     // 费用门禁的拒绝只能由人补条件（确认计费方式、提高上限、先对账），不重试
-    if (result.error.code === MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED) return { kind: 'manual', reason }
+    if (result.error.code === MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED) return { kind: 'manual', reason, failure }
     // 授权被宿主明确拒绝：补授权前重试不会改变结果
-    if (result.error.code === MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED) return { kind: 'manual', reason }
+    if (result.error.code === MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED) return { kind: 'manual', reason, failure }
     return {
       kind: failureKind(result.error.reason, readManagerFailureFacts(result.error)),
-      reason
+      reason,
+      failure
     }
   }
   const deferredActions = result.receipts.filter(
@@ -327,7 +250,11 @@ export function thrownManagerTurnOutcome(error: unknown): ManagerTurnFailure {
           typeof (error as { message?: unknown }).message === 'string'
         ? (error as { message: string }).message
         : String(error)
-  return { kind: failureKind(message, readManagerFailureFacts(error)), reason: message }
+  return {
+    kind: failureKind(message, readManagerFailureFacts(error)),
+    reason: message,
+    failure: toEngineFailureSummary(classifyEngineFailure({ error, message, source: 'manager_turn' }))
+  }
 }
 
 // ==================== 渲染与待办 ====================
@@ -582,6 +509,7 @@ export function renderManagerEventBatch(
     '【经营事件唤醒】',
     '以下事件在同一批 Manager 回合中合并处理。必须保留每一条事件（eventId 均在其中），并逐条给出处理结论，不得丢弃：'
   ]
+  const validKinds = new Set<string>(ENGINE_FAILURE_KINDS)
   for (const [index, event] of events.entries()) {
     const payload = parsePayload(event.payloadJson)
     lines.push(
@@ -594,6 +522,18 @@ export function renderManagerEventBatch(
         ...(payload !== null ? { payload } : {})
       })}`
     )
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const failure = (payload as Record<string, unknown>).failure
+      if (failure && typeof failure === 'object' && !Array.isArray(failure)) {
+        const record = failure as Record<string, unknown>
+        if (typeof record.kind === 'string' && validKinds.has(record.kind)) {
+          const kind = record.kind as Parameters<typeof engineRecoveryHint>[0]
+          lines.push(
+            `   ↳ 失败分类：failure.kind=${kind}，runtime=${typeof record.runtime === 'string' ? record.runtime : 'unknown'}，retryable=${String(record.retryable === true)}${typeof record.code === 'string' && record.code ? `，code=${record.code}` : ''}。恢复指引：${engineRecoveryHint(kind)}`
+          )
+        }
+      }
+    }
   }
   if (options.store) {
     const { attached, overflowIds } = collectWakeTaskBriefs(options.store, events)
@@ -632,6 +572,7 @@ export function renderManagerEventBatch(
   }
   if (events.some((event) => event.type === 'member_turn_finished' || event.type === 'task_failed')) {
     lines.push('成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、重新委派，或自己处理），直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。')
+    lines.push('失败事件 payload 里的 failure.kind 是宿主结构化失败分类（见上方「失败分类」行），优先结合它与恢复指引判断原因。')
   }
   if (events.some((event) => event.type === 'decision_resolved')) {
     lines.push('CEO 已对你提交的决策卡作出选择（decision_resolved，payload 里有 decisionId、optionKey、optionLabel、note 与宿主执行结果 effect）。按选中的选项继续完成被阻塞的步骤；选项带宿主执行结果时以 effect 为准，不要重复提交同一决策请求。')

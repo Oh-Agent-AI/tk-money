@@ -384,12 +384,19 @@ describe('C get_team', () => {
     if (!result.ok) return
     const data = result.result as GetTeamResult
     // V1.5 管家自主运营 §5.3：get_team 在团队层同一份摘要之上带 engineLiveTest（引擎交付实测状态）
-    const baseMembers = data.members.map(({ engineLiveTest: _engineLiveTest, ...rest }) => rest)
+    // P2 另带 targetRuntime / lastFailureKind / failureKind 扩展字段；剥离扩展字段后基础摘要仍严格相等。
+    const baseMembers = data.members.map(
+      ({ engineLiveTest: _engineLiveTest, targetRuntime: _targetRuntime, lastFailureKind: _lastFailureKind, failureKind: _failureKind, ...rest }) =>
+        rest
+    )
     expect(baseMembers).toEqual(ctx.team.members.items)
     for (const member of data.members) {
       expect(member.engineLiveTest).toBeTruthy()
       expect(typeof member.engineLiveTest.verified).toBe('boolean')
       expect(member.engineLiveTest.runtimeId).toBe(member.runtimeId)
+      expect(member.targetRuntime).toBeTruthy()
+      expect('failureKind' in member).toBe(true)
+      expect('lastFailureKind' in member).toBe(true)
     }
     expect(data.total).toBe(ctx.team.members.total)
     expect(data.truncated).toBe(ctx.team.members.truncated)

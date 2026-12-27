@@ -33,6 +33,13 @@ import {
   type ManagementMetricSummary
 } from './management-context'
 import { managerTaskStateVersion } from './manager-versions'
+import {
+  classifyEngineFailure,
+  engineRecoveryHint,
+  type EngineFailureKind
+} from '../../shared/engine-failure'
+import { defaultMemberRuntimeAvailability, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import type { SqlRow } from '../db/store-shared'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -356,8 +363,23 @@ export interface GetTeamEngineLiveTest {
   verdict: RuntimeCapabilityVerdict | null
 }
 
+export interface GetTeamTargetRuntimeSummary {
+  runtimeId: string | null
+  available: boolean
+  source: string
+  failureKind: EngineFailureKind | null
+  reason: string | null
+  recoveryHint: string | null
+}
+
 export type GetTeamMemberItem = ManagementMemberSummary & {
   engineLiveTest: GetTeamEngineLiveTest
+  /** 按成员 5 级规则解析出的目标引擎可用性（只作事实参考，不改成员或任务契约） */
+  targetRuntime: GetTeamTargetRuntimeSummary
+  /** 最近一次失败成员回合或失败任务的 failureKind（无可靠记录为 null） */
+  lastFailureKind: EngineFailureKind | null
+  /** 直读失败分类：lastFailureKind 优先，其次目标引擎不可用 failureKind */
+  failureKind: EngineFailureKind | null
 }
 
 export interface GetTeamResult {
@@ -431,10 +453,131 @@ const GET_RUNTIME_CAPABILITIES_SCHEMA = z
   })
   .strict()
 
+export type GetRuntimeCapabilitiesItem = RuntimeCapabilityProfile & {
+  /** 引擎不可用时的结构化失败分类；可用引擎为 null */
+  failureKind: EngineFailureKind | null
+  /** 对应 failureKind 的一句话恢复建议；failureKind 为 null 时为 null */
+  recoveryHint: string | null
+}
+
 export interface GetRuntimeCapabilitiesResult {
   generatedAt: string
-  runtimes: RuntimeCapabilityProfile[]
+  runtimes: GetRuntimeCapabilitiesItem[]
   note: string
+}
+
+function runtimeCapabilityFailureFields(profile: RuntimeCapabilityProfile): {
+  failureKind: EngineFailureKind | null
+  recoveryHint: string | null
+} {
+  const availability = defaultMemberRuntimeAvailability(profile.runtimeId)
+  if (availability.available && profile.verdict.member !== 'unavailable') {
+    return { failureKind: null, recoveryHint: null }
+  }
+  let kind: EngineFailureKind
+  if (profile.install.status === 'missing') {
+    kind = 'engine_not_installed'
+  } else if (profile.auth.status === 'missing_auth') {
+    kind = 'auth_required'
+  } else {
+    const text = availability.reason ?? (profile.verdict.reasons.join('；') || profile.recent.lastError || '引擎不可用')
+    const classified = classifyEngineFailure({ runtime: profile.runtimeId, message: text, source: 'get_runtime_capabilities' })
+    kind = classified.kind === 'unknown' ? 'engine_unavailable' : classified.kind
+  }
+  return { failureKind: kind, recoveryHint: engineRecoveryHint(kind) }
+}
+
+function buildGetTeamTargetRuntime(
+  store: AdeStore,
+  projectId: string,
+  member: ManagementMemberSummary
+): GetTeamTargetRuntimeSummary {
+  if (member.kind !== 'agent') {
+    return { runtimeId: null, available: false, source: 'none', failureKind: null, reason: null, recoveryHint: null }
+  }
+  const resolved = resolveMemberRuntimeForMember(store, { projectId, memberId: member.memberId })
+  if (resolved.available) {
+    return {
+      runtimeId: resolved.runtimeId,
+      available: true,
+      source: resolved.source,
+      failureKind: null,
+      reason: null,
+      recoveryHint: null
+    }
+  }
+  const classified = classifyEngineFailure({
+    runtime: resolved.runtimeId,
+    message: resolved.reason ?? resolved.reasonCode ?? 'Runtime 当前不可用',
+    source: 'get_team'
+  })
+  let failureKind: EngineFailureKind = classified.kind
+  if (failureKind === 'unknown' || failureKind === 'engine_unavailable') {
+    failureKind = resolved.reason?.includes('缺少登录授权') ? 'auth_required' : 'engine_unavailable'
+  }
+  return {
+    runtimeId: resolved.runtimeId,
+    available: false,
+    source: resolved.source,
+    failureKind,
+    reason: resolved.reason ?? null,
+    recoveryHint: engineRecoveryHint(failureKind)
+  }
+}
+
+interface LastFailureCandidate {
+  at: string
+  kind: EngineFailureKind
+}
+
+/** 全队一次读最近失败回合与失败任务（各封顶 200/100 行），按成员取最新一条，避免逐成员 N+1 查询。 */
+function buildLastFailureKindByMember(
+  store: AdeStore,
+  projectId: string,
+  runtimeByMember: ReadonlyMap<string, string | null>
+): Map<string, EngineFailureKind> {
+  const best = new Map<string, LastFailureCandidate>()
+  const consider = (memberId: string, at: string, text: string, forceResultUnknown: boolean): void => {
+    const prev = best.get(memberId)
+    if (prev && prev.at > at) return
+    let failure = classifyEngineFailure({
+      runtime: runtimeByMember.get(memberId) ?? null,
+      message: text,
+      source: 'get_team_last_failure'
+    })
+    if (forceResultUnknown && (failure.kind === 'unknown' || failure.kind === 'agent_execution_failed' || failure.kind === 'cancelled')) {
+      failure = { ...failure, kind: 'result_unknown', retryable: false }
+    }
+    best.set(memberId, { at, kind: failure.kind })
+  }
+
+  const turnRows = store.db
+    .prepare(
+      `SELECT member_id, status, blocker_text, result_summary, COALESCE(finished_at, updated_at) AS at
+       FROM member_work_turns
+       WHERE project_id = ? AND status IN ('failed', 'uncertain')
+       ORDER BY at DESC LIMIT 200`
+    )
+    .all(projectId) as SqlRow[]
+  for (const row of turnRows) {
+    const text = [row.blocker_text, row.result_summary].filter((v) => typeof v === 'string' && v.trim()).join('：')
+    consider(String(row.member_id), String(row.at ?? ''), text || '成员回合失败', row.status === 'uncertain')
+  }
+
+  const taskRows = store.db
+    .prepare(
+      `SELECT assignee_member_id, blocked_reason, error_message, updated_at
+       FROM tasks
+       WHERE project_id = ? AND status = 'failed' AND assignee_member_id IS NOT NULL
+       ORDER BY updated_at DESC LIMIT 100`
+    )
+    .all(projectId) as SqlRow[]
+  for (const row of taskRows) {
+    const text = [row.error_message, row.blocked_reason].filter((v) => typeof v === 'string' && v.trim()).join('：')
+    consider(String(row.assignee_member_id), String(row.updated_at ?? ''), text || '任务执行失败', false)
+  }
+
+  return new Map([...best.entries()].map(([memberId, entry]) => [memberId, entry.kind]))
 }
 
 /** 工具出参固定附带的说明：结论是宿主算的信息，不是授权。 */
@@ -1048,7 +1191,7 @@ const GET_TASK_BRIEFS_TOOL: ManagementToolDefinition = {
 const GET_TEAM_TOOL: ManagementToolDefinition = {
   id: 'get_team',
   description:
-    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、在办任务数、进行中回合数与最近简报结果，只读。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
+    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、在办任务数、进行中回合数与最近简报结果，只读。另带 targetRuntime（按成员规则解析的目标引擎可用性及其 failureKind/recoveryHint）、lastFailureKind（最近一次失败回合/任务的 failureKind）与 failureKind（lastFailureKind 优先，否则取目标引擎不可用的 failureKind），用于按结构化 failureKind 判断原因并选替代成员/引擎。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
   risk: 'read',
   inputSchema: GET_TEAM_SCHEMA,
   execute: (input: z.infer<typeof GET_TEAM_SCHEMA>, ctx) => {
@@ -1056,7 +1199,19 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
     if (missing) return missing
     // 与团队层同一条装配路径、同一个默认上限；all 是未截断的全量名册，单成员查找不受上限影响
     const roster = buildManagementTeamRoster(ctx.store, ctx.projectId, MANAGEMENT_CONTEXT_LIMITS.members)
+    const targetByMemberId = new Map<string, GetTeamTargetRuntimeSummary>()
+    for (const item of roster.all) {
+      targetByMemberId.set(item.memberId, buildGetTeamTargetRuntime(ctx.store, ctx.projectId, item))
+    }
+    const lastFailureByMember = buildLastFailureKindByMember(
+      ctx.store,
+      ctx.projectId,
+      new Map([...targetByMemberId.entries()].map(([id, t]) => [id, t.runtimeId]))
+    )
     const withEngineLiveTest = (member: ManagementMemberSummary): GetTeamMemberItem => {
+      const targetRuntime = targetByMemberId.get(member.memberId) ?? buildGetTeamTargetRuntime(ctx.store, ctx.projectId, member)
+      const lastFailureKind = lastFailureByMember.get(member.memberId) ?? null
+      const failureKind = lastFailureKind ?? targetRuntime.failureKind
       if (!member.runtimeId) {
         return {
           ...member,
@@ -1067,7 +1222,10 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
             at: null,
             detail: null,
             verdict: null
-          }
+          },
+          targetRuntime,
+          lastFailureKind,
+          failureKind
         }
       }
       const profile = buildRuntimeCapabilityProfile(ctx.store, member.runtimeId)
@@ -1080,7 +1238,10 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
           at: profile.liveTest.at,
           detail: profile.liveTest.detail,
           verdict: profile.verdict.member
-        }
+        },
+        targetRuntime,
+        lastFailureKind,
+        failureKind
       }
     }
     if (!input.memberId) {
@@ -1183,7 +1344,7 @@ const GET_TASK_DISCUSSION_TOOL: ManagementToolDefinition = {
 const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
   id: 'get_runtime_capabilities',
   description:
-    '查看每个推理引擎的安装、登录、协议握手、真实实测与最近运行成败，以及宿主按规则算出的「管家/成员」可用结论，只读。为成员选引擎、判断某个引擎能不能用之前先查；结论只作判断参考：不可用（未安装、缺登录）的引擎派了也会被宿主拒绝；结论是记录过期或降级的，按原因处理（宿主会自动重验，或换引擎、换成员、新建成员、自己处理），不要把事放下，也不要把技术问题交给 CEO。liveTest 为 not_run 表示这个引擎的交付能力还没验证过，派工前先完成实测。',
+    '查看每个推理引擎的安装、登录、协议握手、真实实测与最近运行成败，以及宿主按规则算出的「管家/成员」可用结论，只读。每个引擎另带 failureKind（可用为 null；不可用时为 auth_required / engine_not_installed / engine_unavailable 等结构化失败分类）与 recoveryHint（对应恢复策略一句话建议）。为成员选引擎、判断某个引擎能不能用之前先查；结论只作判断参考：不可用（未安装、缺登录）的引擎派了也会被宿主拒绝；结论是记录过期或降级的，按原因处理（宿主会自动重验，或换引擎、换成员、新建成员、自己处理），不要把事放下，也不要把技术问题交给 CEO。liveTest 为 not_run 表示这个引擎的交付能力还没验证过，派工前先完成实测。',
   risk: 'read',
   inputSchema: GET_RUNTIME_CAPABILITIES_SCHEMA,
   execute: (input: z.infer<typeof GET_RUNTIME_CAPABILITIES_SCHEMA>, ctx) => {
@@ -1195,9 +1356,13 @@ const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
         runtimeId: input.runtimeId
       })
     }
-    const runtimes = input.runtimeId
+    const profiles = input.runtimeId
       ? [buildRuntimeCapabilityProfile(ctx.store, input.runtimeId)]
       : listRuntimeCapabilityProfiles(ctx.store)
+    const runtimes: GetRuntimeCapabilitiesItem[] = profiles.map((profile) => ({
+      ...profile,
+      ...runtimeCapabilityFailureFields(profile)
+    }))
     const result: GetRuntimeCapabilitiesResult = {
       generatedAt: nowIso(ctx),
       runtimes,

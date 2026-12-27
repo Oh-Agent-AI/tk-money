@@ -1,9 +1,24 @@
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
+import {
+  attachEngineFailure,
+  classifyEngineFailure,
+  ensureEngineFailureAttached
+} from '../../shared/engine-failure'
+
+function codexSessionAttachedError(error: Error): Error {
+  return attachEngineFailure(
+    error,
+    classifyEngineFailure({ runtime: 'cli_codex', error, source: 'codex_session' })
+  )
+}
 
 function codexSessionTurnError(rawMessage: string | null | undefined, fallback: string): Error {
   const detail = rawMessage ?? fallback
-  return isCodexQuotaExceededMessage(detail) ? codexQuotaExceededError(detail) : new Error(detail)
+  if (isCodexQuotaExceededMessage(detail)) {
+    return codexQuotaExceededError(detail, { runtime: 'cli_codex', source: 'codex_session' })
+  }
+  return codexSessionAttachedError(new Error(detail))
 }
 import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from '../runtime/codex-version'
 export { parseCodexVersionFromUserAgent } from '../runtime/codex-version'
@@ -286,6 +301,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   private fail(error: Error): void {
     if (this.failure) return
+    ensureEngineFailureAttached(error, { runtime: 'cli_codex', source: 'codex_session' })
     this.failure = error
     this.closed = true
     for (const entry of this.pending.values()) {
@@ -339,7 +355,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
     const resolved =
       this.opts.commandOverride ?? (await toSpawnableCommand(resolveCliCommand('cli_codex')))
     if (!resolved) {
-      throw new Error('Codex CLI (codex) is not installed or could not be resolved')
+      throw codexSessionAttachedError(new Error('Codex CLI (codex) is not installed or could not be resolved'))
     }
 
     this.log(
@@ -512,17 +528,17 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
     if (!this.started) {
-      throw new Error('Codex app-server session has not started')
+      throw codexSessionAttachedError(new Error('Codex app-server session has not started'))
     }
     if (this.closed) {
-      throw new Error('Codex app-server session closed')
+      throw codexSessionAttachedError(new Error('Codex app-server session closed'))
     }
     if (this.activeTurn) {
-      throw new Error('Codex app-server session is busy with another prompt')
+      throw codexSessionAttachedError(new Error('Codex app-server session is busy with another prompt'))
     }
     if (this.pendingInterruptTurns.some((turn) => turn.turnId === null)) {
       // 上一回合取消了但还没拿到 turnId：打断还没送达，不能把它当空闲开新回合
-      throw new Error('Codex app-server session is busy with another prompt')
+      throw codexSessionAttachedError(new Error('Codex app-server session is busy with another prompt'))
     }
     const run = this.runPrompt(text, options)
     try {
@@ -587,7 +603,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
         detail: 'turn/interrupt requested; root turn not yet confirmed and descendants are not covered'
       }
       this.maybeInterruptActiveTurn(active)
-      controller.abort(createAbortError('Codex app-server prompt cancelled'))
+      controller.abort(codexSessionAttachedError(createAbortError('Codex app-server prompt cancelled')))
     }
     const onAbort = (): void => this.cancelPrompt?.()
     options.signal?.addEventListener('abort', onAbort, { once: true })
@@ -603,7 +619,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
         detail: `turn/interrupt requested after timeout ${timeoutMs}ms`
       }
       this.maybeInterruptActiveTurn(active)
-      controller.abort(createStopTimeoutError(`Codex app-server prompt timed out after ${timeoutMs}ms`))
+      controller.abort(codexSessionAttachedError(createStopTimeoutError(`Codex app-server prompt timed out after ${timeoutMs}ms`)))
     }, timeoutMs)
     timer.unref()
 

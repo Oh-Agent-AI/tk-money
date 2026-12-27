@@ -97,6 +97,7 @@ import {
   normalizeManualSessionTitle
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
+import { ensureEngineFailureAttached } from '../../shared/engine-failure'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import {
@@ -2005,6 +2006,10 @@ export class AgentSessionService {
     const result = previous
       .catch(() => undefined) // 前一回合失败不能卡住后面的排队
       .then(() => this.runTurn(record, session, text, options, turn, turnHooks))
+      .catch((error: unknown) => {
+        ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
+        throw error
+      })
     const tail = result.then(
       async (turnResult) => {
         this.decrementPendingUserTurns(sessionId)
