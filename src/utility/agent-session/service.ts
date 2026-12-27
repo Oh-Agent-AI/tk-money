@@ -92,6 +92,7 @@ import {
 import { createAbortError } from '../runtime/run-controller'
 import { classifyEngineFailure, ensureEngineFailureAttached, toEngineFailureSummary } from '../../shared/engine-failure'
 import { appendEngineFailureLog, recordEngineFailureAudit, redactEngineFailureText } from '../runtime/engine-failure-observer'
+import { recordRuntimeRealRunFailure } from '../runtime/real-run-registry'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
 import { appendOutputContractPrompt } from '../runtime/output-contract'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
@@ -1986,6 +1987,7 @@ export class AgentSessionService {
         // 会话启动失败与回合失败统一在此收口写一次失败审计（用户主动取消不算引擎故障，不记审计）
         if (failure.kind !== 'cancelled') {
           recordEngineFailureAudit(this.store, failure, { projectId: record.projectId, actor: 'agent_session' })
+          recordRuntimeRealRunFailure(record.runtimeId, failure)
         }
         throw error
       })

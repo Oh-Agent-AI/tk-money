@@ -2,6 +2,10 @@ import { codexContractPrompt, requiresPromptSchema } from './codex-output'
 import { appendOutputContractPrompt } from './output-contract'
 import { withCodexHomeExecLock, CODEX_HOME_LOCK_TIMEOUT_CODE } from './codex-home-lock'
 import { appendEngineFailureLog } from './engine-failure-observer'
+import {
+  recordRuntimeRealRunFailure,
+  recordRuntimeRealRunSuccess
+} from './real-run-registry'
 import { codexQuotaExceededError, isCodexQuotaExceededMessage } from './codex-errors'
 import {
   attachEngineFailure,
@@ -129,34 +133,13 @@ export const STRUCTURED_CLI_RAW_OUTPUT_LIMIT = 12_000
 // （结构化推理）的成败，探测（--version）与取消不算。渲染层通过
 // RuntimeInfo.lastRealRun 把「已安装」和「实测通过/失败」分开呈现。
 
-export interface RuntimeRealRunRecord {
-  ok: boolean
-  at: string
-  error: string | null
-}
+export {
+  getRuntimeRealRuns,
+  resetRuntimeRealRunsForTests
+} from './real-run-registry'
+export type { RuntimeRealRunRecord } from './real-run-registry'
 
-const realRunRecords = new Map<RuntimeProviderId, RuntimeRealRunRecord>()
 
-/** 只读快照：runtimeId → 最近一次真实调用结果；从没跑过的不在 Map 里 */
-export function getRuntimeRealRuns(): ReadonlyMap<RuntimeProviderId, RuntimeRealRunRecord> {
-  return new Map(realRunRecords)
-}
-
-/** 测试用：清空真实调用登记，避免用例之间互相污染 */
-export function resetRuntimeRealRunsForTests(): void {
-  realRunRecords.clear()
-}
-
-function isAbortError(err: unknown): boolean {
-  return err instanceof Error && err.name === 'AbortError'
-}
-
-/** 一行式的失败摘要：挤掉换行、截断，别把整段 zod JSON 塞进徽标提示 */
-function summarizeRealRunError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err)
-  const oneLine = raw.replace(/\s+/g, ' ').trim()
-  return oneLine.length > 300 ? `${oneLine.slice(0, 300)}…` : oneLine
-}
 
 export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInvocation {
   if (opts.runtimeId === 'cli_dsh') {
@@ -992,11 +975,7 @@ export async function runStructuredCli<T>(
 ): Promise<StructuredCliResult<T>> {
   try {
     const result = await executeStructuredCli(req)
-    realRunRecords.set(req.runtimeId, {
-      ok: true,
-      at: new Date().toISOString(),
-      error: null
-    })
+    recordRuntimeRealRunSuccess(req.runtimeId)
     return result
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code === CODEX_HOME_LOCK_TIMEOUT_CODE) {
@@ -1013,13 +992,7 @@ export async function runStructuredCli<T>(
     const failure = ensureEngineFailureAttached(err, { runtime: req.runtimeId, source: 'cli_runner' })
     if (failure.kind !== 'cancelled') {
       appendEngineFailureLog(req.logPath, failure, { source: 'cli_runner' })
-    }
-    if (!isAbortError(err)) {
-      realRunRecords.set(req.runtimeId, {
-        ok: false,
-        at: new Date().toISOString(),
-        error: summarizeRealRunError(err)
-      })
+      recordRuntimeRealRunFailure(req.runtimeId, failure)
     }
     throw err
   }

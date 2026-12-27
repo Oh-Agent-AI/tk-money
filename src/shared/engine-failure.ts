@@ -917,3 +917,23 @@ const RECOVERY_HINTS: Record<EngineFailureKind, string> = {
 export function engineRecoveryHint(kind: EngineFailureKind): string {
   return RECOVERY_HINTS[kind]
 }
+
+export const ENGINE_FAILURE_KIND_LABELS: Record<EngineFailureKind, string> = {
+  schema_incompatible: '输出结构不兼容',
+  rate_limited: '引擎限流',
+  engine_not_installed: '引擎未安装',
+  engine_unavailable: '引擎不可用',
+  quota_exhausted: '账号额度耗尽',
+  auth_required: '需要登录认证',
+  permission_denied: '权限不足',
+  model_unavailable: '模型不可用',
+  agent_execution_failed: 'Agent 执行失败',
+  result_unknown: '执行结果待核对',
+  timeout: '调用超时',
+  cancelled: '已取消',
+  unknown: '未知错误'
+}
+
+export function engineFailureKindLabel(kind: EngineFailureKind): string {
+  return ENGINE_FAILURE_KIND_LABELS[kind] ?? kind
+}
