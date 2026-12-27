@@ -3757,7 +3757,11 @@ export class AgentSessionService {
     if (type === 'error') {
       // 复用既有 'error' 类型（不改 schema/TS 联合类型），在 payload 上附加分类字段；原 message/error 字段保持原样
       const sessionRuntime = this.store.getAgentSession(sessionId)?.runtimeId ?? null
-      const rawText = event.type === 'closed' ? (event.error ?? '') : ((event as { message?: unknown }).message ? String((event as { message?: unknown }).message) : String(event.error ?? ''))
+      const rawText = event.type === 'closed'
+        ? (event.error ?? '')
+        : ((event as { message?: unknown }).message !== undefined
+            ? String((event as { message?: unknown }).message)
+            : String((event as { error?: unknown }).error ?? ''))
       const f = classifyEngineFailure({ runtime: sessionRuntime, message: rawText, source: 'agent_session_driver' })
       const summary = { ...toEngineFailureSummary(f), message: redactEngineFailureText(f.message) }
       this.recordEvent(sessionId, type, { ...event, failureKind: f.kind, failure: summary }, eventAttribution, active)
