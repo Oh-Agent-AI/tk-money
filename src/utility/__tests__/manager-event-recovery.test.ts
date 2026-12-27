@@ -683,7 +683,14 @@ describe('INT-15 完成判定与部分完成', () => {
     const timeout = { ...base, error: { code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE, reason: '模型调用失败：CLI 超时' } }
     expect(managerTurnOutcome(timeout)).toEqual({
       kind: 'retryable',
-      reason: `${MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE}: 模型调用失败：CLI 超时`
+      reason: `${MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE}: 模型调用失败：CLI 超时`,
+      failure: {
+        runtime: null,
+        kind: 'timeout',
+        code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
+        retryable: true,
+        message: `${MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE}: 模型调用失败：CLI 超时`
+      }
     })
     expect(managerTurnOutcome({ ...base, error: { code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE, reason: '模型调用失败：运行时 cli_codex 未安装' } }).kind)
       .toBe('manual')
@@ -692,9 +699,26 @@ describe('INT-15 完成判定与部分完成', () => {
     // 抛出的异常用同一个分类
     expect(thrownManagerTurnOutcome(new Error('运行时 cli_codex 不是外部推理 CLI，无法执行管理回合'))).toEqual({
       kind: 'manual',
-      reason: '运行时 cli_codex 不是外部推理 CLI，无法执行管理回合'
+      reason: '运行时 cli_codex 不是外部推理 CLI，无法执行管理回合',
+      failure: {
+        runtime: null,
+        kind: 'engine_unavailable',
+        code: null,
+        retryable: false,
+        message: '运行时 cli_codex 不是外部推理 CLI，无法执行管理回合'
+      }
     })
-    expect(thrownManagerTurnOutcome('ECONNRESET')).toEqual({ kind: 'retryable', reason: 'ECONNRESET' })
+    expect(thrownManagerTurnOutcome('ECONNRESET')).toEqual({
+      kind: 'retryable',
+      reason: 'ECONNRESET',
+      failure: {
+        runtime: null,
+        kind: 'engine_unavailable',
+        code: null,
+        retryable: false,
+        message: 'ECONNRESET'
+      }
+    })
 
     // 被预算拦下的动作只要还有，就不算完成——哪怕模型随后收尾、没有留下续接说明
     const continuation = { reason: 'tool_actions' as const, conclusions: ['已应用 1 条管理动作：a-1'], openQuestions: [], nextSteps: [] }

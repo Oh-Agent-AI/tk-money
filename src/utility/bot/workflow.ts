@@ -1,4 +1,10 @@
 import { resolveTaskRuntime, TaskRuntimeUnavailable } from '../members/task-runtime'
+import {
+  classifyEngineFailure,
+  readAttachedEngineFailure,
+  toEngineFailureSummary,
+  type EngineFailureSummary
+} from '../../shared/engine-failure'
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
@@ -182,15 +188,30 @@ function pickNextReadyTask(
 }
 
 /** 一个任务的执行结果：执行承诺永不以异常结束，等待与处理都只认这两种结果。 */
+interface RuntimeFaultInfo {
+  runtimeId: string
+  source: string
+  kind: EngineFailureSummary['kind']
+  failure: EngineFailureSummary
+}
+
 type TaskOutcome =
   | { kind: 'returned'; task: Task; run: AgentRun }
-  | { kind: 'threw'; message: string; fault?: { runtimeId: string; source: string } }
+  | { kind: 'threw'; message: string; failure: EngineFailureSummary; fault?: RuntimeFaultInfo }
 
 function thrownOutcome(error: unknown): TaskOutcome {
-  const fault = error instanceof TaskRuntimeUnavailable
-    ? { runtimeId: error.runtimeId, source: error.source }
-    : undefined
-  return { kind: 'threw', message: errorMessageOf(error), fault }
+  const attached = readAttachedEngineFailure(error)
+  const failure = attached ?? classifyEngineFailure({ error, source: 'workflow_task' })
+  const runtimeId = error instanceof TaskRuntimeUnavailable ? error.runtimeId : failure.runtime
+  const summary = toEngineFailureSummary({ ...failure, runtime: runtimeId })
+  // 既有通道语义保留：只有明确的 Runtime 故障才进 fault（走局部隔离），不扩大项目级停派豁免范围
+  const fault: RuntimeFaultInfo | undefined =
+    error instanceof TaskRuntimeUnavailable
+      ? { runtimeId: error.runtimeId, source: error.source, kind: summary.kind, failure: summary }
+      : attached && attached.kind === 'engine_unavailable' && runtimeId
+        ? { runtimeId, source: failure.source, kind: summary.kind, failure: summary }
+        : undefined
+  return { kind: 'threw', message: errorMessageOf(error), failure: summary, ...(fault ? { fault } : {}) }
 }
 
 interface RunningTask {
@@ -430,6 +451,12 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
       // 执行异常：任务级——事件 + 卡（额度内），本轮不再挑它；引擎不可用、费用闸预算类拦截是项目级
       const ready = store.getTask(entry.task.id) ?? entry.task
       const errMsg = outcome.message
+      const failure: EngineFailureSummary = outcome.failure.runtime
+        ? outcome.failure
+        : { ...outcome.failure, runtime: resolveTaskRuntime(store, ready).runtimeId }
+      const fault: RuntimeFaultInfo | undefined = outcome.fault
+        ? { ...outcome.fault, failure }
+        : undefined
       emitManagerEvent(
         store,
         projectId,
@@ -440,7 +467,14 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           occurredAt: new Date().toISOString(),
           stateVersion: managerTaskStateVersion(ready)
         },
-        { title: ready.title, status: ready.status, reason: errMsg, ...(outcome.fault ? { runtimeFault: outcome.fault } : {}) }
+        {
+          title: ready.title,
+          status: ready.status,
+          reason: errMsg,
+          failure,
+          failureKind: failure.kind,
+          ...(fault ? { runtimeFault: fault } : {})
+        }
       )
       if (humanCardAllowed(humanItems.length)) {
         ctx.failureCounts.set(ready.id, (ctx.failureCounts.get(ready.id) ?? 0) + 1)
@@ -497,6 +531,13 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     if (task.status === 'needs_you' || task.status === 'failed') {
       const reason =
         task.blockedReason ?? task.errorMessage ?? run.errorMessage ?? '执行器请求人工处理'
+      const failure = toEngineFailureSummary(
+        classifyEngineFailure({
+          runtime: run.runtimeId ?? resolveTaskRuntime(store, task).runtimeId,
+          message: reason,
+          source: 'workflow_task'
+        })
+      )
       emitManagerEvent(
         store,
         projectId,
@@ -507,7 +548,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           occurredAt: new Date().toISOString(),
           stateVersion: managerTaskStateVersion(task)
         },
-        { title: task.title, status: task.status, reason, runId: run.id }
+        { title: task.title, status: task.status, reason, runId: run.id, failure, failureKind: failure.kind }
       )
       if (humanCardAllowed(humanItems.length)) {
         const failures = (ctx.failureCounts.get(task.id) ?? 0) + 1
@@ -577,6 +618,16 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
       reason,
       summary: reason
     })
+    const gateFailure = classifyEngineFailure({
+      runtime: runtimeId,
+      message: reason,
+      source: 'workflow_task'
+    })
+    const failure = toEngineFailureSummary(
+      runtimeGap && gateFailure.kind === 'unknown'
+        ? { ...gateFailure, kind: 'engine_unavailable', retryable: false }
+        : gateFailure
+    )
     emitManagerEvent(
       store,
       projectId,
@@ -587,7 +638,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         occurredAt: new Date().toISOString(),
         stateVersion: managerTaskStateVersion(blockedTask)
       },
-      { title: blockedTask.title, status: blockedTask.status, reason }
+      { title: blockedTask.title, status: blockedTask.status, reason, failure, failureKind: failure.kind }
     )
     appendNeedsYou(store, projectId, {
       text: `任务「${task.title}」${reason}`,

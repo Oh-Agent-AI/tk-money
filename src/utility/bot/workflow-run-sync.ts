@@ -19,6 +19,7 @@ import {
 } from './workflow-decision-approval'
 import type { BotAction, Task, TaskStatus } from '../../shared/contracts'
 import type { ManagerEvent } from '../../shared/manager-contracts'
+import { classifyEngineFailure, toEngineFailureSummary } from '../../shared/engine-failure'
 import type { WorkflowBatchStatus, WorkflowItemRow, WorkflowRunRow } from '../db/workflow-runs'
 import {
   listWorkflowItems,
@@ -436,6 +437,14 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
       result.cards += 1
     }
     if (first && mapping.notifyFailure) {
+      const reason = mapping.reason ?? run.kitId
+      const failure = toEngineFailureSummary(
+        classifyEngineFailure({
+          runtime: task.execution?.runtimeId ?? null,
+          message: reason,
+          source: 'workflow_run_sync'
+        })
+      )
       ctx.emitManagerEvent?.(
         {
           eventId: `task_failed:${task.id}:${run.id}:${key}`,
@@ -444,7 +453,7 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
           occurredAt: new Date().toISOString(),
           stateVersion: managerTaskStateVersion(task)
         },
-        { title: task.title, status: task.status, reason: mapping.reason ?? run.kitId, runId: run.id }
+        { title: task.title, status: task.status, reason, runId: run.id, failure, failureKind: failure.kind }
       )
     }
     // 05D D3：进入待验收时让 Manager 知道——沿用现有的 task_review_ready 事件，不另造一套

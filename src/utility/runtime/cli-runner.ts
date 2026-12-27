@@ -1,6 +1,12 @@
 import { codexContractPrompt, requiresPromptSchema } from './codex-output'
 import { appendOutputContractPrompt } from './output-contract'
-import { CODEX_QUOTA_EXCEEDED_HINT, isCodexQuotaExceededMessage } from './codex-errors'
+import { codexQuotaExceededError, isCodexQuotaExceededMessage } from './codex-errors'
+import {
+  attachEngineFailure,
+  classifyEngineFailure,
+  ensureEngineFailureAttached,
+  type EngineFailureKind
+} from '../../shared/engine-failure'
 import { codexAuthFailed, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { spawn } from 'node:child_process'
 import {
@@ -440,6 +446,19 @@ export class StructuredCliJsonError extends Error {}
 
 /** 未触达模型的失败：宿主前置检查，或 CLI 明确在模型调用前拒绝。 */
 export class StructuredCliNotStartedError extends Error {}
+
+function attachCliRunnerFailure<E>(
+  error: E,
+  runtimeId: string,
+  fallback?: { kind: EngineFailureKind; retryable: boolean }
+): E {
+  const classified = classifyEngineFailure({ runtime: runtimeId, error, source: 'cli_runner' })
+  const failure =
+    fallback && classified.kind === 'unknown'
+      ? { ...classified, kind: fallback.kind, retryable: fallback.retryable }
+      : classified
+  return attachEngineFailure(error, failure)
+}
 
 export interface StructuredCliErrorDiagnostics {
   rawOutput: string
@@ -1157,6 +1176,7 @@ export async function runStructuredCli<T>(
     })
     return result
   } catch (err) {
+    ensureEngineFailureAttached(err, { runtime: req.runtimeId, source: 'cli_runner' })
     if (!isAbortError(err)) {
       realRunRecords.set(req.runtimeId, {
         ok: false,
@@ -1179,7 +1199,7 @@ async function executeStructuredCli<T>(
       processExited: true,
       detail: '旧 CLI 在启动子进程前已收到取消请求'
     })
-    throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
+    throw attachCliRunnerFailure(createAbortError(`CLI run for ${req.runtimeId} was aborted before start`), req.runtimeId)
   }
 
   if (req.hostToolsOnly && (req.runtimeId !== 'cli_codex' ||
@@ -1190,7 +1210,10 @@ async function executeStructuredCli<T>(
   const resolved =
     req.commandOverride ?? (await toSpawnableCommand(resolveCliCommand(req.runtimeId)))
   if (!resolved) {
-    throw new StructuredCliNotStartedError(`CLI runtime "${req.runtimeId}" is not installed or could not be resolved`)
+    throw attachCliRunnerFailure(
+      new StructuredCliNotStartedError(`CLI runtime "${req.runtimeId}" is not installed or could not be resolved`),
+      req.runtimeId
+    )
   }
 
   mkdirSync(req.workDir, { recursive: true })
@@ -1401,7 +1424,7 @@ async function executeStructuredCli<T>(
       processExited: true,
       detail: '旧 CLI 在启动子进程前已收到取消请求'
     })
-    throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
+    throw attachCliRunnerFailure(createAbortError(`CLI run for ${req.runtimeId} was aborted before start`), req.runtimeId)
   }
 
   const { stdout, stderr, exitCode, exitSignal } = await new Promise<{
@@ -1452,7 +1475,7 @@ async function executeStructuredCli<T>(
       if (settled) return
       settled = true
       cleanup()
-      rejectRun(err)
+      rejectRun(attachCliRunnerFailure(err, req.runtimeId))
     }
 
     const settleResolve = (val: {
@@ -1667,19 +1690,23 @@ async function executeStructuredCli<T>(
       `\n[${new Date().toISOString()}] [failed] exitCode=${exitCode ?? 'null'} signal=${exitSignal ?? 'null'}\n`
     )
     if (req.runtimeId === 'cli_codex' && codexAuthFailed(stdout, stderr)) {
-      throw new Error(CODEX_AUTH_REQUIRED)
+      throw attachCliRunnerFailure(new Error(CODEX_AUTH_REQUIRED), req.runtimeId)
     }
     if (req.runtimeId === 'cli_codex') {
       const failed = parseNdjsonObjects(stdout).find(event => event.type === 'turn.failed')
       const message = (failed?.error as { message?: unknown } | undefined)?.message
       if (typeof message === 'string' && isCodexQuotaExceededMessage(message)) {
-        throw new Error(CODEX_QUOTA_EXCEEDED_HINT)
+        throw codexQuotaExceededError(message, { source: 'cli_runner' })
       }
     }
     const baseMessage = `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
     if (req.runtimeId === 'cli_zcode' && detail.includes('Select a model before sending a message')) {
-      throw new StructuredCliNotStartedError(
-        `${baseMessage}\n请先在终端运行 zcode login bigmodel 完成一次独立 CLI 登录，或在成员资料中改用其他已配置引擎。`
+      throw attachCliRunnerFailure(
+        new StructuredCliNotStartedError(
+          `${baseMessage}\n请先在终端运行 zcode login bigmodel 完成一次独立 CLI 登录，或在成员资料中改用其他已配置引擎。`
+        ),
+        req.runtimeId,
+        { kind: 'model_unavailable', retryable: true }
       )
     }
     if (
@@ -1687,9 +1714,12 @@ async function executeStructuredCli<T>(
       (detail.includes('无法定位 CLI ZCode Built-in Provider Config') ||
         detail.includes('ZCode Built-in 与 Personal Provider Config 路径必须同时提供'))
     ) {
-      throw new StructuredCliNotStartedError(baseMessage)
+      throw attachCliRunnerFailure(new StructuredCliNotStartedError(baseMessage), req.runtimeId)
     }
-    throw new Error(baseMessage)
+    throw attachCliRunnerFailure(new Error(baseMessage), req.runtimeId, {
+      kind: 'agent_execution_failed',
+      retryable: true
+    })
   }
 
   let extracted: { payload: unknown; rawOutput: string; modelUsed: string | null }
@@ -1719,7 +1749,7 @@ async function executeStructuredCli<T>(
         message: msg
       }])
     }
-    throw err
+    throw attachCliRunnerFailure(err, req.runtimeId, { kind: 'schema_incompatible', retryable: true })
   }
 
   let validated: T
@@ -1738,7 +1768,7 @@ async function executeStructuredCli<T>(
           : [{ code: 'invalid_schema', path: [], message: msg }]
       )
     }
-    throw err
+    throw attachCliRunnerFailure(err, req.runtimeId, { kind: 'schema_incompatible', retryable: true })
   }
 
   const durationMs = Date.now() - startedAt

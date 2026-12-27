@@ -8,6 +8,11 @@ import {
   type WorkBriefOutcome
 } from '../../shared/work-brief'
 import type { ManagerEvent } from '../../shared/manager-contracts'
+import {
+  classifyEngineFailure,
+  toEngineFailureSummary,
+  type EngineFailureSummary
+} from '../../shared/engine-failure'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import { getManagerSettings } from './manager-policy'
 import { enqueueManagerEvent } from './manager-events'
@@ -290,7 +295,50 @@ function advanceObligationOnTurnClosure(store: AdeStore, turn: MemberWorkTurn): 
   syncObligationsForTurn(store, turn)
 }
 
-function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
+function memberTurnRuntimeId(store: AdeStore, memberId: string): string | null {
+  const row = store.db
+    .prepare('SELECT runtime_binding_ref FROM team_members WHERE id = ?')
+    .get(memberId) as { runtime_binding_ref?: string | null } | undefined
+  return row?.runtime_binding_ref ?? null
+}
+
+/**
+ * 成员回合失败的结构化分类摘要（P2）：不改动 turn.status。
+ * uncertain 保持「结果未确认」语义：分类不出具体原因时归 result_unknown（retryable=false），
+ * 只有停止确认后才可能收口为其它状态；这里绝不把 uncertain 改成 failed。
+ */
+function memberTurnFailureSummary(
+  store: AdeStore,
+  turn: MemberWorkTurn,
+  override?: EngineFailureSummary | null
+): EngineFailureSummary | null {
+  if (turn.status === 'succeeded') return override ?? null
+  if (override) return override
+  const runtime = memberTurnRuntimeId(store, turn.memberId)
+  const text = [turn.blockerText, turn.resultSummary].filter(Boolean).join('：') || turn.status
+  const classified = classifyEngineFailure({ message: text, runtime, source: 'member_work_turn' })
+  if (
+    turn.status === 'uncertain' &&
+    (classified.kind === 'unknown' || classified.kind === 'agent_execution_failed' || classified.kind === 'cancelled')
+  ) {
+    return toEngineFailureSummary({
+      ...classified,
+      kind: 'result_unknown',
+      retryable: false,
+      message: text
+    })
+  }
+  if (turn.status === 'cancelled' && classified.kind === 'unknown') {
+    return toEngineFailureSummary({ ...classified, kind: 'cancelled', retryable: false, message: text })
+  }
+  return toEngineFailureSummary(classified)
+}
+
+function enqueueTurnFinished(
+  store: AdeStore,
+  turn: MemberWorkTurn,
+  failureOverride?: EngineFailureSummary | null
+): void {
   if (!getManagerSettings(store, turn.projectId).enabled) return
   const event: ManagerEvent = {
     eventId: memberTurnFinishedEventId(turn.id),
@@ -299,6 +347,7 @@ function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
     occurredAt: turn.finishedAt ?? nowIso(),
     stateVersion: 0
   }
+  const failure = memberTurnFailureSummary(store, turn, failureOverride)
   enqueueManagerEvent(store, turn.projectId, event, {
     turnId: turn.id,
     memberId: turn.memberId,
@@ -310,6 +359,8 @@ function enqueueTurnFinished(store: AdeStore, turn: MemberWorkTurn): void {
     artifactRefs: JSON.parse(turn.artifactRefsJson || '[]'),
     blockerText: turn.blockerText,
     requiresHumanReview: turn.kind === 'task',
+    failure,
+    failureKind: failure?.kind ?? null,
     // V1.5 §5.7：失败再入时把原请求与预期结果带到事件里（来自回合列，可能为 null）
     obligationId: turn.obligationId,
     sourceMessageId: turn.sourceMessageId,
@@ -483,6 +534,8 @@ export function finishMemberWorkTurn(
     hostNote?: string | null
     /** 管家附言（改派时的 handoffNote） */
     managerNote?: string | null
+    /** P2：已挂接失败分类摘要时优先随事件带出（不改回合 status） */
+    failure?: EngineFailureSummary | null
   }
 ): MemberWorkTurn {
   return withTransaction(store, () => {
@@ -555,7 +608,7 @@ export function finishMemberWorkTurn(
     postConversationOutcome(store, finished, finished.blockerText ?? '')
     advanceObligationOnTurnClosure(store, finished)
     const shouldEmit = finished.kind === 'inquiry' || input.emitInquiryEvent === true
-    if (shouldEmit) enqueueTurnFinished(store, finished)
+    if (shouldEmit) enqueueTurnFinished(store, finished, input.failure)
     return finished
   })
 }
