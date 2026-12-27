@@ -130,6 +130,8 @@ export interface SessionAdapterVerification {
  */
 export function sessionAdapterConfigDigest(input: {
   mcpToolNames: readonly string[] | null
+  /** 可选 backend 隔离键：仅候选 sidecar 传入，legacy 缺省保持既有哈希不变 */
+  backend?: string
   cliResume?: {
     kind: string
     modelSelection: { providerId: string; modelId: string; reasoningLevel?: string }
@@ -139,6 +141,7 @@ export function sessionAdapterConfigDigest(input: {
     adapter: 'session-handshake/v1',
     adeMcp: input.mcpToolNames === null ? 'none' : [...input.mcpToolNames].sort()
   }
+  if (input.backend) payload.backend = input.backend
   if (input.cliResume) payload.cliResume = input.cliResume
   return 'sha256:' + createHash('sha256')
     .update(JSON.stringify(payload), 'utf-8')
@@ -335,7 +338,7 @@ export function ensureSessionAdapterVerified(input: {
       })
     }
   }
-  const key = `${expected.runtime}@${expected.configDigest}`
+  const key = `${expected.runtime}@${expected.adapterVersion}@${expected.configDigest}`
   const running = inFlight.get(key)
   if (running) return running
   const task = verifyAndRecordSessionAdapter(verifier, store, runtimeId, { now }).finally(() => {

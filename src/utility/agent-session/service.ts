@@ -12,7 +12,7 @@ import type { ChatSendRequestRecord } from '../db/chat-send-requests'
 import { ConversationMessageReader } from '../chat/conversation-message-reader'
 import { parseQuotedMessageRef } from '../chat/chat-message-projector'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -47,6 +47,15 @@ import {
   withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
+import { AgentInteractionRuntimeHost } from '../agent-interaction/runtime-host'
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
+import {
+  LazyAgentInteractionSessionHandle,
+  toProtocolMcpServersFromAcp,
+  type AgentInteractionServiceBackendOptions
+} from '../agent-interaction/lazy-handle'
+import { ACP_LAUNCH_PROFILES } from '../runtime/dsh-acp-client'
+import { resolveCliCommand } from '../runtime/cli-detector'
 import {
   AGENT_SESSION_RUNTIMES,
   runtimeToolChannel,
@@ -203,6 +212,8 @@ export interface AgentSessionServiceOptions {
    * 测试可注入替身，不必改动进程环境。
    */
   workflowTools?: () => boolean
+  /** T2-a：AIE sidecar 后端策略与进程参数；默认未配置时保持 'legacy' 驱动 */
+  agentInteraction?: AgentInteractionServiceBackendOptions
 }
 
 export interface AgentSendOptions {
@@ -512,6 +523,7 @@ export class AgentSessionService {
    * 默认解锁后：未设置按打开，显式 0 关闭）；每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
    */
   private readonly workflowToolsRegistered: () => boolean
+  private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -3095,10 +3107,16 @@ export class AgentSessionService {
     this.hostToolsAttachedSessions.clear()
     this.lastBotTurnToolStats.clear()
     this.manager.closeAll()
+    if (this.agentInteractionRuntimeHost) {
+      void this.agentInteractionRuntimeHost.stop().catch(() => undefined)
+    }
   }
 
   async closeAllAndWait(timeoutMs = 3_000): Promise<void> {
-    await this.manager.closeAllAndWait(timeoutMs)
+    await Promise.all([
+      this.manager.closeAllAndWait(timeoutMs),
+      this.agentInteractionRuntimeHost ? this.agentInteractionRuntimeHost.stop() : Promise.resolve()
+    ])
     this.adeMcp.close()
     this.hostToolsAttachedSessions.clear()
     this.lastBotTurnToolStats.clear()
@@ -3361,9 +3379,14 @@ export class AgentSessionService {
       if (input.runtimeId === 'cli_zcode' && this.options.createCliSession) {
         return this.options.createCliSession(options as unknown as CliResumeSessionOptions)
       }
-      return this.options.createSession
-        ? this.options.createSession(options)
-        : createSessionDriver(input.runtimeId, options)
+      // 测试注入 createSession 优先级最高；生产未注入时才按 backend 策略选择 sidecar 或 legacy
+      if (this.options.createSession) {
+        return this.options.createSession(options)
+      }
+      if (this.resolveSessionBackendForRuntime(input.runtimeId) === 'agent-interaction-ts') {
+        return this.buildAgentInteractionHandle(input, options as unknown as Record<string, unknown>)
+      }
+      return createSessionDriver(input.runtimeId, options)
     }
 
     let hostToolsAttached: boolean
@@ -3407,6 +3430,110 @@ export class AgentSessionService {
       ) as SessionDriverOptions
     }
     return { driver: create(driverOptions), hostToolsAttached }
+  }
+
+  private getAgentInteractionHost(): AgentInteractionRuntimeHost {
+    if (this.agentInteractionRuntimeHost) return this.agentInteractionRuntimeHost
+    const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
+    const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
+
+    // Codex 可执行入口：优先显式配置或解析出的直接可执行脚本；若带 prefixArgs 则生成宿主自有启动包装脚本
+    let codexExecutable = explicitPmOptions.codexExecutable
+    if (!codexExecutable) {
+      const resolved = resolveCliCommand('cli_codex')
+      if (resolved) {
+        if (resolved.prefixArgs.length === 0) {
+          codexExecutable = resolved.executable
+        } else {
+          const dir = join(this.options.dataDir, 'agent-interaction')
+          mkdirSync(dir, { recursive: true })
+          const wrapper = join(dir, 'codex-sidecar-launch.sh')
+          const sq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
+          writeFileSync(wrapper, `#!/bin/sh\nexec ${sq(resolved.executable)} ${resolved.prefixArgs.map(sq).join(' ')}${resolved.prefixArgs.length ? ' ' : ''}"$@"\n`, { mode: 0o755 })
+          chmodSync(wrapper, 0o755)
+          codexExecutable = wrapper
+        }
+      }
+    }
+
+    // 对策略路由到 AIE 的 ACP runtime，若调用方未提供 launch 则按宿主 cli-detector + ACP profile 自动组装
+    const policyRuntimes = new Set<string>()
+    const policy = this.options.agentInteraction
+    if (policy) {
+      for (const rt of Object.keys(policy.runtimeBackends ?? {})) {
+        if (this.resolveSessionBackendForRuntime(rt) === 'agent-interaction-ts') policyRuntimes.add(rt)
+      }
+      if (policy.defaultBackend === 'agent-interaction-ts') {
+        for (const rt of Object.keys(ACP_LAUNCH_PROFILES)) policyRuntimes.add(rt)
+      }
+    }
+    const defaultLaunches: Record<string, unknown> = {}
+    for (const rt of policyRuntimes) {
+      if (rt === 'cli_codex' || rt === 'cli_zcode') continue
+      if (!(rt in ACP_LAUNCH_PROFILES)) continue
+      const resolved = resolveCliCommand(rt as Parameters<typeof resolveCliCommand>[0])
+      if (resolved) {
+        defaultLaunches[rt] = {
+          executable: resolved.executable,
+          args: [...resolved.prefixArgs, ...ACP_LAUNCH_PROFILES[rt as keyof typeof ACP_LAUNCH_PROFILES].extraArgs],
+          envPolicy: 'inherit'
+        }
+      }
+    }
+    if (Object.keys(defaultLaunches).length > 0) {
+      let callerLaunches: Record<string, unknown> = {}
+      if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
+        try { callerLaunches = JSON.parse(extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) as Record<string, unknown> } catch { callerLaunches = {} }
+      }
+      extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON = JSON.stringify({ ...defaultLaunches, ...callerLaunches })
+    }
+
+    this.agentInteractionRuntimeHost = new AgentInteractionRuntimeHost({
+      processManagerOptions: {
+        ...explicitPmOptions,
+        ...(codexExecutable ? { codexExecutable } : {}),
+        extraEnv
+      },
+      onMcpHandshake: (mcpSessionId) => this.adeMcp.readClientHandshake(mcpSessionId)
+    })
+    return this.agentInteractionRuntimeHost
+  }
+
+  private buildAgentInteractionHandle(
+    input: { runtimeId: SessionDriverRuntime; mcpSessionId: string; workDir: string; logPath: string },
+    driverOptions: Record<string, unknown>
+  ): AgentSessionHandle {
+    if (input.runtimeId === 'cli_zcode') {
+      throw new Error('cli_zcode 尚未迁入 agent-interaction-ts，不能选择 agent-interaction-ts backend')
+    }
+    const isCodex = input.runtimeId === 'cli_codex'
+    const hostMcpServer = (driverOptions.hostMcpServer as CodexAppServerSessionOptions['hostMcpServer']) ?? null
+    const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
+    const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
+    const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const hostPromise = this.getAgentInteractionHost().createDriver({
+      hostSessionId: protocolSessionId,
+      generation: `g_${randomUUID().slice(0, 8)}`,
+      workDir: input.workDir,
+      runtimeId: input.runtimeId,
+      adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
+      modelOverride: (driverOptions.modelOverride as string | null | undefined) ?? null,
+      effort: (driverOptions.effort as string | null | undefined) ?? null,
+      resumeSessionId: (driverOptions.resumeSessionId as string | null | undefined) ?? null,
+      sessionPersistence: (driverOptions.sessionPersistence as 'ephemeral' | 'persistent' | undefined) ?? 'ephemeral',
+      ...(isCodex && hostMcpServer ? { hostMcpServer } : {}),
+      ...(!isCodex && mcpServers ? { mcpServers } : {}),
+      mcpSessionId: input.mcpSessionId,
+      structuredOutput: isCodex,
+      onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
+      onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined
+    })
+    // 防止句柄在 start 前被丢弃时产生 unhandled rejection；driver.start 内仍原样抛给调用方
+    hostPromise.catch(() => undefined)
+    return new LazyAgentInteractionSessionHandle(input.runtimeId, hostPromise, {
+      structuredOutput: isCodex,
+      hostMcpConfigured
+    })
   }
 
   /**
@@ -3457,11 +3584,18 @@ export class AgentSessionService {
    * 影响原生会话行为的配置摘要（是否注入 ADE MCP 及其工具面）。验证记录按它落库，
    * 任一项变化都视为未验证，需要重新握手。
    */
+  private resolveSessionBackendForRuntime(runtimeId: string): 'legacy' | 'agent-interaction-ts' {
+    const policy = this.options.agentInteraction
+    if (!policy) return 'legacy'
+    return policy.runtimeBackends?.[runtimeId] ?? policy.defaultBackend ?? 'legacy'
+  }
+
   sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null {
     if (isSessionDriverRuntime(runtimeId)) {
+      const backend = this.resolveSessionBackendForRuntime(runtimeId)
       return {
         runtime: runtimeId,
-        adapterVersion: sessionAdapterVersion(runtimeId),
+        adapterVersion: sessionAdapterVersion(runtimeId, backend),
         os: process.platform,
         configDigest: sessionAdapterConfigDigest({
           mcpToolNames: this.hostToolsSupported(runtimeId)
@@ -3479,6 +3613,7 @@ export class AgentSessionService {
                   ...(this.workflowToolsRegistered() ? ADE_BOT_WORKFLOW_TOOL_NAMES : [])
                 ]
               : null,
+          ...(backend === 'agent-interaction-ts' ? { backend } : {}),
           ...(runtimeId === 'cli_zcode'
             ? { cliResume: { kind: 'cli-resume-handshake/v1', modelSelection: this.cliResumeModelSelection() } }
             : {})

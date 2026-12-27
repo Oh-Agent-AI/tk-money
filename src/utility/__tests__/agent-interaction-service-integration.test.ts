@@ -1,0 +1,334 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { AdeStore } from '../db/store'
+import { AgentSessionService } from '../agent-session/service'
+import type { SessionDriverOptions } from '../agent-session/driver-factory'
+import { sessionAdapterVersion } from '../agent-session/driver-factory'
+import {
+  ensureSessionAdapterVerified,
+  freshSessionAdapterVerification
+} from '../agent-session/session-adapter-verification'
+import {
+  loadAgentInteractionLock,
+  verifyLockFileIntegrity
+} from '../agent-interaction/process-manager'
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
+import { createSharedFakeCodex, readFakeLog } from './helpers/shared-fake-codex-app-server'
+
+function findRepoRoot(): string {
+  let dir = process.cwd()
+  for (let i = 0; i < 6; i += 1) {
+    if (existsSync(join(dir, 'packaging', 'agent-interaction-lock.json'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return process.cwd()
+}
+
+function resolveLockedSidecarEntry(): string | null {
+  const repoRoot = findRepoRoot()
+  const lock = loadAgentInteractionLock(join(repoRoot, 'packaging', 'agent-interaction-lock.json'))
+  const expected = lock.artifacts[lock.entryFile]
+  if (!expected) return null
+  const candidates: string[] = []
+  if (process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY) {
+    candidates.push(process.env.TK_MONEY_AGENT_INTERACTION_TS_ENTRY)
+  }
+  let dir = repoRoot
+  for (let i = 0; i < 4; i += 1) {
+    candidates.push(join(dir, 'agent-interaction-engine', 'ts', 'dist', lock.entryFile))
+    dir = dirname(dir)
+  }
+  for (const candidate of candidates) {
+    try {
+      verifyLockFileIntegrity(candidate, expected)
+      return candidate
+    } catch { /* try next */ }
+  }
+  return null
+}
+
+const SIDECAR_ENTRY = resolveLockedSidecarEntry()
+
+const tempDirs: string[] = []
+const cleanups: Array<() => Promise<void> | void> = []
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    try { await fn() } catch { /* ignore */ }
+  }
+  for (const d of tempDirs.splice(0)) {
+    try { rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch { /* ignore */ }
+  }
+})
+
+function makeTempDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(d)
+  return d
+}
+
+/** Fake ACP agent that really calls host ADE MCP HTTP initialize + tools/list on session/new, and tools/call on prompt. */
+function writeMcpConnectedFakeAcp(dir: string): string {
+  const script = join(dir, 'fake-acp-mcp-connected.mjs')
+  writeFileSync(script, `
+import readline from 'node:readline'
+import fs from 'node:fs'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
+const logFile = process.env.TEST_MCP_WIRE_LOG || ''
+let counter = 0
+async function mcpRequest(server, method, params, id) {
+  const headers = { 'Content-Type': 'application/json', ...Object.fromEntries((server.headers || []).map((h) => [h.name, h.value])) }
+  const res = await fetch(server.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', ...(id !== undefined ? { id } : {}), method, params }) })
+  const text = await res.text()
+  let body = null
+  try { body = text ? JSON.parse(text) : null } catch { body = { raw: text } }
+  return { status: res.status, body }
+}
+async function mcpConnect(servers) {
+  const server = Array.isArray(servers) ? servers.find((s) => s.type === 'http') : null
+  if (!server) return null
+  const init = await mcpRequest(server, 'initialize', { protocolVersion: '2024-11-05' }, 11)
+  await mcpRequest(server, 'notifications/initialized', undefined)
+  const list = await mcpRequest(server, 'tools/list', {}, 12)
+  const toolNames = list.body?.result?.tools?.map((t) => t.name) || []
+  if (logFile) fs.appendFileSync(logFile, JSON.stringify({ kind: 'mcp', status: list.status, toolsCount: toolNames.length }) + '\\n')
+  return server
+}
+let chain = Promise.resolve()
+rl.on('line', (line) => {
+  chain = chain.then(async () => {
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } })
+    } else if (msg.method === 'session/new') {
+      const server = await mcpConnect(msg.params?.mcpServers)
+      counter += 1
+      globalThis.__mcpServer = server
+      send({ id: msg.id, result: { sessionId: 'native-acp-' + counter, configOptions: [] } })
+    } else if (msg.method === 'session/resume') {
+      send({ id: msg.id, result: { configOptions: [] } })
+    } else if (msg.method === 'session/prompt') {
+      const server = globalThis.__mcpServer
+      let marker = 'NO_MCP_SERVER'
+      if (server) {
+        const call = await mcpRequest(server, 'tools/call', { name: 'ade_work_order_read', arguments: {} }, 13)
+        marker = call.status === 200 && !call.body?.error ? 'MCP_TOOL_CALL_OK' : 'MCP_TOOL_CALL_FAILED_' + call.status
+        if (logFile) fs.appendFileSync(logFile, JSON.stringify({ kind: 'tool_call', status: call.status, hasResult: Boolean(call.body?.result) }) + '\\n')
+      }
+      send({ method: 'session/update', params: { sessionId: msg.params?.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: marker } } } })
+      send({ id: msg.id, result: { stopReason: 'end_turn' } })
+    } else if (msg.method === 'session/close') {
+      send({ id: msg.id, result: {} })
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} })
+    }
+  }).catch(() => {})
+})
+`, 'utf-8')
+  return script
+}
+
+describe('T2-a AgentSessionService × AIE sidecar integration (default stays legacy, sidecar opt-in verified)', () => {
+  it('default fingerprint remains byte-identical to legacy, and options.createSession mock wins over sidecar policy', async () => {
+    const dir = makeTempDir('t2a-default-')
+    const store = new AdeStore(':memory:')
+    let mockCalls = 0
+    const fakeHandle = {
+      capabilities: { streams: true, structuredOutput: false },
+      sessionId: 'mock-native',
+      isClosed: false,
+      start: async () => ({ sessionId: 'mock-native' }),
+      prompt: async () => ({ stopReason: 'end_turn', text: 'mocked' }),
+      close: () => undefined,
+      waitForExit: async () => undefined
+    }
+    const service = new AgentSessionService(store, {
+      dataDir: dir,
+      createSession: (_opts: SessionDriverOptions) => {
+        mockCalls += 1
+        return fakeHandle as never
+      },
+      // 即便策略写了 sidecar，显式 createSession 注入也必须优先（保护全量测试隔离）
+      agentInteraction: { runtimeBackends: { cli_codex: 'agent-interaction-ts' } }
+    })
+    try {
+      const defaultService = new AgentSessionService(store, { dataDir: dir, createSession: () => fakeHandle as never })
+      const legacyOnly = new AgentSessionService(store, { dataDir: dir, createSession: () => fakeHandle as never })
+      expect(defaultService.sessionAdapterFingerprint('cli_codex')).toEqual(legacyOnly.sessionAdapterFingerprint('cli_codex'))
+      expect(defaultService.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(sessionAdapterVersion('cli_codex'))
+      // 显式配置 sidecar policy 时指纹变为 sidecar 指纹，但 createSession mock 注入仍优先于真正 sidecar 进程
+      expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+      defaultService.closeAll()
+      legacyOnly.closeAll()
+      expect(mockCalls).toBe(0)
+
+      // 实际构建一次驱动验证 mock 被调用且不会走 sidecar
+      const project = store.createProject({ name: 'mock 优先项目', category: 'SaaS', projectDir: dir } as Parameters<AdeStore['createProject']>[0])
+      const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_codex' })
+      expect(mockCalls).toBe(1)
+      service.close(session.id)
+    } finally {
+      service.closeAll()
+      store.close()
+    }
+  }, 20_000)
+
+  it.runIf(Boolean(SIDECAR_ENTRY))(
+    'cli_codex sidecar business sessions pass verifyAdapter, persist verified record under isolated fingerprint, and never borrow legacy fingerprint',
+    async (ctx) => {
+      if (!SIDECAR_ENTRY) return ctx.skip()
+      const dir = makeTempDir('t2a-codex-')
+      const workDir = join(dir, 'work')
+      mkdirSync(workDir, { recursive: true })
+      const fakeCodex = createSharedFakeCodex(join(dir, 'fake-codex'), {})
+
+      const store = new AdeStore(':memory:')
+      store.updateAppSettings({ agentAutoName: false })
+      const sidecarService = new AgentSessionService(store, {
+        dataDir: dir,
+        mcpEnabled: true,
+        agentInteraction: {
+          runtimeBackends: { cli_codex: 'agent-interaction-ts' },
+          processManagerOptions: {
+            entryPath: SIDECAR_ENTRY,
+            enforceHashForEntryPath: true,
+            codexExecutable: fakeCodex,
+            allowEnvOverride: false
+          }
+        }
+      })
+      const legacyService = new AgentSessionService(store, { dataDir: dir, createSession: () => ({} as never) })
+
+      try {
+        const sidecarFp = sidecarService.sessionAdapterFingerprint('cli_codex')!
+        const legacyFp = legacyService.sessionAdapterFingerprint('cli_codex')!
+        expect(sidecarFp.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+        expect(sidecarFp.adapterVersion).not.toBe(legacyFp.adapterVersion)
+        expect(sidecarFp.configDigest).not.toBe(legacyFp.configDigest)
+
+        // 真 verifyAdapter：驱动构造与业务完全一致（真实签发宿主 MCP token），走真实 0.6.0 sidecar
+        const probe = await sidecarService.verifyAdapter('cli_codex', { timeoutMs: 20_000 })
+        expect(probe).toMatchObject({
+          ok: true,
+          outcome: 'verified',
+          adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
+          mcpAttached: true,
+          hostMcpStatus: 'ready',
+          started: true,
+          closed: true,
+          processExited: true
+        })
+
+        // 写宿主验证记录并核对跨 backend 隔离
+        const verification = await ensureSessionAdapterVerified({
+          service: sidecarService,
+          store,
+          runtimeId: 'cli_codex',
+          force: true
+        })
+        expect(verification.result).toBe('verified')
+        const foundSidecar = freshSessionAdapterVerification(store, sidecarFp, Date.now())
+        expect(foundSidecar?.result).toBe('verified')
+        expect(freshSessionAdapterVerification(store, legacyFp, Date.now())).toBeNull()
+
+        // 真实业务会话 open + send + closeSession 走 AIE sidecar（假引擎日志核对 turn/start 确实到达）
+        const project = store.createProject({ name: 'AIE Codex 业务会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
+        const session = await sidecarService.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_codex', surface: 'panel' })
+        expect(session.status).toBe('active')
+        expect(sidecarService.hostToolsAttached(session.id)).toBe(true)
+
+        const sent = await sidecarService.send(session.id, 'hello-sidecar-business')
+        expect(sent.text).toContain('REPLY:')
+        expect(sent.text).toContain('hello-sidecar-business')
+        expect(countTurnStarts(fakeCodex)).toBe(1)
+
+        await sidecarService.closeSession(session.id, { timeoutMs: 6_000 })
+      } finally {
+        await sidecarService.closeAllAndWait(6_000)
+        legacyService.closeAll()
+        store.close()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(Boolean(SIDECAR_ENTRY))(
+    'ACP cli_agy sidecar sessions pass real host MCP HTTP handshake via host/mcp/handshake bridge and invoke a real host MCP tool',
+    async (ctx) => {
+      if (!SIDECAR_ENTRY) return ctx.skip()
+      const dir = makeTempDir('t2a-ag-c-')
+      const workDir = join(dir, 'work')
+      mkdirSync(workDir, { recursive: true })
+      const fakeAcpScript = writeMcpConnectedFakeAcp(dir)
+      const mcpLog = join(dir, 'mcp-wire-log.jsonl')
+
+      const store = new AdeStore(':memory:')
+      store.updateAppSettings({ agentAutoName: false })
+      const service = new AgentSessionService(store, {
+        dataDir: dir,
+        mcpEnabled: true,
+        agentInteraction: {
+          runtimeBackends: { cli_agy: 'agent-interaction-ts' },
+          processManagerOptions: {
+            entryPath: SIDECAR_ENTRY,
+            enforceHashForEntryPath: true,
+            allowEnvOverride: false,
+            extraEnv: {
+              AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({
+                cli_agy: {
+                  executable: process.execPath,
+                  args: [fakeAcpScript, 'acp'],
+                  env: { TEST_MCP_WIRE_LOG: mcpLog },
+                  envPolicy: 'isolated'
+                }
+              })
+            }
+          }
+        }
+      })
+
+      try {
+        const probe = await service.verifyAdapter('cli_agy', { timeoutMs: 25_000 })
+        expect(probe).toMatchObject({
+          ok: true,
+          outcome: 'verified',
+          runtimeId: 'cli_agy',
+          mcpAttached: true,
+          hostMcpStatus: 'ready',
+          closed: true,
+          processExited: true
+        })
+
+        const project = store.createProject({ name: 'AIE ACP 真 MCP 会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
+        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_agy', surface: 'panel' })
+        expect(session.status).toBe('active')
+        expect(service.hostToolsAttached(session.id)).toBe(true)
+
+        // 发一轮提示词：假 Agent 在 prompt 内用宿主签发的 token 真实调用宿主 MCP tools/call（ade_work_order_read）
+        const sent = await service.send(session.id, '触发真实 MCP 工具调用')
+        expect(sent.text).toContain('MCP_TOOL_CALL_OK')
+
+        const toolLogText = readFileSync(mcpLog, 'utf8')
+        const toolCalls = toolLogText.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { kind: string; hasResult?: boolean })
+        expect(toolCalls.some((e) => e.kind === 'tool_call' && e.hasResult === true)).toBe(true)
+
+        await service.closeSession(session.id, { timeoutMs: 8_000 })
+      } finally {
+        await service.closeAllAndWait(8_000)
+        store.close()
+      }
+    },
+    60_000
+  )
+})
+
+function countTurnStarts(_dir: string): number {
+  // createSharedFakeCodex 的目录为 join(fakeRoot, 'fake-codex') 时日志位于该目录 requests.jsonl；_dir 传 fake script 路径时取 dirname
+  const dir = _dir.endsWith('.cjs') ? dirname(_dir) : _dir
+  return readFakeLog(dir).filter((e) => e.kind === 'req' && e.method === 'turn/start').length
+}

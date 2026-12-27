@@ -1,3 +1,4 @@
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION as AIE_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import {
   DshAcpSession,
   DSH_ACP_SESSION_ADAPTER_VERSION,
@@ -97,7 +98,14 @@ export function createSessionDriver(
  * recorded fingerprint and the driver that will actually run stay the same
  * contract; bump the driver constant when its behavior changes.
  */
-export function sessionAdapterVersion(runtimeId: SessionDriverRuntime): string {
+export function sessionAdapterVersion(
+  runtimeId: SessionDriverRuntime,
+  backend: 'legacy' | 'agent-interaction-ts' = 'legacy'
+): string {
+  if (backend === 'agent-interaction-ts') {
+    // 独立字符串，旧 legacy verified 观测记录不会跨 backend 借用到 sidecar（迁移规格 §13）
+    return AIE_ADAPTER_VERSION
+  }
   const driverKind = RUNTIME_DESCRIPTORS[runtimeId].driverKind
   if (driverKind === 'codex_app_server') return CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
   if (driverKind === 'zcode_app_server') return ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
