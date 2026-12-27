@@ -17,6 +17,7 @@ import {
 import { addObligationLink, ensureObligationForSourceMessage } from '../db/manager-obligations'
 import { updateManagerSettings } from '../db/manager-policy'
 import { ConversationMessageReader } from '../chat/conversation-message-reader'
+import type { ProjectorContext, TeamMessageFact } from '../chat/chat-message-projector'
 
 const stores: AdeStore[] = []
 const dirs: string[] = []
@@ -357,5 +358,98 @@ describe('ConversationMessageReader 展示分层集成 (CP-1/CP-2)', () => {
     const serialized = JSON.stringify(viewerPage.items)
     expect(serialized).not.toContain('PRIVATE_SECRET_FULL_BODY')
     expect(viewerPage.items.some((item) => item.source.id === secretBot.id)).toBe(false)
+  })
+})
+
+describe('预算恢复与投影异常回退 (§14 / AC-06 真机发现修复)', () => {
+  it('旧未 acted 的费用 needs_you 卡在新授权后不持续阻断；授权后新建的待审批卡仍触发阻断', async () => {
+    const { store, projectId, reader } = setup()
+    const { confirmCostAuthorization, revokeCostAuthorization } = await import('../db/cost-authorization')
+    const { setProductionBudget } = await import('../db/actual-costs')
+
+    revokeCostAuthorization(store, projectId, '测试撤销')
+    const oldCard = store.createBotMessage({
+      projectId,
+      role: 'bot',
+      kind: 'needs_you',
+      text: 'Manager 事件处理已暂停，需要你处理。原因：MANAGER_COST_NOT_AUTHORIZED: [COST_AUTHORIZATION_REVOKED]',
+      audience: 'team',
+      conversationKey: `group:${projectId}`
+    })
+    store.db.prepare('UPDATE bot_messages SET created_at = ? WHERE id = ?')
+      .run('2026-12-20T00:00:00.000Z', oldCard.id)
+    projectBotMessagesToTeam(store, projectId, [oldCard])
+
+    const blocked = reader.read(groupRef(projectId), { limit: 50 })
+    expect(blocked.budgetAttention?.state).toBe('action_required')
+    if (blocked.budgetAttention?.state === 'action_required') {
+      expect(blocked.budgetAttention.approvalId).toBe(oldCard.id)
+    }
+
+    confirmCostAuthorization(store, {
+      projectId,
+      billingMode: 'subscription',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0,
+      currency: 'USD',
+      subscriptionSource: '测试订阅',
+      subscriptionDailyCallLimit: null,
+      note: '恢复授权'
+    })
+    setProductionBudget(store, { projectId, dailyUsd: 100, monthlyUsd: 1000 })
+
+    const cleared = reader.read(groupRef(projectId), { limit: 50 })
+    expect(cleared.budgetAttention?.state).toBe('none')
+    const actedRow = store.db.prepare('SELECT acted_at FROM bot_messages WHERE id = ?').get(oldCard.id) as { acted_at: string | null }
+    expect(actedRow.acted_at).toBeNull()
+
+    const newerCard = store.createBotMessage({
+      projectId,
+      role: 'bot',
+      kind: 'needs_you',
+      text: '新增付费动作待确认：MANAGER_COST_NOT_AUTHORIZED 需要授权',
+      audience: 'team',
+      conversationKey: `group:${projectId}`
+    })
+    store.db.prepare('UPDATE bot_messages SET created_at = ? WHERE id = ?')
+      .run('2099-01-01T00:00:00.000Z', newerCard.id)
+    projectBotMessagesToTeam(store, projectId, [newerCard])
+    const afterNew = reader.read(groupRef(projectId), { limit: 50 })
+    expect(afterNew.budgetAttention?.state).toBe('action_required')
+    if (afterNew.budgetAttention?.state === 'action_required') {
+      expect(afterNew.budgetAttention.approvalId).toBe(newerCard.id)
+    }
+  })
+
+  it('单条投影抛错时回退该条原始可见文本，其余时间线完整保留并记录脱敏告警', async () => {
+    const { store, projectId, userId, reader: baseReader } = setup()
+    void baseReader
+    const { ChatMessageProjector } = await import('../chat/chat-message-projector')
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    class ThrowOnceProjector extends ChatMessageProjector {
+      override projectTeamMessage(fact: TeamMessageFact, ctx: ProjectorContext) {
+        if (fact.body?.includes('BAD_ROW')) throw new Error('simulated projection crash token=tok_should_be_redacted_123')
+        return super.projectTeamMessage(fact, ctx)
+      }
+    }
+    const reader = new ConversationMessageReader(store, new ThrowOnceProjector())
+    sendTeamMessage(store, {
+      send: { projectId, clientRequestId: 'ok-1', operationKind: 'message', text: '正常消息正文', mentionIds: [], requestReply: false, audience: 'team' },
+      authorMemberId: userId
+    })
+    const bad = sendTeamMessage(store, {
+      send: { projectId, clientRequestId: 'bad-1', operationKind: 'message', text: 'BAD_ROW 原始可见内容保留', mentionIds: [], requestReply: false, audience: 'team' },
+      authorMemberId: userId
+    })
+
+    const page = reader.read(groupRef(projectId), { limit: 50 })
+    const ids = page.items.map((m) => m.id)
+    expect(ids).toContain(bad.messageId)
+    const badItem = page.items.find((m) => m.id === bad.messageId)!
+    expect(badItem.blocks).toEqual([{ kind: 'text', text: 'BAD_ROW 原始可见内容保留', format: 'plain' }])
+    expect(page.items.some((m) => m.blocks.some((b) => b.kind === 'text' && b.text === '正常消息正文'))).toBe(true)
+    expect(warnSpy).toHaveBeenCalled()
+    const warnText = warnSpy.mock.calls.map((c) => String(c[0])).join(' ')
+    expect(warnText).not.toContain('tok_should_be_redacted_123')
   })
 })

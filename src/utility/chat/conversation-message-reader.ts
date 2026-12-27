@@ -37,6 +37,7 @@ import { parseMessageAudience } from '../../shared/orchestrator-audience'
 import { parseWorkBrief } from '../../shared/work-brief'
 import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { redactFailureDetail } from '../../shared/chat/engine-failure-copy'
 import {
   attachPresentationAnchors,
   applyDeliveryDeduplication,
@@ -215,6 +216,10 @@ function decodePart(value: string): string {
   }
 }
 
+function padSeqLocal(seq: number): string {
+  return String(seq).padStart(12, '0')
+}
+
 function numericCursorParts(cursor: string | null | undefined): { mode: 'before' | 'after'; value: number } | null {
   if (cursor == null || cursor === '') return null
   if (cursor.startsWith('before:')) {
@@ -318,14 +323,23 @@ export class ConversationMessageReader {
     items: readonly ChatMessage[]
   ): import('../../shared/chat/contracts').ConversationBudgetAttention {
     const project = this.store.getProject(env.projectId)
+    const budgetConfirmed = Boolean(project?.productionBudgetConfirmed)
     const projectRow = this.store.db
       .prepare('SELECT updated_at FROM projects WHERE id = ?')
       .get(env.projectId) as { updated_at?: string } | undefined
     const costAuth = getCostAuthorization(this.store, env.projectId)
 
-    const pendingRow = this.store.db
+    const authTimes = [
+      budgetConfirmed ? String(projectRow?.updated_at ?? '') : '',
+      costAuth.updatedAt || costAuth.decidedAt || ''
+    ].filter(Boolean).sort()
+    const lastAuthorizedAt = authTimes.length > 0 ? authTimes[authTimes.length - 1]! : null
+
+    // 撤销/待确认费用授权时留下的 needs_you 卡不会在重新授权后被宿主自动标 acted_at；
+    // 已被更新的有效授权（时间晚于卡片创建时间）覆盖的旧卡不再算未决阻断，新产生的待审批费用动作仍算。
+    const pendingRows = this.store.db
       .prepare(`
-        SELECT bm.id AS id
+        SELECT bm.id AS id, bm.created_at AS created_at
           FROM team_messages tm
           INNER JOIN bot_messages bm ON bm.id = tm.source_id
          WHERE tm.project_id = ? AND tm.source_kind = 'bot_message'
@@ -333,9 +347,14 @@ export class ConversationMessageReader {
            AND (bm.text LIKE '%MANAGER_COST_NOT_AUTHORIZED%'
              OR bm.text LIKE '%COST_AUTHORIZATION_REVOKED%'
              OR bm.text LIKE '%SCHEDULER_COST_NOT_AUTHORIZED%')
-         ORDER BY tm.seq DESC LIMIT 1
+         ORDER BY tm.seq DESC LIMIT 5
       `)
-      .get(env.projectId) as { id?: string } | undefined
+      .all(env.projectId) as Array<{ id?: string; created_at?: string }>
+    const unresolvedPending = pendingRows.find((row) =>
+      costAuth.status !== 'active' ||
+      !lastAuthorizedAt ||
+      String(row.created_at ?? '') > lastAuthorizedAt
+    )
 
     const recentManagerRows = this.store.db
       .prepare(`
@@ -355,19 +374,13 @@ export class ConversationMessageReader {
           (block) => block.kind === 'failure_notice' && isCostGateBlockText(block.failure.detail ?? '')
         )
     )
-
-    const authTimes = [
-      project?.productionBudgetConfirmed ? String(projectRow?.updated_at ?? '') : '',
-      costAuth.updatedAt || costAuth.decidedAt || ''
-    ].filter(Boolean).sort()
-    const lastAuthorizedAt = authTimes.length > 0 ? authTimes[authTimes.length - 1]! : null
     const latestCostBlockedAt = blockedRow?.created_at
       ? String(blockedRow.created_at)
       : visibleCostFailure?.createdAt ?? null
 
     return resolveBudgetAttention({
-      budgetConfirmed: Boolean(project?.productionBudgetConfirmed),
-      pendingCostApprovalId: pendingRow?.id ? String(pendingRow.id) : null,
+      budgetConfirmed,
+      pendingCostApprovalId: unresolvedPending?.id ? String(unresolvedPending.id) : null,
       latestCostBlockedAt,
       lastAuthorizedAt
     })
@@ -979,7 +992,45 @@ export class ConversationMessageReader {
       managerMemberId: env.managerMemberId,
       teamFailureByMessageId: contextFailureMap
     }
-    const items = teamFacts.map((fact) => this.projector.projectTeamMessage(fact, context))
+    const items = teamFacts.map((fact) => {
+      try {
+        return this.projector.projectTeamMessage(fact, context)
+      } catch (error) {
+        const reason = redactFailureDetail(String((error as Error)?.message ?? error), 200)
+        console.warn(`[chat-projector] 单条团队消息投影异常已回退原文 id=${fact.id} reason=${reason}`)
+        const originalBot = fact.sourceKind === 'bot_message' && fact.sourceId
+          ? linkedBotMessages[fact.sourceId]
+          : undefined
+        const fallbackText = fact.body ?? originalBot?.text ?? ''
+        const snapshotKind = fact.authorKindSnapshot
+        const fallbackAuthor: ChatMessage['author'] =
+          snapshotKind === 'user'
+            ? { kind: 'user', memberId: fact.authorMemberId, displayName: '用户', canInspectProfile: false }
+            : snapshotKind === 'manager'
+              ? { kind: 'manager', memberId: fact.authorMemberId, displayName: '管家', canInspectProfile: false }
+              : snapshotKind === 'agent'
+                ? { kind: 'agent', memberId: fact.authorMemberId, displayName: '成员', canInspectProfile: false }
+                : { kind: 'system', displayName: '系统' }
+        return {
+          id: fact.id,
+          projectId: env.projectId,
+          conversationId,
+          seq: fact.seq,
+          orderKey: `${fact.createdAt}|seq:${padSeqLocal(fact.seq)}|${fact.id}`,
+          revision: fact.revision,
+          author: fallbackAuthor,
+          createdAt: fact.createdAt,
+          replyToId: fact.replyToId,
+          audience: fact.audience,
+          quotedRef: null,
+          mentionIds: [...fact.mentionIds],
+          taskId: fact.taskId,
+          runId: fact.runId,
+          blocks: [{ kind: 'text' as const, text: fallbackText || '（该条消息原记录暂不可见）', format: 'plain' as const }],
+          source: { kind: 'team_message' as const, id: fact.id }
+        }
+      }
+    })
     attachPresentationAnchors(items, hintByItemId, batchFacts)
     applyDeliveryDeduplication(items)
     return { items, linkedBotMessages, linkedHandoffs, quotes, unlinkedSummaries }
