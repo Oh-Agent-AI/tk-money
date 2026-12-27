@@ -778,6 +778,10 @@ function handle(message) {
     send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'turn-app' } });
     return;
   }
+  if (message.method === 'session/setModel' || message.method === 'session/setThoughtLevel') {
+    send({ id: message.id, result: {} });
+    return;
+  }
   if (message.method === 'session/messages') {
     send({ id: message.id, result: { messages: [{ role: 'assistant', content: [{
       type: 'text', text: '{"hook":"app-server hook","score":93,"echoPromptSnippet":"ok"}'

@@ -158,6 +158,23 @@ interface BotTurnToolLedger {
   consecutiveRejects: Map<string, number>
 }
 
+/** 宿主 MCP 服务观测到的客户端握手事实（只记方法与工具名，不记参数、token 或 URL） */
+export interface AdeMcpClientHandshake {
+  initializeSeen: boolean
+  initializedNotificationSeen: boolean
+  toolsListSeen: boolean
+  initializeAt: string | null
+  initializedNotificationAt: string | null
+  toolsListAt: string | null
+  toolNamesCount: number | null
+  lastToolNames: string[] | null
+  lastSeenAt: string | null
+  methods: string[]
+}
+
+const MAX_CLIENT_HANDSHAKE_METHODS = 32
+const MAX_TRACKED_CLIENT_HANDSHAKES = 1_000
+
 interface McpToolResult {
   content: Array<{ type: 'text'; text: string }>
   isError?: boolean
@@ -240,6 +257,8 @@ export class AdeMcpHost {
   private readonly getWorkflowBotToolsRegistered: () => boolean
   /** sessionId → 当前回合的工具调用记账（spec 管家动作化 §5.3）；关闭/停止/吊销时清掉 */
   private readonly botTurnToolLedgers = new Map<string, BotTurnToolLedger>()
+  /** sessionId（凭据绑定的宿主会话 id）→ 客户端真实发起的 MCP 握手事实 */
+  private readonly clientHandshakes = new Map<string, AdeMcpClientHandshake>()
   private server: Server | null = null
   private port: number | null = null
   private starting: Promise<number> | null = null
@@ -286,6 +305,8 @@ export class AdeMcpHost {
   /** Issue (or rotate) the host MCP config for a session; used on new and resume. */
   async issueSessionConfig(sessionId: string): Promise<AcpMcpHttpServer> {
     const port = await this.ensureStarted()
+    // 重签凭据对应一次新的驱动构建；上一进程的握手事实不能替新会话作证
+    this.clientHandshakes.delete(sessionId)
     const issued = this.credentials.issue(sessionId, this.tokenTtlMs, this.now())
     return buildAdeMcpHttpServerConfig({ port, token: issued.token })
   }
@@ -294,7 +315,65 @@ export class AdeMcpHost {
     this.leaseRegistry.clearSession(sessionId)
     this.revokeBrowserGrants(sessionId)
     this.botTurnToolLedgers.delete(sessionId)
+    this.clientHandshakes.delete(sessionId)
     return this.credentials.revokeSession(sessionId)
+  }
+
+  /** 记录已通过 Bearer 鉴权的客户端 MCP 方法名；只存方法名与工具名计数，不存参数或凭据 */
+  recordMcpClientProgress(sessionId: string, method: string, toolNames?: readonly string[]): void {
+    if (!sessionId || !method) return
+    const nowIso = new Date(this.now()).toISOString()
+    let entry = this.clientHandshakes.get(sessionId)
+    if (!entry) {
+      if (this.clientHandshakes.size >= MAX_TRACKED_CLIENT_HANDSHAKES) {
+        const oldest = this.clientHandshakes.keys().next().value
+        if (typeof oldest === 'string') this.clientHandshakes.delete(oldest)
+      }
+      entry = {
+        initializeSeen: false,
+        initializedNotificationSeen: false,
+        toolsListSeen: false,
+        initializeAt: null,
+        initializedNotificationAt: null,
+        toolsListAt: null,
+        toolNamesCount: null,
+        lastToolNames: null,
+        lastSeenAt: null,
+        methods: []
+      }
+      this.clientHandshakes.set(sessionId, entry)
+    }
+    this.clientHandshakes.delete(sessionId)
+    this.clientHandshakes.set(sessionId, entry)
+    entry.lastSeenAt = nowIso
+    entry.methods.push(method)
+    if (entry.methods.length > MAX_CLIENT_HANDSHAKE_METHODS) entry.methods.shift()
+    if (method === 'initialize') {
+      entry.initializeSeen = true
+      entry.initializeAt ??= nowIso
+    } else if (method === 'notifications/initialized') {
+      entry.initializedNotificationSeen = true
+      entry.initializedNotificationAt ??= nowIso
+    } else if (method === 'tools/list' && toolNames) {
+      entry.toolsListSeen = true
+      entry.toolsListAt = entry.toolsListAt ?? nowIso
+      entry.toolNamesCount = toolNames.length
+      entry.lastToolNames = [...toolNames]
+    }
+  }
+
+  readClientHandshake(sessionId: string): AdeMcpClientHandshake | null {
+    const entry = this.clientHandshakes.get(sessionId)
+    if (!entry) return null
+    return {
+      ...entry,
+      lastToolNames: entry.lastToolNames ? [...entry.lastToolNames] : null,
+      methods: [...entry.methods]
+    }
+  }
+
+  readMcpClientHandshake(sessionId: string): AdeMcpClientHandshake | null {
+    return this.readClientHandshake(sessionId)
   }
 
   /**
@@ -334,6 +413,7 @@ export class AdeMcpHost {
     }
     this.leaseRegistry.clearAll()
     this.botTurnToolLedgers.clear()
+    this.clientHandshakes.clear()
     const server = this.server
     this.server = null
     this.port = null
@@ -500,11 +580,13 @@ export class AdeMcpHost {
     }
     if (!hasId || method.startsWith('notifications/')) {
       // Notifications (including notifications/initialized) have no response.
+      this.recordMcpClientProgress(sessionId, method)
       return null
     }
     try {
       switch (method) {
         case 'initialize': {
+          this.recordMcpClientProgress(sessionId, method)
           const params = asRecord(request.params) ?? {}
           const protocolVersion =
             typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
@@ -522,18 +604,21 @@ export class AdeMcpHost {
         }
         case 'ping':
           return { jsonrpc: '2.0', id, result: {} }
-        case 'tools/list':
+        case 'tools/list': {
+          const tools = this.visibleToolDefinitions(sessionId)
+          this.recordMcpClientProgress(sessionId, method, tools.map((tool) => tool.name))
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              tools: this.visibleToolDefinitions(sessionId).map((tool) => ({
+              tools: tools.map((tool) => ({
                 name: tool.name,
                 description: tool.description,
                 inputSchema: tool.inputSchema
               }))
             }
           }
+        }
         case 'tools/call': {
           const params = asRecord(request.params) ?? {}
           const name = optionalText(params.name)

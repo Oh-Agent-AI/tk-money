@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES } from '../mcp/bot-tools'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import {
   sessionAdapterConfigDigest,
   freshSessionAdapterVerification,
@@ -52,11 +53,20 @@ function makeService(workflowTools: () => boolean): {
   }
 }
 
-/** D4 之前的指纹口径：六个任务级工具 + 五个管家级工具。 */
+/** D4 之前的指纹口径（对照基线）：不含 Workflow、也不含后来纳入 G15 的团队工具。 */
 const legacyDigest = sessionAdapterConfigDigest({
   mcpToolNames: [
     ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
     ...ADE_BOT_TOOL_NAMES
+  ]
+})
+
+/** 开关关闭时的当前口径：含 G15 团队工具，不含四个 Workflow 工具。 */
+const toolsOffDigest = sessionAdapterConfigDigest({
+  mcpToolNames: [
+    ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+    ...ADE_BOT_TOOL_NAMES,
+    ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
   ]
 })
 
@@ -65,6 +75,7 @@ const toolsOnDigest = sessionAdapterConfigDigest({
   mcpToolNames: [
     ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
     ...ADE_BOT_TOOL_NAMES,
+    ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
     ...ADE_BOT_WORKFLOW_TOOL_NAMES
   ]
 })
@@ -88,10 +99,11 @@ function recordVerified(store: AdeStore, fingerprint: SessionAdapterFingerprint,
 }
 
 describe('05D D4 · 工具面变化后的会话适配器指纹', () => {
-  it('开关关闭：指纹与 D4 之前的口径逐字相同（configDigest 不变）', () => {
+  it('开关关闭：指纹含 Team 工具且不含四个 Workflow 工具，与 D4 之前旧口径不同', () => {
     const off = makeService(() => false)
     try {
-      expect(fingerprintOf(off.service).configDigest).toBe(legacyDigest)
+      expect(fingerprintOf(off.service).configDigest).toBe(toolsOffDigest)
+      expect(fingerprintOf(off.service).configDigest).not.toBe(legacyDigest)
       expect(fingerprintOf(off.service).configDigest).not.toBe(toolsOnDigest)
     } finally {
       off.dispose()
@@ -121,12 +133,13 @@ describe('05D D4 · 工具面变化后的会话适配器指纹', () => {
     const on = makeService(() => true)
     try {
       const onFingerprint = fingerprintOf(on.service)
-      const offFingerprint: SessionAdapterFingerprint = { ...onFingerprint, configDigest: legacyDigest }
+      const offFingerprint: SessionAdapterFingerprint = { ...onFingerprint, configDigest: toolsOffDigest }
       const now = Date.now()
 
-      // 开关关闭时的已验证记录：旧指纹下是「当前」的
+      // 开关关闭时的已验证记录：开关关闭指纹下是「当前」的，D4 前旧记录则已失效
       recordVerified(on.store, offFingerprint, new Date(now - 1_000))
-      expect(freshSessionAdapterVerification(on.store, offFingerprint, now)?.configDigest).toBe(legacyDigest)
+      expect(freshSessionAdapterVerification(on.store, offFingerprint, now)?.configDigest).toBe(toolsOffDigest)
+      expect(freshSessionAdapterVerification(on.store, { ...offFingerprint, configDigest: legacyDigest }, now)).toBeNull()
 
       // 开关打开（新指纹）：同一条记录不再匹配——REL-06 预检会判「未验证」，需要重新握手
       expect(freshSessionAdapterVerification(on.store, onFingerprint, now)).toBeNull()
@@ -138,6 +151,58 @@ describe('05D D4 · 工具面变化后的会话适配器指纹', () => {
       expect(refreshed?.result).toBe('verified')
     } finally {
       on.dispose()
+    }
+  })
+})
+
+describe('G15 · Team 工具名单进入会话适配器指纹', () => {
+  it('全部 TEAM_MCP_TOOL_DEFINITIONS 均计入 configDigest；名单顺序不影响摘要（内部排序）', () => {
+    const fx = makeService(() => false)
+    try {
+      const fp = fx.service.sessionAdapterFingerprint('cli_agy')!
+      const teamNames = TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
+      expect(teamNames).toHaveLength(5)
+      const withTeam = sessionAdapterConfigDigest({
+        mcpToolNames: [
+          ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+          ...ADE_BOT_TOOL_NAMES,
+          ...teamNames
+        ]
+      })
+      const reversedOrder = sessionAdapterConfigDigest({
+        mcpToolNames: [
+          ...teamNames,
+          ...ADE_BOT_TOOL_NAMES,
+          ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
+        ].reverse()
+      })
+      expect(fp.configDigest).toBe(withTeam)
+      expect(reversedOrder).toBe(withTeam)
+      expect(fx.service.sessionAdapterFingerprint('cli_agy')!.configDigest).toBe(fp.configDigest)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('Team 名单变化（缺任一团队工具或名单变更）使 configDigest 变化，旧 verified 记录不再算当前', () => {
+    const fx = makeService(() => true)
+    try {
+      const current = fx.service.sessionAdapterFingerprint('cli_codex')!
+      const withoutOneTeamTool = sessionAdapterConfigDigest({
+        mcpToolNames: [
+          ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+          ...ADE_BOT_TOOL_NAMES,
+          ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name).slice(1),
+          ...ADE_BOT_WORKFLOW_TOOL_NAMES
+        ]
+      })
+      expect(withoutOneTeamTool).not.toBe(current.configDigest)
+      const now = Date.now()
+      recordVerified(fx.store, { ...current, configDigest: withoutOneTeamTool }, new Date(now - 1_000))
+      expect(freshSessionAdapterVerification(fx.store, { ...current, configDigest: withoutOneTeamTool }, now)).not.toBeNull()
+      expect(freshSessionAdapterVerification(fx.store, current, now)).toBeNull()
+    } finally {
+      fx.dispose()
     }
   })
 })

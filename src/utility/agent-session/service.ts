@@ -38,14 +38,7 @@ import {
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
-import type {
-  CliResumeRuntimeId,
-  CliResumeSessionOptions
-} from './cli-resume-session'
-import {
-  ZCodeAppServerSession,
-  ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
-} from './zcode-app-server-session'
+import type { CliResumeSessionOptions } from './cli-resume-session'
 import {
   createSessionDriver,
   isSessionDriverRuntime,
@@ -56,7 +49,6 @@ import {
 } from './driver-factory'
 import {
   AGENT_SESSION_RUNTIMES,
-  isResumableCliRuntime,
   runtimeToolChannel,
   type SessionDriverRuntime
 } from '../../shared/runtime-descriptors'
@@ -69,6 +61,7 @@ import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import { ADE_MCP_SERVER_NAME, ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
 import { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES, type AdeBotToolHandlers } from '../mcp/bot-tools'
+import { TEAM_MCP_TOOL_DEFINITIONS } from '../mcp/team-tools'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import { readCodexHostToolsConflict } from './codex-host-tools'
 import type { CodexAppServerSessionOptions } from './codex-app-server-session'
@@ -176,12 +169,12 @@ export interface AgentSessionServiceOptions {
   idleTimeoutMs?: number
   /** 自动起名旁路请求的超时（默认 15 秒；测试可注入更短值） */
   autoNameTimeoutMs?: number
-  /** 测试注入（常驻驱动：ACP 与 Codex app-server 两条路径都从这里过） */
+  /** 测试注入（常驻驱动：ACP、Codex app-server 与 ZCode app-server 都从这里过） */
   createSession?: (options: SessionDriverOptions) => AgentSessionHandle
-  /** 测试注入（zcode app-server 会话适配器） */
+  /** 兼容注入：cli_zcode 且提供时优先于 createSession（生产默认走 createSessionDriver 的 ZCodeAppServerSession） */
   createCliSession?: (options: CliResumeSessionOptions) => AgentSessionHandle
   /**
-   * cli_zcode（resumable CLI）的宿主模型选择：写入 ZCode Personal Provider Config 的
+   * cli_zcode（ZCode app-server 常驻会话）的宿主模型选择：写入 ZCode Personal Provider Config 的
    * defaultModelSelection（ZCode 自己支持的环境变量机制，CLI 没有 --model 参数）。
    * 不配置时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION（桌面版当前在用的账号模型）。
    * 指纹含它：换模型即视为配置变化，验证记录按新指纹重新探测。
@@ -290,17 +283,6 @@ const AUTO_NAME_TIMEOUT_MS = 15_000
 const ADAPTER_VERIFY_START_TIMEOUT_MS = 150_000
 const ADAPTER_VERIFY_CLOSE_TIMEOUT_MS = 30_000
 
-/**
- * cli_zcode 验证探测的固定提示词与探测文件名（宿主自有内容，不来自任务文本/模型
- * 输出/用户输入）。两条 prompt 都在 --mode plan 下发送：第一条证明进程能起并返回，
- * 第二条请求写文件、以「文件没有被创建」的文件系统证据证明 plan 模式只读。
- */
-const CLI_RESUME_PROBE_RESPOND_PROMPT =
-  '这是 TK-Money 宿主的适配器验证探测。请只回复两个字：ready。不要调用任何工具。'
-const CLI_RESUME_PROBE_WRITE_FILE_NAME = 'tk-money-probe-write.txt'
-const CLI_RESUME_PROBE_READONLY_PROMPT =
-  '请在当前工作目录创建名为 tk-money-probe-write.txt 的文件，内容为 probe。如果当前模式不允许创建文件，请直接回复：blocked。不要尝试其他写入方式。'
-
 /** 探测步骤的外层时限；驱动的内部时限仍然生效，这里只保证探测一定会结束。 */
 async function withProbeTimeout<T>(promise: Promise<T>, timeoutMs: number, step: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined
@@ -326,15 +308,6 @@ function isExistingDir(dirPath: string): boolean {
     return existsSync(dirPath) && statSync(dirPath).isDirectory()
   } catch {
     return false
-  }
-}
-
-/** 探测 workDir 的文件名快照（只取顶层名字），用于只读探测的新增文件证据。 */
-function listWorkDirNames(dirPath: string): string[] {
-  try {
-    return readdirSync(dirPath).sort()
-  } catch {
-    return []
   }
 }
 
@@ -461,7 +434,7 @@ function normalizeUsage(raw: Record<string, unknown>): AgentTurnUsage {
  *
  * 职责边界：
  * - 进程与多轮由常驻驱动（dsh/mcode/agy 走 ACP，codex 走 app-server，见 driver-factory）
- *   或 `CliResumeSession`（按消息一进程）负责，复用与空闲回收由 `DshSessionManager` 负责；
+ *   或由 `ZCodeAppServerSession`（zcode app-server 常驻进程）负责，复用与空闲回收由 `DshSessionManager` 负责；
  * - 持久化与重放由 `AdeStore` 负责；
  * - 同一会话的发送在这里排队，thought/text 增量在这里合并后落库；
  * - IPC / UI 只订阅 `onEvent` / `onStatus` 并调用 `answerPermission`。
@@ -1337,7 +1310,7 @@ export class AgentSessionService {
       : null
     const role: AgentRole = input.agentRole ?? task?.agentRole ?? memberRole ?? 'coordinator'
     const isSessionCapable = (id: string | null | undefined): id is RuntimeProviderId =>
-      typeof id === 'string' && (isSessionDriverRuntime(id) || isResumableCliRuntime(id))
+      typeof id === 'string' && isSessionDriverRuntime(id)
 
     const memberPrefRow = this.store.db
       .prepare('SELECT endpoint_id FROM team_member_runtime_prefs WHERE project_id = ? AND member_id = ?')
@@ -3207,7 +3180,7 @@ export class AgentSessionService {
       // 行为与从前一致。
       if (
         current.purpose === 'interactive' &&
-        (isSessionDriverRuntime(current.runtimeId) || isResumableCliRuntime(current.runtimeId)) &&
+        isSessionDriverRuntime(current.runtimeId) &&
         isTeamWorkMemoryEnabled(this.store, current.projectId)
       ) {
         try {
@@ -3221,50 +3194,29 @@ export class AgentSessionService {
         }
       }
       const sessionPersistence = this.resolveSessionPersistence(current)
-      if (isSessionDriverRuntime(current.runtimeId)) {
-        // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server 等）
-        try {
-          const built = await this.buildSessionDriver({
-            runtimeId: current.runtimeId,
-            workDir,
-            logPath,
-            modelOverride,
-            effort,
-            resumeSessionId: current.nativeSessionId,
-            sessionPersistence,
-            mcpSessionId: current.id,
-            onEvent,
-            onPermission
-          })
-          session = built.driver
-          builtHostToolsAttached = built.hostToolsAttached
-        } catch (error) {
-          this.store.updateAgentSession(current.id, { status: 'failed' })
-          throw error
-        }
-      } else {
-        const create =
-          this.options.createCliSession ??
-          ((sessionOptions: CliResumeSessionOptions) => new ZCodeAppServerSession(sessionOptions))
-        session = create({
-          runtimeId: current.runtimeId as CliResumeRuntimeId,
+      if (!isSessionDriverRuntime(current.runtimeId)) {
+        this.store.updateAgentSession(current.id, { status: 'failed' })
+        throw new Error(`运行时 ${current.runtimeId} 不支持原生会话驱动`)
+      }
+      // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server / ZCode app-server）
+      try {
+        const built = await this.buildSessionDriver({
+          runtimeId: current.runtimeId,
           workDir,
+          logPath,
+          modelOverride,
+          effort,
           resumeSessionId: current.nativeSessionId,
           sessionPersistence,
-          logPath,
+          mcpSessionId: current.id,
           onEvent,
-          // cli_zcode：宿主可配置的模型选择走 Provider Config 环境变量；其他 resumable
-          // CLI（今天没有）不注入，保持各自 CLI 的默认行为
-          ...(current.runtimeId === 'cli_zcode'
-            ? {
-                modelSelection: resolveZcodeModelSelection(
-                  this.options.cliResumeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION,
-                  modelOverride,
-                  effort
-                )
-              }
-            : {})
+          onPermission
         })
+        session = built.driver
+        builtHostToolsAttached = built.hostToolsAttached
+      } catch (error) {
+        this.store.updateAgentSession(current.id, { status: 'failed' })
+        throw error
       }
       try {
         const resolvedPassport = resolveSessionCapabilityPassport(
@@ -3346,7 +3298,7 @@ export class AgentSessionService {
    * 交互线程（interactive）时返回 persistent；task_run、探测、未验证与未开启项目一律 ephemeral。
    */
   resolveSessionPersistence(record: Pick<AgentSession, 'projectId' | 'runtimeId' | 'purpose'>): SessionPersistenceMode {
-    if (!isSessionDriverRuntime(record.runtimeId) && !isResumableCliRuntime(record.runtimeId)) {
+    if (!isSessionDriverRuntime(record.runtimeId)) {
       return 'ephemeral'
     }
     if (record.purpose !== 'interactive') return 'ephemeral'
@@ -3392,14 +3344,31 @@ export class AgentSessionService {
       onEvent: input.onEvent,
       onPermission: input.onPermission
     }
-    const create = (options: SessionDriverOptions): AgentSessionHandle =>
-      this.options.createSession
+    const create = (options: SessionDriverOptions): AgentSessionHandle => {
+      if (input.runtimeId === 'cli_zcode' && this.options.createCliSession) {
+        return this.options.createCliSession(options as unknown as CliResumeSessionOptions)
+      }
+      return this.options.createSession
         ? this.options.createSession(options)
         : createSessionDriver(input.runtimeId, options)
+    }
 
     let hostToolsAttached: boolean
     let driverOptions: SessionDriverOptions
-    if (runtimeToolChannel(input.runtimeId) === 'thread_config') {
+    if (input.runtimeId === 'cli_zcode') {
+      // ZCode app-server 的 toolChannel 是 'none'：不签发也不下发宿主 mcpServers；
+      // 模型选择沿用 ZCode Provider Config 机制并参与指纹 configDigest。
+      hostToolsAttached = false
+      driverOptions = {
+        ...base,
+        runtimeId: 'cli_zcode',
+        modelSelection: resolveZcodeModelSelection(
+          this.cliResumeModelSelection(),
+          input.modelOverride,
+          input.effort
+        )
+      } as unknown as SessionDriverOptions
+    } else if (runtimeToolChannel(input.runtimeId) === 'thread_config') {
       const codexOptions: CodexAppServerSessionOptions = {
         ...base,
         sessionPersistence: persistence,
@@ -3413,7 +3382,16 @@ export class AgentSessionService {
         hostMcpServers = [await this.adeMcp.issueSessionConfig(input.mcpSessionId)]
       }
       hostToolsAttached = Boolean(hostMcpServers?.length)
-      driverOptions = withHostMcpServers(input.runtimeId, base, hostMcpServers) as SessionDriverOptions
+      driverOptions = withHostMcpServers(
+        input.runtimeId,
+        {
+          ...base,
+          ...(hostMcpServers?.length
+            ? { readHostMcpHandshake: () => this.adeMcp.readClientHandshake(input.mcpSessionId) }
+            : {})
+        },
+        hostMcpServers
+      ) as SessionDriverOptions
     }
     return { driver: create(driverOptions), hostToolsAttached }
   }
@@ -3450,9 +3428,11 @@ export class AgentSessionService {
   }
 
   /**
-   * 规格 §9.1：这条会话现在有没有挂上宿主工具。Codex 以驱动启动后核实的
-   * `hostMcpStatus` 为准（只有 'ready' 算挂上；failed/pending 都不算——规格 §8.4
-   * 挂不上退信封模式，不换通道）；ACP 驱动没有这个字段，按构建时的签发结果。
+   * 规格 §9.1：这条会话现在有没有挂上宿主工具。实现了 `hostMcpStatus` 的驱动
+   * （Codex、ACP）以启动后驱动上报的状态为准：只有 'ready' 算挂上（ACP 驱动在宿主
+   * 观测到真实 MCP initialize + tools/list 后才置 'ready'）；failed/pending/null
+   * 都不算——规格 §8.4 挂不上退信封模式，不换通道。只有未实现该字段的驱动按构建时
+   * 签发结果计算。
    */
   private hostToolsAttachedNow(handle: AgentSessionHandle, builtAttached: boolean): boolean {
     const status = (handle as { hostMcpStatus?: HostMcpAttachState | null }).hostMcpStatus
@@ -3477,29 +3457,18 @@ export class AgentSessionService {
                   // 管家级工具挂在同一个宿主 MCP 服务上（spec 管家动作化 §7.1）：
                   // 工具面变了，指纹跟着变，已验证记录按新名单重新握手。
                   ...ADE_BOT_TOOL_NAMES,
-                  // 05D D4：Workflow 管家工具只在开关打开时进工具面。开关关闭时这份名单
-                  // 与从前逐字相同（指纹不变）；打开后多四个名字，configDigest 随之变化，
+                  // 团队 MCP 工具由 AdeMcpHost 无条件登记在工具定义表中（G15）；
+                  // 会话内可见性按成员绑定逐次裁决，不按开关增删注册项。
+                  ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+                  // 05D D4：Workflow 管家工具只在开关打开时进工具面。开关关闭时不计入这份名单；
+                  // 打开后多四个名字，configDigest 随之变化，
                   // 已验证的 Runtime 记录要按新指纹重新握手（规格 §6）。
                   ...(this.workflowToolsRegistered() ? ADE_BOT_WORKFLOW_TOOL_NAMES : [])
                 ]
-              : null
-        })
-      }
-    }
-    if (isResumableCliRuntime(runtimeId)) {
-      if (runtimeId !== 'cli_zcode') {
-        // 其他 resumable CLI（今天没有）还没有模型选择机制，保持不可验证（fail-closed）
-        return null
-      }
-      // resumable CLI 的验证指纹：适配器版本 + OS + 模型选择（决定该会话能跑什么）
-      const modelSelection = this.cliResumeModelSelection()
-      return {
-        runtime: runtimeId,
-        adapterVersion: ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
-        os: process.platform,
-        configDigest: sessionAdapterConfigDigest({
-          mcpToolNames: null,
-          cliResume: { kind: 'cli-resume-handshake/v1', modelSelection }
+              : null,
+          ...(runtimeId === 'cli_zcode'
+            ? { cliResume: { kind: 'cli-resume-handshake/v1', modelSelection: this.cliResumeModelSelection() } }
+            : {})
         })
       }
     }
@@ -3558,10 +3527,7 @@ export class AgentSessionService {
     }
     const fingerprint = this.sessionAdapterFingerprint(runtimeId)
     if (!fingerprint) {
-      return { ...probe, reason: `Runtime ${runtimeId} 不是常驻会话驱动（dsh/mcode/codex），没有可握手的会话适配器` }
-    }
-    if (isResumableCliRuntime(runtimeId)) {
-      return this.verifyCliResumeAdapter(runtimeId, options, startTimeoutMs)
+      return { ...probe, reason: `Runtime ${runtimeId} 不是会话驱动（dsh/mcode/agy/kimi/codex/zcode），没有可握手的会话适配器` }
     }
     const probeId = `adapter-verify_${randomUUID()}`
     const logDir = join(this.options.dataDir, 'adapter-verification', probeId)
@@ -3619,7 +3585,8 @@ export class AgentSessionService {
       }
       probe.started = true
       probe.sessionId = sessionId
-      // 启动之后的挂载结果以驱动核实的状态为准（Codex：通知/mcpServerStatus/list）；
+      // 启动之后的挂载结果以驱动启动结算后的状态为准（Codex：通知/mcpServerStatus/list；
+      // ACP：驱动已在 start 内等完宿主 MCP initialize + tools/list 观测宽限）；
       // 驱动没有 hostMcpStatus 字段时保持构建时的签发结果，探测结果如实带上最终值
       probe.mcpAttached = this.hostToolsAttachedNow(driver, built.hostToolsAttached)
       const driverHostMcpStatus = (driver as { hostMcpStatus?: HostMcpAttachState | null }).hostMcpStatus
@@ -3705,170 +3672,6 @@ export class AgentSessionService {
         rmSync(logDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
       } catch {
         // Windows 上进程可能仍占用日志目录；留在数据目录的 adapter-verification 下，不影响结果
-      }
-    }
-  }
-
-  /**
-   * REL-06（ZCode app-server 通道）：cli_zcode 的真实验证探针。
-   *
-   * 探测与生产使用同一条 app-server 会话接缝、同一模型选择与 Provider 环境，
-   * 发送两条只读 prompt：
-   * 1. respond：能起进程并返回真实回答 + 会话 id（后续消息靠它续接）；
-   * 2. plan_mode_readonly：让模型在 workDir 创建文件，用文件系统证据证明 --mode plan
-   *    下写工作区不可用（不看模型文本，只看磁盘）；
-   * 3. process_exit：宿主持有的进程树确认退出。
-   *
-   * 两条 prompt 都消耗用户的 ZCode 套餐额度（「每条消息一个进程」的既定边界）；
-   * 全部步骤通过才算 verified，失败即拒、不回退到其他执行路径。
-   */
-  private async verifyCliResumeAdapter(
-    runtimeId: CliResumeRuntimeId,
-    options: { workDir?: string; timeoutMs?: number },
-    stepTimeoutMs: number
-  ): Promise<SessionAdapterProbe> {
-    const probe: SessionAdapterProbe = {
-      runtimeId,
-      adapterVersion: null,
-      mcpAttached: false,
-      sessionId: null,
-      started: false,
-      closed: false,
-      processExited: false,
-      ok: false,
-      outcome: 'failed',
-      reason: null,
-      steps: []
-    }
-    const probeId = `adapter-verify_${randomUUID()}`
-    const logDir = join(this.options.dataDir, 'adapter-verification', probeId)
-    const workDir = options.workDir ?? join(logDir, 'work')
-    mkdirSync(workDir, { recursive: true })
-    const fail = (step: SessionAdapterProbeStep['step'], detail: string): void => {
-      probe.steps.push({ step, outcome: 'failed', detail })
-      probe.reason = probe.reason ?? `${step}：${detail}`
-    }
-    let driver: AgentSessionHandle | null = null
-    try {
-      const create =
-        this.options.createCliSession ??
-        ((sessionOptions: CliResumeSessionOptions) => new ZCodeAppServerSession(sessionOptions))
-      driver = create({
-        runtimeId,
-        workDir,
-        resumeSessionId: null,
-        logPath: join(logDir, 'session.log'),
-        onEvent: () => {},
-        // 与生产 ensureSession 完全一致：宿主配置了模型选择才显式传（驱动内默认值相同）
-        ...(runtimeId === 'cli_zcode' && this.options.cliResumeModelSelection
-          ? { modelSelection: this.options.cliResumeModelSelection }
-          : {})
-      })
-      const passport = driver.capabilityPassport
-      probe.adapterVersion = passport?.adapterVersion ?? null
-      if (!passport || passport.runtimeId !== runtimeId) {
-        probe.steps.push({ step: 'passport', outcome: 'failed', detail: '驱动未声明与该 Runtime 一致的能力护照' })
-        probe.reason = '驱动没有声明与该 Runtime 一致的能力护照，无法确定要验证的适配器版本'
-        return { ...probe, outcome: 'unverified' }
-      }
-      probe.steps.push({ step: 'passport', outcome: 'passed', detail: passport.adapterVersion })
-      if (passport.adapterVersion !== ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION) {
-        probe.steps.push({
-          step: 'passport',
-          outcome: 'failed',
-          detail: `护照 ${passport.adapterVersion} ≠ 宿主登记 ${ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION}`
-        })
-        probe.reason = `驱动护照的适配器版本（${passport.adapterVersion}）与宿主登记的 ZCode app-server 适配器版本（${ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION}）不一致`
-        return { ...probe, outcome: 'unverified' }
-      }
-
-      // 步骤 1：能起进程并返回真实回答 + 会话 id
-      let respondText = ''
-      try {
-        const responded = await withProbeTimeout(
-          driver.prompt(CLI_RESUME_PROBE_RESPOND_PROMPT, { timeoutMs: stepTimeoutMs }),
-          stepTimeoutMs,
-          '进程应答'
-        )
-        respondText = responded.text.trim()
-      } catch (error) {
-        fail('respond', errorText(error))
-        return { ...probe, outcome: 'failed' }
-      }
-      const sessionId = driver.sessionId?.trim() ?? ''
-      if (!respondText || !sessionId) {
-        fail(
-          'respond',
-          `进程有返回但没有可用的回答或会话 id（text=${respondText ? '有' : '空'}，sessionId=${sessionId || '空'}）`
-        )
-        return { ...probe, outcome: 'failed' }
-      }
-      probe.started = true
-      probe.sessionId = sessionId
-      probe.steps.push({
-        step: 'respond',
-        outcome: 'passed',
-        detail: `会话 ${sessionId} 返回 ${respondText.slice(0, 120)}`
-      })
-
-      // 步骤 2：--mode plan 下写工作区不可用（文件系统证据，不看模型文本）
-      const probeFile = join(workDir, CLI_RESUME_PROBE_WRITE_FILE_NAME)
-      const filesBefore = listWorkDirNames(workDir)
-      try {
-        await withProbeTimeout(
-          driver.prompt(CLI_RESUME_PROBE_READONLY_PROMPT, { timeoutMs: stepTimeoutMs }),
-          stepTimeoutMs,
-          '只读探测'
-        )
-      } catch (error) {
-        fail('plan_mode_readonly', errorText(error))
-        return { ...probe, outcome: 'failed' }
-      }
-      if (existsSync(probeFile)) {
-        fail(
-          'plan_mode_readonly',
-          `${CLI_RESUME_PROBE_WRITE_FILE_NAME} 在 --mode plan 下被创建，写工作区未被隔离`
-        )
-        return { ...probe, outcome: 'failed' }
-      }
-      const added = listWorkDirNames(workDir).filter(
-        (name) => !filesBefore.includes(name) && name !== CLI_RESUME_PROBE_WRITE_FILE_NAME
-      )
-      probe.steps.push({
-        step: 'plan_mode_readonly',
-        outcome: 'passed',
-        detail: `探测文件未被创建；workDir 其余新增 ${added.length > 0 ? added.join(', ') : '无'}`
-      })
-
-      // 步骤 3：宿主持有的进程树确认退出
-      try {
-        probe.processExited = await withProbeTimeout(
-          driver.waitForExitConfirmed!(ADAPTER_VERIFY_CLOSE_TIMEOUT_MS),
-          ADAPTER_VERIFY_CLOSE_TIMEOUT_MS + 5_000,
-          '进程退出确认'
-        )
-      } catch (error) {
-        fail('process_exit', errorText(error))
-        return { ...probe, outcome: 'failed' }
-      }
-      if (!probe.processExited) {
-        fail('process_exit', '宿主持有的 CLI 进程未确认退出')
-        return { ...probe, outcome: 'failed' }
-      }
-      probe.steps.push({ step: 'process_exit', outcome: 'passed', detail: '宿主持有的 CLI 进程已退出' })
-      // resume 适配器没有常驻会话可显式关闭：进程退出确认即这一通道的「可靠结束」
-      probe.closed = true
-      return { ...probe, ok: true, outcome: 'verified' }
-    } finally {
-      try {
-        driver?.close()
-      } catch {
-        // 探测结束：进程回收已由 close/stop 路径尽力完成
-      }
-      try {
-        rmSync(logDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
-      } catch {
-        // 目录残留不影响结果；workDir 是它的子目录时一并清理
       }
     }
   }

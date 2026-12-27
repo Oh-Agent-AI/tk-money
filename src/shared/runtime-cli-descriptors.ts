@@ -196,7 +196,7 @@ export const RUNTIME_CLI_DESCRIPTORS = Object.freeze({
     runtimeId: 'cli_zcode',
     label: 'ZCode CLI (zcode)',
     kind: 'agent',
-    driverKind: 'resume_cli',
+    driverKind: 'zcode_app_server',
     binaryNames: ['zcode'],
     defaultInstallDirs: DEFAULT_INSTALL_DIRS,
     manualInstall: {

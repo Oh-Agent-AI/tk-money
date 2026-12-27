@@ -6,10 +6,11 @@ import type { AgentStopResult } from './stop-result'
 /**
  * service / session-manager 依赖的最小会话面。
  *
- * 三种实现都在结构上满足它：
- * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code）；
+ * 生产常驻驱动都在结构上满足它：
+ * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code、agy、Kimi）；
  * - `CodexAppServerSession`：常驻 `codex app-server` 进程；
- * - `CliResumeSession`：按消息一个进程的 resume 型适配器（zcode）。
+ * - `ZCodeAppServerSession`：常驻 `zcode app-server` 进程（zcode）。
+ * `CliResumeSession` 仅保留为 legacy 按消息一进程的适配器与独立单测对象，生产不再实例化。
  */
 
 /** 一回合里交给驱动的选项；驱动不支持的部分（如原生 outputSchema 参数）由会话服务转成 prompt 契约 */
@@ -48,9 +49,9 @@ export interface AgentSessionCapabilities {
 }
 
 /**
- * 宿主 MCP（ADE）在这条会话上的连接状态，由驱动按协议通知如实更新：
- * `pending` = 配置已交给 Agent 还没收到就绪证据；`ready` / `failed` 来自协议通知；
- * `null` = 没挂宿主工具，或通知形状认不出来（解析从宽，不猜）。
+ * 宿主 MCP（ADE）在这条会话上的连接状态，由驱动按协议通知或宿主握手观测如实更新：
+ * `pending` = 配置已交给 Agent 还没收到可核对就绪证据；`ready` = 已核实挂载就绪；
+ * `failed` = 就绪失败；`null` = 没挂宿主工具或已退挂无 MCP。
  */
 export type HostMcpAttachState = 'pending' | 'ready' | 'failed'
 
@@ -58,12 +59,17 @@ export type HostMcpAttachState = 'pending' | 'ready' | 'failed'
  * 宿主统一的原生会话持久化策略（与具体 Agent 协议解耦）：
  * - `ephemeral`：临时/隔离模式（默认，适用于未开启工作记忆、未验证适配器、task_run、探测）；
  * - `persistent`：允许长期持久化原生线程（需项目开启工作记忆、交互线程且适配器指纹验证通过）。
- * 各协议驱动自行映射到其原生参数（如 Codex `thread/start` 的 `ephemeral` 字段，ACP/CLI 的持久化与续接记录）。
+ * 各协议驱动的真实映射（不伪造原生能力）：
+ * - Codex：`thread/start` / `thread/resume` 的 `ephemeral` 原生字段；
+ * - ACP：协议没有 ephemeral 会话参数，驱动只把它记入日志，不据此禁用原生会话落盘，也不跳过
+ *   `session/resume`（resumeSessionId 存在时仍需原生续接保持对话上下文）；
+ * - ZCode app-server：`session/create` 的 `persistence` 字段是 `'immediate'|'deferred'` 落盘时机，
+ *   不是 ephemeral 开关；本驱动只把它记入选项，原生会话存续与续接仍由 ZCode 会话库管理。
  */
 export type SessionPersistenceMode = 'ephemeral' | 'persistent'
 
 export interface AgentSessionHandle {
-  /** 常驻型在此 spawn+握手；resume 型只确认初始会话 id（可能为空串） */
+  /** 常驻驱动在此 spawn 并建立/续接原生会话；只有 legacy CliResumeSession 延后到首条消息后建会话 */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
   prompt(text: string, options?: AgentPromptOptions): Promise<AgentPromptResult>
   close(): void
@@ -81,7 +87,7 @@ export interface AgentSessionHandle {
   readonly capabilityPassport?: AgentCapabilitySnapshot
   /**
    * 可选：驱动是否支持按 `AgentPromptOptions.signal` 取消当前正在运行的根回合。
-   * 缺省 / false 视为不支持（zcode 的 resume 适配器就没有）；服务对这类驱动取消会返回 false，
+   * 缺省 / false 视为不支持（legacy `CliResumeSession` 就没有）；服务对这类驱动取消会返回 false，
    * 不会假装成功。只表示根回合可取消，不代表能停止已派生的后代。
    */
   readonly supportsTurnCancel?: boolean
