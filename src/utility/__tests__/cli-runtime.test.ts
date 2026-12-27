@@ -162,6 +162,7 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
         '--skip-git-repo-check',
         '--sandbox',
         'read-only',
+        '--ephemeral',
         '-C',
         baseWorkDir,
         '--output-schema',

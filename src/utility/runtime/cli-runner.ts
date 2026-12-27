@@ -45,6 +45,25 @@ import {
   type ProcessTreeSnapshot
 } from './run-controller'
 import { attachLocalProcessStopEvidence, createStopTimeoutError } from '../agent-session/stop-result'
+import {
+  framePromptPayload,
+  getRuntimeInteractionSpec,
+  isStructuredCliRuntimeId
+} from '../../shared/runtime-interaction'
+import { codexFeatureArgs } from '../../shared/runtime-interaction/codex-args'
+import {
+  CODEX_HOST_TOOL_CONFIG_ARGS,
+  CODEX_HOST_TOOL_EXEC_ARGS,
+  CODEX_HOST_TOOL_PROBE_ARGS,
+  CODEX_HOST_TOOLS_DISABLED_FEATURES
+} from '../../shared/runtime-interaction'
+
+export {
+  CODEX_HOST_TOOL_CONFIG_ARGS,
+  CODEX_HOST_TOOL_EXEC_ARGS,
+  CODEX_HOST_TOOL_PROBE_ARGS,
+  CODEX_HOST_TOOLS_DISABLED_FEATURES
+}
 
 export type BrainCliRuntimeId = Exclude<RuntimeProviderId, 'local_builtin' | 'cli_mmx'>
 
@@ -102,69 +121,6 @@ export const DEFAULT_TIMEOUT_MS = 180_000
 const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 export const STRUCTURED_CLI_RAW_OUTPUT_LIMIT = 12_000
 
-/**
- * Strengthened host-tool isolation flags for Codex. Feature names are checked
- * against the actual CLI (`features list`/`debug prompt-input`); a version that
- * does not recognize a flag fails the preflight probe closed.
- */
-export const CODEX_HOST_TOOLS_DISABLED_FEATURES = [
-  'shell_tool',
-  'unified_exec',
-  'unified_exec_tty',
-  'apps',
-  'plugins',
-  'hooks',
-  'multi_agent',
-  'multi_agent_v2',
-  'browser_use',
-  'in_app_browser',
-  'image_generation',
-  'view_image',
-  'computer_use',
-  'browser_use_external',
-  'browser_use_full_cdp_access',
-  'code_mode_host',
-  'code_mode_host_output_truncation',
-  'code_mode_interrupt',
-  'incremental_tools',
-  'incremental_tools_legacy',
-  'incremental_tools_legacy_gcp',
-  'tool_suggest',
-  'skill_catalog_deltas',
-  'js_repl',
-  'js_repl_tools_only'
-] as const
-
-export const CODEX_HOST_TOOL_CONFIG_ARGS = [
-  '-c', 'web_search="disabled"',
-  '-c', 'approval_policy="never"',
-  '-c', 'mcp_servers={}'
-] as const
-
-// Codex 0.180 移除旧 GCP 开关。只有隔离探测明确拒绝该开关且复测通过，才采用兼容参数。
-function codexFeatureArgs(omitRemovedFlag = false): string[] {
-  return CODEX_HOST_TOOLS_DISABLED_FEATURES
-    .filter(feature => !omitRemovedFlag || feature !== 'incremental_tools_legacy_gcp')
-    .flatMap(feature => ['--disable', feature])
-}
-
-function codexHostExecArgs(omitRemovedFlag = false) {
-  return [
-    '--ignore-user-config',
-    '--ignore-rules',
-    '--ephemeral',
-    ...codexFeatureArgs(omitRemovedFlag),
-    ...CODEX_HOST_TOOL_CONFIG_ARGS
-  ] as const
-}
-
-export const CODEX_HOST_TOOL_EXEC_ARGS = codexHostExecArgs()
-
-export const CODEX_HOST_TOOL_PROBE_ARGS = [
-  ...codexFeatureArgs(),
-  ...CODEX_HOST_TOOL_CONFIG_ARGS
-] as const
-
 // ==================== 最近一次真实调用登记（C2） ====================
 //
 // 「可用」只代表命令存在；这里记录每个运行时最近一次完整真实调用
@@ -201,153 +157,18 @@ function summarizeRealRunError(err: unknown): string {
 }
 
 export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInvocation {
-  const addDirs = (opts.addDirs ?? []).map((d) => d.trim()).filter(Boolean)
-  const imagePaths = (opts.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
-  const modelOverride = opts.modelOverride?.trim() || null
-  const effort = opts.effort?.trim() || null
-  const timeoutSec = Math.max(1, Math.ceil(opts.timeoutSec))
-
-  let cliArgs: string[]
-  let outputFilePath: string | null = null
-
-  switch (opts.runtimeId) {
-    case 'cli_agy':
-      // 实测（2026-12-12，agy 1.5.29）：--print 是必带值的开关，会把下一个参数当成提示词，
-      // 真实报错为「Error: --print took "--output-format" as its prompt, so the intended
-      // prompt was left as an argument and ignored」。长提示词必须走 stdin，而 text 模式
-      // 不读 stdin，所以用 --input-format stream-json：stdin 每行一个 NDJSON 用户事件
-      // （{"event":"user","message":{"content":…}}，见 frameStdinPayload），输出仍是
-      // stream-json 事件流，--json-schema 的结构化结果挂在 result 事件的 structured_output 上。
-      cliArgs = [
-        '--input-format',
-        'stream-json',
-        '--output-format',
-        'stream-json',
-        '--json-schema',
-        opts.schemaFilePath,
-        '--mode',
-        'plan',
-        '--sandbox',
-        '--settings',
-        '{"permissions":{"deny":["command(*)"]}}',
-        '--print-timeout',
-        `${timeoutSec}s`,
-        ...addDirs.flatMap((d) => ['--add-dir', d]),
-        ...(modelOverride ? ['--model', modelOverride] : [])
-      ]
-      break
-
-    case 'cli_codex':
-      cliArgs = [
-        'exec',
-        '--skip-git-repo-check',
-        '--sandbox',
-        'read-only',
-        ...(opts.hostToolsOnly ? codexHostExecArgs(opts.codexOmitRemovedFlag) : []),
-        '-C',
-        opts.workDir,
-        ...(opts.codexPromptSchema ? [] : ['--output-schema', opts.schemaFilePath]),
-        '-o',
-        opts.outputFilePath,
-        '--json',
-        ...imagePaths.flatMap((p) => ['-i', p]),
-        ...(modelOverride ? ['--model', modelOverride] : []),
-        // codex 的推理强度是 config 键，不是独立 flag（对齐 Orca：-c model_reasoning_effort=...）
-        ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
-        '-'
-      ]
-      outputFilePath = opts.outputFilePath
-      break
-
-    case 'cli_claude': {
-      // Spec (spec-sprint4-agent-runtime.md): disable external tools for pure
-      // inference, but when local images/dirs must be read, enable a controlled
-      // Read tool plus --add-dir so keyframe paths in the prompt are readable.
-      const claudeDirs = new Set(addDirs)
-      for (const img of imagePaths) {
-        claudeDirs.add(dirname(img))
-      }
-      const needsFileAccess = claudeDirs.size > 0
-      cliArgs = [
-        '-p',
-        '--output-format',
-        'json',
-        '--json-schema',
-        opts.schemaJsonCompact,
-        '--no-session-persistence',
-        '--permission-mode',
-        'plan',
-        '--tools',
-        needsFileAccess ? 'Read' : '',
-        ...[...claudeDirs].flatMap((d) => ['--add-dir', d]),
-        ...(modelOverride ? ['--model', modelOverride] : []),
-        // Claude Code 的推理强度是独立 flag（对齐 Orca：--effort high）
-        ...(effort ? ['--effort', effort] : [])
-      ]
-      break
-    }
-
-    case 'cli_gemini':
-      cliArgs = [
-        '-o',
-        'json',
-        '--approval-mode',
-        'default',
-        ...(modelOverride ? ['-m', modelOverride] : [])
-      ]
-      break
-
-    case 'cli_dsh':
-      // DSH 不走 CLI 参数：它由 runStructuredCli 分支交给 ACP 客户端处理
-      throw new StructuredCliNotStartedError('cli_dsh runs over ACP, not CLI arguments')
-
-    case 'cli_mcode':
-      // MiniMax Code 的 headless 入口：prompt 走 stdin（--input -），结构化结果写 -o 文件
-      cliArgs = [
-        'exec',
-        '--input',
-        '-',
-        '--output-format',
-        'json',
-        '--output-schema',
-        opts.schemaFilePath,
-        '-o',
-        opts.outputFilePath,
-        '--cwd',
-        opts.workDir,
-        // smart = 常规自动批准 + 危险操作仍询问；不要用 off（无护栏）
-        '--permission',
-        'smart',
-        ...imagePaths.flatMap((p) => ['--file', p]),
-        ...(modelOverride ? ['--model', modelOverride] : []),
-        ...(effort ? ['--effort', effort] : [])
-      ]
-      outputFilePath = opts.outputFilePath
-      break
-
-    case 'cli_zcode':
-      // ZCode 只有 -p 一种 headless 传 prompt 的方式；默认权限是 yolo，必须显式 plan
-      cliArgs = [
-        '-p',
-        opts.prompt ?? '',
-        '--json',
-        '--mode',
-        'plan',
-        '--no-color',
-        '--cwd',
-        opts.workDir,
-        ...imagePaths.flatMap((p) => ['--attach', p])
-      ]
-      break
-
-    case 'cli_kimi':
-      throw new StructuredCliNotStartedError('cli_kimi runs over ACP, not CLI arguments')
+  if (opts.runtimeId === 'cli_dsh') {
+    // DSH 不走 CLI 参数：它由 runStructuredCli 分支交给 ACP 客户端处理
+    throw new StructuredCliNotStartedError('cli_dsh runs over ACP, not CLI arguments')
   }
-
+  if (opts.runtimeId === 'cli_kimi') {
+    throw new StructuredCliNotStartedError('cli_kimi runs over ACP, not CLI arguments')
+  }
+  const spec = getRuntimeInteractionSpec(opts.runtimeId)
   return {
     executable: opts.resolved.executable,
-    args: [...opts.resolved.prefixArgs, ...cliArgs],
-    outputFilePath
+    args: [...opts.resolved.prefixArgs, ...spec.buildArgs(opts)],
+    outputFilePath: spec.usesOutputFile ? opts.outputFilePath : null
   }
 }
 
@@ -359,10 +180,10 @@ function safeAppendLog(logPath: string, chunk: string): void {
   }
 }
 
-// cli_codex 有原生图片参数（-i）；mcode/zcode 也有（--file / --attach）。
+// 有 nativeImageFlag 的运行时（codex -i / mcode --file / zcode --attach）原生处理图片；
 // 其它运行时只能靠模型的读文件能力，所以把路径写进 prompt 明确要求读取。
 function runtimeHandlesImagesNatively(runtimeId: BrainCliRuntimeId): boolean {
-  return runtimeId === 'cli_codex' || runtimeId === 'cli_mcode' || runtimeId === 'cli_zcode'
+  return isStructuredCliRuntimeId(runtimeId) && getRuntimeInteractionSpec(runtimeId).nativeImageFlag !== null
 }
 
 function augmentPromptWithImages(
@@ -377,14 +198,12 @@ function augmentPromptWithImages(
   return `${prompt}\n\n[IMAGE INPUTS]\nYou must visually analyze the following local image files before answering. Read each of them with your file/image reading capability:\n${listing}\n`
 }
 
-// cli_agy 的 stream-json 输入模式要求 stdin 是 NDJSON 事件流，每行一个用户事件；
-// 其余 CLI 的 stdin 就是裸提示词文本。实测格式来自 agy 1.5.29 官方 headless 文档
-// （antigravity.google/docs/cli/headless）与真实运行验证。
+// cli_agy 的 stream-json 输入模式要求 stdin 是 NDJSON 事件流（spec.promptDelivery = stdin_ndjson_agy），
+// 其余 CLI 的 stdin 就是裸提示词文本。实测格式来自 agy 1.5.29 官方 headless 文档与真实运行验证。
 function frameStdinPayload(runtimeId: BrainCliRuntimeId, prompt: string): string {
-  if (runtimeId === 'cli_agy') {
-    return `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`
-  }
-  return prompt
+  return isStructuredCliRuntimeId(runtimeId)
+    ? framePromptPayload(getRuntimeInteractionSpec(runtimeId), prompt)
+    : prompt
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1371,14 +1190,18 @@ async function executeStructuredCli<T>(
   }
 
   const imagePaths = (req.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
-  const codexPromptSchema = req.runtimeId === 'cli_codex' && requiresPromptSchema(req.jsonSchema)
-  const cliPromptOnlySchema = req.runtimeId === 'cli_zcode' || req.runtimeId === 'cli_gemini'
   const text = augmentPromptWithImages(req.runtimeId, req.prompt, imagePaths)
-  const effectivePrompt = codexPromptSchema
-    ? codexContractPrompt(text, req.jsonSchema)
-    : cliPromptOnlySchema
-      ? appendOutputContractPrompt(text, req.jsonSchema)
-      : text
+  let codexPromptSchema = false
+  let effectivePrompt = text
+  if (isStructuredCliRuntimeId(req.runtimeId)) {
+    const schemaPolicy = getRuntimeInteractionSpec(req.runtimeId).schemaPolicy
+    if (schemaPolicy.kind === 'codex_dual_output_schema') {
+      codexPromptSchema = requiresPromptSchema(req.jsonSchema)
+      if (codexPromptSchema) effectivePrompt = codexContractPrompt(text, req.jsonSchema)
+    } else if (schemaPolicy.kind === 'prompt_only') {
+      effectivePrompt = appendOutputContractPrompt(text, req.jsonSchema)
+    }
+  }
   if (imagePaths.length > 0 && !runtimeHandlesImagesNatively(req.runtimeId)) {
     safeAppendLog(
       req.logPath,
