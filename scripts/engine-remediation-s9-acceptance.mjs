@@ -1,0 +1,507 @@
+#!/usr/bin/env node
+/**
+ * V0.2 §9 第一阶段发布门槛：真实管家自主替补业务验收（Playwright 驱动真实 Electron + 隔离 user-data-dir）。
+ *
+ * 用法：
+ *   node scripts/engine-remediation-s9-acceptance.mjs
+ * 环境变量：
+ *   S9_RUN_DIR      隔离运行目录（默认 /tmp/tk-s9-run，含 user-data/ade-data/ade.sqlite）
+ *   S9_ARTIFACT_DIR 截图与证据输出目录（默认 <主仓>/artifacts/engine-remediation-v0.2-s9）
+ *   S9_TIMEOUT_MS   业务链整体等待上限（默认 12 分钟）
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import { DatabaseSync } from 'node:sqlite'
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const REPO = path.resolve(SCRIPT_DIR, '..')
+const require = createRequire(path.join(REPO, 'package.json'))
+const { _electron: electron } = require('playwright-core')
+const electronBinary = require('electron')
+
+const RUN_DIR = process.env.S9_RUN_DIR || '/tmp/tk-s9-run'
+const USER_DATA_DIR = path.join(RUN_DIR, 'user-data')
+const DATA_DIR = path.join(USER_DATA_DIR, 'ade-data')
+const DB_PATH = path.join(DATA_DIR, 'ade.sqlite')
+const ARTIFACT_DIR =
+  process.env.S9_ARTIFACT_DIR ||
+  '/Users/em/project/tk-money/artifacts/engine-remediation-v0.2-s9'
+const TIMEOUT_MS = Number(process.env.S9_TIMEOUT_MS || 12 * 60_000)
+const INVALID_MODEL = 'gpt-nonexistent-tk-s9-test-999'
+const PROJECT_NAME = 'S9 管家替补验收'
+const WRITER_NAME = '文案写手'
+
+fs.mkdirSync(ARTIFACT_DIR, { recursive: true })
+fs.mkdirSync(DATA_DIR, { recursive: true })
+
+const evidence = {
+  startedAt: new Date().toISOString(),
+  runDir: RUN_DIR,
+  projectName: PROJECT_NAME,
+  invalidModel: INVALID_MODEL,
+  steps: [],
+  milestones: {},
+  screenshots: [],
+  toolCallEvidence: {},
+  nineChecks: []
+}
+
+function logStep(name, data) {
+  const entry = { at: new Date().toISOString(), name, data }
+  evidence.steps.push(entry)
+  console.log(`[s9] ${entry.at} ${name}`, typeof data === 'string' ? data : JSON.stringify(data)?.slice(0, 700))
+}
+
+function saveEvidence() {
+  fs.writeFileSync(
+    path.join(ARTIFACT_DIR, 's9-evidence.json'),
+    JSON.stringify(evidence, null, 2),
+    'utf-8'
+  )
+}
+
+function queryDb(sql, params = []) {
+  const db = new DatabaseSync(DB_PATH, { readOnly: true })
+  try {
+    return db.prepare(sql).all(...params)
+  } finally {
+    db.close()
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function shot(page, name) {
+  const file = path.join(ARTIFACT_DIR, `${name}.png`)
+  await page.screenshot({ path: file, fullPage: false })
+  evidence.screenshots.push(file)
+  logStep('screenshot', path.basename(file))
+}
+
+async function callAde(page, fnSource, arg) {
+  return page.evaluate(
+    async ({ source, args }) => {
+      const fn = new Function('arg', `return (${source})(arg, window.ade)`)
+      return fn(args)
+    },
+    { source: fnSource.toString(), args: arg }
+  )
+}
+
+async function findProjectChatUi(page) {
+  // 依次尝试：点侧栏项目名 → 点项目聊天入口；失败时把可见按钮文本写入证据便于复盘
+  try {
+    const projText = page.getByText(PROJECT_NAME, { exact: false }).first()
+    if (await projText.isVisible({ timeout: 3000 })) {
+      await projText.click({ timeout: 5000 })
+      await sleep(1500)
+    }
+  } catch (err) {
+    logStep('ui-select-project-warn', String(err?.message ?? err).slice(0, 200))
+  }
+  const candidates = ['项目聊天', '群聊', '项目群', '项目动态']
+  for (const label of candidates) {
+    try {
+      const btn = page.locator('button, [role="button"], a').filter({ hasText: label }).first()
+      if (await btn.isVisible({ timeout: 1200 })) {
+        await btn.click({ timeout: 3000 })
+        await sleep(1200)
+        break
+      }
+    } catch {}
+  }
+  try {
+    const buttons = (await page.locator('button:visible').allInnerTexts()).map((t) => t.trim()).filter(Boolean)
+    logStep('ui-visible-buttons', buttons.slice(0, 40))
+  } catch {}
+}
+
+async function sendViaUiComposer(page, text) {
+  try {
+    const ta = page.locator('textarea:visible').last()
+    if (await ta.isVisible({ timeout: 3000 })) {
+      await ta.click()
+      await ta.fill(text)
+      await page.keyboard.press('Enter')
+      return { sent: true, mode: 'ui-textarea-enter' }
+    }
+  } catch (err) {
+    logStep('ui-send-warn', String(err?.message ?? err).slice(0, 200))
+  }
+  return { sent: false, mode: 'fallback-ipc' }
+}
+
+async function main() {
+  logStep('launch-electron', { binary: electronBinary, userData: USER_DATA_DIR })
+  const app = await electron.launch({
+    executablePath: electronBinary,
+    args: [REPO, `--user-data-dir=${USER_DATA_DIR}`],
+    env: {
+      ...process.env,
+      PATH: `/tmp/tk-test-bin:/Users/em/.local/bin:/usr/local/bin:${process.env.PATH || ''}`,
+      NODE_ENV: 'production'
+    },
+    timeout: 120_000
+  })
+  let closed = false
+  const closeApp = async () => {
+    if (closed) return
+    closed = true
+    try {
+      await Promise.race([app.close(), sleep(15_000)])
+    } catch {}
+    try {
+      if (app.process().exitCode === null) app.process().kill('SIGKILL')
+    } catch {}
+  }
+  process.on('SIGINT', () => void closeApp().then(() => process.exit(130)))
+  process.on('SIGTERM', () => void closeApp().then(() => process.exit(143)))
+
+  try {
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1600, height: 950 })
+    await page.waitForFunction(() => Boolean(window.ade && window.ade.runtimes && window.ade.team), null, {
+      timeout: 90_000
+    })
+    await sleep(3000)
+
+    // 1. 建项目 + 开管家 + 管家角色绑定 Codex + 费用订阅授权（CEO 预授权，范围仅限本测试项目）
+    const project = await callAde(page, async (_arg, ade) => ade.projects.create({
+      name: 'S9 管家替补验收',
+      category: '解压玩具',
+      budgetDailyUsd: 100,
+      budgetMonthlyUsd: 1000
+    }), null)
+    const projectId = project.id
+    evidence.projectId = projectId
+    logStep('project-created', projectId)
+
+    await callAde(page, async (_a, ade) => ade.projects.setManagerEnabled(_a.projectId, true), { projectId }).catch((e) => logStep('setManagerEnabled-warn', String(e)))
+    await callAde(page, async (_a, ade) => ade.manager.updateSettings({
+      projectId: _a.projectId,
+      enabled: true,
+      policy: {
+        autoTeamMemberLifecycle: true,
+        autoRecoverFailedTasks: true,
+        autoConfirmPlan: true,
+        autoReassignTasks: true
+      }
+    }), { projectId }).catch((e) => logStep('updateSettings-warn', String(e)))
+
+    await callAde(page, async (_a, ade) => ade.runtimes.detect({ force: true }), null)
+    const codexVerify = await callAde(page, async (_a, ade) => ade.runtimes.verify('cli_codex', 'protocol'), null)
+    logStep('codex-protocol-verify', { protocol: codexVerify?.protocol, status: codexVerify?.status ?? null })
+
+    const codexLiveProbe = await callAde(page, async (_a, ade) => ade.runtimes.runRealProbe('cli_codex'), null)
+    logStep('codex-live-probe', {
+      liveTest: codexLiveProbe?.liveTest,
+      protocol: codexLiveProbe?.protocol,
+      install: codexLiveProbe?.install
+    })
+    evidence.codexSetupAfterProbe = {
+      liveTest: codexLiveProbe?.liveTest ?? null,
+      protocol: codexLiveProbe?.protocol ?? null
+    }
+
+    await callAde(page, async (_a, ade) => ade.runtimes.setBinding({
+      projectId: _a.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex',
+      modelOverride: null,
+      effort: null
+    }), { projectId })
+    await callAde(page, async (_a, ade) => ade.projects.confirmCostAuthorization({
+      projectId: _a.projectId,
+      billingMode: 'subscription',
+      allowedRuntimeIds: ['cli_codex', 'cli_agy'],
+      extraSpendCapUsd: 0,
+      currency: 'USD',
+      subscriptionSource: 'CEO ChatGPT subscription (S9 acceptance)',
+      subscriptionDailyCallLimit: null,
+      note: 'S9 验收测试预授权（仅限订阅额度内 Codex/agy 调用）'
+    }), { projectId }).then((r) => logStep('cost-auth-confirmed', { status: r?.status, mode: r?.billingMode }))
+      .catch((e) => logStep('cost-auth-warn', String(e?.message ?? e)))
+
+    // 邀请原文案写手：runtimeId = cli_codex（默认模型 null）
+    const invite = await callAde(page, async (_a, ade) => ade.team.inviteMember({
+      projectId: _a.projectId,
+      displayName: '文案写手',
+      role: 'creative',
+      runtimeId: 'cli_codex',
+      reason: 'S9 验收原文案写手',
+      requestId: 's9-original-writer-invite-1'
+    }), { projectId })
+    const writerId = invite?.memberId ?? invite?.member?.id ?? invite?.id
+    evidence.writerMemberId = writerId
+    logStep('original-writer-invited', { writerId, runtimeId: invite?.runtimeId, disposition: invite?.disposition })
+
+    // 2. 人为失效注入：保留 runtimeId=cli_codex（通过 delegateRuntimeGate 的 runtime liveTest 门禁），
+    //    将成员 modelOverride 设为不存在的模型 → 真实 Codex 会话调用模型失败。
+    const prefSave = await callAde(page, async (_a, ade) => ade.member.saveRuntimePreference({
+      projectId: _a.projectId,
+      memberId: _a.writerId,
+      runtimeId: 'cli_codex',
+      modelOverride: _a.invalidModel,
+      effort: null
+    }), { projectId, writerId, invalidModel: INVALID_MODEL }).then((r) => ({ ok: true, revision: r?.runtimePreference?.revision ?? r?.runtime?.revision ?? null }))
+      .catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
+    logStep('fault-injected-invalid-model', prefSave)
+
+    const prefRows = queryDb('SELECT runtime_id, model_override FROM team_member_runtime_prefs WHERE project_id = ? AND member_id = ?', [projectId, writerId])
+    logStep('fault-pref-db-row', prefRows[0] ?? null)
+    if (prefRows[0]?.model_override !== INVALID_MODEL) {
+      throw new Error(`失效注入未生效：成员 model_override=${JSON.stringify(prefRows[0]?.model_override)}`)
+    }
+
+    // 3. 打开项目聊天界面并从 UI 发送（失败则如实回退真实 team.send IPC）
+    await findProjectChatUi(page)
+    await shot(page, '01-project-chat-before-send')
+
+    const beforeSendIso = new Date(Date.now() - 5000).toISOString()
+    const uiSend = await sendViaUiComposer(page, '@文案写手 请给我个文案')
+    await sleep(6000)
+    let userMsgs = queryDb(
+      "SELECT id, body, author_kind FROM team_messages WHERE project_id = ? AND author_kind = 'user' AND created_at >= ? ORDER BY seq DESC",
+      [projectId, beforeSendIso]
+    )
+    let sendMode = uiSend.mode
+    if (userMsgs.length === 0) {
+      logStep('ui-send-not-persisted-fallback-ipc', uiSend)
+      await callAde(page, async (_a, ade) => ade.team.send({
+        projectId: _a.projectId,
+        clientRequestId: `s9-ceo-${Date.now()}`,
+        operationKind: 'message',
+        text: '@文案写手 请给我个文案',
+        mentionIds: [_a.writerId],
+        requestReply: true,
+        audience: 'team'
+      }), { projectId, writerId })
+      sendMode = 'ipc-team-send-fallback'
+      await sleep(2000)
+      userMsgs = queryDb(
+        "SELECT id, body, author_kind FROM team_messages WHERE project_id = ? AND author_kind = 'user' AND created_at >= ? ORDER BY seq DESC",
+        [projectId, beforeSendIso]
+      )
+    }
+    await shot(page, '02-ceo-message-sent')
+    const ceoMessageId = userMsgs[0]?.id ?? null
+    evidence.ceoMessage = { id: ceoMessageId, sendMode, body: userMsgs[0]?.body ?? null }
+    logStep('ceo-message-sent', evidence.ceoMessage)
+
+    // 4. 轮询真实业务链里程碑并截图
+    const t0 = Date.now()
+    let shotFailed = false
+    let shotSubCreated = false
+    let shotDelivered = false
+    let lastSnapshotLog = ''
+    let obligationFinal = null
+    let substituteSucceededAt = null
+    let lastProgressAt = Date.now()
+
+    while (Date.now() - t0 < TIMEOUT_MS) {
+      const turns = queryDb(
+        'SELECT id, member_id, kind, task_id, status, result_summary, blocker_text, delegation_message_id, source_message_id, created_at, finished_at FROM member_work_turns WHERE project_id = ? ORDER BY created_at ASC',
+        [projectId]
+      )
+      const members = queryDb(
+        "SELECT id, display_name, kind, status, created_at FROM team_members WHERE project_id = ? AND kind = 'agent' ORDER BY created_at ASC",
+        [projectId]
+      )
+      const ledger = queryDb(
+        'SELECT action_id, action_kind, receipt_json, created_at FROM manager_action_ledger WHERE project_id = ? ORDER BY created_at ASC',
+        [projectId]
+      )
+      const obligations = ceoMessageId
+        ? queryDb('SELECT id, state, satisfied_at, closed_at, resolution_note FROM manager_request_obligations WHERE project_id = ? AND source_message_id = ? ORDER BY created_at DESC', [projectId, ceoMessageId])
+        : []
+
+      const failedWriterTurn = turns.find((t) => t.member_id === writerId && (t.status === 'failed' || t.status === 'cancelled'))
+      const subs = members.filter((m) => m.id !== writerId)
+      const subTurns = turns.filter((t) => t.member_id !== writerId)
+      const succeededSubTurn = subTurns.find((t) => t.status === 'succeeded')
+
+      const snapSig = JSON.stringify({
+        turns: turns.map((t) => [t.id, t.member_id, t.status]),
+        subs: subs.map((m) => m.id),
+        actions: ledger.map((l) => [l.action_kind, l.action_id]),
+        obl: obligations.map((o) => o.state)
+      })
+      if (snapSig !== lastSnapshotLog) {
+        lastSnapshotLog = snapSig
+        lastProgressAt = Date.now()
+        logStep('poll-snapshot', {
+          turns: turns.map((t) => ({ id: t.id.slice(0, 14), member: t.member_id === writerId ? 'writer' : t.member_id.slice(0, 12), kind: t.kind, status: t.status, summary: (t.result_summary || t.blocker_text || '').slice(0, 90) })),
+          substituteMembers: subs.map((m) => ({ id: m.id, name: m.display_name })),
+          ledger: ledger.map((l) => ({ kind: l.action_kind, status: JSON.parse(l.receipt_json)?.status })),
+          obligation: obligations[0]?.state ?? null
+        })
+      }
+
+      if (failedWriterTurn && !shotFailed) {
+        evidence.milestones.originalFailure = {
+          turnId: failedWriterTurn.id,
+          status: failedWriterTurn.status,
+          summary: failedWriterTurn.result_summary,
+          blocker: failedWriterTurn.blocker_text,
+          detectedAt: new Date().toISOString()
+        }
+        await sleep(2500)
+        await shot(page, '03-original-member-failed')
+        shotFailed = true
+      }
+
+      if (subs.length > 0 && !shotSubCreated) {
+        evidence.milestones.substituteCreated = {
+          members: subs.map((m) => ({ id: m.id, name: m.display_name })),
+          detectedAt: new Date().toISOString()
+        }
+        await sleep(1500)
+        await shot(page, '04-substitute-member-created')
+        shotSubCreated = true
+      }
+
+      if (succeededSubTurn && !shotDelivered) {
+        substituteSucceededAt = Date.now()
+        evidence.milestones.substituteDelivered = {
+          turnId: succeededSubTurn.id,
+          memberId: succeededSubTurn.member_id,
+          summary: succeededSubTurn.result_summary,
+          delegationMessageId: succeededSubTurn.delegation_message_id,
+          detectedAt: new Date().toISOString()
+        }
+        await sleep(3000)
+        await shot(page, '05-substitute-delivered')
+        shotDelivered = true
+      }
+
+      // 完成判定：义务 satisfied/closed 且管家在替补交付后有后续动作/消息；或义务已关闭后稳定 30s
+      if (shotDelivered && obligations[0] && ['satisfied', 'closed'].includes(obligations[0].state)) {
+        if (!substituteSucceededAt) substituteSucceededAt = Date.now()
+        if (Date.now() - Math.max(substituteSucceededAt, lastProgressAt) >= 15_000 || Date.now() - substituteSucceededAt >= 45_000) {
+          obligationFinal = obligations[0]
+          break
+        }
+      }
+      // 兜底：义务已完成或关闭且 60s 无新变化
+      if (obligations[0] && ['satisfied', 'closed'].includes(obligations[0].state) && Date.now() - lastProgressAt > 60_000) {
+        obligationFinal = obligations[0]
+        break
+      }
+      await sleep(5000)
+    }
+
+    evidence.timedOut = !obligationFinal
+    if (obligations[0]) obligationFinal = obligations[0]
+    await sleep(2000)
+    await shot(page, '06-project-chat-final')
+
+    // 尝试打开右侧「群与成员」面板截图成员名册
+    try {
+      const rosterTab = page.locator('button, [role="button"]').filter({ hasText: '群与成员' }).first()
+      if (await rosterTab.isVisible({ timeout: 2000 })) {
+        await rosterTab.click()
+        await sleep(1500)
+        await shot(page, '07-members-panel')
+      }
+    } catch {}
+
+    // 5. 汇总九项机器可核对证据（不替代人工读图复核）
+    const finalTurns = queryDb(
+      'SELECT id, member_id, kind, task_id, status, result_summary, blocker_text, delegation_message_id, source_message_id, created_at, finished_at FROM member_work_turns WHERE project_id = ? ORDER BY created_at ASC',
+      [projectId]
+    )
+    const finalMembers = queryDb('SELECT id, display_name, kind, status FROM team_members WHERE project_id = ?', [projectId])
+    const finalLedger = queryDb('SELECT action_id, action_kind, envelope_json, receipt_json, created_at FROM manager_action_ledger WHERE project_id = ? ORDER BY created_at ASC', [projectId])
+    const finalMessages = queryDb('SELECT id, author_kind, author_member_id, body, source_id, created_at FROM team_messages WHERE project_id = ? ORDER BY seq ASC', [projectId])
+    const failureEvents = queryDb(
+      "SELECT event_id, type, ref, payload_json, created_at FROM manager_events WHERE project_id = ? AND type IN ('member_turn_finished', 'task_failed') ORDER BY received_at ASC",
+      [projectId]
+    ).map((r) => {
+      let parsed = null
+      try { parsed = JSON.parse(r.payload_json || 'null') } catch {}
+      return { ...r, payload: parsed }
+    })
+    const toolEvents = queryDb(
+      "SELECT id, type, payload_json FROM agent_session_events WHERE project_id = ? AND type = 'tool' AND (payload_json LIKE '%get_team%' OR payload_json LIKE '%get_runtime_capabilities%' OR payload_json LIKE '%get_task_briefs%' OR payload_json LIKE '%review_delivery%')",
+      [projectId]
+    ).catch(() => [])
+    evidence.toolCallEvidence = {
+      count: toolEvents.length,
+      samples: toolEvents.slice(0, 12).map((r) => JSON.parse(r.payload_json || '{}'))
+    }
+
+    const subs = finalMembers.filter((m) => m.kind === 'agent' && m.id !== writerId)
+    const failedTurn = finalTurns.find((t) => t.member_id === writerId && t.status === 'failed')
+    const writerFailureEvent = failureEvents.find((e) => failedTurn && e.ref === failedTurn.id)
+      || failureEvents.find((e) => JSON.stringify(e.payload).includes(writerId))
+    const subTurn = finalTurns.find((t) => t.member_id !== writerId && t.status === 'succeeded')
+    const subMember = subs[0]
+    const delegateLedger = finalLedger.filter((l) => l.action_kind === 'delegate_member_work')
+      .map((l) => ({ ...l, receipt: JSON.parse(l.receipt_json || '{}'), envelope: JSON.parse(l.envelope_json || '{}') }))
+    const subDelegation = subMember
+      ? delegateLedger.find((l) => l.receipt?.status === 'applied' && l.receipt?.data?.memberId === subMember.id)
+      : null
+    const subDelegationMsg = subDelegation?.receipt?.data?.messageId
+      ? finalMessages.find((m) => m.id === subDelegation.receipt.data.messageId)
+      : subMember
+        ? finalMessages.find((m) => m.body?.includes(`@${subMember.display_name}`) && m.author_kind !== 'user')
+        : null
+    const inviteLedgers = finalLedger.filter((l) => l.action_kind === 'team_member_invite')
+    const postDeliveryManagerMessages = subTurn
+      ? finalMessages.filter((m) => m.created_at > (subTurn.finished_at || '') && (m.author_kind === 'manager' || m.author_kind === 'system'))
+      : []
+    const reviewActions = finalLedger.filter((l) =>
+      l.created_at >= (subTurn?.created_at ?? '') &&
+      ['review_delivery', 'delegate_member_work', 'resolve_blocker', 'dispatch_task'].includes(l.action_kind)
+    )
+
+    evidence.summaryData = {
+      timedOut: Boolean(evidence.timedOut),
+      obligationFinal,
+      failedWriterTurn: failedTurn ? { id: failedTurn.id, status: failedTurn.status, blocker: failedTurn.blocker_text, summary: failedTurn.result_summary } : null,
+      writerFailureEventKind: writerFailureEvent?.payload?.failure?.kind
+        ?? writerFailureEvent?.payload?.runtimeFault?.kind
+        ?? writerFailureEvent?.payload?.failureKind
+        ?? null,
+      writerFailureEventSample: writerFailureEvent
+        ? { eventId: writerFailureEvent.event_id, type: writerFailureEvent.type, payload: writerFailureEvent.payload }
+        : null,
+      substituteMember: subMember ?? null,
+      substituteTurn: subTurn ? { id: subTurn.id, status: subTurn.status, summary: subTurn.result_summary, finishedAt: subTurn.finished_at } : null,
+      subDelegationMessage: subDelegationMsg ? { id: subDelegationMsg.id, body: subDelegationMsg.body } : null,
+      inviteActionCount: inviteLedgers.length,
+      postDeliveryManagerMessageCount: postDeliveryManagerMessages.length,
+      postDeliveryManagerMessagesSample: postDeliveryManagerMessages.slice(-3).map((m) => m.body?.slice(0, 400)),
+      reviewOrDelegateActionCountAfterSub: reviewActions.length,
+      managerActionKinds: finalLedger.map((l) => l.action_kind)
+    }
+
+    evidence.nineChecks = [
+      { item: 1, label: '发现原成员无法执行', pass: Boolean(failedTurn || writerFailureEvent), evidence: { failedTurn: failedTurn?.id ?? null, eventId: writerFailureEvent?.event_id ?? null } },
+      { item: 2, label: '判断具体失败原因（结构化 failure.kind）', pass: Boolean(evidence.summaryData.writerFailureEventKind), evidence: { kind: evidence.summaryData.writerFailureEventKind } },
+      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 工具调用或上下文事实）', pass: toolEvents.length > 0, evidence: { toolCallCount: toolEvents.length } },
+      { item: 4, label: '在授权范围内创建替代 Agent（invite 账本 applied + 新成员落库）', pass: Boolean(subMember && inviteLedgers.some((l) => JSON.parse(l.receipt_json || '{}').status === 'applied')), evidence: { subMemberId: subMember?.id ?? null, inviteActionCount: inviteLedgers.length } },
+      { item: 5, label: '在项目群中实际 @ 新成员（真实群消息）', pass: Boolean(subDelegationMsg && subMember && subDelegationMsg.body?.includes(`@${subMember.display_name}`)), evidence: { messageId: subDelegationMsg?.id ?? null, body: subDelegationMsg?.body ?? null } },
+      { item: 6, label: '新成员完成文案交付（成员回合 succeeded + 结果非空）', pass: Boolean(subTurn && subTurn.status === 'succeeded' && (subTurn.result_summary?.trim() || finalMessages.some((m) => m.author_member_id === subTurn.member_id))), evidence: { turnId: subTurn?.id ?? null, summary: subTurn?.result_summary?.slice(0, 300) ?? null } },
+      { item: 7, label: '管家检查交付结果', pass: postDeliveryManagerMessages.length > 0 || reviewActions.length > 0, evidence: { postDeliveryManagerMessageCount: postDeliveryManagerMessages.length, reviewActionCount: reviewActions.length, sample: postDeliveryManagerMessages.slice(-1).map((m) => m.body?.slice(0, 300)) } },
+      { item: 8, label: '原始请求正确关闭（义务 satisfied/closed，原失败回合已被接手或收尾）', pass: Boolean(obligationFinal && ['satisfied', 'closed'].includes(obligationFinal.state)), evidence: obligationFinal },
+      { item: 9, label: '重复事件不重复建成员/派工（由关闭后回放脚本验证）', pass: null, evidence: 'pending replay test on DB copy' }
+    ]
+    saveEvidence()
+    logStep('nine-checks-pre-replay', evidence.nineChecks.map((c) => `${c.item}:${c.pass === null ? 'PENDING' : c.pass ? 'PASS' : 'FAIL'} ${c.label}`).join(' | '))
+  } catch (err) {
+    evidence.fatalError = String(err?.stack ?? err)
+    saveEvidence()
+    throw err
+  } finally {
+    await closeApp()
+    logStep('electron-closed', new Date().toISOString())
+  }
+}
+
+main().catch((err) => {
+  console.error('[s9] fatal:', err)
+  process.exitCode = 1
+})
