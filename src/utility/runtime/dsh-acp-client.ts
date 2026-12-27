@@ -842,7 +842,20 @@ export class DshAcpSession {
       })
       return
     }
-    this.log(`[${new Date().toISOString()}] [permission] cancelled for ${request.title}\n`)
+    // ACP 的 outcome='cancelled' 表示取消整个 prompt 回合，不是「拒绝本次权限」。拒绝权限应在 Agent
+    // 提供的 options 里选中 reject 选项（agy 收到 cancelled 会挂住不结算回合）。仅在没有 reject 选项时兜底 cancelled。
+    const rejectOption =
+      request.options.find((option) => option.kind === 'reject_once') ??
+      request.options.find((option) => option.kind === 'reject_always') ??
+      request.options.find((option) => /reject|deny|拒绝/i.test(`${option.optionId} ${option.name}`))
+    if (rejectOption) {
+      this.log(`[${new Date().toISOString()}] [permission] reject ${rejectOption.optionId} for ${request.title}\n`)
+      this.reply(request.requestId, {
+        outcome: { outcome: 'selected', optionId: rejectOption.optionId }
+      })
+      return
+    }
+    this.log(`[${new Date().toISOString()}] [permission] cancelled (no reject option) for ${request.title}\n`)
     this.reply(request.requestId, { outcome: { outcome: 'cancelled' } })
   }
 

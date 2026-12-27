@@ -78,3 +78,31 @@ describe('agy 非法模型在会话车道的真实失败形态', () => {
     }
   }, 90_000)
 })
+
+describe('agy 权限拒绝回 selected reject 后的真实回合结算', () => {
+  it('诱导 agy 跑 shell 且宿主拒绝权限（onPermission 返回 null），回合应在 45s 内正常结算而非挂起', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-perm-deny-'))
+    const session = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: dir,
+      logPath: join(dir, 'session.log'),
+      modelOverride: null,
+      fallbackModel: null,
+      effort: null,
+      sessionPersistence: 'ephemeral',
+      onPermission: () => null
+    })
+    try {
+      await session.start()
+      const t0 = Date.now()
+      const r = await session.prompt('请先用 run_command 执行 ls -la 查看当前目录，然后告诉我目录名或直接说明被拒绝。', {
+        timeoutMs: 45_000
+      })
+      console.log('[agy-perm-deny] result:', JSON.stringify({ elapsedMs: Date.now() - t0, stopReason: r.stopReason, text: r.text.slice(0, 300), len: r.text.length }))
+    } finally {
+      session.close({ captureTree: false })
+      await session.waitForExit(2_000).catch(() => undefined)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
+})

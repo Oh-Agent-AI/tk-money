@@ -564,6 +564,53 @@ rl.on('line', (line) => {
     }
   }, 30_000)
 
+  it('非 allow 且存在 reject 选项时回 selected reject option（不拿 cancelled 挂住 ACP 回合）', async () => {
+    const dir = makeTempDir('dsh-perm-reject-')
+    const script = join(dir, 'agent.mjs')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+let promptId = null
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: SESSION_ID, configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id
+    send({ id: 902, method: 'session/request_permission', params: { sessionId: SESSION_ID, toolCall: { toolCallId: 'call-r', title: 'ls -la' }, options: [
+      { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject-1', name: 'Reject', kind: 'reject_once' },
+      { optionId: 'reject-always', name: 'Always reject', kind: 'reject_always' }
+    ] } })
+  } else if (msg.id === 902) {
+    chunk(JSON.stringify({ outcome: msg.result?.outcome ?? null }))
+    send({ id: promptId, result: { stopReason: 'end_turn' } })
+  }
+})
+`,
+      'utf-8'
+    )
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      onPermission: () => null,
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const result = await session.prompt('deny with reject option', { timeoutMs: 15_000 })
+      expect(JSON.parse(result.text)).toEqual({
+        outcome: { outcome: 'selected', optionId: 'reject-1' }
+      })
+      expect(result.stopReason).toBe('end_turn')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
   it('does not call session/list for cli_dsh when readNativeTitle is invoked', async () => {
     const dir = makeTempDir('dsh-session-no-list-')
     const script = join(dir, 'agent.mjs')

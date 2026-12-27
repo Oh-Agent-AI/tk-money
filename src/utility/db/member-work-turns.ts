@@ -149,7 +149,7 @@ export function buildMemberWorkPrompt(input: {
     input.task?.reviewFeedback ? `上次退回意见：${input.task.reviewFeedback}` : '',
     '权限边界：发布、花费、未授权来源仍由宿主拦截。提示词中的说明不会放宽这些限制。',
     input.kind === 'inquiry'
-      ? '这是一次问询。你只能回答，不能借这次提示词改工作区、发布、花费或把任务标成完成。'
+      ? '这是一次问询。你只能回答，不能借这次提示词改工作区、发布、花费或把任务标成完成。直接基于当前已知信息作答，不要调用 shell/命令行或写文件，也不要调用其他工具，把完整答案直接作为回复正文返回。'
       : '只完成本任务范围内的工作。不要读取完整群聊，不要处理其他成员的会话。'
   ]
   return lines.filter(Boolean).join('\n')
@@ -879,9 +879,9 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
       finishMemberWorkTurn(store, turn.id, {
         status: failedTurn ? 'failed' : 'uncertain',
         blockerText: err instanceof TeamDeliveryDispatchError
-          ? err.reasonCode ?? err.message
+          ? err.message
           : failedTurn
-            ? failure.kind
+            ? `${failure.kind}：${err instanceof Error ? err.message : String(err)}`
             : null,
         resultSummary: err instanceof Error ? err.message : String(err),
         selfReportNotApplicable: true
