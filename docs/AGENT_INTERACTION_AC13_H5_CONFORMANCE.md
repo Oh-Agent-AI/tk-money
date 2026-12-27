@@ -54,7 +54,7 @@ TK-Money 侧 `packaging/agent-interaction-lock.json` 固定 `0.2.3` 与来源提
 - 薄接入层 4 文件 + 受影响的 legacy 回归 7 文件共 11 文件：`281 passed | 1 skipped`（该 1 跳过为未设 env 时显式跳过的可选真 sidecar 冒烟用例；单独指定 `0.2.3` bundle env 复跑该文件为 **8/8 通过**，含真实 Codex `open → close(tree_cleared)`）。
 - `pnpm run typecheck`（node + web）：通过，0 错误。
 - `pnpm run build`：通过（main / preload / renderer 全部构建成功）。
-- 全量 `pnpm test`：首轮运行时 PATH 漏带了交接约定的 `/tmp/tk-test-bin`（其中软链指向 `/Users/em/tools/ffmpeg-evermeet/` 的 `ffmpeg`/`ffprobe`），导致 8 个涉及视频拼接/导出的测试文件报 `spawn ffmpeg ENOENT`（全量其余结果为 `4323 passed / 36 skipped`，与本轮改动相关的新增测试全过）。补上 `/tmp/tk-test-bin` 后单独复跑这 8 个文件：**8/8 文件通过、64 passed / 1 skipped（0 failed）**。使用交接标准 PATH 的干净全量回归已在后台重跑，最终结果随附汇报。
+- 全量 `pnpm test`：首轮运行时 PATH 漏带了交接约定的 `/tmp/tk-test-bin`（其中软链指向 `/Users/em/tools/ffmpeg-evermeet/` 的 `ffmpeg`/`ffprobe`），导致 8 个涉及视频拼接/导出的测试文件报 `spawn ffmpeg ENOENT`（全量其余结果为 `4323 passed / 36 skipped`，与本轮改动相关的新增测试全过）。补上 `/tmp/tk-test-bin` 后单独复跑这 8 个文件：**8/8 文件通过、64 passed / 1 skipped（0 failed）**。使用交接标准 PATH 补回 `/tmp/tk-test-bin` 后重跑的干净全量回归已通过：**Test Files 424 passed / 4 skipped（共 428），Tests 4358 passed / 8 skipped（共 4366），0 failed，EXIT_CODE=0**，耗时 1162.02s（提交 `4a2834d` 代码状态，含 AC-13 九项双 backend 共 18 个场景全过）。
 
 ## 4. 明确未完成 / 未放宽的门禁
 
