@@ -2211,7 +2211,8 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS:
         return listRuntimeModels(
-          String(asRecord(params).runtimeId ?? '') as import('../shared/contracts').RuntimeProviderId
+          String(asRecord(params).runtimeId ?? '') as import('../shared/contracts').RuntimeProviderId,
+          asRecord(params).force === true ? { force: true } : undefined
         )
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)

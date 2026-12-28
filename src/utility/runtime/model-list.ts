@@ -1,4 +1,6 @@
-import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   getAgentModelChoices,
@@ -6,8 +8,15 @@ import {
   type AgentModelChoice
 } from '../../shared/agent-model-catalog'
 import type { RuntimeProviderId } from '../../shared/contracts'
-import type { RuntimeModelListView, RuntimeModelOption } from '../../shared/runtime-models'
-import type { ResolvedCommand } from './cli-detector'
+import { normalizeDshBaseUrl } from '../../shared/dsh-credentials'
+import type {
+  RuntimeModelLastGood,
+  RuntimeModelListErrorKind,
+  RuntimeModelListView,
+  RuntimeModelOption
+} from '../../shared/runtime-models'
+import { resolveCliCommand, resolveCliDshRuntime, type ResolvedCommand } from './cli-detector'
+import { resolveDshProvisionedCredentials } from './dsh-credentials'
 import { DshAcpSession, explainDshAcpError, type DshModelOffer } from './dsh-acp-client'
 import {
   probeAcpModelList as runAcpModelProbe,
@@ -65,6 +74,11 @@ export interface RuntimeModelListOptions {
   modelOverride?: string | null
   /** 测试注入时钟（毫秒时间戳） */
   now?: () => number
+  /** 测试注入：替换底层探测执行体，用于缓存隔离、并发与错误分类测试 */
+  probeRunner?: (
+    runtimeId: RuntimeProviderId,
+    options: RuntimeModelListOptions
+  ) => Promise<RuntimeModelOption[]>
 }
 
 const PROVIDER_SUFFIX: Record<string, string> = {
@@ -254,23 +268,260 @@ interface ModelListCacheEntry {
   expiresAt: number
 }
 
-const modelListCache = new Map<RuntimeProviderId, ModelListCacheEntry>()
-const inflightProbes = new Map<RuntimeProviderId, Promise<RuntimeModelListView>>()
+const MODEL_LIST_CACHE_VERSION = 'model-list-cache/v2'
+const modelListCache = new Map<string, ModelListCacheEntry>()
+const lastGoodByCacheKey = new Map<string, RuntimeModelLastGood>()
+const inflightProbes = new Map<string, Promise<RuntimeModelListView>>()
+const latestSeqByCacheKey = new Map<string, number>()
+let globalProbeSeq = 0
+let cacheEpoch = 0
+
+function cloneModels(models: readonly RuntimeModelOption[]): RuntimeModelOption[] {
+  return models.map((model) => ({
+    ...model,
+    ...(model.effortOptions ? { effortOptions: [...model.effortOptions] } : {}),
+    ...(model.serviceTiers ? { serviceTiers: [...model.serviceTiers] } : {})
+  }))
+}
+
+function cloneLastGood(lastGood: RuntimeModelLastGood | null | undefined): RuntimeModelLastGood | null {
+  if (!lastGood) return null
+  return { models: cloneModels(lastGood.models), verifiedAt: lastGood.verifiedAt }
+}
 
 function cloneView(view: RuntimeModelListView): RuntimeModelListView {
   return {
     ...view,
-    models: view.models.map((model) => ({
-      ...model,
-      ...(model.effortOptions ? { effortOptions: [...model.effortOptions] } : {})
-    }))
+    models: cloneModels(view.models),
+    ...(view.lastGood !== undefined ? { lastGood: cloneLastGood(view.lastGood) } : {})
   }
 }
 
-/** 清空探测缓存与进行中的探测记录（测试用） */
+/** 清空探测缓存、last-good 历史与进行中的探测记录；递增 epoch 阻止在途旧探测回写（测试用） */
 export function resetRuntimeModelListCacheForTest(): void {
+  cacheEpoch += 1
   modelListCache.clear()
+  lastGoodByCacheKey.clear()
   inflightProbes.clear()
+  latestSeqByCacheKey.clear()
+}
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`
+}
+
+function statIdentity(target: string | undefined): { mtimeMs: number; size: number } | null {
+  if (!target) return null
+  try {
+    const st = statSync(target)
+    return { mtimeMs: st.mtimeMs, size: st.size }
+  } catch {
+    return null
+  }
+}
+
+const SENSITIVE_ENV_NAME_RE = /(?:API_KEY|_KEY$|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|OAUTH)/i
+
+function sanitizedEnvSubset(
+  env: NodeJS.ProcessEnv,
+  keys: readonly string[]
+): Record<string, string | { sha256: string } | null> {
+  const out: Record<string, string | { sha256: string } | null> = {}
+  for (const key of keys) {
+    const raw = env[key]
+    if (raw === undefined || raw === '') {
+      out[key] = null
+      continue
+    }
+    out[key] = SENSITIVE_ENV_NAME_RE.test(key) ? { sha256: sha256Hex(raw.trim()) } : raw
+  }
+  return out
+}
+
+function sanitizedCommandEnv(env: Record<string, string> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(env ?? {}).sort()) {
+    const value = env?.[key] ?? ''
+    if (SENSITIVE_ENV_NAME_RE.test(key)) {
+      out[key] = value.trim() ? { sha256: sha256Hex(value.trim()) } : ''
+    } else {
+      out[key] = value
+    }
+  }
+  return out
+}
+
+const CONTEXT_ENV_KEYS: Partial<Record<RuntimeProviderId, string[]>> = {
+  cli_codex: ['CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'OPENAI_API_KEY'],
+  cli_claude: ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'HOME'],
+  cli_kimi: [
+    'KIMI_CODE_HOME',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'KIMI_BASE_URL',
+    'MOONSHOT_BASE_URL',
+    'KIMI_API_KEY',
+    'MOONSHOT_API_KEY',
+    'HOME'
+  ],
+  cli_mcode: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'MINIMAX_BASE_URL', 'MINIMAX_API_HOST', 'MINIMAX_API_KEY', 'HOME'],
+  cli_agy: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'HOME']
+}
+
+export interface RuntimeModelListCacheContext {
+  cacheKey: string
+  configFingerprint: string
+}
+
+function resolveEffectiveCommand(
+  runtimeId: RuntimeProviderId,
+  override?: ResolvedCommand
+): ResolvedCommand | null {
+  if (override) return override
+  try {
+    if (runtimeId === 'cli_dsh') return resolveCliDshRuntime().command
+    return resolveCliCommand(runtimeId)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 计算模型列表的隔离缓存上下文（AC18 / SPEC 05.4）：
+ * 以 canonical JSON + SHA-256 汇总运行时、CLI 命令与二进制 stat、账号/凭据引用哈希、
+ * Base URL 及非敏感环境配置；任何维度变化都会得到新 key，立即使旧缓存不可见。
+ * 凭据明文绝不进入 canonical 字符串，也绝不写日志，只存 SHA-256 哈希与存在性。
+ */
+export async function computeModelListCacheContext(
+  runtimeId: RuntimeProviderId,
+  options: RuntimeModelListOptions = {}
+): Promise<RuntimeModelListCacheContext> {
+  const command = resolveEffectiveCommand(runtimeId, options.commandOverride)
+  const env: NodeJS.ProcessEnv = {
+    ...(command?.envPolicy === 'isolated' ? {} : process.env),
+    ...(command?.env ?? {})
+  }
+
+  const statPaths = Array.from(
+    new Set(
+      [command?.resolvedPath, command?.executable, command?.prefixArgs[0]].filter(
+        (p): p is string => typeof p === 'string' && p.length > 0 && !p.startsWith('-')
+      )
+    )
+  )
+  const fileStats = statPaths.map((p) => ({ path: p, stat: statIdentity(p) }))
+
+  let accountContext: Record<string, unknown>
+  if (runtimeId === 'cli_dsh') {
+    const provisioned = await resolveDshProvisionedCredentials()
+    const rawBaseUrl = provisioned.DEEPSEEK_BASE_URL?.trim() || env.DEEPSEEK_BASE_URL?.trim() || ''
+    let baseUrlValue: string | null = null
+    let baseUrlOrigin: string | null = null
+    let invalidBaseUrlHash: string | null = null
+    if (rawBaseUrl) {
+      const normalized = normalizeDshBaseUrl(rawBaseUrl)
+      if (normalized.ok && normalized.value) {
+        baseUrlValue = normalized.value
+        baseUrlOrigin = new URL(normalized.value).origin
+      } else {
+        invalidBaseUrlHash = sha256Hex(rawBaseUrl)
+      }
+    }
+    const rawApiKey = provisioned.DEEPSEEK_API_KEY?.trim() || env.DEEPSEEK_API_KEY?.trim() || ''
+    accountContext = {
+      baseUrl: baseUrlValue,
+      baseUrlOrigin,
+      invalidBaseUrlHash,
+      apiKeyPresent: Boolean(rawApiKey),
+      apiKeyHash: rawApiKey ? sha256Hex(rawApiKey) : null,
+      dshHome: env.DSH_HOME ?? null,
+      dshAgentsHome: env.DSH_AGENTS_HOME ?? null,
+      adeDataDir: env.ADE_DATA_DIR ?? null,
+      dataDir: options.dataDir ?? null,
+      dshSourcePref: env.TK_MONEY_DSH_SOURCE ?? null,
+      dshBundledDir: env.ADE_DSH_RUNTIME_DIR ?? null
+    }
+  } else {
+    accountContext = {
+      env: sanitizedEnvSubset(env, CONTEXT_ENV_KEYS[runtimeId] ?? []),
+      dataDir: options.dataDir ?? null
+    }
+    if (runtimeId === 'cli_codex') {
+      const codexHome = env.CODEX_HOME?.trim() || join(homedir(), '.codex')
+      accountContext.codexAuthStat = statIdentity(join(codexHome, 'auth.json'))
+    }
+  }
+
+  const payload = {
+    version: MODEL_LIST_CACHE_VERSION,
+    runtimeId,
+    command: command
+      ? {
+          executable: command.executable,
+          prefixArgs: command.prefixArgs,
+          resolvedPath: command.resolvedPath,
+          dshSource: command.dshSource ?? null,
+          dshVersion: command.dshVersion ?? null,
+          envPolicy: command.envPolicy ?? null,
+          fileStats,
+          env: sanitizedCommandEnv(command.env)
+        }
+      : null,
+    accountContext
+  }
+  const configFingerprint = sha256Hex(canonicalJson(payload))
+  return { configFingerprint, cacheKey: `${runtimeId}:${configFingerprint}` }
+}
+
+/**
+ * 将探测异常归类为 SPEC 05.4 要求的可诊断错误类型（纯函数，不读取凭据明文写日志）。
+ */
+export function classifyRuntimeModelListError(error: unknown): RuntimeModelListErrorKind {
+  const err = error as (Error & { code?: string }) | null
+  const message = (err?.message ?? String(error ?? '')).trim()
+  const name = err?.name ?? ''
+  if (
+    err?.code === 'ENOENT' ||
+    /\bENOENT\b|\bis not installed\b|\bnot installed\b|\bcould not be resolved\b|\bcommand not found\b|未安装|未找到[^\n]{0,30}可执行文件/i.test(
+      message
+    )
+  ) {
+    return 'not_installed'
+  }
+  if (name === 'TimeoutError' || /timeout|timed out|超时/i.test(message)) return 'timeout'
+  if (/capability_unsupported/i.test(message)) return 'unsupported'
+  if (
+    /no api key|api key for provider route|auth[_ ]required|unauthorized|unauthenticated|not logged in|not authenticated|login (?:required|first)|缺少[^\n]{0,12}(?:API\s*Key|密钥|凭据)|需要已登录|鉴权失败|认证失败|未登录|\b401\b|请先登录/i.test(
+      message
+    )
+  ) {
+    return 'auth_required'
+  }
+  if (
+    /没有宣告[^\n]{0,12}模型|未返回任何可用模型|未返回可用模型|未返回可用的[^\n]{0,30}models|模型列表(?:为空|是空的)|均为空|no models (?:available|found|returned)|empty model list|model list is empty|模型为空列表/i.test(
+      message
+    )
+  ) {
+    return 'empty'
+  }
+  if (
+    /invalid config|config(?:uration)? (?:parse|format|file)?\s*(?:error|invalid|malformed)|failed to parse[^\n]{0,20}config|配置格式|配置文件[^\n]{0,12}(?:错误|损坏|格式)|Base URL (?:必须|只支持|不能)/i.test(
+      message
+    )
+  ) {
+    return 'invalid_config'
+  }
+  return 'engine_error'
 }
 
 const PROBEABLE_RUNTIMES: ReadonlySet<RuntimeProviderId> = new Set([
@@ -329,6 +580,7 @@ async function runRuntimeModelProbe(
  * - cli_dsh：现有 DshAcpSession ACP 探测；
  * - cli_gemini / cli_zcode / cli_mmx / local_builtin：不探测，直接返回静态目录（catalog, error: null）。
  * 探测失败不静默兜底：返回 source='catalog' 并在 error 里说明原因（缓存 30 秒，成功缓存 10 分钟）。
+ * 缓存与 lastGood 均按 configFingerprint 隔离（AC18），同指纹失败才附 lastGood，缓存命中不代表在线验证。
  */
 export async function listRuntimeModels(
   runtimeId: RuntimeProviderId,
@@ -337,25 +589,63 @@ export async function listRuntimeModels(
   if (!PROBEABLE_RUNTIMES.has(runtimeId)) return listCatalogModels(runtimeId)
 
   const now = options.now ?? Date.now
-  const cached = modelListCache.get(runtimeId)
-  if (!options.force && cached && cached.expiresAt > now()) {
-    return cloneView(cached.view)
+  const context = await computeModelListCacheContext(runtimeId, options)
+  const { cacheKey, configFingerprint } = context
+
+  const materialize = (view: RuntimeModelListView): RuntimeModelListView => {
+    const cloned = cloneView(view)
+    return {
+      ...cloned,
+      configFingerprint,
+      ...(cloned.source === 'catalog'
+        ? { lastGood: cloneLastGood(lastGoodByCacheKey.get(cacheKey)) }
+        : {})
+    }
   }
-  const inflight = inflightProbes.get(runtimeId)
-  if (!options.force && inflight) {
-    return cloneView(await inflight)
+
+  if (!options.force) {
+    const cached = modelListCache.get(cacheKey)
+    if (cached && cached.expiresAt > now()) {
+      return materialize(cached.view)
+    }
+    const inflight = inflightProbes.get(cacheKey)
+    if (inflight) {
+      return materialize(await inflight)
+    }
   }
+
+  const seq = ++globalProbeSeq
+  const epochAtStart = cacheEpoch
+  latestSeqByCacheKey.set(cacheKey, seq)
+  const canCommit = (): boolean =>
+    epochAtStart === cacheEpoch && latestSeqByCacheKey.get(cacheKey) === seq
 
   const probe = (async (): Promise<RuntimeModelListView> => {
     try {
-      const models = await runRuntimeModelProbe(runtimeId, options)
-      return {
+      const models = options.probeRunner
+        ? await options.probeRunner(runtimeId, options)
+        : await runRuntimeModelProbe(runtimeId, options)
+      if (models.length === 0) {
+        throw new Error(`${PROBE_ERROR_LABELS[runtimeId] ?? runtimeId} 模型列表为空，未返回任何可用模型`)
+      }
+      const verifiedAt = new Date(now()).toISOString()
+      const view: RuntimeModelListView = {
         runtimeId,
         source: 'probed',
         models,
         error: null,
-        verifiedAt: new Date(now()).toISOString()
+        verifiedAt,
+        errorKind: null,
+        configFingerprint
       }
+      if (canCommit()) {
+        modelListCache.set(cacheKey, {
+          view: cloneView(view),
+          expiresAt: now() + PROBE_SUCCESS_TTL_MS
+        })
+        lastGoodByCacheKey.set(cacheKey, { models: cloneModels(models), verifiedAt })
+      }
+      return view
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       const label = PROBE_ERROR_LABELS[runtimeId] ?? runtimeId
@@ -363,20 +653,28 @@ export async function listRuntimeModels(
         runtimeId === 'cli_dsh'
           ? `DSH 模型列表探测失败：${explainDshAcpError(detail)}`
           : `${label} 模型列表探测失败：${detail}`
-      return {
+      const view: RuntimeModelListView = {
         ...listCatalogModels(runtimeId),
-        error: message
+        error: message,
+        errorKind: classifyRuntimeModelListError(error),
+        configFingerprint,
+        lastGood: cloneLastGood(lastGoodByCacheKey.get(cacheKey))
       }
+      if (canCommit()) {
+        modelListCache.set(cacheKey, {
+          view: cloneView(view),
+          expiresAt: now() + PROBE_FAILURE_TTL_MS
+        })
+      }
+      return view
     }
   })()
 
-  inflightProbes.set(runtimeId, probe)
+  inflightProbes.set(cacheKey, probe)
   try {
     const view = await probe
-    const ttl = view.source === 'probed' ? PROBE_SUCCESS_TTL_MS : PROBE_FAILURE_TTL_MS
-    modelListCache.set(runtimeId, { view: cloneView(view), expiresAt: now() + ttl })
-    return cloneView(view)
+    return materialize(view)
   } finally {
-    if (inflightProbes.get(runtimeId) === probe) inflightProbes.delete(runtimeId)
+    if (inflightProbes.get(cacheKey) === probe) inflightProbes.delete(cacheKey)
   }
 }

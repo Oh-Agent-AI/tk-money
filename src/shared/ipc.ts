@@ -837,7 +837,8 @@ export interface AdeRendererApi {
     ): Promise<import('./chat/input-queue').QueuedInputReceipt>
     /** 运行时当前可选的模型：能自己列出模型的运行时给实测列表，否则回退静态目录 */
     listRuntimeModels(
-      runtimeId: import('./contracts').RuntimeProviderId
+      runtimeId: import('./contracts').RuntimeProviderId,
+      options?: { force?: boolean }
     ): Promise<import('./runtime-models').RuntimeModelListView>
     /** 订阅会话事件；返回取消订阅函数 */
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
