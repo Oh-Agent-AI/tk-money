@@ -55,7 +55,9 @@ import {
   toProtocolMcpServersFromAcp,
   type AgentInteractionServiceBackendOptions
 } from '../agent-interaction/lazy-handle'
-import { ACP_LAUNCH_PROFILES } from '../runtime/dsh-acp-client'
+import { buildDefaultAieAcpLaunches } from '../agent-interaction/acp-launch'
+import { resolveSessionBackendChoice } from '../agent-interaction/backend-selector'
+import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { resolveCliCommand } from '../runtime/cli-detector'
 import {
   AGENT_SESSION_RUNTIMES,
@@ -521,6 +523,7 @@ export class AgentSessionService {
    */
   private readonly workflowToolsRegistered: () => boolean
   private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
+  private agentInteractionHostPromise: Promise<AgentInteractionRuntimeHost> | null = null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -3104,15 +3107,13 @@ export class AgentSessionService {
     this.hostToolsAttachedSessions.clear()
     this.lastBotTurnToolStats.clear()
     this.manager.closeAll()
-    if (this.agentInteractionRuntimeHost) {
-      void this.agentInteractionRuntimeHost.stop().catch(() => undefined)
-    }
+    void this.stopAgentInteractionHost().catch(() => undefined)
   }
 
   async closeAllAndWait(timeoutMs = 3_000): Promise<void> {
     await Promise.all([
       this.manager.closeAllAndWait(timeoutMs),
-      this.agentInteractionRuntimeHost ? this.agentInteractionRuntimeHost.stop() : Promise.resolve()
+      this.stopAgentInteractionHost()
     ])
     this.adeMcp.close()
     this.hostToolsAttachedSessions.clear()
@@ -3229,6 +3230,7 @@ export class AgentSessionService {
       try {
         const built = await this.buildSessionDriver({
           runtimeId: current.runtimeId,
+          projectId: current.projectId,
           workDir,
           logPath,
           modelOverride,
@@ -3347,6 +3349,7 @@ export class AgentSessionService {
    */
   private async buildSessionDriver(input: {
     runtimeId: SessionDriverRuntime
+    projectId?: string
     workDir: string
     logPath: string
     modelOverride: string | null
@@ -3377,7 +3380,7 @@ export class AgentSessionService {
       if (this.options.createSession) {
         return this.options.createSession(options)
       }
-      if (this.resolveSessionBackendForRuntime(input.runtimeId) === 'agent-interaction-ts') {
+      if (this.resolveSessionBackendForRuntime(input.runtimeId, input.projectId) === 'agent-interaction-ts') {
         return this.buildAgentInteractionHandle(input, options as unknown as Record<string, unknown>)
       }
       return createSessionDriver(input.runtimeId, options)
@@ -3428,11 +3431,37 @@ export class AgentSessionService {
 
   private windowsCodexLaunchFailure: Error | null = null
 
-  private getAgentInteractionHost(isCodex: boolean): AgentInteractionRuntimeHost {
+  private getAgentInteractionHost(isCodex: boolean): Promise<AgentInteractionRuntimeHost> {
     if (this.agentInteractionRuntimeHost) {
-      if (isCodex && this.windowsCodexLaunchFailure) throw this.windowsCodexLaunchFailure
-      return this.agentInteractionRuntimeHost
+      if (isCodex && this.windowsCodexLaunchFailure) return Promise.reject(this.windowsCodexLaunchFailure)
+      return Promise.resolve(this.agentInteractionRuntimeHost)
     }
+    if (!this.agentInteractionHostPromise) {
+      const creating = this.createAgentInteractionHost(isCodex)
+      this.agentInteractionHostPromise = creating
+      creating.catch(() => {
+        if (this.agentInteractionHostPromise === creating) this.agentInteractionHostPromise = null
+      })
+    }
+    return this.agentInteractionHostPromise
+  }
+
+  private async stopAgentInteractionHost(): Promise<void> {
+    const current = this.agentInteractionRuntimeHost
+    const pending = this.agentInteractionHostPromise
+    this.agentInteractionRuntimeHost = null
+    this.agentInteractionHostPromise = null
+    if (current) {
+      await current.stop()
+      return
+    }
+    if (pending) {
+      const host = await pending.catch(() => null)
+      await host?.stop().catch(() => undefined)
+    }
+  }
+
+  private async createAgentInteractionHost(isCodex: boolean): Promise<AgentInteractionRuntimeHost> {
     const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
     const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
     if (this.resolveSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts' && !extraEnv.CODEX_HOME) {
@@ -3469,30 +3498,9 @@ export class AgentSessionService {
       }
     }
 
-    // 对策略路由到 AIE 的 ACP runtime，若调用方未提供 launch 则按宿主 cli-detector + ACP profile 自动组装
-    const policyRuntimes = new Set<string>()
-    const policy = this.options.agentInteraction
-    if (policy) {
-      for (const rt of Object.keys(policy.runtimeBackends ?? {})) {
-        if (this.resolveSessionBackendForRuntime(rt) === 'agent-interaction-ts') policyRuntimes.add(rt)
-      }
-      if (policy.defaultBackend === 'agent-interaction-ts') {
-        for (const rt of Object.keys(ACP_LAUNCH_PROFILES)) policyRuntimes.add(rt)
-      }
-    }
-    const defaultLaunches: Record<string, unknown> = {}
-    for (const rt of policyRuntimes) {
-      if (rt === 'cli_codex' || rt === 'cli_zcode') continue
-      if (!(rt in ACP_LAUNCH_PROFILES)) continue
-      const resolved = resolveCliCommand(rt as Parameters<typeof resolveCliCommand>[0])
-      if (resolved) {
-        defaultLaunches[rt] = {
-          executable: resolved.executable,
-          args: [...resolved.prefixArgs, ...ACP_LAUNCH_PROFILES[rt as keyof typeof ACP_LAUNCH_PROFILES].extraArgs],
-          envPolicy: 'inherit'
-        }
-      }
-    }
+    // ACP runtime 的受信 launch 统一由 buildDefaultAieAcpLaunches 组装（内置 DSH 的 DSH_HOME/envPolicy、
+    // toSpawnableCommand 与 legacy 同源），调用方显式给定的 launch 仍优先。
+    const defaultLaunches = await buildDefaultAieAcpLaunches()
     if (Object.keys(defaultLaunches).length > 0) {
       let callerLaunches: Record<string, unknown> = {}
       if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
@@ -3501,7 +3509,7 @@ export class AgentSessionService {
       extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON = JSON.stringify({ ...defaultLaunches, ...callerLaunches })
     }
 
-    this.agentInteractionRuntimeHost = new AgentInteractionRuntimeHost({
+    const host = new AgentInteractionRuntimeHost({
       persistDurableEvent: receiptWriter(this.store.db),
       processManagerOptions: {
         ...explicitPmOptions,
@@ -3510,7 +3518,8 @@ export class AgentSessionService {
       },
       onMcpHandshake: (mcpSessionId) => this.adeMcp.readClientHandshake(mcpSessionId)
     })
-    return this.agentInteractionRuntimeHost
+    this.agentInteractionRuntimeHost = host
+    return host
   }
 
   private buildAgentInteractionHandle(
@@ -3525,7 +3534,7 @@ export class AgentSessionService {
     const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
     const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-    const hostPromise = this.getAgentInteractionHost(isCodex).createDriver({
+    const hostPromise = this.getAgentInteractionHost(isCodex).then((host) => host.createDriver({
       hostSessionId: protocolSessionId,
       generation: `g_${randomUUID().slice(0, 8)}`,
       workDir: input.workDir,
@@ -3541,8 +3550,9 @@ export class AgentSessionService {
       hostMcpSettleTimeoutMs: 20_000,
       structuredOutput: isCodex,
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
-      onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined
-    })
+      onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined,
+      ...(input.runtimeId === 'cli_dsh' ? { resolveDshCredentials: () => resolveDshProvisionedCredentials() } : {})
+    }))
     // 防止句柄在 start 前被丢弃时产生 unhandled rejection；driver.start 内仍原样抛给调用方
     hostPromise.catch(() => undefined)
     return new LazyAgentInteractionSessionHandle(input.runtimeId, hostPromise, {
@@ -3599,18 +3609,17 @@ export class AgentSessionService {
    * 影响原生会话行为的配置摘要（是否注入 ADE MCP 及其工具面）。验证记录按它落库，
    * 任一项变化都视为未验证，需要重新握手。
    */
-  private resolveSessionBackendForRuntime(runtimeId: string): 'legacy' | 'agent-interaction-ts' {
+  private resolveSessionBackendForRuntime(runtimeId: string, projectId?: string): 'legacy' | 'agent-interaction-ts' {
     // T2-c：cli_codex 唯一生产会话驱动已切为 AIE sidecar（零 legacy 回退分支）；
     // 测试隔离统一由 options.createSession 注入 mock 句柄承担（退场 SPEC §7）。
+    // 其余 runtime 与 BackendSelector 共用 resolveSessionBackendChoice，默认值单一来源（规格 4.2.1）。
     if (runtimeId === 'cli_codex') return 'agent-interaction-ts'
-    const policy = this.options.agentInteraction
-    if (!policy) return 'legacy'
-    return policy.runtimeBackends?.[runtimeId] ?? policy.defaultBackend ?? 'legacy'
+    return resolveSessionBackendChoice({ runtimeId, policy: this.options.agentInteraction, projectId }) as 'legacy' | 'agent-interaction-ts'
   }
 
-  sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null {
+  sessionAdapterFingerprint(runtimeId: string, projectId?: string): SessionAdapterFingerprint | null {
     if (isSessionDriverRuntime(runtimeId)) {
-      const backend = this.resolveSessionBackendForRuntime(runtimeId)
+      const backend = this.resolveSessionBackendForRuntime(runtimeId, projectId)
       return {
         runtime: runtimeId,
         adapterVersion: sessionAdapterVersion(runtimeId, backend),
@@ -3680,7 +3689,7 @@ export class AgentSessionService {
    */
   async verifyAdapter(
     runtimeId: string,
-    options: { workDir?: string; timeoutMs?: number } = {}
+    options: { workDir?: string; timeoutMs?: number; projectId?: string } = {}
   ): Promise<SessionAdapterProbe> {
     const startTimeoutMs = options.timeoutMs ?? ADAPTER_VERIFY_START_TIMEOUT_MS
     // 结论默认按失败：只有四步全部通过的分支才改写成 verified
@@ -3697,7 +3706,7 @@ export class AgentSessionService {
       reason: null,
       steps: []
     }
-    const fingerprint = this.sessionAdapterFingerprint(runtimeId)
+    const fingerprint = this.sessionAdapterFingerprint(runtimeId, options.projectId)
     if (!fingerprint) {
       return { ...probe, reason: `Runtime ${runtimeId} 不是会话驱动（dsh/mcode/agy/kimi/codex/zcode），没有可握手的会话适配器` }
     }
@@ -3712,6 +3721,7 @@ export class AgentSessionService {
     try {
       const built = await this.buildSessionDriver({
         runtimeId: runtimeId as SessionDriverRuntime,
+        projectId: options.projectId,
         workDir: options.workDir ?? logDir,
         logPath: join(logDir, 'session.log'),
         modelOverride: null,

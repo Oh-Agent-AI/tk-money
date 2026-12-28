@@ -42,6 +42,8 @@ export interface AgentInteractionSessionDriverOptions {
   mcpSessionId?: string
   hostMcpSettleTimeoutMs?: number
   expectedTools?: string[]
+  /** cli_dsh 专用：每次启动/恢复前向宿主安全配置读取白名单 DSH 凭据，经协议 dshCredentials 下发（不进全局 env） */
+  resolveDshCredentials?: () => Promise<{ DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }>
   requireHostMcpReady?: boolean
   structuredOutput?: boolean
   sandboxMode?: 'read-only' | 'workspace-write'
@@ -338,8 +340,13 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     this.hub.register(this)
 
     try {
+      const dshCredentials = this.opts.runtimeId === 'cli_dsh' && this.opts.resolveDshCredentials
+        ? await this.opts.resolveDshCredentials()
+        : undefined
+      const credentialParams = dshCredentials ? { dshCredentials } : {}
       if (this.opts.resumeSessionId) {
         const recover = await this.opts.client.recoverSession({
+          ...credentialParams,
           sessionId: this.protocolSessionId,
           generation: this.generation,
           runtimeId: this.opts.runtimeId ?? 'cli_codex',
@@ -361,6 +368,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         this.resumedNativeSession = recover.outcome === 'resumed' && recover.resumeProof.method !== 'none'
         // recover 响应不含 hostMcp 详情；用同 generation 幂等 open 读取真实挂载状态
         const openInfo = await this.opts.client.openSession({
+          ...credentialParams,
           sessionId: this.protocolSessionId,
           runtimeId: this.opts.runtimeId ?? 'cli_codex',
           generation: this.generation,
@@ -375,6 +383,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
         const open = await this.opts.client.openSession({
+          ...credentialParams,
           sessionId: this.protocolSessionId,
           runtimeId: this.opts.runtimeId ?? 'cli_codex',
           generation: this.generation,

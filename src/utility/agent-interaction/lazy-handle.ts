@@ -19,6 +19,7 @@ export interface AgentInteractionServiceBackendOptions {
   /** `cli_codex` 已固定走 sidecar（不受此项控制）；其余待迁 runtime 默认 'legacy'，显式 policy 可指定 sidecar */
   defaultBackend?: 'legacy' | 'agent-interaction-ts'
   runtimeBackends?: Record<string, 'legacy' | 'agent-interaction-ts'>
+  projectBackends?: Record<string, 'legacy' | 'agent-interaction-ts'>
   /** sidecar 进程参数（entryPath / codexExecutable / extraEnv 等） */
   processManagerOptions?: AgentInteractionProcessManagerOptions
 }

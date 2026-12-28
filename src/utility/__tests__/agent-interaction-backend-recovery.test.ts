@@ -13,15 +13,24 @@ const VERSIONS = {
 }
 
 describe('BackendSelector (spec §13)', () => {
-  it('defaults to legacy, enables sidecar only for allowlisted Codex projects/runtimes and never enables rs', () => {
+  it('uses shared defaults (Codex AIE, others legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
     const selector = new BackendSelector()
-    expect(selector.selectBackend({ runtimeId: 'cli_codex' })).toBe('legacy')
-    expect(selector.selectBackend({ runtimeId: 'cli_codex', projectId: 'p1' })).toBe('legacy')
+    // T2-c / SPEC 4.2.1: defaultSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts'
+    expect(selector.selectBackend({ runtimeId: 'cli_codex' })).toBe('agent-interaction-ts')
+    expect(selector.selectBackend({ runtimeId: 'cli_codex', projectId: 'p1' })).toBe('agent-interaction-ts')
+    expect(selector.selectBackend({ runtimeId: 'cli_dsh' })).toBe('legacy')
+
+    // Explicit policy still supported on generic selector (e.g. H5 cross-backend comparisons)
+    const legacyCodex = new BackendSelector({ runtimeBackends: { cli_codex: 'legacy' } })
+    expect(legacyCodex.selectBackend({ runtimeId: 'cli_codex' })).toBe('legacy')
 
     const gated = new BackendSelector({
-      projectBackends: { p_sidecar: 'agent-interaction-ts' }
+      projectBackends: { p_sidecar: 'agent-interaction-ts' },
+      runtimeBackends: { cli_dsh: 'agent-interaction-ts' }
     })
     expect(gated.selectBackend({ runtimeId: 'cli_codex', projectId: 'p_sidecar' })).toBe('agent-interaction-ts')
+    expect(gated.selectBackend({ runtimeId: 'cli_dsh' })).toBe('agent-interaction-ts')
+    expect(gated.selectBackend({ runtimeId: 'cli_kimi' })).toBe('legacy')
     // Non-migrated runtime falls back to legacy on policy, or explicit error when explicitly requested
     expect(gated.selectBackend({ runtimeId: 'cli_zcode', projectId: 'p_sidecar' })).toBe('legacy')
     expect(() => gated.selectBackend({ runtimeId: 'cli_zcode', requestedBackend: 'agent-interaction-ts' })).toThrowError(/not migrated/)
