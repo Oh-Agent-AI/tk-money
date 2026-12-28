@@ -19,11 +19,11 @@ function walkTsFiles(dir, out = []) {
 
 // T4: no exceptions for tests or type imports. Historical passport version strings are data.
 const violations = []
-const retired = /\b(?:CodexAppServerSession|CODEX_APP_SERVER_SESSION_ADAPTER_VERSION|codexAppServerSessionCapabilitySnapshot|driverPermissionBindingFromCodexApproval|CliResumeSession|CliResumeSessionOptions|CliResumeRuntimeId|CliResumePromptResult|CLI_RESUME_SESSION_ADAPTER_VERSION|cliResumeSessionCapabilitySnapshot|createCliSession|CLI_RESUME_RUNTIMES|ResumableCliRuntime|isResumableCliRuntime|cliResumeModelSelection|resumable_cli|resume_cli)\b|agent-session\/(?:legacy\/|cli-resume-session)|cli-resume-session(?:\.test)?\.[jt]s['"`]|\/codex-app-server-(?:session|protocol)(?:\.[jt]s)?['"`]/g
+const retired = /\b(?:CodexAppServerSession|CODEX_APP_SERVER_SESSION_ADAPTER_VERSION|codexAppServerSessionCapabilitySnapshot|driverPermissionBindingFromCodexApproval|CliResumeSession|CliResumeSessionOptions|CliResumeRuntimeId|CliResumePromptResult|CLI_RESUME_SESSION_ADAPTER_VERSION|cliResumeSessionCapabilitySnapshot|createCliSession|CLI_RESUME_RUNTIMES|ResumableCliRuntime|isResumableCliRuntime|cliResumeModelSelection|resumable_cli|resume_cli|ZCodeAppServerSession|ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION|zcodeAppServerSessionCapabilitySnapshot|runZcodeAppServer)\b|agent-session\/(?:legacy\/|cli-resume-session|zcode-app-server-session)|cli-resume-session(?:\.test)?\.[jt]s['"`]|\/codex-app-server-(?:session|protocol)(?:\.[jt]s)?['"`]/g
 if (fs.existsSync(QUARANTINE_PREFIX)) violations.push('agent-session/legacy/ 已退役')
 for (const file of walkTsFiles(SRC_DIR)) {
   const rel = path.relative(ROOT, file)
-  if (/^(?:codex-app-server-(?:session|protocol)|cli-resume-session)(?:\.test)?\.ts$/.test(path.basename(file))) violations.push(rel)
+  if (/^(?:codex-app-server-(?:session|protocol)|cli-resume-session|zcode-app-server-session)(?:\.test)?\.ts$/.test(path.basename(file))) violations.push(rel)
   const content = fs.readFileSync(file, 'utf8')
   for (const match of content.matchAll(retired)) {
     violations.push(rel + ':' + content.slice(0, match.index).split('\n').length + ' ' + match[0])
@@ -33,4 +33,4 @@ if (violations.length) {
   console.error(violations.join('\n'))
   process.exit(1)
 }
-console.log('[check-legacy-boundary] PASS: Codex legacy 与 CliResumeSession 旧驱动及其引用已清除')
+console.log('[check-legacy-boundary] PASS: Codex/ZCode legacy 与 CliResumeSession 旧驱动及其引用已清除')

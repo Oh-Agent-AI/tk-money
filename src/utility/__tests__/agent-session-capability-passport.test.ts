@@ -14,11 +14,6 @@ import {
   aieSessionDriverCapabilitySnapshot,
   AIE_SESSION_DRIVER_ADAPTER_VERSION
 } from '../agent-interaction/session-driver'
-import {
-  ZCodeAppServerSession,
-  zcodeAppServerSessionCapabilitySnapshot,
-  ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
-} from '../agent-session/zcode-app-server-session'
 
 const tempDirs: string[] = []
 
@@ -124,28 +119,21 @@ describe('agent-session capability passports (driver declarations)', () => {
     expect(resolveAgentCapability(snapshot, 'tools.workspace').verified).toBe(false)
   })
 
-  it('ZCodeAppServerSession declares streaming app-server capabilities without unearned verified claims', () => {
-    const dir = tempDir('tk-money-cap-zcode-')
-    const zcode = new ZCodeAppServerSession({
+  it('AIE cli_zcode adapter declares streaming app-server capabilities without unearned verified claims', () => {
+    const snapshot = aieSessionDriverCapabilitySnapshot({
       runtimeId: 'cli_zcode',
-      workDir: dir,
-      logPath: join(dir, 'zcode.log'),
-      providerEnvOverride: null
+      structuredOutput: false,
+      acpUsageReportingSupported: true
     })
 
-    expect(zcode.capabilities).toEqual({ streams: true, structuredOutput: false })
-    expect(zcode.capabilityPassport).toEqual(zcodeAppServerSessionCapabilitySnapshot())
-
-    const snapshot = zcode.capabilityPassport
     expect(snapshot.runtimeId).toBe('cli_zcode')
-    expect(snapshot.adapterVersion).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+    expect(snapshot.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
     expect(snapshot.claims).toHaveLength(AGENT_CAPABILITY_KEYS.length)
     expectNoVerifiedClaims(snapshot)
 
     expect(stateOf(snapshot, 'structured_output')).toBe('unsupported')
     expect(stateOf(snapshot, 'events.stream')).toBe('unverified')
     expect(stateOf(snapshot, 'cancel.turn')).toBe('unverified')
-    expect(zcode.supportsTurnCancel).toBe(true)
     expect(stateOf(snapshot, 'cancel.descendants')).toBe('unsupported')
     expect(stateOf(snapshot, 'usage.turn')).toBe('unsupported')
     expect(stateOf(snapshot, 'usage.tree')).toBe('unsupported')

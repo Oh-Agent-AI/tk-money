@@ -15,7 +15,6 @@ import {
   dshAcpSessionCapabilitySnapshot,
   type AcpMcpServer
 } from '../runtime/dsh-acp-client'
-import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/zcode-app-server-session'
 import { DEFAULT_CLI_ZCODE_MODEL_SELECTION } from '../runtime/zcode-provider-runtime'
 import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-verification'
 import {

@@ -212,7 +212,7 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         expect(forcedLegacyPolicy.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(sessionAdapterVersion(runtimeId, 'legacy'))
       }
       expect(defaultService.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
-      expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(sessionAdapterVersion('cli_zcode', 'legacy'))
+      expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       defaultService.closeAll()
       forcedLegacyPolicy.closeAll()

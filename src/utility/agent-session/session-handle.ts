@@ -9,8 +9,7 @@ import type { AgentStopResult } from './stop-result'
  *
  * 生产常驻驱动都在结构上满足它：
  * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code、agy、Kimi）；
- * - `AgentInteractionSessionDriver`：AIE sidecar 上的常驻会话（`cli_codex` 业务现行驱动）；
- * - `ZCodeAppServerSession`：常驻 `zcode app-server` 进程（zcode）。
+ * - `AgentInteractionSessionDriver`：AIE sidecar 上的常驻会话（`cli_codex`、四种 ACP 与 `cli_zcode` 业务现行驱动）。
  */
 
 /** 一回合里交给驱动的选项；驱动不支持的部分（如原生 outputSchema 参数）由会话服务转成 prompt 契约 */

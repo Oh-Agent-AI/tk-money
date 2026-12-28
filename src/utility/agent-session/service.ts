@@ -457,8 +457,8 @@ function normalizeUsage(raw: Record<string, unknown>): AgentTurnUsage {
  * 会话服务：DB 会话记录 + 常驻驱动（或 resume 型适配器）+ 事件落库 + 权限审批。
  *
  * 职责边界：
- * - 进程与多轮由常驻驱动（dsh/mcode/agy 走 ACP，codex 走 app-server，见 driver-factory）
- *   或由 `ZCodeAppServerSession`（zcode app-server 常驻进程）负责，复用与空闲回收由 `DshSessionManager` 负责；
+ * - 进程与多轮由常驻驱动负责：dsh/mcode/agy/kimi 走 ACP，codex 与 zcode 走 AIE sidecar（见 driver-factory），
+ *   复用与空闲回收由 `DshSessionManager` 负责；
  * - 持久化与重放由 `AdeStore` 负责；
  * - 同一会话的发送在这里排队，thought/text 增量在这里合并后落库；
  * - IPC / UI 只订阅 `onEvent` / `onStatus` 并调用 `answerPermission`。
@@ -3694,10 +3694,10 @@ export class AgentSessionService {
    * 任一项变化都视为未验证，需要重新握手。
    */
   private resolveSessionBackendForRuntime(runtimeId: string, projectId?: string): 'legacy' | 'agent-interaction-ts' {
-    // T2-c：cli_codex 唯一生产会话驱动已切为 AIE sidecar（零 legacy 回退分支）；
+    // T2-c：cli_codex / cli_zcode 唯一生产会话驱动已切为 AIE sidecar（零 legacy 回退分支）；
     // 测试隔离统一由 options.createSession 注入 mock 句柄承担（退场 SPEC §7）。
     // 其余 runtime 与 BackendSelector 共用 resolveSessionBackendChoice，默认值单一来源（规格 4.2.1）。
-    if (runtimeId === 'cli_codex') return 'agent-interaction-ts'
+    if (runtimeId === 'cli_codex' || runtimeId === 'cli_zcode') return 'agent-interaction-ts'
     return resolveSessionBackendChoice({ runtimeId, policy: this.options.agentInteraction, projectId }) as 'legacy' | 'agent-interaction-ts'
   }
 

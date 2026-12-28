@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentSessionHandle } from '../agent-session/session-handle'
-import type { ZCodeAppServerSessionOptions } from '../agent-session/zcode-app-server-session'
 import { AgentSessionService } from '../agent-session/service'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam } from '../db/team-collaboration'
@@ -36,12 +35,12 @@ describe('ZCode 会话模型覆盖传递', () => {
     }).memberId
     store.db.prepare("UPDATE team_member_runtime_prefs SET model_override = 'GLM-5.3' WHERE member_id = ?").run(memberId)
 
-    const seen: ZCodeAppServerSessionOptions[] = []
+    const seen: Array<{ modelSelection?: { modelId?: string } }> = []
     const service = new AgentSessionService(store, {
       dataDir: dir,
       mcpEnabled: false,
       createSession: (options) => {
-        const zOptions = options as unknown as ZCodeAppServerSessionOptions
+        const zOptions = options as unknown as { modelSelection?: { modelId?: string } }
         seen.push(zOptions)
         return {
           capabilities: { streams: true, structuredOutput: false },

@@ -4,7 +4,6 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentInteractionSessionDriver } from '../agent-interaction/session-driver'
 import type { AgentInteractionClient } from '../agent-interaction/client'
-import { ZCodeAppServerSession } from '../agent-session/zcode-app-server-session'
 import { mustHoldResourcesForRunStop } from '../agent-session/stop-result'
 import { DshAcpSession } from '../runtime/dsh-acp-client'
 import type { ProcessSupervisorVerdict } from '../runtime/process-supervisor'
@@ -27,8 +26,7 @@ describe('P5 resident driver stop verdict integration', () => {
   })
 
   it.each([
-    ['ACP', (dir: string) => new DshAcpSession({ runtimeId: 'cli_dsh', workDir: dir, logPath: join(dir, 'acp.log') })],
-    ['ZCode', (dir: string) => new ZCodeAppServerSession({ runtimeId: 'cli_zcode', workDir: dir, logPath: join(dir, 'zcode.log') })]
+    ['ACP', (dir: string) => new DshAcpSession({ runtimeId: 'cli_dsh', workDir: dir, logPath: join(dir, 'acp.log') })]
   ])('%s does not confirm isolation while descendants survive or remain unknown', async (_label, create) => {
     for (const treeCleared of [false, null] as const) {
       const dir = mkdtempSync(join(tmpdir(), 'tk-driver-stop-verdict-'))

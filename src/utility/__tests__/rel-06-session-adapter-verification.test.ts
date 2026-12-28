@@ -25,7 +25,6 @@ import { VERIFIED_CODEX_WORKSPACE_ADAPTERS } from '../../shared/runtime-adapter-
 import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
-import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION, ZCodeAppServerSession as ZCodeAppServerSessionClass, type ZCodeAppServerSessionOptions } from '../agent-session/zcode-app-server-session'
 import type { ZcodeModelSelection } from '../runtime/zcode-provider-runtime'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentSessionHandle } from '../agent-session/session-handle'
@@ -794,16 +793,16 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     readonly capabilities = { streams: true, structuredOutput: false } as const
     readonly supportsTurnCancel = true
     prompts: string[] = []
-    driverOptions: ZCodeAppServerSessionOptions
+    driverOptions: SessionDriverOptions & { modelSelection?: ZcodeModelSelection }
 
-    constructor(options: ZCodeAppServerSessionOptions, private readonly behavior: ZcodeProbeBehavior) {
+    constructor(options: SessionDriverOptions & { modelSelection?: ZcodeModelSelection }, private readonly behavior: ZcodeProbeBehavior) {
       this.driverOptions = options
     }
 
     get capabilityPassport(): AgentCapabilitySnapshot {
       return createAgentDriverCapabilitySnapshot({
         runtimeId: 'cli_zcode',
-        adapterVersion: this.behavior.adapterVersion ?? ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
+        adapterVersion: this.behavior.adapterVersion ?? AIE_SESSION_DRIVER_ADAPTER_VERSION,
         claims: [
           { key: 'native_session', state: 'unverified' },
           { key: 'session.resume', state: 'unverified' }
@@ -860,10 +859,9 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     const drivers: FakeZcodeSessionDriver[] = []
     const service = new AgentSessionService(store, {
       dataDir: dir,
-      agentInteraction: { runtimeBackends: { cli_zcode: 'legacy' } },
       ...serviceOptions,
       createSession: (options) => {
-        const fake = new FakeZcodeSessionDriver(options as unknown as ZCodeAppServerSessionOptions, behavior)
+        const fake = new FakeZcodeSessionDriver(options as SessionDriverOptions, behavior)
         drivers.push(fake)
         return fake
       }
@@ -889,7 +887,7 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
       closed: true,
       processExited: true,
       mcpAttached: false,
-      adapterVersion: ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
+      adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
       sessionId: 'sess-cli-probe-1'
     })
     expect(verification.probe?.steps.map((step) => step.step)).toEqual([
@@ -899,7 +897,7 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     expect(sessionRows(store, 'cli_zcode')).toHaveLength(1)
     expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({
       runtime: 'cli_zcode',
-      adapterVersion: ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
+      adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
       os: process.platform,
       configDigest: expected.configDigest,
       result: 'verified',
@@ -911,57 +909,6 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     expect((drivers[0]!.driverOptions as { mcpServers?: unknown }).mcpServers).toBeUndefined()
     expect(drivers[0]!.prompts).toHaveLength(0)
     expect(nativeSessionRuntimeCapability('cli_zcode', hostRuntimeAdapterCapabilityOptions(store, 'cli_zcode')).supportsNativeSession).toBe(true)
-  })
-
-  it('真实 ZCodeAppServerSession（假 app-server 子进程）经 createSession 主工厂路径探针 verified 且不发 prompt', async () => {
-    usePolicy('when_verified')
-    const dir = mkdtempSync(join(tmpdir(), 'session-adapter-zcode-real-'))
-    tempDirs.push(dir)
-    const script = join(dir, 'fake-zcode.cjs')
-    writeFileSync(script, `
-let buf = '';
-function send(m) { process.stdout.write(JSON.stringify(m) + '\\n'); }
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (c) => {
-  buf += c;
-  let i;
-  while ((i = buf.indexOf('\\n')) >= 0) {
-    const line = buf.slice(0, i); buf = buf.slice(i + 1);
-    if (!line.trim()) continue;
-    const m = JSON.parse(line);
-    if (m.method === 'session/create') {
-      send({ id: 'srv-pref', method: 'session/requestRuntimePreferences', params: {} });
-      send({ id: m.id, result: { session: { sessionId: 'sess-real-probe' }, settings: { model: { available: [{ modelId: 'GLM-5.4' }] } } } });
-    } else if (m.method === 'session/close') {
-      send({ id: m.id, result: { closed: true } });
-    } else if (m.id !== undefined) {
-      send({ id: m.id, result: {} });
-    }
-  }
-});
-`, 'utf-8')
-    const store = new AdeStore(':memory:')
-    const service = new AgentSessionService(store, {
-      dataDir: dir,
-      mcpEnabled: true,
-      agentInteraction: { runtimeBackends: { cli_zcode: 'legacy' } },
-      createSession: (options) => new ZCodeAppServerSessionClass({
-        ...options,
-        runtimeId: 'cli_zcode',
-        providerEnvOverride: null,
-        commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
-      })
-    })
-    disposers.push(async () => {
-      await service.closeAllAndWait()
-      store.close()
-    })
-
-    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
-    expect(verification.status).toBe('verified')
-    expect(verification.probe).toMatchObject({ ok: true, sessionId: 'sess-real-probe', closed: true, processExited: true, mcpAttached: false })
-    expect(verification.probe?.steps.map((s) => s.step)).toEqual(['passport', 'start', 'close', 'process_exit'])
-    expect(service.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
   })
 
   it('start 拿不到会话 id 或抛错：failed，不写 verified', async () => {
@@ -1008,8 +955,8 @@ process.stdin.on('data', (c) => {
     const digestDefault = defaultSetup.service.sessionAdapterFingerprint('cli_zcode')!.configDigest
     expect(digestDefault).toBe(digestA)
     expect(digestDefault).not.toBe(digestB)
-    expect(sessionAdapterVersion('cli_zcode', 'legacy')).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
-    expect(sessionAdapterVersion('cli_zcode')).not.toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+    expect(sessionAdapterVersion('cli_zcode')).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+    expect(() => sessionAdapterVersion('cli_zcode', 'legacy')).toThrow()
   })
 })
 
