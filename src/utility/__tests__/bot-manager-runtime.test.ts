@@ -783,6 +783,8 @@ describe('会话上下文期一：会话车道按台账少发', () => {
     expect(repairSend).not.toContain('【经营上下文与工具结果（只读）】')
     // 回声行补上：本次发送不带输出约定块
     expect(repairSend).toContain('只返回一个 JSON 对象，不要输出任何其他内容。')
+    // 会话车道的修复还会点明 Manager 顶层字段，减少 ACP 自由文本运行时反复输出非 JSON
+    expect(repairSend).toContain('必须输出单个 JSON 对象，顶层字段只能使用：reply、actions、reads、questions、claims')
     // 台账在第一次发送后就已记账，修复那一次不重发也不覆盖
     const entry = readSessionLedgerEntry(store, projectId, fake.sends[0]!.sessionId, `native_of_${fake.sends[0]!.sessionId}`)
     expect(Object.keys(entry?.blocks ?? {})).toHaveLength(6)

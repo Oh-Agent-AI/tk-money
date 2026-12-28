@@ -835,42 +835,8 @@ process.stdin.on('data', (chunk) => {
       }
     })
 
-    it('parses real agy stream-json events (agy 1.5.29), claude structured_output, and fenced gemini response', async () => {
-      // 1. cli_agy 真实事件协议（agy 1.5.29 实测）：stdin 是 NDJSON 用户事件
-      //    （{"event":"user","message":{"content":…}}），stdout 事件流以 event 字段区分
-      //    （init / step_update / result），结构化结果在 result.structured_output；
-      //    response 是多轮拼接文本（如 "{"ok": true}\n{"ok":true}"），不能直接当 payload。
-      const agyScript = join(tempRoot, 'mock-agy.cjs')
-      writeFileSync(
-        agyScript,
-        `
-let raw = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (c) => (raw += c));
-process.stdin.on('end', () => {
-  const userEvent = JSON.parse(raw.trim().split(/\\r?\\n/)[0]);
-  const content = userEvent.message.content;
-  console.log(JSON.stringify({ event: 'init', conversation_id: 'c1', init: { cwd: '.', tools: [], permission_mode: 'request-review', model: 'gemini-3-pro' } }));
-  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 0, state: 'DONE', step_type: 'user_input' } }));
-  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '{"ok": true}' } }));
-  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '{"ok": true}\\n{"ok":true}', structured_output: { hook: 'agy native mp4 hook', score: 97, echoPromptSnippet: content.slice(0, 80) } } }));
-});
-`,
-        'utf-8'
-      )
-      const agyRes = await runStructuredCli({
-        runtimeId: 'cli_agy',
-        prompt: 'Watch video',
-        jsonSchema: OutputJsonSchema,
-        zodSchema: OutputSchema,
-        workDir: join(tempRoot, 'e2e-agy'),
-        logPath: join(tempRoot, 'e2e-agy', 'run.log'),
-        commandOverride: { executable: process.execPath, prefixArgs: [agyScript], resolvedPath: agyScript }
-      })
-      expect(agyRes.data.hook).toBe('agy native mp4 hook')
-      expect(agyRes.modelUsed).toBe('gemini-3-pro')
-
-      // 2. cli_claude structured_output
+    it('parses claude structured_output and fenced gemini response', async () => {
+      // 1. cli_claude structured_output
       const claudeScript = join(tempRoot, 'mock-claude.cjs')
       writeFileSync(
         claudeScript,
@@ -904,7 +870,7 @@ process.stdin.on('end', () => {
       expect(claudeRes.data.hook).toBe('claude hook')
       expect(claudeRes.modelUsed).toBe('claude-sonnet-4-6')
 
-      // 3. cli_gemini fenced JSON inside { response }
+      // 2. cli_gemini fenced JSON inside { response }
       const geminiScript = join(tempRoot, 'mock-gemini.cjs')
       writeFileSync(
         geminiScript,
@@ -1201,39 +1167,6 @@ process.stdin.on('end', () => {
       expect(probe.tools).toEqual([])
     }, 45_000)
 
-    it('throws with the event error message when real agy result status is ERROR despite exit code 0', async () => {
-      // 实测：agy 的 stream-json 输入解码失败/推理失败时进程仍以 exit 0 结束，
-      // 失败信息在 result 事件 status:"ERROR" + error 字段里，解析层必须判失败。
-      const agyErrScript = join(tempRoot, 'mock-agy-error.cjs')
-      writeFileSync(
-        agyErrScript,
-        `
-process.stdin.resume();
-process.stdin.on('end', () => {
-  console.log(JSON.stringify({ event: 'init', conversation_id: 'c2', init: {} }));
-  console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '', error: 'failed to decode stream input: invalid character' } }));
-});
-`,
-        'utf-8'
-      )
-
-      await expect(
-        runStructuredCli({
-          runtimeId: 'cli_agy',
-          prompt: 'bad input',
-          jsonSchema: OutputJsonSchema,
-          zodSchema: OutputSchema,
-          workDir: join(tempRoot, 'e2e-agy-error'),
-          logPath: join(tempRoot, 'e2e-agy-error', 'run.log'),
-          commandOverride: {
-            executable: process.execPath,
-            prefixArgs: [agyErrScript],
-            resolvedPath: agyErrScript
-          }
-        })
-      ).rejects.toThrow('failed to decode stream input')
-    })
-
     it('aborts a long-running child process cleanly with AbortError when cancelled via AbortController', async () => {
       const workDir = join(tempRoot, 'e2e-cancel')
       const logPath = join(workDir, 'run.log')
@@ -1256,7 +1189,7 @@ process.on('exit', () => clearInterval(timer));
       const startedAt = Date.now()
 
       const promise = runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'Long task',
         jsonSchema: OutputJsonSchema,
         zodSchema: OutputSchema,
@@ -1381,9 +1314,9 @@ process.stdin.on('end', () => {
         'utf-8'
       )
 
-      expect(getRuntimeRealRuns().get('cli_agy')).toBeUndefined()
+      expect(getRuntimeRealRuns().get('cli_claude')).toBeUndefined()
       await runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'p',
         jsonSchema: MapOutputJsonSchema,
         zodSchema: MapOutputSchema,
@@ -1392,7 +1325,7 @@ process.stdin.on('end', () => {
         commandOverride: { executable: process.execPath, prefixArgs: [okScript], resolvedPath: okScript }
       })
 
-      const record = getRuntimeRealRuns().get('cli_agy')
+      const record = getRuntimeRealRuns().get('cli_claude')
       expect(record?.ok).toBe(true)
       expect(record?.error).toBeNull()
       expect(record?.at).toBeTruthy()
@@ -1480,7 +1413,7 @@ process.stdin.on('end', () => {
         'utf-8'
       )
       await runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'p',
         jsonSchema: MapOutputJsonSchema,
         zodSchema: MapOutputSchema,

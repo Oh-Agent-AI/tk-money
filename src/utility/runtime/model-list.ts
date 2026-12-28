@@ -26,7 +26,7 @@ import {
 } from './model-probes/acp-model-probe'
 import type { AcpModelDiscovery } from './model-probes/acp-model-offers'
 import { probeAgyModelsCli } from './model-probes/agy-models-probe'
-import type { AgentInteractionRuntimeModelsResult } from '../../shared/agent-interaction-contracts'
+import { AGENT_INTERACTION_PROTOCOL_SOURCE, type AgentInteractionRuntimeModelsResult } from '../../shared/agent-interaction-contracts'
 import { probeClaudeModelList } from './model-probes/claude-model-probe'
 import { probeCodexModelList } from './model-probes/codex-model-probe'
 
@@ -480,7 +480,13 @@ export async function computeModelListCacheContext(
           env: sanitizedCommandEnv(command.env)
         }
       : null,
-    accountContext
+    accountContext,
+    ...(isAieAcpRuntime(runtimeId)
+      ? {
+          agentInteractionCoreVersion: AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion,
+          agentInteractionAdapterVersion: AGENT_INTERACTION_PROTOCOL_SOURCE.adapterVersion
+        }
+      : {})
   }
   const configFingerprint = sha256Hex(canonicalJson(payload))
   return { configFingerprint, cacheKey: `${runtimeId}:${configFingerprint}` }

@@ -36,6 +36,7 @@ import {
 import { appendOutputContractPrompt } from '../runtime/output-contract'
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
 import type { ResolvedCommand } from '../runtime/cli-detector'
+import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 
 const tempDirs: string[] = []
 
@@ -430,21 +431,30 @@ describe('promptDelivery 与 schemaPolicy 驱动行为', () => {
     })
   })
 
-  it('runStructuredCli 子进程实测（fake CLI）：agy stdin 收到 NDJSON 帧并解析 result.structured_output', async () => {
-    const dir = makeTempDir('p1-spec-agy-')
+  it.skipIf(!resolveLockedSidecarEntry())('runStructuredCli 子进程实测（fake ACP）：agy 走 AIE 一次性会话并把 OUTPUT CONTRACT 结果按 Zod 校验', async () => {
+    const dir = makeTempDir('p1-spec-agy-acp-')
     const capturePath = join(dir, 'capture.json')
-    const cmd = writeFakeCli(
-      dir,
-      [
-        "import { writeFileSync } from 'node:fs'",
-        'const chunks = []',
-        "process.stdin.on('data', c => chunks.push(c))",
-        "process.stdin.on('end', () => {",
-        `  writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ args: process.argv.slice(2), stdin: Buffer.concat(chunks).toString('utf-8') }))`,
-        "  process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', structured_output: { summary: 's', body: 'b' } } }) + '\\n')",
-        '})'
-      ].join('\n')
-    )
+    const script = join(dir, 'fake-acp.mjs')
+    writeFileSync(script, `
+import readline from 'node:readline'
+import { writeFileSync } from 'node:fs'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false }, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'native-agy-once-1', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ prompt: msg.params?.prompt }))
+    send({ method: 'session/update', params: { sessionId: msg.params?.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{\"summary\":\"s\",\"body\":\"b\"}' } } } })
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  } else if (msg.id !== undefined) {
+    send({ id: msg.id, result: {} })
+  }
+})
+`, 'utf-8')
     const schema = {
       type: 'object',
       properties: { summary: { type: 'string' }, body: { type: 'string' } },
@@ -458,14 +468,15 @@ describe('promptDelivery 与 schemaPolicy 驱动行为', () => {
       zodSchema: z.object({ summary: z.string(), body: z.string() }),
       workDir: dir,
       logPath: join(dir, 'run.log'),
-      commandOverride: cmd
+      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
     })
     expect(result.data).toEqual({ summary: 's', body: 'b' })
-    const captured = JSON.parse(readFileSync(capturePath, 'utf-8')) as { args: string[]; stdin: string }
-    expect(JSON.parse(captured.stdin)).toEqual({ event: 'user', message: { content: '写一条文案' } })
-    expect(captured.args).toEqual(expect.arrayContaining(['--settings', AGY_READ_ONLY_SETTINGS_JSON, '--json-schema']))
-    expect(captured.args).not.toContain('[OUTPUT CONTRACT]')
-  })
+    const captured = JSON.parse(readFileSync(capturePath, 'utf-8')) as { prompt: unknown }
+    const promptText = JSON.stringify(captured.prompt)
+    expect(promptText).toContain('写一条文案')
+    expect(promptText).toContain('[OUTPUT CONTRACT]')
+    expect(promptText).toContain(JSON.stringify(schema).replace(/"/g, '\\"'))
+  }, 20_000)
 
   it('schemaPolicy：codex_dual_output_schema 严格 schema 走原生 --output-schema，开放 schema 走 codexContractPrompt', async () => {
     const strictSchema = {

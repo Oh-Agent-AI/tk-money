@@ -967,10 +967,19 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           const previousOutput = errorRawOutput(err) ?? ''
           const repairDir = join(workDir, 'repair')
           if (sessionPort) mkdirSync(repairDir, { recursive: true })
-          const repairText = buildSessionRepairPrompt(
+          const repairBaseText = buildSessionRepairPrompt(
             issues,
             previousOutput.length > 0 ? previousOutput : undefined
           )
+          const topLevelKeys = Object.keys(
+            ((MANAGER_TURN_JSON_SCHEMA as { properties?: Record<string, unknown> }).properties ?? {})
+          )
+          const repairSchemaHint = topLevelKeys.length > 0
+            ? `必须输出单个 JSON 对象，顶层字段只能使用：${topLevelKeys.join('、')}；不要输出 Markdown 代码块或 JSON 之外的说明文字。`
+            : '必须输出单个 JSON 对象；不要输出 Markdown 代码块或 JSON 之外的说明文字。'
+          const repairText = sessionPort
+            ? [repairBaseText, repairSchemaHint].join('\n')
+            : repairBaseText
           const sessionRepair = sessionPort
             ? (info: BotTurnSegmentsInfo) => sessionRepairSegments(info, repairText)
             : null

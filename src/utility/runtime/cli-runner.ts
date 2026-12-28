@@ -1070,8 +1070,14 @@ async function executeStructuredCli<T>(
   const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000))
 
-  // DSH / Kimi Code 没有「一次 prompt 出结构化结果」的 CLI 入口：交给 ACP 会话，答案仍按同一套 Zod 校验。
-  if (req.runtimeId === 'cli_dsh' || req.runtimeId === 'cli_kimi') {
+  // DSH / Kimi Code / Antigravity / MiniMax Code 的一次性调用统一交给 AIE ACP 临时会话，
+  // 答案仍按同一套 Zod 校验；不再依赖各 CLI 自己的 stream-json / --json-schema 参数。
+  if (
+    req.runtimeId === 'cli_dsh' ||
+    req.runtimeId === 'cli_kimi' ||
+    req.runtimeId === 'cli_agy' ||
+    req.runtimeId === 'cli_mcode'
+  ) {
     const dshPrompt = [
       req.prompt,
       '',
@@ -1113,9 +1119,10 @@ async function executeStructuredCli<T>(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      const tag = err instanceof Error && err.name === 'AbortError' ? 'cancelled' : 'failed'
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [failed] runtime=${req.runtimeId} transport=acp ${msg}\n`
+        `\n[${new Date().toISOString()}] [${tag}] runtime=${req.runtimeId} transport=acp ${msg}\n`
       )
       throw err
     }
