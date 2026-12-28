@@ -20,7 +20,8 @@ import { enqueueManagerEvent } from './manager-events'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import { syncContextIndexForBriefRow } from '../search/context-index'
-import { authorInfo, listTaskCommentRowsForMember, recordMemberReplyMessage, recordTeamSystemEvent } from './team-collaboration'
+import { isTeamWorkMemoryEnabled } from './team-contexts'
+import { isRowAllowedInProjectAudience, authorInfo, listTaskCommentRowsForMember, recordMemberReplyMessage, recordTeamSystemEvent } from './team-collaboration'
 import { findManagerActionRecord } from './manager-state'
 import { getCostAuthorization } from './cost-authorization'
 import { authorizeTeamDeliveryCall, recordTeamDeliveryCallResult, type ManagerCallSpend } from '../bot/manager-cost-gate'
@@ -761,6 +762,17 @@ export function markMemberWorkTurnsConfirmed(
   }
 }
 
+// 只有公开、无任务的问询可共享成员工作线程。并发和临时引擎仍使用独立上下文。
+function canShareInquiryContext(store: AdeStore, turn: MemberWorkTurn): boolean {
+  if (turn.taskId || !turn.replyToConversation || !turn.sourceMessageId || !turn.delegationMessageId ||
+      !isTeamWorkMemoryEnabled(store, turn.projectId)) return false
+  const rows = store.db.prepare(`
+    SELECT * FROM team_messages
+     WHERE project_id = ? AND id IN (?, ?) AND audience = 'team' AND task_id IS NULL
+  `).all(turn.projectId, turn.sourceMessageId, turn.delegationMessageId)
+  return rows.length === 2 && rows.every((row) => isRowAllowedInProjectAudience(store, row))
+}
+
 export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string): Promise<void> {
   if (!memberWorkDriver) return
   const rows = store.db
@@ -797,7 +809,15 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         if (!auth.ok) throw new TeamDeliveryDispatchError('before_send', auth.reason)
         spend = auth.spend
       }
+      const shared = !temporaryRuntimeId && canShareInquiryContext(store, turn) &&
+        !store.db.prepare(`SELECT 1 FROM member_work_turns WHERE project_id = ? AND member_id = ?
+          AND id != ? AND status = 'running' LIMIT 1`).get(projectId, turn.memberId, turn.id)
+      const contextKey = shared ? 'member-work:team' : `member-work:${turn.id}`
       const receipt = await memberWorkDriver.dispatch({
+        ...(shared ? {
+          recheckGate: () => canShareInquiryContext(store, turn)
+            ? null : { outcome: 'block' as const, reasonCode: 'INQUIRY_CONTEXT_CHANGED' }
+        } : {}),
         ...(temporaryRuntimeId ? {
           temporaryRuntimeId,
           recheckGate: () => inquiryRuntimeAllowed(store, projectId, temporaryRuntimeId) &&
@@ -807,7 +827,17 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         deliveryId: turn.id,
         projectId,
         memberId: turn.memberId,
-        contextKey: `member-work:${turn.id}`,
+        contextKey,
+        onSessionReady(sessionId) {
+          const bound = store.db.prepare(`
+            UPDATE member_work_turns SET session_id = ?, updated_at = ?
+             WHERE id = ? AND project_id = ? AND member_id = ? AND status = 'running'
+               AND EXISTS (SELECT 1 FROM agent_sessions WHERE id = ? AND project_id = ?
+                 AND member_id = ? AND context_key = ?)
+          `).run(sessionId, nowIso(), turn.id, projectId, turn.memberId,
+            sessionId, projectId, turn.memberId, contextKey)
+          if (!bound.changes) throw new TeamDeliveryDispatchError('before_send', '委派已结束或工作会话归属发生变化')
+        },
         messageId: turn.id,
         rootMessageId: turn.id,
         attempt: 1,

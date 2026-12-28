@@ -1,0 +1,51 @@
+{
+  "hostToolsAttached": true,
+  "botTurnToolStatsSnapshotNote": {
+    "calls": 0,
+    "rejected": 0
+  },
+  "toolEventCount": 2,
+  "shellCommandCount": 0,
+  "searchToolEventCount": 2,
+  "completedSearchToolEventCount": 1,
+  "hostAuthorizationAllowAudits": [
+    {
+      "action": "mcp.ade.bot.context.search",
+      "sessionId": "sess_7be9fac6063e",
+      "code": "allowed"
+    }
+  ],
+  "searchToolSamples": [
+    {
+      "type": "tool",
+      "id": "exec-c1948c74-e704-4405-8565-80dfb1d53bd6",
+      "title": "ade_context_search",
+      "status": "in_progress",
+      "kind": "mcpToolCall",
+      "attemptId": "attempt_f57c68ad-2550-471c-8ad6-07d80ad0a668",
+      "turnId": "01a2b89d-8fea-7ec3-8434-1ed78dbb718a"
+    },
+    {
+      "type": "tool",
+      "id": "exec-c1948c74-e704-4405-8565-80dfb1d53bd6",
+      "title": "ade_context_search",
+      "status": "completed",
+      "kind": "mcpToolCall",
+      "attemptId": "attempt_f57c68ad-2550-471c-8ad6-07d80ad0a668",
+      "turnId": "01a2b89d-8fea-7ec3-8434-1ed78dbb718a"
+    }
+  ],
+  "replyText": "我会用你指定的关键词「北极星代号」查询群消息，核对完整代号。\n\n已通过 `ade_context_search` 查询团队群消息，确认完整代号为 **ZEPHYR-8842**。",
+  "replyUsage": {
+    "inputTokens": 15189,
+    "cachedInputTokens": 14992,
+    "outputTokens": 31,
+    "reasoningOutputTokens": 0,
+    "totalTokens": 15220,
+    "contextWindow": 258400,
+    "source": "root_turn",
+    "coverage": "complete",
+    "costStatus": "unknown",
+    "costUsd": null
+  }
+}

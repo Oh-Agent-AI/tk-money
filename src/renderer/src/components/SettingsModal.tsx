@@ -8,6 +8,8 @@ import {
   X
 } from 'lucide-react'
 import { useAdeStore, type SettingsTab } from '@renderer/store/useAdeStore'
+import { APP_LOCALES, type AppLocale } from '../i18n/catalog'
+import { useI18n } from '../i18n/I18nProvider'
 import { DiagnosticsSettingsContent, EngineSettingsContent } from './AuditDrawerModal'
 import { SecretsSettingsContent } from './SecretsModal'
 
@@ -29,6 +31,7 @@ export function SettingsModal({
   onTabChange
 }: SettingsModalProps) {
   const { auditLogs, runtimes } = useAdeStore()
+  const { locale, setLocale, t } = useI18n()
 
   const availableExternalCliCount = runtimes.filter(
     (r) => r.id !== 'local_builtin' && r.available
@@ -137,7 +140,24 @@ export function SettingsModal({
             </div>
           </div>
 
-          <button
+          <div className="ml-auto flex items-center gap-3">
+            <label className="flex items-center gap-2 text-xs text-fg-subtle" htmlFor="settings-language-select">
+              <span>{t('chat.settings.language')}</span>
+              <select
+                id="settings-language-select"
+                data-testid="settings-language-select"
+                value={locale}
+                onChange={(event) => setLocale(event.target.value as AppLocale)}
+                className="rounded-md border border-border bg-panel px-2 py-1 text-xs text-foreground cursor-pointer focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+              >
+                {APP_LOCALES.map((item) => (
+                  <option key={item} value={item}>
+                    {item === 'zh-CN' ? t('chat.language.zhCN') : t('chat.language.enUS')}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
             type="button"
             onClick={() => onOpenChange(false)}
             className="p-1.5 rounded-lg text-fg-subtle hover:text-foreground hover:bg-surface-hover transition-colors cursor-pointer"
@@ -146,6 +166,7 @@ export function SettingsModal({
           >
             <X className="w-4 h-4" />
           </button>
+          </div>
         </div>
 
         {/* Body */}

@@ -181,6 +181,8 @@ import {
 } from './db/work-order-evidence'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
+import engineLock from '../../packaging/agent-interaction-lock.json'
+import { agentInteractionPolicyFromEnv } from './agent-interaction/lazy-handle'
 import { predictBotTurnMode } from './bot/turn-mode'
 import { createBotRuntime } from './bot/runtime'
 import { runSchedulerTickForAllProjects } from './scheduler/service'
@@ -357,9 +359,21 @@ export function createUtilityRuntime(options?: {
   // 会话服务要先于 Bot 建立：主 Agent 的运行时有常驻驱动时，Bot 的两次模型调用走它（设计 §4.5）
   // REL-04: 宿主生成并注入 ADE MCP 配置；ADE_DISABLE_ADE_MCP=1 为显式回退开关
   // （移除条件：真实 DSH 根/子代理与第二 Runtime 验收通过且无回归；责任人：发布负责人）。
+  const agentInteractionPolicy = agentInteractionPolicyFromEnv()
   const agentSessions = options?.createAgentSessions?.(store, dataDir) ?? new AgentSessionService(store, {
     dataDir,
-    mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1'
+    mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1',
+    agentInteraction: {
+      ...agentInteractionPolicy,
+      processManagerOptions: {
+        lock: engineLock,
+        enforceHashForEntryPath: true,
+        ...(process.env.ADE_PACKAGED_RESOURCES ? {
+          resourcesRoot: process.env.ADE_PACKAGED_RESOURCES,
+          allowEnvOverride: false
+        } : {})
+      }
+    }
   })
   if (options?.onAgentSessionEvent) {
     agentSessions.onEvent(options.onAgentSessionEvent)

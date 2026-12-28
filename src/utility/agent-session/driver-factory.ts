@@ -1,19 +1,15 @@
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION as AIE_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import {
   DshAcpSession,
   DSH_ACP_SESSION_ADAPTER_VERSION,
   type DshAcpSessionOptions
 } from '../runtime/dsh-acp-client'
 import {
-  CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
-  CodexAppServerSession,
-  type CodexAppServerSessionOptions
-} from './codex-app-server-session'
-import {
   ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
   ZCodeAppServerSession,
   type ZCodeAppServerSessionOptions
 } from './zcode-app-server-session'
-import type { AgentSessionHandle } from './session-handle'
+import type { AgentSessionHandle, CodexSessionDriverOptions } from './session-handle'
 import {
   isSessionDriverRuntime,
   RUNTIME_DESCRIPTORS,
@@ -29,7 +25,7 @@ import {
  */
 export { isSessionDriverRuntime, SESSION_DRIVER_RUNTIMES, type SessionDriverRuntime }
 
-export type SessionDriverOptions = DshAcpSessionOptions | CodexAppServerSessionOptions
+export type SessionDriverOptions = DshAcpSessionOptions | CodexSessionDriverOptions
 
 /**
  * REL-04（规格「管家动作化与 Agent 通道」§7.2）：宿主签发的 MCP 声明按描述表的
@@ -47,7 +43,7 @@ export function sessionDriverSupportsAdeMcp(runtimeId: string): boolean {
  * caller-supplied mcpServers and only attach the host-issued declaration for
  * supported runtimes. Models never configure arbitrary MCP commands/URLs.
  * The Codex `thread_config` channel does not go through here; its host
- * declaration rides `CodexAppServerSessionOptions.hostMcpServer` instead.
+ * declaration rides the neutral `hostMcpServer` option (sidecar thread config) instead.
  */
 export function withHostMcpServers<T extends object>(
   runtimeId: string,
@@ -68,14 +64,10 @@ export function createSessionDriver(
   const driverKind = RUNTIME_DESCRIPTORS[runtimeId].driverKind
   const persistence =
     options.sessionPersistence ??
-    (options as CodexAppServerSessionOptions).threadPersistence ??
+    (options as CodexSessionDriverOptions).threadPersistence ??
     'ephemeral'
   if (driverKind === 'codex_app_server') {
-    return new CodexAppServerSession({
-      ...(options as CodexAppServerSessionOptions),
-      sessionPersistence: persistence,
-      threadPersistence: persistence
-    })
+    throw new Error('cli_codex 会话驱动已切换为 agent-interaction-ts sidecar（零 legacy 回退），请经 AgentSessionService 构造')
   }
   if (driverKind === 'zcode_app_server') {
     return new ZCodeAppServerSession({
@@ -97,9 +89,19 @@ export function createSessionDriver(
  * recorded fingerprint and the driver that will actually run stay the same
  * contract; bump the driver constant when its behavior changes.
  */
-export function sessionAdapterVersion(runtimeId: SessionDriverRuntime): string {
+export function sessionAdapterVersion(
+  runtimeId: SessionDriverRuntime,
+  backend?: 'legacy' | 'agent-interaction-ts'
+): string {
+  const useAie = backend === 'agent-interaction-ts' || (backend === undefined && runtimeId === 'cli_codex')
+  if (useAie) {
+    // 独立字符串，旧 legacy verified 观测记录不会跨 backend 借用到 sidecar（迁移规格 §13）
+    return AIE_ADAPTER_VERSION
+  }
+  if (runtimeId === 'cli_codex') {
+    throw new Error('cli_codex 不再提供 legacy 会话适配器版本')
+  }
   const driverKind = RUNTIME_DESCRIPTORS[runtimeId].driverKind
-  if (driverKind === 'codex_app_server') return CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
   if (driverKind === 'zcode_app_server') return ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
   return DSH_ACP_SESSION_ADAPTER_VERSION
 }

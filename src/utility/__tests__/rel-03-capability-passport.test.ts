@@ -11,8 +11,8 @@ import {
 } from '../../shared/runtime-adapter-capability'
 import { authorizeWorkspaceTask } from '../../shared/workspace-task-authorization'
 import type { ToolSpec } from '../../shared/contracts'
-import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
-import { driverPermissionBindingFromAcpToolCall, driverPermissionBindingFromCodexApproval } from '../agent-session/permission-binding'
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
+import { driverPermissionBindingFromAcpToolCall } from '../agent-session/permission-binding'
 import { resolveSessionCapabilityPassport, sessionSupportsTurnCancel } from '../agent-session/session-capabilities'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { AdeStore } from '../db/store'
@@ -81,7 +81,7 @@ describe('REL-03 effective capability passport from host evidence', () => {
 
     const appServerPassport = createAgentDriverCapabilitySnapshot({
       runtimeId: 'cli_codex',
-      adapterVersion: CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
+      adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
       claims: [{ key: 'tools.workspace', state: 'unverified' }]
     })
     const notBorrowed = resolveSessionCapabilityPassport(store, 'cli_codex', appServerPassport)
@@ -162,24 +162,6 @@ describe('REL-03 driver permission structured bindings', () => {
       action: 'unknown',
       protocolKind: 'weird'
     })
-  })
-
-  it('maps Codex approval methods to concrete actions with paths/cwd', () => {
-    expect(driverPermissionBindingFromCodexApproval('item/commandExecution/requestApproval', { command: 'npm test', cwd: '/work/proj' })).toEqual({
-      action: 'shell.command',
-      cwd: '/work/proj',
-      protocolKind: 'item/commandExecution/requestApproval'
-    })
-    const fileChange = driverPermissionBindingFromCodexApproval('item/fileChange/requestApproval', {
-      cwd: '/work/proj',
-      changes: { '/work/proj/a.md': { kind: 'update' } }
-    })
-    expect(fileChange.action).toBe('file.write')
-    expect(fileChange.paths).toEqual(['/work/proj/a.md'])
-    expect(fileChange.cwd).toBe('/work/proj')
-    expect(driverPermissionBindingFromCodexApproval('item/permissions/requestApproval', {}).action).toBe('permission.request')
-    expect(driverPermissionBindingFromCodexApproval('item/tool/requestUserInput', {}).action).toBe('user.input')
-    expect(driverPermissionBindingFromCodexApproval('mcpServer/elicitation/request', {}).action).toBe('mcp.elicitation')
   })
 })
 

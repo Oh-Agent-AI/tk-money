@@ -6,7 +6,6 @@
  */
 
 import type { DriverPermissionActionBinding } from '../../shared/execution-authorization'
-import type { CodexApprovalMethod } from './codex-app-server-protocol'
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -109,47 +108,5 @@ export function driverPermissionBindingFromAcpToolCall(
     ...(cwd ? { cwd } : {}),
     ...(origins.length > 0 ? { origins } : {}),
     ...(protocolKind ? { protocolKind } : {})
-  }
-}
-
-/** Map Codex app-server approval requests into a concrete binding. */
-export function driverPermissionBindingFromCodexApproval(
-  method: CodexApprovalMethod,
-  params: Record<string, unknown> | null
-): DriverPermissionActionBinding {
-  switch (method) {
-    case 'item/commandExecution/requestApproval':
-      return {
-        action: 'shell.command',
-        ...(params && typeof params.cwd === 'string' && params.cwd.trim() ? { cwd: params.cwd.trim() } : {}),
-        protocolKind: method
-      }
-    case 'item/fileChange/requestApproval': {
-      const paths: string[] = []
-      const changes = asRecord(params?.changes)
-      if (changes) {
-        for (const key of Object.keys(changes)) {
-          if (key.trim()) paths.push(key.trim())
-        }
-      }
-      const direct = collectStringPaths(params)
-      for (const path of direct) {
-        if (!paths.includes(path)) paths.push(path)
-      }
-      return {
-        action: 'file.write',
-        ...(paths.length > 0 ? { paths } : {}),
-        ...(params && typeof params.cwd === 'string' && params.cwd.trim() ? { cwd: params.cwd.trim() } : {}),
-        protocolKind: method
-      }
-    }
-    case 'item/permissions/requestApproval':
-      return { action: 'permission.request', protocolKind: method }
-    case 'item/tool/requestUserInput':
-      return { action: 'user.input', protocolKind: method }
-    case 'mcpServer/elicitation/request':
-      return { action: 'mcp.elicitation', protocolKind: method }
-    default:
-      return { action: 'unknown', protocolKind: method }
   }
 }

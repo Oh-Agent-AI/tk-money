@@ -71,6 +71,15 @@ export function parseConversationReadIpcInput(raw: unknown): ParsedConversationR
     // 桌面聊天入口的查看者固定为宿主人类操作者，拒绝 renderer 传入伪造的 viewer 成员身份
     viewer: { memberId: null }
   }
+  if (rawOptions.memberWork !== undefined) {
+    const work = rawOptions.memberWork as { limit?: unknown; focusId?: unknown } | null
+    if (conversation.kind !== 'member_direct' || !work || typeof work.limit !== 'number' ||
+        !Number.isSafeInteger(work.limit) || work.limit < 1 || work.limit > 200 ||
+        (work.focusId !== undefined && typeof work.focusId !== 'string')) {
+      throw new Error('CONVERSATION_READ_INVALID: 成员工作查询参数无效')
+    }
+    options.memberWork = { limit: work.limit, ...(work.focusId ? { focusId: work.focusId } : {}) }
+  }
   if (rawOptions.cursor !== undefined) {
     if (rawOptions.cursor !== null && typeof rawOptions.cursor !== 'string') {
       throw new Error('CONVERSATION_READ_INVALID: cursor 类型无效')

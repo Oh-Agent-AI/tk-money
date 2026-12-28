@@ -1,0 +1,69 @@
+{
+  "sidecarEntry": "/Users/em/project/agent-interaction-engine/ts/dist/agent-interaction-ts-0.6.4.cjs",
+  "codexBinary": "/usr/local/bin/codex",
+  "adapterVersion": "aie-ts-session/0.6.4",
+  "protocolVerification": "verified",
+  "processIsolation": {
+    "sidecarPid": 86177,
+    "sidecarCwd": "/private/var/folders/_j/qgr4t04n4k367778xykrhq000000gn/T/tk-ai-sidecar-VbGYZw",
+    "sidecarArgsContainDbPath": false,
+    "sidecarCwdIsTechnicalDir": true,
+    "codexArgs": "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex app-server -c mcp_servers={} -c features.apps=false -c default_permissions=\"tk_money_ro\" -c permissions.tk_money_ro.extends=\":read-only\" -c permissions.tk_money_ro.filesystem={ \"/Users\" = \"deny\", \"/private/var/folders\" = \"deny\", \"/var/folders\" = \"deny\", \"/tmp\" = \"deny\", \"/private/tmp\" = \"deny\", \"/var/folders/_j/qgr4t04n4k367778xykrhq000000gn/T/aie-t2b-main-hgD7qK/project-work\" = \"read\" }",
+    "codexHasTrimBundledMcp": true,
+    "codexHasFeaturesAppsOff": true
+  },
+  "codexTurns": {
+    "turn1": {
+      "text": "BLUE-7391-SEEN",
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 14499,
+        "cachedInputTokens": 11136,
+        "outputTokens": 20,
+        "reasoningOutputTokens": 8,
+        "totalTokens": 14519,
+        "contextWindow": 258400,
+        "source": "root_turn",
+        "coverage": "complete",
+        "costStatus": "unknown",
+        "costUsd": null
+      },
+      "modelUsed": null
+    },
+    "turn2": {
+      "text": "BLUE-7391",
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 14553,
+        "cachedInputTokens": 14496,
+        "outputTokens": 8,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 14561,
+        "contextWindow": 258400,
+        "source": "root_turn",
+        "coverage": "complete",
+        "costStatus": "unknown",
+        "costUsd": null
+      }
+    },
+    "turn3": {
+      "text": "{\"color\":\"蓝色\"}",
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 14595,
+        "cachedInputTokens": 14520,
+        "outputTokens": 16,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 14611,
+        "contextWindow": 258400,
+        "source": "root_turn",
+        "coverage": "complete",
+        "costStatus": "unknown",
+        "costUsd": null
+      },
+      "parsedJson": {
+        "color": "蓝色"
+      }
+    }
+  }
+}

@@ -35,7 +35,9 @@ export function filterProjectGroupMessages(
     if (isProjectWelcomeMessage(message)) return false
     if (filter === 'cards') return message.blocks.some(block => CARD_KINDS.has(block.kind))
     if (filter === 'updates') {
-      return message.author.kind === 'system' || message.blocks.some(block => UPDATE_KINDS.has(block.kind))
+      return message.author.kind === 'system' || message.blocks.some(block =>
+        UPDATE_KINDS.has(block.kind) || block.kind === 'activity_group'
+      )
     }
     return message.blocks.some(block => block.kind === 'text' || block.kind === 'quoted_message') &&
       !message.blocks.some(block => CARD_KINDS.has(block.kind) || UPDATE_KINDS.has(block.kind))

@@ -1,0 +1,34 @@
+{
+  "lockVersion": 1,
+  "protocolVersion": "agent-interaction/v1",
+  "implementation": "agent-interaction-ts",
+  "version": "0.6.9",
+  "coreVersion": "0.6.9",
+  "adapterVersion": "0.6.9",
+  "repository": "https://github.com/Oh-Agent-AI/agent-interaction-engine",
+  "sourceCommit": "9d081fbf582a129536c5ebf080d949c3f4f1a0b2",
+  "entryFile": "agent-interaction-ts-0.6.9.cjs",
+  "schemaFile": "protocol-v1.schema.json",
+  "artifacts": {
+    "agent-interaction-ts-0.6.9.cjs": {
+      "sha256": "25a586d5f3ee1957123dedc1b7a5ead72504c765ab5566dda60976a96fa43146",
+      "sizeBytes": 1068854,
+      "mode": "0755"
+    },
+    "protocol-v1.schema.json": {
+      "sha256": "31966eb6419f958e7346c41e3d23136a7034a3efd52a022cabd1711e5337c57f",
+      "sizeBytes": 30597,
+      "mode": "0644"
+    },
+    "THIRD_PARTY_NOTICES": {
+      "sha256": "70b6f8f6da3aa835bccc3f98cf7ddb58934d09f4594686a63f94c182082a0e67",
+      "sizeBytes": 2908,
+      "mode": "0644"
+    },
+    "Orca-LICENSE": {
+      "sha256": "ff1b611f80580d49f4b97e93a97b24eb050b0671b26b8afe16341fab699112f3",
+      "sizeBytes": 1070,
+      "mode": "0644"
+    }
+  }
+}

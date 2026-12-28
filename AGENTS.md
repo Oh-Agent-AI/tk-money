@@ -12,13 +12,14 @@
 | 启动 Electron 桌面应用 | `pnpm dev` |
 | 运行单个回归文件（示例） | `pnpm test src/utility/__tests__/hc-04-delivery-contract.test.ts` |
 | 检查 Node 和 Web 类型 | `pnpm run typecheck` |
-| 运行全量回归 | `pnpm test` |
+| 运行全量回归（主套件并行 + 媒体/ffmpeg 名单串行） | `pnpm test`（带参数 `pnpm test <文件>` 时直接单次跑指定测试） |
 | 构建主进程、preload 和 renderer | `pnpm run build` |
 
 ## 从哪里改
 
 - **桌面交互**：从 `src/renderer/src/` 找到用户入口。新增 IPC 时，沿 `src/shared/ipc.ts`、`src/preload/index.ts`、`src/main/index.ts` 和 `src/utility/index.ts` 核对契约与处理函数。
 - **任务与交付**：复用 `src/shared/execution-contract.ts` 和 `src/utility/coordinator/plan-validation.ts`。修改签收条件时，同时检查 `src/utility/db/task-lifecycle.ts` 的直接完成与人工验收路径。核对实际交付的项目、任务、运行和版本。
+- **会话驱动与 AIE**：`cli_codex` 生产会话唯一走 `agent-interaction-ts` sidecar（经 `service.ts` 与 `src/utility/agent-interaction/`，无 legacy 回退开关）。旧 Codex 驱动已删除。生产和测试均禁止重新引入（含类型引用），由 `pnpm run check:legacy-boundary` 检查。单测用 `AgentSessionServiceOptions.createSession` 注入 mock，集成测试使用锁定的 AIE 产物。
 - **Skill 与知识**：将可选工作方法放入 `skills/`，领域资料放入 `knowledge/`。规划与执行共用 `src/shared/skill-applicability.ts`。在装配记录中区分推荐、发送和实际读取。
 - **数据库**：迁移入口在 `src/utility/db/schema.ts`。新增迁移时核对主线已用编号，同步更新版本及迁移测试，用旧版数据库验证升级和数据保留。
 

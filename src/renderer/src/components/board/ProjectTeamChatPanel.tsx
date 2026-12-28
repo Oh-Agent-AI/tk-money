@@ -46,21 +46,38 @@ import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
 import { coordinatorHasAgent, findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '../chat/agent-switcher-helpers'
+import { workStatusLabel } from '../agent-session/MemberWorkHistory'
 import { sessionRuntimeLabel } from '../agent-session/runtime-options'
 import {
   filterProjectGroupMessages,
-  projectGroupFilterEmptyLabel,
   type ProjectGroupMessageFilter
 } from '@shared/chat/group-filter'
 import { memberRoleLabel } from '../member/member-profile-helpers'
 import { LegacyPrivateChatArchive } from '../legacy-archive/LegacyPrivateChatArchive'
+import { useI18n } from '../../i18n/I18nProvider'
 
-const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'discuss', label: '讨论' },
-  { id: 'cards', label: '正式卡片' },
-  { id: 'updates', label: '任务动态' }
-]
+const PROJECT_GROUP_FILTER_IDS: readonly ProjectGroupMessageFilter[] = ['all', 'discuss', 'cards', 'updates']
+
+const FILTER_LABEL_KEYS: Record<ProjectGroupMessageFilter, string> = {
+  all: 'chat.filter.all',
+  discuss: 'chat.filter.discuss',
+  cards: 'chat.filter.cards',
+  updates: 'chat.filter.updates'
+}
+
+const FILTER_EMPTY_KEYS: Record<ProjectGroupMessageFilter, string> = {
+  all: 'chat.filter.emptyAll',
+  discuss: 'chat.filter.emptyDiscuss',
+  cards: 'chat.filter.emptyCards',
+  updates: 'chat.filter.emptyUpdates'
+}
+
+function readHashMessageId(): string | null {
+  if (typeof window === 'undefined' || !window.location) return null
+  const hash = window.location.hash ?? ''
+  const match = /(?:^#chat-msg-|^#msg=)([^&]+)$/.exec(hash)
+  return match?.[1] ? decodeURIComponent(match[1]) : null
+}
 
 export function summarizeQueuedInputText(text: string, limit = 40): string {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -82,6 +99,7 @@ export function openTeamBudgetSettings(): void {
 }
 
 export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { projectId?: string }) {
+  const { t } = useI18n()
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const projectId = explicitProjectId !== undefined ? explicitProjectId : selectedProjectId
   const project = useAdeStore((s) => s.projects.find((p) => p.id === projectId) ?? null)
@@ -151,6 +169,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const mentionStartRef = useRef<number | null>(null)
   const [composerExtrasOpen, setComposerExtrasOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
+  const [hashMessageId, setHashMessageId] = useState<string | null>(readHashMessageId)
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
   const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
@@ -192,6 +211,12 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       }
       return next
     })
+  }, [])
+
+  useEffect(() => {
+    const onHashChange = () => setHashMessageId(readHashMessageId())
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
 
   useEffect(() => {
@@ -477,6 +502,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     composerAudience === 'private' ||
     teamAudienceLocked ||
     Boolean(taskContextId)
+  const budgetAttention = transcript.page.budgetAttention ?? (
+    project && !project.productionBudgetConfirmed
+      ? { state: 'informational' as const, copy: { id: 'chat.budget.unconfirmedInfo' as const } }
+      : { state: 'none' as const }
+  )
   const composerErrorText = sendError || botError || error || transcript.error
   const conversationStatus = pickConversationStatus([
     overLimit
@@ -503,12 +533,12 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           text: '管家尚未配置 AI 引擎。发言会先保存在群里，Manager 还不能回复。'
         }
       : null,
-    project && !project.productionBudgetConfirmed
+    budgetAttention.state === 'action_required'
       ? {
           priority: 4,
           tone: 'warning' as const,
           testId: 'team-budget-status',
-          text: '生产预算尚未授权。涉及花费的动作会先停在人工确认。'
+          text: t(budgetAttention.copy)
         }
       : null
   ])
@@ -769,24 +799,35 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           {syncing && <Loader2 className="w-3 h-3 animate-spin text-fg-muted" aria-label="同步中" />}
         </button>
 
-        <div data-testid="team-message-filters" className="inline-flex items-center gap-0.5 rounded-lg bg-surface p-0.5" role="group" aria-label="群消息筛选">
-          {PROJECT_GROUP_FILTERS.map(filter => (
+        <div data-testid="team-message-filters" className="inline-flex items-center gap-0.5 rounded-lg bg-surface p-0.5" role="group" aria-label={t('chat.filter.label')}>
+          {PROJECT_GROUP_FILTER_IDS.map(filterId => (
             <button
-              key={filter.id}
+              key={filterId}
               type="button"
-              data-testid={`team-filter-${filter.id}`}
-              aria-pressed={messageFilter === filter.id}
-              onClick={() => setMessageFilter(filter.id)}
+              data-testid={`team-filter-${filterId}`}
+              aria-pressed={messageFilter === filterId}
+              onClick={() => setMessageFilter(filterId)}
               className={`px-2 py-1 rounded-md text-[11px] cursor-pointer ${
-                messageFilter === filter.id
+                messageFilter === filterId
                   ? 'bg-selected text-foreground'
                   : 'text-fg-muted hover:text-foreground hover:bg-hover'
               }`}
             >
-              {filter.label}
+              {t(FILTER_LABEL_KEYS[filterId])}
             </button>
           ))}
         </div>
+        {budgetAttention.state === 'informational' && (
+          <button
+            type="button"
+            data-testid="team-budget-info"
+            data-budget-state="informational"
+            onClick={openTeamBudgetSettings}
+            className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] text-fg-muted hover:text-foreground hover:bg-hover cursor-pointer"
+          >
+            {t(budgetAttention.copy)}
+          </button>
+        )}
 
         <div className="relative ml-auto">
           <button
@@ -849,9 +890,9 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                     setMoreMenuOpen(false)
                     openTeamBudgetSettings()
                   }}
-                  className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-xs text-warning-fg hover:bg-hover"
+                  className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-xs text-fg-muted hover:bg-hover"
                 >
-                  预算未授权
+                  {t('chat.budget.unconfirmedInfo')}
                 </button>
               )}
               {!hasAgent && (
@@ -887,6 +928,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         transcript={{
           projectId,
           messages: visibleMessages,
+          groupWorkRounds: true,
+          deepLinkMessageId: hashMessageId,
           linkedBotMessages,
           linkedHandoffs: transcript.page.linkedHandoffs,
           pendingToken,
@@ -900,6 +943,21 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           memberMetaById,
           replyPreviewsById,
           memberReceiptsById: receiptsById,
+          renderMessageFooter: (message) => {
+            const work = message.delegatedWork
+            if (!work) return null
+            const member = members.find((m) => m.projectId === projectId && m.kind === 'agent' && m.id === message.mentionIds[0])
+            if (!member) return null
+            return (
+              <button type="button" data-testid="open-delegated-work"
+                className="mt-1 cursor-pointer text-xs text-info-fg hover:underline"
+                onClick={() => useUiShellStore.getState().openMemberChat({
+                  ...buildMemberChatTargetFromMember(member), workTurnId: work.id
+                })}>
+                {member.displayName} · {workStatusLabel(work.status)} · 查看工作进度
+              </button>
+            )
+          },
           messageMetaById,
           liveTurnSlot,
           onReply: (msg) => {
@@ -914,13 +972,13 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           onOpenTask: openTeamTaskOnBoard,
           emptyState: messageFilter === 'all' ? (
             <div className="py-10 text-center space-y-2 text-xs text-chat-muted">
-              <p>还没有群消息。可直接在下方输入目标或问题，默认发给管家。</p>
+              <p>{t('chat.filter.emptyAllHint')}</p>
             </div>
           ) : (
             <div className="py-10 text-center space-y-2 text-xs text-fg-muted">
-              <p>{projectGroupFilterEmptyLabel(messageFilter)}</p>
+              <p>{t(FILTER_EMPTY_KEYS[messageFilter])}</p>
               <button type="button" onClick={() => setMessageFilter('all')} className="underline cursor-pointer">
-                查看全部消息
+                {t('chat.filter.showAll')}
               </button>
             </div>
           )
@@ -949,13 +1007,26 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                       继续配置
                     </button>
                   ) : conversationStatus.testId === 'team-budget-status' ? (
-                    <button
-                      type="button"
-                      onClick={openTeamBudgetSettings}
-                      className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
-                    >
-                      去设置
-                    </button>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {budgetAttention.state === 'action_required' && budgetAttention.approvalId && (
+                        <button
+                          type="button"
+                          data-testid="team-budget-approval-entry"
+                          onClick={() => useUiShellStore.getState().setNeedsYouOpen(true)}
+                          className="cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+                        >
+                          {t('chat.budget.viewApproval')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="team-budget-settings-entry"
+                        onClick={openTeamBudgetSettings}
+                        className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+                      >
+                        {t('chat.budget.openSettings')}
+                      </button>
+                    </div>
                   ) : conversationStatus.testId === 'team-chat-error-banner' ? (
                     <div className="flex shrink-0 items-center gap-2">
                       {sendError && (

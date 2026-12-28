@@ -160,6 +160,22 @@ export const blockMeta: Readonly<Record<ChatBlock['kind'], BlockMeta>> = {
     showAuthorHeader: false,
     canReply: false,
     canDiscussInDirect: false
+  },
+  activity_group: {
+    presentation: 'tool_disclosure',
+    isUserBubble: false,
+    breaksSenderGroup: false,
+    showAuthorHeader: true,
+    canReply: false,
+    canDiscussInDirect: false
+  },
+  failure_notice: {
+    presentation: 'document_flow',
+    isUserBubble: false,
+    breaksSenderGroup: true,
+    showAuthorHeader: false,
+    canReply: true,
+    canDiscussInDirect: false
   }
 }
 
@@ -194,6 +210,10 @@ export function getBlockPresentation(
     case 'timeline_event':
     case 'status':
       return 'compact_status'
+    case 'activity_group':
+      return 'tool_disclosure'
+    case 'failure_notice':
+      return 'document_flow'
     default:
       return assertNever(block)
   }

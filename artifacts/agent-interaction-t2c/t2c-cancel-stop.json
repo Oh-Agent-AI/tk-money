@@ -1,0 +1,24 @@
+{
+  "sidecarBundle": "agent-interaction-ts-0.6.4.cjs",
+  "workDir": "/var/folders/_j/qgr4t04n4k367778xykrhq000000gn/T/aie-t2c-cancel-Dkx4Xe/project-work",
+  "elapsedMs": 4004,
+  "sawTextDelta": true,
+  "stopReason": "cancelled",
+  "textChars": 29,
+  "closeOutcome": "stopped",
+  "closeConfirmed": true,
+  "turnEndEvents": [
+    {
+      "type": "turn-end",
+      "stopReason": "cancelled",
+      "attemptId": "attempt_f68a7aba-2832-4082-89f6-0127003855d6",
+      "stopOutcome": "cancelled",
+      "stopScope": "root_turn",
+      "stopMechanism": "turn_cancel",
+      "stopDescendants": "not_verified",
+      "stopConfirmed": false,
+      "requestAcceptedOnly": true
+    }
+  ],
+  "remainingAppServerProcessesWithWorkDir": 0
+}

@@ -2,14 +2,24 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { CodexAppServerSession } from '../agent-session/codex-app-server-session'
+import { AgentInteractionSessionDriver } from '../agent-interaction/session-driver'
+import type { AgentInteractionClient } from '../agent-interaction/client'
 import { ZCodeAppServerSession } from '../agent-session/zcode-app-server-session'
 import { DshAcpSession } from '../runtime/dsh-acp-client'
 import type { ProcessSupervisorVerdict } from '../runtime/process-supervisor'
 
 describe('P5 resident driver stop verdict integration', () => {
+  it.each(['unknown', 'requested', 'process_exited', 'tree_cleared'])('Codex AIE stop receipt %s', async (state) => {
+    const processStop = vi.fn().mockResolvedValue({ state })
+    const client = { setHandlers: vi.fn(), processStop } as unknown as AgentInteractionClient
+    const driver = new AgentInteractionSessionDriver({ client, hostSessionId: 'stop', generation: 'g1', workDir: tmpdir() })
+    const result = await driver.stopOwnedProcess()
+    expect(processStop).toHaveBeenCalledOnce()
+    expect(result.descendants === 'released').toBe(state === 'tree_cleared')
+    expect(result.confirmed).toBe(state === 'process_exited' || state === 'tree_cleared')
+  })
+
   it.each([
-    ['Codex', (dir: string) => new CodexAppServerSession({ workDir: dir, logPath: join(dir, 'codex.log') })],
     ['ACP', (dir: string) => new DshAcpSession({ runtimeId: 'cli_dsh', workDir: dir, logPath: join(dir, 'acp.log') })],
     ['ZCode', (dir: string) => new ZCodeAppServerSession({ runtimeId: 'cli_zcode', workDir: dir, logPath: join(dir, 'zcode.log') })]
   ])('%s does not confirm isolation while descendants survive or remain unknown', async (_label, create) => {

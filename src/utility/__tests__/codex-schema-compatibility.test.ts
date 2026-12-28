@@ -11,7 +11,7 @@ import { WORK_BRIEF_INPUT_JSON_SCHEMA } from '../../shared/work-brief'
 import { CONVERSATION_JSON_SCHEMA } from '../bot/conversation'
 import { MANAGER_TURN_JSON_SCHEMA } from '../bot/manager-runtime'
 import { readAttachedEngineFailure } from '../../shared/engine-failure'
-import { CodexAppServerSession } from '../agent-session/codex-app-server-session'
+import { sidecarCodex } from './helpers/sidecar-codex'
 import { GENERIC_DELIVERY_JSON_SCHEMA, GENERIC_MULTI_DELIVERY_JSON_SCHEMA } from '../executor/generic-agent'
 import { actionJsonSchema } from '../executor/workspace-agent'
 import { buildCliInvocation, runStructuredCli } from '../runtime/cli-runner'
@@ -562,13 +562,8 @@ describe('Codex 会话 turn/start 双路径', () => {
       const dir = makeTempDir('p0a-session-')
       const script = join(dir, 'app-server.mjs')
       writeFileSync(script, ECHO_TURN_SERVER, 'utf-8')
-      const session = new CodexAppServerSession({
-        workDir: dir,
-        logPath: join(dir, 'session.log'),
-        commandOverride: commandFor(script)
-      })
+      const session = await sidecarCodex(dir, script)
       try {
-        await session.start()
         const res = await session.prompt('会话输出测试', { outputSchema: schema, timeoutMs: 15_000 })
         const params = JSON.parse(res.text) as {
           outputSchema?: Record<string, unknown>
@@ -587,8 +582,7 @@ describe('Codex 会话 turn/start 双路径', () => {
           expect(params.input[0]!.text).not.toContain('[OUTPUT CONTRACT]')
         }
       } finally {
-        session.close()
-        await session.waitForExit()
+        await session.dispose()
       }
     },
     25_000
@@ -652,22 +646,16 @@ describe('Codex 额度错误双车道对齐', () => {
     const dir = makeTempDir('p0a-quota-session-')
     const script = join(dir, 'app-server.mjs')
     writeFileSync(script, quotaServerScript(mode), 'utf-8')
-    const session = new CodexAppServerSession({
-      workDir: dir,
-      logPath: join(dir, 'session.log'),
-      commandOverride: commandFor(script)
-    })
+    const session = await sidecarCodex(dir, script)
     let caught: unknown
     try {
-      await session.start()
       try {
         await session.prompt('触发额度', { timeoutMs: 15_000 })
       } catch (error) {
         caught = error
       }
     } finally {
-      session.close()
-      await session.waitForExit()
+      await session.dispose()
     }
     expect(caught).toBeInstanceOf(Error)
     const message = (caught as Error).message
@@ -713,44 +701,32 @@ describe('Codex 额度错误双车道对齐', () => {
 
     const script = join(dir, 'app-server.mjs')
     writeFileSync(script, quotaServerScript('turn-completed-curly'), 'utf-8')
-    const session = new CodexAppServerSession({
-      workDir: dir,
-      logPath: join(dir, 'session.log'),
-      commandOverride: commandFor(script)
-    })
+    const session = await sidecarCodex(dir, script)
     let sessionMessage = ''
     try {
-      await session.start()
       try {
         await session.prompt('hi', { timeoutMs: 15_000 })
       } catch (error) {
         sessionMessage = (error as Error).message
       }
     } finally {
-      session.close()
-      await session.waitForExit()
+      await session.dispose()
     }
     expect(sessionMessage.startsWith(`${CODEX_QUOTA_EXCEEDED_HINT}\n原始错误：`)).toBe(true)
 
     // 非额度失败保持原样透传，不套额度提示
     const plainScript = join(dir, 'app-server-plain.mjs')
     writeFileSync(plainScript, quotaServerScript('non-quota-failure'), 'utf-8')
-    const plainSession = new CodexAppServerSession({
-      workDir: dir,
-      logPath: join(dir, 'plain.log'),
-      commandOverride: commandFor(plainScript)
-    })
+    const plainSession = await sidecarCodex(dir, plainScript)
     let plainError: unknown
     try {
-      await plainSession.start()
       try {
         await plainSession.prompt('hi', { timeoutMs: 15_000 })
       } catch (error) {
         plainError = error
       }
     } finally {
-      plainSession.close()
-      await plainSession.waitForExit()
+      await plainSession.dispose()
     }
     expect(plainError).toBeInstanceOf(Error)
     expect((plainError as Error).message).toBe('Selected model is at capacity')

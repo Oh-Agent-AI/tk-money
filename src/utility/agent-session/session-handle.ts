@@ -1,6 +1,7 @@
 import type { AgentTurnUsage } from '../../shared/contracts'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
-import type { AgentDriverEvent } from './driver-events'
+import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from './driver-events'
+import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import type { AgentStopResult } from './stop-result'
 
 /**
@@ -8,12 +9,36 @@ import type { AgentStopResult } from './stop-result'
  *
  * 生产常驻驱动都在结构上满足它：
  * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code、agy、Kimi）；
- * - `CodexAppServerSession`：常驻 `codex app-server` 进程；
+ * - `AgentInteractionSessionDriver`：AIE sidecar 上的常驻会话（`cli_codex` 业务现行驱动）；
  * - `ZCodeAppServerSession`：常驻 `zcode app-server` 进程（zcode）。
- * `CliResumeSession` 仅保留为 legacy 按消息一进程的适配器与独立单测对象，生产不再实例化。
  */
 
 /** 一回合里交给驱动的选项；驱动不支持的部分（如原生 outputSchema 参数）由会话服务转成 prompt 契约 */
+/**
+ * 宿主传给 Codex 会话驱动的中立选项类型（不依赖 legacy 驱动文件）。
+ * 业务现行 AIE sidecar 驱动在 service 内映射为本驱动选项子集。
+ */
+export interface CodexSessionDriverOptions {
+  workDir: string
+  modelOverride?: string | null
+  effort?: string | null
+  /** 已落库的原生会话 id；有则优先续接 */
+  resumeSessionId?: string | null
+  logPath: string
+  onEvent?: (event: AgentDriverEvent) => void
+  onPermission?: (
+    request: DshPermissionRequest
+  ) => Promise<DshPermissionDecision> | DshPermissionDecision
+  /** 通用宿主持久化策略；默认 ephemeral */
+  sessionPersistence?: SessionPersistenceMode
+  /** 兼容别名（优先读取 sessionPersistence）；默认 ephemeral */
+  threadPersistence?: SessionPersistenceMode
+  /** 宿主签发的 HTTP MCP 声明（线程级内存配置） */
+  hostMcpServer?: AcpMcpHttpServer | null
+  /** 线程建立后等宿主 MCP 就绪的上限毫秒数 */
+  hostMcpSettleTimeoutMs?: number
+}
+
 export interface AgentPromptOptions {
   timeoutMs?: number
   signal?: AbortSignal
@@ -72,7 +97,7 @@ export type SessionPersistenceMode = 'ephemeral' | 'persistent'
 export interface AgentSessionHandle {
   /** Driver evidence from the actual resume RPC. Older drivers report only the native ID. */
   readonly resumedNativeSession?: boolean
-  /** 常驻驱动在此 spawn 并建立/续接原生会话；只有 legacy CliResumeSession 延后到首条消息后建会话 */
+  /** 常驻驱动在此 spawn 并建立/续接原生会话 */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
   prompt(text: string, options?: AgentPromptOptions): Promise<AgentPromptResult>
   close(): void
@@ -90,7 +115,7 @@ export interface AgentSessionHandle {
   readonly capabilityPassport?: AgentCapabilitySnapshot
   /**
    * 可选：驱动是否支持按 `AgentPromptOptions.signal` 取消当前正在运行的根回合。
-   * 缺省 / false 视为不支持（legacy `CliResumeSession` 就没有）；服务对这类驱动取消会返回 false，
+   * 缺省 / false 视为不支持；服务对这类驱动取消会返回 false，
    * 不会假装成功。只表示根回合可取消，不代表能停止已派生的后代。
    */
   readonly supportsTurnCancel?: boolean

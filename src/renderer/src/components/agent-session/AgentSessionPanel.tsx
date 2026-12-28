@@ -33,6 +33,7 @@ import {
   type PendingStarts,
   type TurnTracks
 } from './turn-tracks'
+import { MemberWorkHistory } from './MemberWorkHistory'
 import { SessionRuntimePicker } from './SessionRuntimePicker'
 import { DirectSessionBanner } from './DirectSessionBanner'
 import { SessionListSidebar } from './SessionListSidebar'
@@ -281,7 +282,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
 
   useEffect(() => {
     if (direct) {
-      void directController.open(direct)
+      void directController.open(direct, { historyOnly: true })
       void refreshListRef.current()
     } else {
       directController.reset()
@@ -816,7 +817,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const canSend =
     (direct ? directState.draft : draft).trim().length > 0 &&
     !starting &&
-    (!direct || directState.status === 'ready') &&
+    (!direct || directState.status === 'ready' || directState.status === 'idle') &&
     currentSendState !== 'uncertain'
 
   const followError = sessionTranscript.error || (direct ? directState.error : currentError)
@@ -956,6 +957,14 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
                   onOpenMemberSession={openMemberSession}
                 />
               )}
+              {direct && followUp && (
+                <MemberWorkHistory
+                  key={JSON.stringify([direct.projectId, direct.memberId, memberChat?.workTurnId])}
+                  target={direct}
+                  focusId={memberChat?.workTurnId}
+                  onQuote={(text) => directController.setDraft([directController.getState().draft, text].filter(Boolean).join('\n'))}
+                />
+              )}
               {session && !direct && (
                 <SessionDetailHeader
                   session={session}
@@ -991,7 +1000,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
             emptyState:
               direct && !session ? (
                 <p className="text-xs text-fg-muted" data-testid="direct-history-empty">
-                  当前暂无可展示的私聊历史；会话恢复后可在上方查看续接状态。
+                  可引用上方工作记录继续讨论，发送时将连接成员引擎。
                 </p>
               ) : !session && !direct ? (
                 <div className="pt-10 pb-2 max-w-[520px]">

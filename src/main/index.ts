@@ -1180,6 +1180,7 @@ void app.whenReady().then(() => {
     skillsDir,
     dshRuntimeDir,
     dshNodeExecutable,
+    ...(app.isPackaged ? { packagedResources: resourcesDir } : {}),
     onStatusChange: (status) => {
       sendUtilityStatus(status)
     },

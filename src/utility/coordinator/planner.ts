@@ -39,7 +39,6 @@ import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation
 import { workflowTaskPlanBindings } from '../../shared/artifact-bindings'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { currentTurnAudience } from '../bot/turn-audience'
-import { isResumableCliRuntime } from '../../shared/runtime-descriptors'
 import {
   ensureSessionAdapterVerified,
   type SessionAdapterVerifiable
@@ -1600,7 +1599,7 @@ export async function previewPlanWithRuntime(
         for (const item of cliRes.data.items) {
           if (!executionRequiresNativeSession(item.execution)) continue
           const runtimeId = resolvePlanItemTargetRuntimeId(store, projectId, item)
-          if (isSessionDriverRuntime(runtimeId) || isResumableCliRuntime(runtimeId)) runtimesToVerify.add(runtimeId)
+          if (isSessionDriverRuntime(runtimeId)) runtimesToVerify.add(runtimeId)
         }
         for (const runtimeId of runtimesToVerify) {
           try {

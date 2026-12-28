@@ -55,7 +55,24 @@ function allBlocks(): ChatBlock[] {
       quote: { messageId: 'q1', authorized: false, authorLabel: null, excerpt: null, taskId: null }
     },
     { kind: 'status', text: '已在新会话中继续' },
-    { kind: 'work_brief', brief: workBriefSample() }
+    { kind: 'work_brief', brief: workBriefSample() },
+    {
+      kind: 'activity_group',
+      title: { id: 'chat.activity.groupTitle' },
+      items: [],
+      collapsedByDefault: true
+    },
+    {
+      kind: 'failure_notice',
+      failure: {
+        failureKind: 'model_unavailable',
+        title: { id: 'chat.failure.model_unavailable.title' },
+        summary: { id: 'chat.failure.model_unavailable.summary' },
+        nextAction: { id: 'chat.failure.model_unavailable.nextAction' },
+        detail: null
+      },
+      diagnosticCollapsedByDefault: true
+    }
   ]
 }
 

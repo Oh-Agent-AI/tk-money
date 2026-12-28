@@ -17,6 +17,8 @@ import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { PlanMessageCard } from './PlanMessageCard'
 import { WorkOrderConfirmCard } from './WorkOrderConfirmCard'
 import { WorkBriefCard } from './WorkBriefCard'
+import { ActivityGroupDisclosure } from './ActivityGroupDisclosure'
+import { FailureNotice } from './FailureNotice'
 import {
   BusinessApprovalCard,
   DocumentBotCard,
@@ -40,6 +42,8 @@ export interface MessageBlockRendererProps {
   actedMessageIds?: readonly string[]
   senderLabel?: string
   fullTimestamp?: string
+  blockKey?: string
+  defaultOpenDisclosure?: boolean
   onOpenTask?: OpenTaskHandler
   onAnswerPermission?: AnswerPermissionHandler
 }
@@ -251,6 +255,25 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
           text={block.text}
           label={block.text.startsWith('欢迎来到') ? undefined : '任务动态'}
           tone={block.text.startsWith('会话错误') ? 'error' : 'neutral'}
+        />
+      )
+
+    case 'activity_group':
+      return (
+        <ActivityGroupDisclosure
+          title={block.title}
+          items={block.items}
+          {...(props.blockKey ? { groupKey: props.blockKey } : {})}
+          defaultOpen={props.defaultOpenDisclosure ?? false}
+        />
+      )
+
+    case 'failure_notice':
+      return (
+        <FailureNotice
+          failure={block.failure}
+          defaultDiagnosticOpen={props.defaultOpenDisclosure ?? false}
+          {...(props.blockKey ? { storageKey: props.blockKey } : {})}
         />
       )
 

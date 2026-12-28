@@ -1,3 +1,4 @@
+import type { ZCodeAppServerSessionOptions } from '../agent-session/zcode-app-server-session'
 /**
  * REL-06：会话适配器的宿主验证写入路径（真实 AgentSessionService + fake 驱动）。
  *
@@ -24,10 +25,8 @@ import type { RuntimeProviderId } from '../../shared/execution-contract'
 import { VERIFIED_CODEX_WORKSPACE_ADAPTERS } from '../../shared/runtime-adapter-capability'
 import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
-import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
-import type { CliResumeSessionOptions } from '../agent-session/cli-resume-session'
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION, ZCodeAppServerSession as ZCodeAppServerSessionClass } from '../agent-session/zcode-app-server-session'
-import type { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { ZcodeModelSelection } from '../runtime/zcode-provider-runtime'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentSessionHandle } from '../agent-session/session-handle'
@@ -464,7 +463,7 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_codex' })
 
     expect(verification.status).toBe('verified')
-    expect(verification.probe).toMatchObject({ closed: true, processExited: true, adapterVersion: CODEX_APP_SERVER_SESSION_ADAPTER_VERSION })
+    expect(verification.probe).toMatchObject({ closed: true, processExited: true, adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION })
     expect(verification.probe?.steps.find((step) => step.step === 'close')).toMatchObject({
       outcome: 'passed',
       detail: expect.stringContaining('process_tree')
@@ -750,7 +749,7 @@ describe('同一 Runtime 上的 workspace 适配器与会话适配器分属两�
     // 会话握手验证之后：两条通道都可用，但各自只认自己的记录
     const verified = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_codex' })
     expect(verified.status).toBe('verified')
-    expect(verified.probe?.adapterVersion).toBe(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION)
+    expect(verified.probe?.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
     options = hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')
     expect(workspaceRuntimeCapability('cli_codex', options).supportsWorkspace).toBe(true)
     expect(nativeSessionRuntimeCapability('cli_codex', options).supportsNativeSession).toBe(true)
@@ -794,9 +793,9 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     readonly capabilities = { streams: true, structuredOutput: false } as const
     readonly supportsTurnCancel = true
     prompts: string[] = []
-    driverOptions: CliResumeSessionOptions
+    driverOptions: ZCodeAppServerSessionOptions
 
-    constructor(options: CliResumeSessionOptions, private readonly behavior: ZcodeProbeBehavior) {
+    constructor(options: ZCodeAppServerSessionOptions, private readonly behavior: ZcodeProbeBehavior) {
       this.driverOptions = options
     }
 
@@ -861,10 +860,11 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     const service = new AgentSessionService(store, {
       dataDir: dir,
       ...serviceOptions,
-      createCliSession: (cliOptions) => {
-        const fake = new FakeZcodeSessionDriver(cliOptions, behavior)
+      createSession: (cliOptions) => {
+        expect(cliOptions).toMatchObject({ runtimeId: 'cli_zcode' })
+        const fake = new FakeZcodeSessionDriver(cliOptions as ZCodeAppServerSessionOptions, behavior)
         drivers.push(fake)
-        return fake as unknown as CliResumeSession
+        return fake
       }
     })
     disposers.push(async () => {

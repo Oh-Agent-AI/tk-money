@@ -11,7 +11,7 @@ import {
 import type { AgentSession, Task } from '../../shared/contracts'
 import { genericDocumentExecution } from '../../shared/execution'
 import { CODEX_WORKSPACE_ADAPTER_VERSION } from '../../shared/runtime-adapter-capability'
-import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
 import { AgentSessionService } from '../agent-session/service'
@@ -314,7 +314,7 @@ describe('REL-03 unified authorization across panel / bot / task_run', () => {
     // The HC-16 cli-runner record must not be borrowed by the app-server session adapter.
     const appServerPassport = createAgentDriverCapabilitySnapshot({
       runtimeId: 'cli_codex',
-      adapterVersion: CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
+      adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
       claims: [{ key: 'tools.workspace', state: 'unverified' }]
     })
     const notBorrowed = setup({ capabilityPassport: appServerPassport })

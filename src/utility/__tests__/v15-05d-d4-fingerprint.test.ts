@@ -63,6 +63,7 @@ const legacyDigest = sessionAdapterConfigDigest({
 
 /** 开关关闭时的当前口径：含 G15 团队工具，不含四个 Workflow 工具。 */
 const toolsOffDigest = sessionAdapterConfigDigest({
+  backend: 'agent-interaction-ts',
   mcpToolNames: [
     ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
     ...ADE_BOT_TOOL_NAMES,
@@ -72,6 +73,7 @@ const toolsOffDigest = sessionAdapterConfigDigest({
 
 /** 开关打开后的指纹口径：同样的名单再加四个 Workflow 管家工具。 */
 const toolsOnDigest = sessionAdapterConfigDigest({
+  backend: 'agent-interaction-ts',
   mcpToolNames: [
     ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
     ...ADE_BOT_TOOL_NAMES,

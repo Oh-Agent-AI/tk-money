@@ -268,7 +268,7 @@ export class DirectChatSessionController {
     this.patch({ session: next })
   }
 
-  async open(target: DirectMemberTarget, options?: { fresh?: boolean }): Promise<void> {
+  async open(target: DirectMemberTarget, options?: { fresh?: boolean; historyOnly?: boolean }): Promise<void> {
     if (this.disposed) return
     const key = directTargetKey(target)
     if (!key) return
@@ -283,7 +283,7 @@ export class DirectChatSessionController {
       generation,
       target,
       targetKey: key,
-      status: 'opening',
+      status: options?.historyOnly ? 'idle' : 'opening',
       session: null,
       continuity: null,
       notice: null,
@@ -293,6 +293,8 @@ export class DirectChatSessionController {
       sendState: 'draft'
     })
     this.deps.onTranscriptReset?.()
+
+    if (options?.historyOnly) return
 
     let result: MemberContextSessionView
     try {
@@ -403,6 +405,15 @@ export class DirectChatSessionController {
   }
 
   async send(reconcile = false, quotedMessageRef?: QuotedMessageRef | null, replyToId?: string | null): Promise<DirectSendResult> {
+    const initial = this.state
+    if (!reconcile && initial.target && initial.status === 'idle' && initial.draft.trim()) {
+      const opening = this.open(initial.target)
+      const generation = this.state.generation
+      await opening
+      if (this.state.generation !== generation || this.state.draft !== initial.draft) {
+        return { sent: false, reason: 'not_ready' }
+      }
+    }
     const state = this.state
     const target = state.target
     const session = state.session

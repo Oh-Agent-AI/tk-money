@@ -1,0 +1,14 @@
+{
+  "panelSessionId": "sess_8005e83dff8d",
+  "botOnlyCallHttpStatus": 200,
+  "botOnlyCallResultSnippet": "{\"error\":\"authorization_denied\",\"decision\":\"deny\",\"code\":\"forbidden\",\"reason\":\"管家级工具只在管家对话的会话里可用；当前会话不是管家对话，请改用该会话可见的任务级工具。\",\"action\":\"mcp.ade.bot.context.search\"}",
+  "botOnlyIsError": true,
+  "readToolCallHttpStatus": 200,
+  "readToolIsError": false,
+  "readToolResultSnippet": "{\"project\":{\"id\":\"proj_17fcfe74a947\",\"name\":\"T2-c MCP 鉴权隔离项目\",\"category\":\"解压玩具\",\"businessProfile\":{\"domain\":\"ecommerce\",\"goal\":null,\"skillIds\":[],\"knowledgeRefs\":[],\"purpose\":\"commerce\"}},\"workOrders\"",
+  "badTokenHttpStatus": 401,
+  "slowTurnSettled": {
+    "error": "Error: channel closed"
+  },
+  "blockedAuditCountForContextSearch": 1
+}

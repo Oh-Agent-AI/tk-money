@@ -25,7 +25,9 @@ function makeService(store: AdeStore, dataDir: string): AgentSessionService {
   return service
 }
 
-describe.skipIf(target !== 'codex')('D5-E real Codex persistent direct conversation', () => {
+describe.skipIf(target !== 'codex' && target !== 'codex-work')('D5-E real Codex persistent conversation', () => {
+  const direct = target !== 'codex-work'
+  const contextKey = direct ? 'direct' : 'member-work:team'
   it('resumes the verified native thread after the host service restarts', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'tk-d5e-real-codex-'))
     const dbPath = join(dataDir, 'ade.sqlite')
@@ -45,7 +47,7 @@ describe.skipIf(target !== 'codex')('D5-E real Codex persistent direct conversat
       responsibility: '只读会话验收', systemPrompt: '不要调用工具，不要修改文件，只回答用户问题。',
       discussOnly: true, separateIdentity: true
     }).memberId
-    const opened = await service.openMemberContext({ projectId, memberId, contextKey: 'direct' })
+    const opened = await service.openMemberContext({ projectId, memberId, contextKey })
     expect(opened.session?.runtimeId).toBe('cli_codex')
     const fingerprint = service.sessionAdapterFingerprint('cli_codex')
     console.log(JSON.stringify({ persistenceDiagnostics: {
@@ -55,7 +57,7 @@ describe.skipIf(target !== 'codex')('D5-E real Codex persistent direct conversat
     expect(service.resolveSessionPersistence(opened.session!)).toBe('persistent')
     const token = `TK${Math.random().toString(36).slice(2, 10).toUpperCase()}`
     const first = await service.send(opened.session!.id, `记住本次只读验收暗号 ${token}。不要调用工具，只回复：已记住 ${token}`, {
-      clientRequestId: 'real-codex-first', expectedProjectId: projectId, expectedMemberId: memberId, direct: true,
+      clientRequestId: 'real-codex-first', expectedProjectId: projectId, expectedMemberId: memberId, direct,
       timeoutMs: 150_000
     })
     if (first.sendState !== 'completed') {
@@ -69,11 +71,11 @@ describe.skipIf(target !== 'codex')('D5-E real Codex persistent direct conversat
     const reopenedStore = new AdeStore(dbPath, dataDir)
     resources.push(() => reopenedStore.close())
     const reopenedService = makeService(reopenedStore, dataDir)
-    const resumed = await reopenedService.openMemberContext({ projectId, memberId, contextKey: 'direct' })
+    const resumed = await reopenedService.openMemberContext({ projectId, memberId, contextKey })
     expect(resumed.continuity.continuityMode).toBe('resumed')
     expect(resumed.session?.nativeSessionId).toBe(nativeBefore)
     const second = await reopenedService.send(resumed.session!.id, '不要调用工具。本次只读验收暗号是什么？只回复暗号原文。', {
-      clientRequestId: 'real-codex-second', expectedProjectId: projectId, expectedMemberId: memberId, direct: true,
+      clientRequestId: 'real-codex-second', expectedProjectId: projectId, expectedMemberId: memberId, direct,
       timeoutMs: 150_000
     })
     expect(second.sendState).toBe('completed')

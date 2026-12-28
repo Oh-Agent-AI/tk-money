@@ -1,0 +1,472 @@
+{
+  "startedAt": "2026-12-27T07:30:19.570Z",
+  "repo": "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2",
+  "runDir": "/tmp/tk-ceo-chat-ux-1798356619570",
+  "engineId": "cli_codex",
+  "projectName": "CEO 展示分层验收",
+  "steps": [
+    {
+      "at": "2026-12-27T07:30:19.572Z",
+      "name": "launch-electron",
+      "data": {
+        "binary": "/Users/em/project/tk-money/node_modules/.pnpm/electron@35.7.5/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+        "userData": "/tmp/tk-ceo-chat-ux-1798356619570/user-data"
+      }
+    },
+    {
+      "at": "2026-12-27T07:30:39.827Z",
+      "name": "engine-probe",
+      "data": {
+        "protocolStatus": "ready",
+        "liveTestStatus": "passed",
+        "engineVersion": "codex-cli 0.178.0"
+      }
+    },
+    {
+      "at": "2026-12-27T07:30:46.873Z",
+      "name": "screenshot",
+      "data": "zh-CN-00-before-send.png"
+    },
+    {
+      "at": "2026-12-27T07:30:52.099Z",
+      "name": "ceo-sent",
+      "data": {
+        "id": "tmsg_3d7eee33255b",
+        "sendMode": "ui-textarea-enter"
+      }
+    },
+    {
+      "at": "2026-12-27T07:32:36.530Z",
+      "name": "s9-flow-settled",
+      "data": {
+        "elapsedMs": 104431,
+        "earlyDone": false
+      }
+    },
+    {
+      "at": "2026-12-27T07:33:09.777Z",
+      "name": "healthy-inquiry-attempt-1-settled",
+      "data": {
+        "elapsedMs": 28155,
+        "earlyDone": true
+      }
+    },
+    {
+      "at": "2026-12-27T07:34:01.131Z",
+      "name": "assert",
+      "data": "PASS default-manager-body-has-no-ledger-or-host-header {\"textBlockCount\":9}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.134Z",
+      "name": "assert",
+      "data": "PASS member-reply-projects-as-agent-text-not-status {\"count\":2}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.137Z",
+      "name": "assert",
+      "data": "PASS manager-delegation-projects-as-activity-group-not-status {\"count\":3}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.141Z",
+      "name": "assert",
+      "data": "PASS full-delivery-dedup-rule-verified {\"fullDeliveryOccurrences\":1,\"deliveryCharCount\":397,\"dedupAppliedRule\":\">=80 verbatim dedup (strict 1)\",\"memberReplyTotal\":2}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.144Z",
+      "name": "assert",
+      "data": "PASS budget-informational-low-weight-chip-after-free-success {\"budgetAttention\":{\"state\":\"informational\",\"copy\":{\"id\":\"chat.budget.unconfirmedInfo\"}},\"budgetInfoChipCount\":1}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.146Z",
+      "name": "assert",
+      "data": "PASS no-yellow-budget-banner-in-dom-after-s9 {\"yellowBannerCount\":0}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.151Z",
+      "name": "assert",
+      "data": "PASS collapsed-activity-dom-has-no-internal-ids {\"groupCount\":6,\"collapsedCheck\":true}"
+    },
+    {
+      "at": "2026-12-27T07:34:01.299Z",
+      "name": "screenshot",
+      "data": "zh-CN-01-default-all-1600x950.png"
+    },
+    {
+      "at": "2026-12-27T07:34:02.387Z",
+      "name": "assert",
+      "data": "PASS expanded-detail-shows-traceable-ids {\"openCount\":2,\"hasTraceDetail\":true}"
+    },
+    {
+      "at": "2026-12-27T07:34:02.511Z",
+      "name": "screenshot",
+      "data": "zh-CN-02-expanded-detail.png"
+    },
+    {
+      "at": "2026-12-27T07:34:03.357Z",
+      "name": "assert",
+      "data": "PASS filter-discuss-pressed {\"filter\":\"discuss\",\"expectedLabel\":\"讨论\",\"pressed\":\"true\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:03.476Z",
+      "name": "screenshot",
+      "data": "zh-CN-filter-discuss.png"
+    },
+    {
+      "at": "2026-12-27T07:34:04.324Z",
+      "name": "assert",
+      "data": "PASS filter-updates-pressed {\"filter\":\"updates\",\"expectedLabel\":\"任务动态\",\"pressed\":\"true\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:04.453Z",
+      "name": "screenshot",
+      "data": "zh-CN-filter-updates.png"
+    },
+    {
+      "at": "2026-12-27T07:34:05.303Z",
+      "name": "assert",
+      "data": "PASS filter-cards-pressed {\"filter\":\"cards\",\"expectedLabel\":\"正式卡片\",\"pressed\":\"true\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:05.419Z",
+      "name": "screenshot",
+      "data": "zh-CN-filter-cards.png"
+    },
+    {
+      "at": "2026-12-27T07:34:07.327Z",
+      "name": "assert",
+      "data": "PASS deep-link-target-mounted-and-locatable {\"deepTarget\":\"tmsg_c92ec7cc908c\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:07.447Z",
+      "name": "screenshot",
+      "data": "zh-CN-03-deeplink-target.png"
+    },
+    {
+      "at": "2026-12-27T07:34:10.046Z",
+      "name": "assert",
+      "data": "PASS cost-gate-blocked-shows-warning-banner-and-entry {\"budgetActionUi\":true,\"budgetState\":\"action_required\",\"costBlockFound\":true,\"sendMode\":\"ui-textarea-enter\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:10.180Z",
+      "name": "screenshot",
+      "data": "zh-CN-05-budget-action-required.png"
+    },
+    {
+      "at": "2026-12-27T07:34:11.754Z",
+      "name": "assert",
+      "data": "PASS budget-cleared-after-authorization {\"clearedUi\":true,\"budgetState\":\"none\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:12.603Z",
+      "name": "screenshot",
+      "data": "en-US-00-settings-language-switcher.png"
+    },
+    {
+      "at": "2026-12-27T07:34:13.668Z",
+      "name": "assert",
+      "data": "PASS language-switched-to-en-US-without-resend {\"persistedLocale\":\"en-US\",\"filterDiscussText\":\"Discussion\",\"summariesSample\":[\"Activity · Delegated to @文案写手 · 1 item\",\"Activity · Work delegated · 1 item\",\"Activity · Delegated to @文案写手 · 1 item\"],\"countBeforeSwitch\":16}"
+    },
+    {
+      "at": "2026-12-27T07:34:14.329Z",
+      "name": "screenshot",
+      "data": "en-US-01-default-all-1600x950.png"
+    },
+    {
+      "at": "2026-12-27T07:34:14.997Z",
+      "name": "screenshot",
+      "data": "en-US-02-expanded-detail.png"
+    },
+    {
+      "at": "2026-12-27T07:34:15.766Z",
+      "name": "screenshot",
+      "data": "en-US-03-filter-discuss.png"
+    },
+    {
+      "at": "2026-12-27T07:34:16.530Z",
+      "name": "screenshot",
+      "data": "en-US-04-filter-updates.png"
+    },
+    {
+      "at": "2026-12-27T07:34:17.897Z",
+      "name": "assert",
+      "data": "PASS viewport-1600x950-no-overlap-no-horizontal-overflow {\"scrollWidth\":1600,\"innerWidth\":1600,\"composerVisible\":true,\"filtersVisible\":true,\"overlap\":false}"
+    },
+    {
+      "at": "2026-12-27T07:34:18.740Z",
+      "name": "assert",
+      "data": "PASS viewport-1083x900-no-overlap-no-horizontal-overflow {\"scrollWidth\":1083,\"innerWidth\":1083,\"composerVisible\":true,\"filtersVisible\":true,\"overlap\":false}"
+    },
+    {
+      "at": "2026-12-27T07:34:18.846Z",
+      "name": "screenshot",
+      "data": "en-US-05-min-width-1083x900.png"
+    },
+    {
+      "at": "2026-12-27T07:34:20.954Z",
+      "name": "assert",
+      "data": "PASS en-US-budget-block-banner-localized {\"enBannerVisible\":true,\"enBannerText\":\"A paid action is blocked by the cost gate. Authorize before continuing.\\nView approval\\nBudget settings\"}"
+    },
+    {
+      "at": "2026-12-27T07:34:21.104Z",
+      "name": "screenshot",
+      "data": "en-US-06-budget-action-required.png"
+    },
+    {
+      "at": "2026-12-27T07:34:21.113Z",
+      "name": "assert",
+      "data": "PASS ipc-view-no-bearer-or-sk-secrets {}"
+    },
+    {
+      "at": "2026-12-27T07:34:21.114Z",
+      "name": "done",
+      "data": {
+        "failedChecks": [],
+        "screenshots": 15
+      }
+    },
+    {
+      "at": "2026-12-27T07:34:21.470Z",
+      "name": "electron-closed",
+      "data": "2026-12-27T07:34:21.470Z"
+    }
+  ],
+  "screenshots": [
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-00-before-send.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-01-default-all-1600x950.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-02-expanded-detail.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-filter-discuss.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-filter-updates.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-filter-cards.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-03-deeplink-target.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/zh-CN-05-budget-action-required.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-00-settings-language-switcher.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-01-default-all-1600x950.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-02-expanded-detail.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-03-filter-discuss.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-04-filter-updates.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-05-min-width-1083x900.png",
+    "/Users/em/project/tk-money/.worktrees/engine-v0.2-phase2/artifacts/ceo-chat-presentation-v1/en-US-06-budget-action-required.png"
+  ],
+  "machineAssertions": [
+    {
+      "id": "default-manager-body-has-no-ledger-or-host-header",
+      "pass": true,
+      "detail": {
+        "textBlockCount": 9
+      }
+    },
+    {
+      "id": "member-reply-projects-as-agent-text-not-status",
+      "pass": true,
+      "detail": {
+        "count": 2
+      }
+    },
+    {
+      "id": "manager-delegation-projects-as-activity-group-not-status",
+      "pass": true,
+      "detail": {
+        "count": 3
+      }
+    },
+    {
+      "id": "full-delivery-dedup-rule-verified",
+      "pass": true,
+      "detail": {
+        "fullDeliveryOccurrences": 1,
+        "deliveryCharCount": 397,
+        "dedupAppliedRule": ">=80 verbatim dedup (strict 1)",
+        "memberReplyTotal": 2
+      }
+    },
+    {
+      "id": "budget-informational-low-weight-chip-after-free-success",
+      "pass": true,
+      "detail": {
+        "budgetAttention": {
+          "state": "informational",
+          "copy": {
+            "id": "chat.budget.unconfirmedInfo"
+          }
+        },
+        "budgetInfoChipCount": 1
+      }
+    },
+    {
+      "id": "no-yellow-budget-banner-in-dom-after-s9",
+      "pass": true,
+      "detail": {
+        "yellowBannerCount": 0
+      }
+    },
+    {
+      "id": "collapsed-activity-dom-has-no-internal-ids",
+      "pass": true,
+      "detail": {
+        "groupCount": 6,
+        "collapsedCheck": true
+      }
+    },
+    {
+      "id": "expanded-detail-shows-traceable-ids",
+      "pass": true,
+      "detail": {
+        "openCount": 2,
+        "hasTraceDetail": true
+      }
+    },
+    {
+      "id": "filter-discuss-pressed",
+      "pass": true,
+      "detail": {
+        "filter": "discuss",
+        "expectedLabel": "讨论",
+        "pressed": "true"
+      }
+    },
+    {
+      "id": "filter-updates-pressed",
+      "pass": true,
+      "detail": {
+        "filter": "updates",
+        "expectedLabel": "任务动态",
+        "pressed": "true"
+      }
+    },
+    {
+      "id": "filter-cards-pressed",
+      "pass": true,
+      "detail": {
+        "filter": "cards",
+        "expectedLabel": "正式卡片",
+        "pressed": "true"
+      }
+    },
+    {
+      "id": "deep-link-target-mounted-and-locatable",
+      "pass": true,
+      "detail": {
+        "deepTarget": "tmsg_c92ec7cc908c"
+      }
+    },
+    {
+      "id": "cost-gate-blocked-shows-warning-banner-and-entry",
+      "pass": true,
+      "detail": {
+        "budgetActionUi": true,
+        "budgetState": "action_required",
+        "costBlockFound": true,
+        "sendMode": "ui-textarea-enter"
+      }
+    },
+    {
+      "id": "budget-cleared-after-authorization",
+      "pass": true,
+      "detail": {
+        "clearedUi": true,
+        "budgetState": "none"
+      }
+    },
+    {
+      "id": "language-switched-to-en-US-without-resend",
+      "pass": true,
+      "detail": {
+        "persistedLocale": "en-US",
+        "filterDiscussText": "Discussion",
+        "summariesSample": [
+          "Activity · Delegated to @文案写手 · 1 item",
+          "Activity · Work delegated · 1 item",
+          "Activity · Delegated to @文案写手 · 1 item"
+        ],
+        "countBeforeSwitch": 16
+      }
+    },
+    {
+      "id": "viewport-1600x950-no-overlap-no-horizontal-overflow",
+      "pass": true,
+      "detail": {
+        "scrollWidth": 1600,
+        "innerWidth": 1600,
+        "composerVisible": true,
+        "filtersVisible": true,
+        "overlap": false
+      }
+    },
+    {
+      "id": "viewport-1083x900-no-overlap-no-horizontal-overflow",
+      "pass": true,
+      "detail": {
+        "scrollWidth": 1083,
+        "innerWidth": 1083,
+        "composerVisible": true,
+        "filtersVisible": true,
+        "overlap": false
+      }
+    },
+    {
+      "id": "en-US-budget-block-banner-localized",
+      "pass": true,
+      "detail": {
+        "enBannerVisible": true,
+        "enBannerText": "A paid action is blocked by the cost gate. Authorize before continuing.\nView approval\nBudget settings"
+      }
+    },
+    {
+      "id": "ipc-view-no-bearer-or-sk-secrets",
+      "pass": true,
+      "detail": {}
+    }
+  ],
+  "environments": {
+    "protocolStatus": "ready",
+    "liveTestStatus": "passed",
+    "engineVersion": "codex-cli 0.178.0"
+  },
+  "projectId": "proj_2281578ad855",
+  "writerMemberId": "tmm_2bb9d9f3fec0",
+  "ceoMessage": {
+    "id": "tmsg_3d7eee33255b",
+    "sendMode": "ui-textarea-enter"
+  },
+  "s9Outcome": {
+    "timedOut": false,
+    "elapsedMs": 107432,
+    "obligationFinal": {
+      "id": "mro_69b571a7-854b-4385-a4f5-275aa5bdcfb9",
+      "state": "satisfied"
+    },
+    "substituteCreatedCount": 0,
+    "substituteDeliveredCount": 0
+  },
+  "obligationFinal": {
+    "id": "mro_69b571a7-854b-4385-a4f5-275aa5bdcfb9",
+    "state": "satisfied"
+  },
+  "healthyWriterId": "tmm_7c4e52a8166d",
+  "healthyFlow": {
+    "attempts": [
+      {
+        "attempt": 1,
+        "sendMode": "ui-textarea-enter",
+        "settle": {
+          "timedOut": false,
+          "elapsedMs": 31157
+        },
+        "memberReplySeen": true
+      }
+    ],
+    "memberReplyArrived": true,
+    "memberReplies": 2
+  },
+  "budgetAfterS9": {
+    "state": "informational",
+    "copy": {
+      "id": "chat.budget.unconfirmedInfo"
+    }
+  },
+  "costBlockRow": {
+    "id": "msg_319f664d988c"
+  },
+  "finishedAt": "2026-12-27T07:34:21.113Z",
+  "failedChecks": []
+}

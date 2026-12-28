@@ -12,7 +12,7 @@ import type { WorkOrderProposalContent } from '../../shared/work-order-contracts
 import type { AcpMcpHttpServer, AcpMcpServer } from '../runtime/dsh-acp-client'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
-import type { CodexAppServerSessionOptions } from '../agent-session/codex-app-server-session'
+import type { CodexSessionDriverOptions } from '../agent-session/session-handle'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AdeStore } from '../db/store'
@@ -813,8 +813,8 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
 })
 
 describe('REL-04 Codex thread_config 通道（规格 §7.2/§7.3）', () => {
-  function codexOptionsOf(driver: FakeDriver): CodexAppServerSessionOptions & { mcpServers?: unknown } {
-    return driver.driverOptions as CodexAppServerSessionOptions & { mcpServers?: unknown }
+  function codexOptionsOf(driver: FakeDriver): CodexSessionDriverOptions & { mcpServers?: unknown } {
+    return driver.driverOptions as CodexSessionDriverOptions & { mcpServers?: unknown }
   }
 
   function tokenOfHostServer(server: AcpMcpHttpServer | null | undefined): string | null {
