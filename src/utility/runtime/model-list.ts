@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
+import { probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
+import { isAieAcpRuntime } from '../agent-interaction/acp-launch'
 import { join } from 'node:path'
 import {
   getAgentModelChoices,
@@ -546,6 +548,38 @@ async function runRuntimeModelProbe(
   runtimeId: RuntimeProviderId,
   options: RuntimeModelListOptions
 ): Promise<RuntimeModelOption[]> {
+  if (isAieAcpRuntime(runtimeId)) {
+    const result = await probeAieAcpModels(runtimeId, options).catch(async (error: unknown) => {
+      if (runtimeId !== 'cli_agy') throw error
+      const models = await probeAgyModelsCli(options)
+      return { runtimeId, models: models.map(model => ({ id: model.id, label: model.label, isDefault: undefined, provider: undefined })), effortOptions: [] }
+    })
+    if (result) {
+      if (!result.models.length) {
+        if (runtimeId === 'cli_agy') {
+          return (await probeAgyModelsCli(options)).map(model => ({ id: model.id, label: model.label }))
+        }
+        throw new Error('AIE 未收到 ACP 模型声明')
+      }
+      const catalog = new Map(getAgentModelChoices(runtimeId).map(choice => [choice.id, choice]))
+      return result.models.map(model => {
+        const known = catalog.get(model.id)
+        const label = runtimeId === 'cli_dsh'
+          ? toRuntimeModelOption({
+              id: model.id, name: model.label, wireValue: model.id,
+              provider: model.provider ?? null, providerName: null
+            }, catalog).label
+          : known?.label ?? model.label
+        return {
+          id: model.id, label,
+          ...(known?.description ? { description: known.description } : {}),
+          ...(result.effortOptions.length ? { effortOptions: result.effortOptions } : {}),
+          ...(model.isDefault ? { isDefault: true } : {}),
+          ...(model.id === 'default' || known?.doNotPassAsFlag ? { doNotPassAsFlag: true } : {})
+        }
+      })
+    }
+  }
   switch (runtimeId) {
     case 'cli_dsh':
       return probeDshModelList(options)

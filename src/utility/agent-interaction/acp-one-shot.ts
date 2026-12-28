@@ -1,0 +1,63 @@
+import { randomUUID } from 'node:crypto'
+import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
+import type { AgentInteractionSessionDriver } from './session-driver'
+import { createAbortError } from '../runtime/run-controller'
+import type { DshAcpRunOptions, DshAcpRunResult } from '../runtime/dsh-acp-client'
+import { isAieAcpRuntime, resolveAcpSidecarLaunch } from './acp-launch'
+import { AgentInteractionRuntimeHost } from './runtime-host'
+
+export async function runAieAcpOnce(options: Omit<DshAcpRunOptions, 'mcpServers'>): Promise<DshAcpRunResult> {
+  const { runtimeId = 'cli_dsh', signal } = options
+  if (!isAieAcpRuntime(runtimeId)) throw new Error(`Unsupported ACP runtime: ${runtimeId}`)
+  attachLocalProcessStopEvidence(signal, {
+    started: false, processExited: true, detail: 'ACP 尚未派发'
+  })
+  if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
+  const startedAt = Date.now()
+  const launch = await resolveAcpSidecarLaunch(runtimeId, undefined, options.commandOverride)
+  if (!launch) throw new Error(`${runtimeId} ACP 启动命令不可用`)
+  if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
+  const host = new AgentInteractionRuntimeHost({
+    processManagerOptions: {
+      extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [runtimeId]: launch }) }
+    }
+  })
+  let session: AgentInteractionSessionDriver | undefined
+  try {
+    session = await host.createDriver({
+      hostSessionId: `once_${randomUUID()}`,
+      generation: randomUUID(),
+      runtimeId,
+      workDir: options.workDir,
+      modelOverride: options.modelOverride,
+      effort: options.effort,
+      sessionPersistence: 'ephemeral',
+      structuredOutput: false
+    })
+    if (signal?.aborted) throw createAbortError('ACP cancelled before session open')
+    attachLocalProcessStopEvidence(signal, {
+      started: true, processExited: false, detail: 'AIE 已开始建立 ACP 会话，等待原生进程退出确认'
+    })
+    await session.start()
+    const result = await session.prompt(options.prompt, { timeoutMs: options.timeoutMs, signal })
+    if (signal?.aborted || result.stopReason === 'cancelled') throw createAbortError('ACP run cancelled')
+    if (!result.text.trim()) throw new Error('ACP 没有返回可用正文')
+    return {
+      text: result.text,
+      rawOutput: result.text,
+      durationMs: Date.now() - startedAt,
+      modelUsed: session.modelUsed
+    }
+  } finally {
+    try {
+      const stop = await session?.closeSession()
+      if (stop?.confirmed && stop.processExited && (stop.descendants === 'isolated' || stop.descendants === 'released')) {
+        attachLocalProcessStopEvidence(signal, {
+          started: true, processExited: true, detail: 'AIE 已核实 ACP 进程树退出'
+        })
+      }
+    } finally {
+      await host.stop()
+    }
+  }
+}

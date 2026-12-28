@@ -1,3 +1,5 @@
+import type { ResolvedCommand } from '../runtime/cli-detector'
+import { buildBundledDshEnv, resolveDshStartTimeoutPolicy } from '../runtime/dsh-runtime'
 import { resolveCliCommand, resolveCliDshRuntime, toSpawnableCommand } from '../runtime/cli-detector'
 import { ACP_LAUNCH_PROFILES, type DshAcpRuntimeId } from '../runtime/dsh-acp-client'
 
@@ -8,11 +10,13 @@ import { ACP_LAUNCH_PROFILES, type DshAcpRuntimeId } from '../runtime/dsh-acp-cl
 export interface AieAcpLaunchSpec {
   executable: string
   args: string[]
+  startupTimeoutMs: number
   env?: Record<string, string>
   envPolicy: 'inherit' | 'isolated'
 }
 
 export interface AieAcpLaunchResolveDeps {
+  dataDir?: string
   resolveDsh?: typeof resolveCliDshRuntime
   resolveCommand?: typeof resolveCliCommand
   toSpawnable?: typeof toSpawnableCommand
@@ -31,19 +35,10 @@ export async function buildAieAcpRuntimeLaunch(
   const resolveDsh = deps.resolveDsh ?? resolveCliDshRuntime
   const resolveCommand = deps.resolveCommand ?? resolveCliCommand
   const toSpawnable = deps.toSpawnable ?? toSpawnableCommand
-  const profile = ACP_LAUNCH_PROFILES[runtimeId]
   const base = runtimeId === 'cli_dsh' ? resolveDsh().command : resolveCommand(runtimeId)
   const spawnable = await toSpawnable(base)
   if (!spawnable) return null
-  const launch: AieAcpLaunchSpec = {
-    executable: spawnable.executable,
-    args: [...spawnable.prefixArgs, ...profile.extraArgs],
-    envPolicy: spawnable.envPolicy ?? 'inherit'
-  }
-  if (spawnable.env && Object.keys(spawnable.env).length > 0) {
-    launch.env = { ...spawnable.env }
-  }
-  return launch
+  return resolveAcpSidecarLaunch(runtimeId, deps.dataDir, spawnable)
 }
 
 export async function buildDefaultAieAcpLaunches(
@@ -55,4 +50,36 @@ export async function buildDefaultAieAcpLaunches(
     if (spec) out[runtimeId] = spec
   }
   return out
+}
+
+export function isAieAcpRuntime(runtimeId: string): runtimeId is DshAcpRuntimeId {
+  return Object.hasOwn(ACP_LAUNCH_PROFILES, runtimeId)
+}
+
+export async function resolveAcpSidecarLaunch(runtimeId: DshAcpRuntimeId, dataDir?: string, commandOverride?: ResolvedCommand) {
+  const profile = ACP_LAUNCH_PROFILES[runtimeId]
+  const command = commandOverride ?? await toSpawnableCommand(runtimeId === 'cli_dsh' ? resolveCliDshRuntime().command : resolveCliCommand(profile.resolveId))
+  if (!command) return null
+  const inheritedPaths = Object.fromEntries(
+    ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+      ...(runtimeId === 'cli_dsh' && command.envPolicy !== 'isolated' ? ['DSH_HOME', 'DSH_AGENTS_HOME'] : [])]
+      .flatMap(key => process.env[key] ? [[key, process.env[key]!]] : [])
+  )
+  const env = Object.fromEntries(
+    Object.entries(buildBundledDshEnv({ ...inheritedPaths, ...command.env }))
+      .filter((entry): entry is [string, string] => entry[1] !== undefined)
+  )
+  if ((process.versions.electron && command.executable === process.execPath) ||
+      command.env?.ELECTRON_RUN_AS_NODE === '1') {
+    env.ELECTRON_RUN_AS_NODE = '1'
+  }
+  return {
+    executable: command.executable,
+    args: [...command.prefixArgs, ...profile.extraArgs],
+    startupTimeoutMs: resolveDshStartTimeoutPolicy({
+      runtimeId, source: command.dshSource, defaultTimeoutMs: profile.startTimeoutMs, dataDir
+    }).timeoutMs,
+    env,
+    envPolicy: 'isolated' as const
+  }
 }

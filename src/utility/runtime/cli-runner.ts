@@ -35,7 +35,7 @@ import { dirname, join } from 'node:path'
 import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
-import { runDshAcp } from './dsh-acp-client'
+import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
 import { runZcodeAppServer } from '../agent-session/zcode-app-server-session'
 import {
   buildZcodeProviderSpawnEnv,
@@ -1080,7 +1080,7 @@ async function executeStructuredCli<T>(
       schemaJsonCompact
     ].join('\n')
     try {
-      const dsh = await runDshAcp({
+      const dsh = await runAieAcpOnce({
         prompt: dshPrompt,
         workDir: req.workDir,
         runtimeId: req.runtimeId,
@@ -1088,7 +1088,8 @@ async function executeStructuredCli<T>(
         effort: req.effort ?? null,
         timeoutMs,
         logPath: req.logPath,
-        signal: req.signal
+        signal: req.signal,
+        commandOverride: resolved
       })
       let validated: T
       try {

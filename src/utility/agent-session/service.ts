@@ -213,7 +213,7 @@ export interface AgentSessionServiceOptions {
    * 测试可注入替身，不必改动进程环境。
    */
   workflowTools?: () => boolean
-  /** T2-a：AIE sidecar 后端策略与进程参数；默认未配置时保持 'legacy' 驱动 */
+  /** T2-a：AIE sidecar 后端策略与进程参数；已迁移的 ACP 默认走 AIE，可按项目覆盖 */
   agentInteraction?: AgentInteractionServiceBackendOptions
 }
 
@@ -3516,7 +3516,7 @@ export class AgentSessionService {
 
     // ACP runtime 的受信 launch 统一由 buildDefaultAieAcpLaunches 组装（内置 DSH 的 DSH_HOME/envPolicy、
     // toSpawnableCommand 与 legacy 同源），调用方显式给定的 launch 仍优先。
-    const defaultLaunches = await buildDefaultAieAcpLaunches()
+    const defaultLaunches = await buildDefaultAieAcpLaunches({ dataDir: this.options.dataDir })
     if (Object.keys(defaultLaunches).length > 0) {
       let callerLaunches: Record<string, unknown> = {}
       if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
