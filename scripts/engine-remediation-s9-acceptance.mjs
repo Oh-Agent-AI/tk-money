@@ -10,6 +10,8 @@
  *   S9_TIMEOUT_MS   业务链整体等待上限（默认 12 分钟）
  */
 import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -27,7 +29,7 @@ const DATA_DIR = path.join(USER_DATA_DIR, 'ade-data')
 const DB_PATH = path.join(DATA_DIR, 'ade.sqlite')
 const ARTIFACT_DIR =
   process.env.S9_ARTIFACT_DIR ||
-  '/Users/em/project/tk-money/artifacts/engine-remediation-v0.2-s9'
+  path.join(REPO, 'artifacts', 'engine-remediation-v0.2-s9')
 const TIMEOUT_MS = Number(process.env.S9_TIMEOUT_MS || 12 * 60_000)
 const ENGINE_ID = process.env.S9_ENGINE || 'cli_agy'
 const INVALID_MODEL = process.env.S9_INVALID_MODEL || 'gpt-nonexistent-tk-s9-test-999'
@@ -136,13 +138,19 @@ async function sendViaUiComposer(page, text) {
 }
 
 async function main() {
+  const lock = JSON.parse(fs.readFileSync(path.join(REPO, 'packaging/agent-interaction-lock.json'), 'utf8'))
+  const entry = path.join(REPO, 'resources', 'agent-interaction', lock.entryFile)
+  const sha256 = createHash('sha256').update(fs.readFileSync(entry)).digest('hex')
+  if (sha256 !== lock.artifacts[lock.entryFile].sha256) throw new Error('Staged AIE does not match lock')
+  evidence.stagedSidecar = { entry, sha256, version: lock.version, sourceCommit: lock.sourceCommit }
   logStep('launch-electron', { binary: electronBinary, userData: USER_DATA_DIR })
   const app = await electron.launch({
     executablePath: electronBinary,
     args: [REPO, `--user-data-dir=${USER_DATA_DIR}`],
     env: {
       ...process.env,
-      PATH: `/tmp/tk-test-bin:/Users/em/.local/bin:/usr/local/bin:${process.env.PATH || ''}`,
+      TK_MONEY_AGENT_INTERACTION_BINARY: undefined,
+      TK_MONEY_AGENT_INTERACTION_TS_ENTRY: entry,
       NODE_ENV: 'production'
     },
     timeout: 120_000
@@ -477,6 +485,13 @@ async function main() {
       [projectId]
     )
     const executedReadTools = new Set()
+    for (const row of toolEvents) {
+      const tool = JSON.parse(row.payload_json || '{}')
+      if (['completed', 'succeeded'].includes(tool.status)) {
+        const name = tool.toolName ?? tool.name ?? tool.title
+        if (typeof name === 'string') executedReadTools.add(name.split('__').at(-1))
+      }
+    }
     for (const row of userPromptRows) {
       try {
         const text = JSON.parse(row.payload_json || '{}').text || ''
@@ -545,8 +560,8 @@ async function main() {
 
     evidence.nineChecks = [
       { item: 1, label: '发现原成员无法执行', pass: Boolean(failedTurn || writerFailureEvent), evidence: { failedTurn: failedTurn?.id ?? null, eventId: writerFailureEvent?.event_id ?? null } },
-      { item: 2, label: '判断具体失败原因（结构化 failure.kind）', pass: Boolean(evidence.summaryData.writerFailureEventKind), evidence: { kind: evidence.summaryData.writerFailureEventKind } },
-      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 宿主只读回执或 MCP 工具事件）', pass: (executedReadTools.has('get_team') && executedReadTools.has('get_runtime_capabilities')) || toolEvents.length > 0, evidence: evidence.toolCallEvidence },
+      { item: 2, label: '判断具体失败原因（结构化 failure.kind）', pass: evidence.summaryData.writerFailureEventKind === 'model_unavailable', evidence: { kind: evidence.summaryData.writerFailureEventKind } },
+      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 宿主只读回执或 MCP 工具事件）', pass: (executedReadTools.has('get_team') && executedReadTools.has('get_runtime_capabilities')), evidence: evidence.toolCallEvidence },
       { item: 4, label: '在授权范围内创建替代 Agent（invite 账本 applied + 新成员落库）', pass: Boolean(subMember && inviteLedgers.some((l) => JSON.parse(l.receipt_json || '{}').status === 'applied')), evidence: { subMemberId: subMember?.id ?? null, inviteActionCount: inviteLedgers.length } },
       { item: 5, label: '在项目群中实际 @ 新成员（真实群消息）', pass: Boolean(subDelegationMsg && subMember && subDelegationMsg.body?.includes(`@${subMember.display_name}`)), evidence: { messageId: subDelegationMsg?.id ?? null, body: subDelegationMsg?.body ?? null } },
       { item: 6, label: '新成员完成文案交付（成员回合 succeeded + 结果非空）', pass: Boolean(subTurn && subTurn.status === 'succeeded' && (subTurn.result_summary?.trim() || finalMessages.some((m) => m.author_member_id === subTurn.member_id))), evidence: { turnId: subTurn?.id ?? null, summary: subTurn?.result_summary?.slice(0, 300) ?? null } },
@@ -564,6 +579,22 @@ async function main() {
     await closeApp()
     logStep('electron-closed', new Date().toISOString())
   }
+  const child = app.process()
+  if (child.exitCode === null && child.signalCode === null) throw new Error('Electron exit unconfirmed, refusing DB copy')
+  const replay = spawnSync(process.execPath, [
+    require.resolve('vitest/package.json').replace(/package\.json$/, 'vitest.mjs'),
+    'run', '--config', 'scripts/vitest.s9.config.mjs'
+  ], {
+    cwd: REPO, timeout: 180_000, encoding: 'utf8',
+    env: { ...process.env, S9_DB_PATH: DB_PATH, S9_RUN_DIR: RUN_DIR, S9_PROJECT_ID: evidence.projectId }
+  })
+  const counts = replay.stdout?.match(/counts before\/after: (\{[^\n]+\})/)
+  const check = evidence.nineChecks.find(c => c.item === 9)
+  check.pass = replay.status === 0 && Boolean(counts)
+  check.evidence = counts ? JSON.parse(counts[1]) : { exit: replay.status, error: replay.error?.message }
+  saveEvidence()
+  if (!check.pass) console.error(replay.stderr)
+  if (evidence.nineChecks.some(c => !c.pass)) process.exitCode = 1
 }
 
 main().catch((err) => {
