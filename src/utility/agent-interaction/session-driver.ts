@@ -117,6 +117,7 @@ export function aieSessionDriverCapabilitySnapshot(input: {
   acpUsageReportingSupported?: boolean
 }): AgentCapabilitySnapshot {
   const isCodex = input.runtimeId === 'cli_codex'
+  const isZcode = input.runtimeId === 'cli_zcode'
   const supportsTurnCancel = input.supportsTurnCancel !== false
   const claims: AgentDriverCapabilityClaim[] = [
     { key: 'structured_output', state: input.structuredOutput ? 'unverified' : 'unsupported' },
@@ -126,12 +127,12 @@ export function aieSessionDriverCapabilitySnapshot(input: {
     { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: isCodex ? 'turn' : 'root_turn' },
     { key: 'cancel.descendants', state: isCodex ? 'unverified' : 'unsupported' },
     // AIE < 0.6.6 不上报 ACP 回合 usage 事件，标 unsupported（费用保持未知）；>= 0.6.6 上报后标 unverified 由宿主验证晋升
-    { key: 'usage.turn', state: isCodex || input.acpUsageReportingSupported ? 'unverified' : 'unsupported' },
+    { key: 'usage.turn', state: !isZcode && (isCodex || input.acpUsageReportingSupported) ? 'unverified' : 'unsupported' },
     { key: 'usage.tree', state: 'unsupported' },
     { key: 'usage.cost', state: 'unsupported' },
     { key: 'mcp.stdio', state: 'unsupported' },
     // mcp.http 是 ACP session 通道协议能力；未配置仅表示本次会话未挂，运行态由 hostMcpStatus=null 表达
-    { key: 'mcp.http', state: !isCodex || input.hostMcpConfigured ? 'unverified' : 'unsupported' },
+    { key: 'mcp.http', state: isZcode ? 'unsupported' : (!isCodex || input.hostMcpConfigured ? 'unverified' : 'unsupported') },
     { key: 'tools.workspace', state: 'unverified' },
     { key: 'attachments.image', state: 'unsupported' }
   ]

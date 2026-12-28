@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliDshRuntime } from '../runtime/cli-detector'
 import { dshAcpSessionCapabilitySnapshot } from '../runtime/dsh-acp-client'
-import { buildAieAcpRuntimeLaunch, buildDefaultAieAcpLaunches } from '../agent-interaction/acp-launch'
+import { buildAieAcpRuntimeLaunch, buildAieZcodeRuntimeLaunch, buildDefaultAieAcpLaunches } from '../agent-interaction/acp-launch'
 import { BackendSelector, resolveSessionBackendChoice } from '../agent-interaction/backend-selector'
 import { AgentInteractionRuntimeHost } from '../agent-interaction/runtime-host'
 import { AgentInteractionSessionDriver, AIE_SESSION_DRIVER_ADAPTER_VERSION, aieSessionDriverCapabilitySnapshot } from '../agent-interaction/session-driver'
@@ -81,6 +81,28 @@ describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () =
       resolveCommand: (() => null) as never
     })
     expect(map).toEqual({})
+  })
+
+  it('cli_zcode launch pins app-server args and carries trusted default model and state dir env', async () => {
+    const spec = await buildAieZcodeRuntimeLaunch({
+      dataDir: '/state/data',
+      selection: { providerId: 'acct', modelId: 'm1', reasoningLevel: 'high' },
+      env: { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json' },
+      resolveCommand: (() => ({ executable: '/bin/zcode', prefixArgs: [], resolvedPath: '/bin/zcode' })) as never,
+      toSpawnable: (async (c: ResolvedCommand | null) => c) as never
+    })
+    expect(spec).toMatchObject({
+      executable: '/bin/zcode',
+      args: ['app-server'],
+      envPolicy: 'isolated',
+      env: {
+        AGENT_INTERACTION_ZCODE_STATE_DIR: join('/state/data', 'agent-interaction', 'zcode'),
+        AGENT_INTERACTION_ZCODE_DEFAULT_PROVIDER_ID: 'acct',
+        AGENT_INTERACTION_ZCODE_DEFAULT_MODEL_ID: 'm1',
+        AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: 'high',
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json'
+      }
+    })
   })
 })
 
@@ -206,8 +228,9 @@ describe('AIE-03.1 路由默认值单一来源（service.ts 与 backend-selector
           expect(fp!.adapterVersion).not.toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
         }
       }
-      // cli_zcode 未迁移：policy 不得让它借 AIE 适配器指纹
-      expect(service.sessionAdapterFingerprint('cli_zcode', 'p_aie')!.adapterVersion).not.toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+      // cli_zcode 已迁入 AIE：默认与显式 AIE 策略都使用 AIE 适配器指纹
+      expect(service.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+      expect(service.sessionAdapterFingerprint('cli_zcode', 'p_aie')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
     } finally {
       service.closeAll()
       store.close()

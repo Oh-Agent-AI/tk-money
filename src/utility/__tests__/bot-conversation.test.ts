@@ -613,7 +613,7 @@ describe('interpretWithRuntime 一次性调用路径的格式修复（spec 5.3 /
       expect(prompts[1]).toContain('你上一次的回复程序读不了')
       expect(prompts[1]).toContain('reply')
       expect(prompts[1]).toContain('{"intent":"chat","reply":42}')
-      expect(prompts[1]).toContain('只返回修正后的 JSON')
+      expect(prompts[1]).toContain('只返回一个合法的 JSON 对象，不要 Markdown 代码块')
       // 工作目录 join(workDir, 'repair')，日志另起一个文件
       expect(workDirs[1]).toBe(join(workDirs[0], 'repair'))
       expect(logPaths[1]).not.toBe(logPaths[0])

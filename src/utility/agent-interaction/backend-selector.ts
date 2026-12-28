@@ -46,9 +46,9 @@ export function verificationRecordsReusable(sourceBackend: AgentInteractionBacke
   return sourceBackend === targetBackend
 }
 
-/** 已接入 AIE sidecar 的常驻会话 runtime（cli_zcode 未迁移，不可路由到 sidecar）。 */
+/** 已接入 AIE sidecar 的常驻会话 runtime（Codex、四种 ACP 与 ZCode app-server）。 */
 export const AIE_SESSION_SUPPORTED_RUNTIMES: readonly string[] = Object.freeze([
-  'cli_codex', 'cli_dsh', 'cli_kimi', 'cli_mcode', 'cli_agy'
+  'cli_codex', 'cli_dsh', 'cli_kimi', 'cli_mcode', 'cli_agy', 'cli_zcode'
 ])
 
 /** 未显式配置策略时的默认 backend：cli_codex 固定 AIE（T2-c），支持的 ACP 默认 AIE，其余 runtime 默认 legacy。 */

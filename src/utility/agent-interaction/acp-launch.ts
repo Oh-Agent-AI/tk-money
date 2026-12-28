@@ -2,6 +2,12 @@ import type { ResolvedCommand } from '../runtime/cli-detector'
 import { buildBundledDshEnv, resolveDshStartTimeoutPolicy } from '../runtime/dsh-runtime'
 import { resolveCliCommand, resolveCliDshRuntime, toSpawnableCommand } from '../runtime/cli-detector'
 import { ACP_LAUNCH_PROFILES, type DshAcpRuntimeId } from '../runtime/dsh-acp-client'
+import { join } from 'node:path'
+import {
+  DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  resolveZcodeBuiltinProviderConfigPath,
+  type ZcodeModelSelection
+} from '../runtime/zcode-provider-runtime'
 
 /**
  * 交给 AIE sidecar 的受信启动描述（H1：只经 AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON 下发，
@@ -50,6 +56,51 @@ export async function buildDefaultAieAcpLaunches(
     if (spec) out[runtimeId] = spec
   }
   return out
+}
+
+export interface AieZcodeLaunchResolveDeps extends AieAcpLaunchResolveDeps {
+  selection?: ZcodeModelSelection
+  env?: NodeJS.ProcessEnv
+}
+
+/**
+ * cli_zcode（ZCode app-server）交给 AIE sidecar 的受信启动描述：
+ * 启动参数固定 `app-server`，默认模型选择与状态目录只经受信 env 下发；
+ * 每会话 Personal Provider Config 由 sidecar 在状态目录下按会话哈希隔离生成。
+ */
+export async function buildAieZcodeRuntimeLaunch(
+  deps: AieZcodeLaunchResolveDeps = {}
+): Promise<AieAcpLaunchSpec | null> {
+  const resolveCommand = deps.resolveCommand ?? resolveCliCommand
+  const toSpawnable = deps.toSpawnable ?? toSpawnableCommand
+  const base = resolveCommand('cli_zcode')
+  const spawnable = await toSpawnable(base)
+  if (!spawnable) return null
+  const selection = deps.selection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
+  const env: Record<string, string> = {
+    ...Object.fromEntries(
+      Object.entries(spawnable.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)
+    ),
+    AGENT_INTERACTION_ZCODE_STATE_DIR: join(deps.dataDir ?? process.cwd(), 'agent-interaction', 'zcode'),
+    AGENT_INTERACTION_ZCODE_DEFAULT_PROVIDER_ID: selection.providerId,
+    AGENT_INTERACTION_ZCODE_DEFAULT_MODEL_ID: selection.modelId,
+    ...(selection.reasoningLevel
+      ? { AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: selection.reasoningLevel }
+      : {})
+  }
+  const builtin = resolveZcodeBuiltinProviderConfigPath(deps.env ?? process.env)
+  if (builtin) env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtin
+  if ((process.versions.electron && spawnable.executable === process.execPath) ||
+      spawnable.env?.ELECTRON_RUN_AS_NODE === '1') {
+    env.ELECTRON_RUN_AS_NODE = '1'
+  }
+  return {
+    executable: spawnable.executable,
+    args: [...spawnable.prefixArgs, 'app-server'],
+    startupTimeoutMs: 90_000,
+    env,
+    envPolicy: 'isolated' as const
+  }
 }
 
 export function isAieAcpRuntime(runtimeId: string): runtimeId is DshAcpRuntimeId {

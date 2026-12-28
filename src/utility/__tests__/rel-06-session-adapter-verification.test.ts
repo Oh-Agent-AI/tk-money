@@ -860,6 +860,7 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     const drivers: FakeZcodeSessionDriver[] = []
     const service = new AgentSessionService(store, {
       dataDir: dir,
+      agentInteraction: { runtimeBackends: { cli_zcode: 'legacy' } },
       ...serviceOptions,
       createSession: (options) => {
         const fake = new FakeZcodeSessionDriver(options as unknown as ZCodeAppServerSessionOptions, behavior)
@@ -943,6 +944,7 @@ process.stdin.on('data', (c) => {
     const service = new AgentSessionService(store, {
       dataDir: dir,
       mcpEnabled: true,
+      agentInteraction: { runtimeBackends: { cli_zcode: 'legacy' } },
       createSession: (options) => new ZCodeAppServerSessionClass({
         ...options,
         runtimeId: 'cli_zcode',
@@ -1006,7 +1008,8 @@ process.stdin.on('data', (c) => {
     const digestDefault = defaultSetup.service.sessionAdapterFingerprint('cli_zcode')!.configDigest
     expect(digestDefault).toBe(digestA)
     expect(digestDefault).not.toBe(digestB)
-    expect(sessionAdapterVersion('cli_zcode')).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+    expect(sessionAdapterVersion('cli_zcode', 'legacy')).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+    expect(sessionAdapterVersion('cli_zcode')).not.toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
   })
 })
 

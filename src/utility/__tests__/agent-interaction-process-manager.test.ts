@@ -309,7 +309,7 @@ describe('AgentInteractionProcessManager + staging', () => {
       // Unsupported runtime explicitly rejected
       await expect(pm.client.openSession({
         sessionId: 'unsupported-1',
-        runtimeId: 'cli_zcode',
+        runtimeId: 'cli_unknown',
         generation: 'g1',
         cwd: tmpdir()
       })).rejects.toSatisfy((e: unknown) => e instanceof AgentInteractionRpcError && e.protocolError === 'capability_unsupported')

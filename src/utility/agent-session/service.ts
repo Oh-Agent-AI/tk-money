@@ -56,7 +56,11 @@ import {
   toProtocolMcpServersFromAcp,
   type AgentInteractionServiceBackendOptions
 } from '../agent-interaction/lazy-handle'
-import { buildDefaultAieAcpLaunches } from '../agent-interaction/acp-launch'
+import {
+  buildAieZcodeRuntimeLaunch,
+  buildDefaultAieAcpLaunches,
+  type AieAcpLaunchSpec
+} from '../agent-interaction/acp-launch'
 import { supportsAieAcpUsageReporting } from '../agent-interaction/session-driver'
 import { loadAgentInteractionLock } from '../agent-interaction/process-manager'
 import { resolveSessionBackendChoice } from '../agent-interaction/backend-selector'
@@ -3547,7 +3551,12 @@ export class AgentSessionService {
 
     // ACP runtime 的受信 launch 统一由 buildDefaultAieAcpLaunches 组装（内置 DSH 的 DSH_HOME/envPolicy、
     // toSpawnableCommand 与 legacy 同源），调用方显式给定的 launch 仍优先。
-    const defaultLaunches = await buildDefaultAieAcpLaunches({ dataDir: this.options.dataDir })
+    const defaultLaunches: Record<string, AieAcpLaunchSpec> = await buildDefaultAieAcpLaunches({ dataDir: this.options.dataDir })
+    const zcodeLaunch = await buildAieZcodeRuntimeLaunch({
+      dataDir: this.options.dataDir,
+      selection: this.zcodeDefaultModelSelection()
+    })
+    if (zcodeLaunch) defaultLaunches.cli_zcode = zcodeLaunch
     if (Object.keys(defaultLaunches).length > 0) {
       let callerLaunches: Record<string, unknown> = {}
       if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
@@ -3590,13 +3599,12 @@ export class AgentSessionService {
     input: { runtimeId: SessionDriverRuntime; mcpSessionId: string; workDir: string; logPath: string },
     driverOptions: Record<string, unknown>
   ): AgentSessionHandle {
-    if (input.runtimeId === 'cli_zcode') {
-      throw new Error('cli_zcode 尚未迁入 agent-interaction-ts，不能选择 agent-interaction-ts backend')
-    }
     const isCodex = input.runtimeId === 'cli_codex'
+    const isZcode = input.runtimeId === 'cli_zcode'
     const hostMcpServer = (driverOptions.hostMcpServer as CodexSessionDriverOptions['hostMcpServer']) ?? null
-    const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
-    const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
+    const mcpServers = isZcode ? undefined : toProtocolMcpServersFromAcp(driverOptions.mcpServers)
+    const hostMcpConfigured = isZcode ? false : Boolean(isCodex ? hostMcpServer : mcpServers?.length)
+    const acpUsageReportingSupported = isZcode ? false : this.aieAcpUsageReportingSupported()
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
     const rawExpectedTools: unknown = driverOptions.expectedTools
     const expectedTools = Array.isArray(rawExpectedTools) &&
@@ -3617,7 +3625,7 @@ export class AgentSessionService {
       resumeSessionId: (driverOptions.resumeSessionId as string | null | undefined) ?? null,
       sessionPersistence: (driverOptions.sessionPersistence as 'ephemeral' | 'persistent' | undefined) ?? 'ephemeral',
       ...(isCodex && hostMcpServer ? { hostMcpServer } : {}),
-      ...(!isCodex && mcpServers ? { mcpServers } : {}),
+      ...(!isCodex && !isZcode && mcpServers ? { mcpServers } : {}),
       mcpSessionId: input.mcpSessionId,
       hostMcpSettleTimeoutMs: 20_000,
       ...(expectedTools ? { expectedTools } : {}),
@@ -3626,14 +3634,14 @@ export class AgentSessionService {
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
       onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined,
       ...(input.runtimeId === 'cli_dsh' ? { resolveDshCredentials: () => resolveDshProvisionedCredentials() } : {}),
-      acpUsageReportingSupported: this.aieAcpUsageReportingSupported()
+      acpUsageReportingSupported
     }))
     // 防止句柄在 start 前被丢弃时产生 unhandled rejection；driver.start 内仍原样抛给调用方
     hostPromise.catch(() => undefined)
     return new LazyAgentInteractionSessionHandle(input.runtimeId, hostPromise, {
       structuredOutput: isCodex,
       hostMcpConfigured,
-      acpUsageReportingSupported: this.aieAcpUsageReportingSupported()
+      acpUsageReportingSupported
     })
   }
 

@@ -389,12 +389,13 @@ describe('Antigravity session adapter fingerprint', () => {
       } finally {
         delete process.env.ADE_WORKFLOW_KIT_TOOLS
       }
-      // 对照：zcode 走 resumable CLI 通道有自己的指纹（模型选择参与摘要）；claude 无会话
+      // 对照：zcode 默认走 AIE 适配器，模型选择仍参与摘要；claude 无会话
       const zcode = service.sessionAdapterFingerprint('cli_zcode')
       expect(zcode).not.toBeNull()
-      expect(zcode!.adapterVersion).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+      expect(zcode!.adapterVersion).toBe(sessionAdapterVersion('cli_zcode', 'agent-interaction-ts'))
       expect(zcode!.configDigest).toBe(
         sessionAdapterConfigDigest({
+          backend: 'agent-interaction-ts',
           mcpToolNames: null,
           cliResume: {
             kind: 'cli-resume-handshake/v1',

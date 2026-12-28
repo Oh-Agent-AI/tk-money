@@ -102,6 +102,65 @@ rl.on('line', (line) => {
   return script
 }
 
+/** Fake ZCode app-server that speaks raw envelopes (no jsonrpc) and logs method calls. */
+function writeFakeZcodeAppServer(dir: string): { script: string; logFile: string } {
+  const script = join(dir, 'fake-zcode-app-server.cjs')
+  const logFile = join(dir, 'zcode-wire-log.jsonl')
+  writeFileSync(script, `
+const readline = require('node:readline');
+const { appendFileSync } = require('node:fs');
+const rl = readline.createInterface({ input: process.stdin });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
+const logFile = ${JSON.stringify(logFile)};
+const sessionId = 'sess_fake_zcode_1';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if ('jsonrpc' in msg) {
+    send({ id: 'invalid-message', error: { code: -32600, message: 'Invalid ZCode Protocol message' } });
+    return;
+  }
+  if (msg.method) appendFileSync(logFile, JSON.stringify({ method: msg.method, params: msg.params || {} }) + '\\n');
+  if (msg.method === 'session/requestRuntimePreferences' || msg.method === 'interaction/requestPermission') return;
+  if (msg.method === 'session/create') {
+    send({ id: msg.id, result: {
+      protocol: { name: 'ZCode Protocol', version: 1 },
+      session: { sessionId },
+      settings: { model: { available: [
+        { ref: { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.4' }, label: 'GLM-5.4', default: true }
+      ] } }
+    } });
+    return;
+  }
+  if (msg.method === 'session/setModel' || msg.method === 'session/setThoughtLevel' || msg.method === 'session/subscribe') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/send') {
+    send({ id: msg.id, result: { accepted: true, sessionId, stateRevision: 1 } });
+    send({ method: 'session/event', params: { sessionId, turnId: 'z_turn_1', type: 'model.streaming', payload: { kind: 'text_delta', delta: 'ZCODE_AIE_OK' } } });
+    send({ method: 'v4/telemetry/event', params: { sessionId, turnId: 'z_turn_1', kind: 'turn.terminal', status: 'success' } });
+    return;
+  }
+  if (msg.method === 'session/stop') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/close') {
+    send({ id: msg.id, result: { closed: true } });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    send({ id: msg.id, error: { code: -32004, message: 'Session not found' } });
+    return;
+  }
+  if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`, 'utf-8')
+  return { script, logFile }
+}
+
 describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP default routing verified)', () => {
   it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env to the default policy', () => {
     expect(agentInteractionPolicyFromEnv({})).toBeUndefined()
@@ -152,7 +211,8 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         expect(defaultService.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
         expect(forcedLegacyPolicy.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(sessionAdapterVersion(runtimeId, 'legacy'))
       }
-      expect(defaultService.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(sessionAdapterVersion('cli_zcode', 'legacy'))
+      expect(defaultService.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+      expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(sessionAdapterVersion('cli_zcode', 'legacy'))
       expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       defaultService.closeAll()
       forcedLegacyPolicy.closeAll()
@@ -359,6 +419,67 @@ io.on('line', (line) => {
         const toolCalls = toolLogText.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { kind: string; hasResult?: boolean })
         expect(toolCalls.some((e) => e.kind === 'tool_call' && e.hasResult === true)).toBe(true)
 
+        await service.closeSession(session.id, { timeoutMs: 8_000 })
+      } finally {
+        await service.closeAllAndWait(8_000)
+        store.close()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(Boolean(SIDECAR_ENTRY))(
+    'cli_zcode default sidecar route opens, streams, closes, and persists durable turn receipt',
+    async () => {
+      if (!SIDECAR_ENTRY) throw new Error('missing sidecar')
+      const dir = makeTempDir('t2a-zcode-')
+      const workDir = join(dir, 'work')
+      mkdirSync(workDir, { recursive: true })
+      const { script, logFile } = writeFakeZcodeAppServer(dir)
+      const store = new AdeStore(':memory:')
+      store.updateAppSettings({ agentAutoName: false })
+      const service = new AgentSessionService(store, {
+        dataDir: dir,
+        mcpEnabled: true,
+        agentInteraction: {
+          processManagerOptions: {
+            entryPath: SIDECAR_ENTRY,
+            enforceHashForEntryPath: true,
+            allowEnvOverride: false,
+            extraEnv: {
+              AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({
+                cli_zcode: {
+                  executable: process.execPath,
+                  args: [script, 'app-server'],
+                  env: {
+                    AGENT_INTERACTION_ZCODE_STATE_DIR: join(dir, 'zcode-state'),
+                    AGENT_INTERACTION_ZCODE_DEFAULT_PROVIDER_ID: 'account:bigmodel-individual-coding-plan',
+                    AGENT_INTERACTION_ZCODE_DEFAULT_MODEL_ID: 'GLM-5.4',
+                    AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: 'max'
+                  },
+                  envPolicy: 'isolated'
+                }
+              })
+            }
+          }
+        }
+      })
+      try {
+        const project = store.createProject({ name: 'AIE ZCode 会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
+        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_zcode', surface: 'panel' })
+        expect(session.status).toBe('active')
+        expect(service.hostToolsAttached(session.id)).toBe(false)
+        const sent = await service.send(session.id, 'hello zcode')
+        expect(sent.text).toContain('ZCODE_AIE_OK')
+        const methods = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { method: string }).method)
+        expect(methods).toContain('session/subscribe')
+        expect(methods).toContain('session/send')
+        const setModel = readFileSync(logFile, 'utf8').split('\n').filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; params?: { persistAsWorkspaceLastUsed?: boolean } })
+          .find((entry) => entry.method === 'session/setModel')
+        expect(setModel?.params?.persistAsWorkspaceLastUsed).toBe(false)
+        const terminalReceipts = store.db.prepare("SELECT COUNT(*) AS n FROM agent_interaction_receipts WHERE kind = 'turn.completed' AND runtime_id = 'cli_zcode'").get() as { n: number }
+        expect(terminalReceipts.n).toBeGreaterThan(0)
         await service.closeSession(session.id, { timeoutMs: 8_000 })
       } finally {
         await service.closeAllAndWait(8_000)

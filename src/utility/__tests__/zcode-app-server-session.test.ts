@@ -372,8 +372,9 @@ describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () =>
     const driver = createSessionDriver('cli_zcode', { workDir: dir, logPath: join(dir, 'factory.log') })
     try {
       expect(driver).toBeInstanceOf(ZCodeAppServerSession)
-      expect(sessionAdapterVersion('cli_zcode')).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
-      expect(driver.capabilityPassport?.adapterVersion).toBe(sessionAdapterVersion('cli_zcode'))
+      expect(sessionAdapterVersion('cli_zcode', 'legacy')).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+      expect(sessionAdapterVersion('cli_zcode')).not.toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
+      expect(driver.capabilityPassport?.adapterVersion).toBe(sessionAdapterVersion('cli_zcode', 'legacy'))
       expect(sessionDriverSupportsAdeMcp('cli_zcode')).toBe(false)
       expect(isSessionDriverRuntime('cli_zcode')).toBe(true)
     } finally {
