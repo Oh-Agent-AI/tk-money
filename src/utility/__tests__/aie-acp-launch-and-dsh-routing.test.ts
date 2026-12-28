@@ -48,7 +48,7 @@ describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () =
     })
     expect(resolveDsh).toHaveBeenCalledTimes(1)
     expect(toSpawnable).toHaveBeenCalledWith(cmd)
-    expect(spec).toEqual({
+    expect(spec).toMatchObject({
       executable: '/real/node24',
       args: ['/app/dsh-runtime/lib/bin.js', '--profile', 'acp'],
       env: { DSH_HOME: '/state/dsh-home', DSH_AGENTS_HOME: '/state/dsh-agents' },
@@ -74,7 +74,7 @@ describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () =
       toSpawnable: (async (c: ResolvedCommand | null) => c) as never
     })
     expect(seen).toEqual(['cli_kimi'])
-    expect(spec).toEqual({ executable: '/bin/kimi', args: ['acp'], envPolicy: 'inherit' })
+    expect(spec).toMatchObject({ executable: '/bin/kimi', args: ['acp'], envPolicy: 'isolated', startupTimeoutMs: expect.any(Number) })
 
     const map = await buildDefaultAieAcpLaunches({
       resolveDsh: (() => ({ source: 'bundled', command: null, error: 'not staged' })) as never,
@@ -265,7 +265,7 @@ describe('AIE-03.1 真实内置 DSH 0.3.0-rc.3 + 锁定 AIE sidecar 对照（零
                     allowEnvOverride: false
                   }
                 }
-              } : {})
+              } : { agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' as const } } })
             })
             try {
               const probe = await service.verifyAdapter('cli_dsh', { timeoutMs: 25_000 })

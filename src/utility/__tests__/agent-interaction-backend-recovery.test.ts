@@ -13,7 +13,7 @@ const VERSIONS = {
 }
 
 describe('BackendSelector (spec §13)', () => {
-  it('uses shared defaults (supported ACP runtimes and Codex AIE, unmigrated zcode legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
+  it('uses shared defaults (Codex and ACP AIE, ZCode legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
     const selector = new BackendSelector()
     // T2-c / SPEC 4.2.1: 已迁移常驻会话 runtime 默认 AIE
     expect(selector.selectBackend({ runtimeId: 'cli_codex' })).toBe('agent-interaction-ts')

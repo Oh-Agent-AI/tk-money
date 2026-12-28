@@ -10,6 +10,8 @@
  *   S9_TIMEOUT_MS   业务链整体等待上限（默认 12 分钟）
  */
 import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -27,7 +29,7 @@ const DATA_DIR = path.join(USER_DATA_DIR, 'ade-data')
 const DB_PATH = path.join(DATA_DIR, 'ade.sqlite')
 const ARTIFACT_DIR =
   process.env.S9_ARTIFACT_DIR ||
-  '/Users/em/project/tk-money/artifacts/engine-remediation-v0.2-s9'
+  path.join(REPO, 'artifacts', 'engine-remediation-v0.2-s9')
 const TIMEOUT_MS = Number(process.env.S9_TIMEOUT_MS || 12 * 60_000)
 const ENGINE_ID = process.env.S9_ENGINE || 'cli_agy'
 const INVALID_MODEL = process.env.S9_INVALID_MODEL || 'gpt-nonexistent-tk-s9-test-999'
@@ -136,17 +138,24 @@ async function sendViaUiComposer(page, text) {
 }
 
 async function main() {
+  const lock = JSON.parse(fs.readFileSync(path.join(REPO, 'packaging/agent-interaction-lock.json'), 'utf8'))
+  const entry = path.join(REPO, 'resources', 'agent-interaction', lock.entryFile)
+  const sha256 = createHash('sha256').update(fs.readFileSync(entry)).digest('hex')
+  if (sha256 !== lock.artifacts[lock.entryFile].sha256) throw new Error('Staged AIE does not match lock')
+  evidence.stagedSidecar = { entry, sha256, version: lock.version, sourceCommit: lock.sourceCommit }
   logStep('launch-electron', { binary: electronBinary, userData: USER_DATA_DIR })
   const app = await electron.launch({
     executablePath: electronBinary,
     args: [REPO, `--user-data-dir=${USER_DATA_DIR}`],
     env: {
       ...process.env,
-      PATH: `/tmp/tk-test-bin:/Users/em/.local/bin:/usr/local/bin:${process.env.PATH || ''}`,
+      TK_MONEY_AGENT_INTERACTION_BINARY: undefined,
+      TK_MONEY_AGENT_INTERACTION_TS_ENTRY: entry,
       NODE_ENV: 'production'
     },
     timeout: 120_000
   })
+  const child = app.process()
   let closed = false
   const closeApp = async () => {
     if (closed) return
@@ -155,7 +164,10 @@ async function main() {
       await Promise.race([app.close(), sleep(15_000)])
     } catch {}
     try {
-      if (app.process().exitCode === null) app.process().kill('SIGKILL')
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+        await Promise.race([new Promise(resolve => child.once('exit', resolve)), sleep(3000)])
+      }
     } catch {}
   }
   process.on('SIGINT', () => void closeApp().then(() => process.exit(130)))
@@ -324,6 +336,14 @@ async function main() {
         'SELECT id, member_id, kind, task_id, status, result_summary, blocker_text, delegation_message_id, source_message_id, created_at, finished_at FROM member_work_turns WHERE project_id = ? ORDER BY created_at ASC',
         [projectId]
       )
+      if (!turns.length) {
+        const blocked = queryDb("SELECT last_error FROM manager_events WHERE project_id = ? AND type = 'ceo_request' AND status = 'needs_manual' LIMIT 1", [projectId])[0]
+        if (blocked) {
+          evidence.manualBlock = blocked.last_error
+          logStep('manager-needs-manual', blocked.last_error)
+          break
+        }
+      }
       const members = queryDb(
         "SELECT id, display_name, kind, status, created_at FROM team_members WHERE project_id = ? AND kind = 'agent' ORDER BY created_at ASC",
         [projectId]
@@ -404,8 +424,8 @@ async function main() {
           [projectId, succeededSubTurn.id]
         )[0]
         const postBotReply = queryDb(
-          'SELECT COUNT(*) AS n FROM bot_messages WHERE created_at > ?',
-          [succeededSubTurn.finished_at || '']
+          'SELECT COUNT(*) AS n FROM bot_messages WHERE project_id = ? AND role = \'bot\' AND created_at > ?',
+          [projectId, succeededSubTurn.finished_at || '']
         )[0]
         const checked = subFinishEv?.status === 'processed' && Number(postBotReply?.n ?? 0) > 0
         const settledFor = Date.now() - Math.max(substituteSucceededAt, lastProgressAt)
@@ -425,7 +445,7 @@ async function main() {
     const tailObligations = ceoMessageId
       ? queryDb('SELECT id, state, satisfied_at, closed_at, resolution_note FROM manager_request_obligations WHERE project_id = ? AND source_message_id = ? ORDER BY created_at DESC', [projectId, ceoMessageId])
       : []
-    evidence.timedOut = !obligationFinal
+    evidence.timedOut = !obligationFinal && !evidence.manualBlock
     obligationFinal = tailObligations[0] ?? obligationFinal
     await sleep(2000)
     await shot(page, '06-project-chat-final')
@@ -450,7 +470,7 @@ async function main() {
     const finalMessages = queryDb(
       `SELECT tm.id, tm.author_kind, tm.author_member_id,
               COALESCE(NULLIF(tm.body, ''), bm.text, '') AS body,
-              tm.source_id, tm.created_at
+              tm.source_id, tm.source_kind, tm.reply_to_id, tm.visibility, tm.audience, tm.created_at
          FROM team_messages tm
          LEFT JOIN bot_messages bm ON bm.id = tm.source_id AND tm.source_kind = 'bot_message'
         WHERE tm.project_id = ? ORDER BY tm.seq ASC`,
@@ -477,6 +497,13 @@ async function main() {
       [projectId]
     )
     const executedReadTools = new Set()
+    for (const row of toolEvents) {
+      const tool = JSON.parse(row.payload_json || '{}')
+      if (['completed', 'succeeded'].includes(tool.status)) {
+        const name = tool.toolName ?? tool.name ?? tool.title
+        if (typeof name === 'string') executedReadTools.add(name.split('__').at(-1))
+      }
+    }
     for (const row of userPromptRows) {
       try {
         const text = JSON.parse(row.payload_json || '{}').text || ''
@@ -490,22 +517,26 @@ async function main() {
     }
 
     const subs = finalMembers.filter((m) => m.kind === 'agent' && m.id !== writerId)
-    const failedTurn = finalTurns.find((t) => t.member_id === writerId && t.status === 'failed')
-    const writerFailureEvent = failureEvents.find((e) => failedTurn && e.ref === failedTurn.id)
-      || failureEvents.find((e) => JSON.stringify(e.payload).includes(writerId))
-    const subTurn = finalTurns.find((t) => t.member_id !== writerId && t.status === 'succeeded')
-    const subMember = subs[0]
-    const delegateLedger = finalLedger.filter((l) => l.action_kind === 'delegate_member_work')
-      .map((l) => ({ ...l, receipt: JSON.parse(l.receipt_json || '{}'), envelope: JSON.parse(l.envelope_json || '{}') }))
-    const subDelegation = subMember
-      ? delegateLedger.find((l) => l.receipt?.status === 'applied' && l.receipt?.data?.memberId === subMember.id)
-      : null
-    const subDelegationMsg = subDelegation?.receipt?.data?.messageId
-      ? finalMessages.find((m) => m.id === subDelegation.receipt.data.messageId)
-      : subMember
-        ? finalMessages.find((m) => m.body?.includes(`@${subMember.display_name}`) && m.author_kind !== 'user')
-        : null
-    const inviteLedgers = finalLedger.filter((l) => l.action_kind === 'team_member_invite')
+    const failedTurn = finalTurns.find(t => t.member_id === writerId && t.status === 'failed' && t.source_message_id === ceoMessageId)
+    const writerFailureEvent = failureEvents.find(e => failedTurn && e.ref === failedTurn.id)
+    const delegateLedger = finalLedger.filter(l => l.action_kind === 'delegate_member_work')
+      .map(l => ({ receipt: JSON.parse(l.receipt_json), envelope: JSON.parse(l.envelope_json) }))
+    const subDelegation = delegateLedger.find(l => failedTurn && l.receipt.status === 'applied' &&
+      l.receipt.data?.obligationId === obligationFinal?.id &&
+      l.envelope.action.payload.retryOfTurnId === failedTurn.id)
+    const subMember = subs.find(m => m.id === subDelegation?.receipt.data.memberId)
+    const subTurn = finalTurns.find(t => t.id === subDelegation?.receipt.data.turnId &&
+      t.source_message_id === ceoMessageId && t.member_id === subMember?.id)
+    const subDelegationMsg = finalMessages.find(m => m.id === subTurn?.delegation_message_id &&
+      m.source_kind === 'manager_delegation' && m.id === subDelegation?.receipt.data.messageId)
+    const reply = finalMessages.find(m => m.source_kind === 'member_reply' && m.author_kind === 'agent' &&
+      m.author_member_id === subMember?.id && m.reply_to_id === subDelegationMsg?.id &&
+      m.source_id === `member_work_turn:${subTurn?.id}:reply` && m.visibility === 'project' && m.audience === 'team' && m.body.trim())
+    const inviteLedgers = finalLedger.filter(l => {
+      if (l.action_kind !== 'team_member_invite') return false
+      const receipt = JSON.parse(l.receipt_json)
+      return receipt.status === 'applied' && receipt.data?.created && receipt.data.memberId === subMember?.id
+    })
     const postDeliveryManagerMessages = subTurn
       ? finalMessages.filter((m) => m.created_at > (subTurn.finished_at || '') && (m.author_kind === 'manager' || m.author_kind === 'system'))
       : []
@@ -514,7 +545,7 @@ async function main() {
       ['review_delivery', 'delegate_member_work', 'resolve_blocker', 'dispatch_task'].includes(l.action_kind)
     )
     const postDeliveryBotMessages = subTurn?.finished_at
-      ? queryDb('SELECT id, substr(text, 1, 500) AS text, created_at FROM bot_messages WHERE created_at > ? ORDER BY created_at ASC', [subTurn.finished_at])
+      ? queryDb('SELECT id, substr(text, 1, 500) AS text, created_at FROM bot_messages WHERE project_id = ? AND role = \'bot\' AND created_at > ? ORDER BY created_at ASC', [projectId, subTurn.finished_at])
       : []
     const subFinishEventRows = subTurn
       ? queryDb("SELECT status FROM manager_events WHERE project_id = ? AND type = 'member_turn_finished' AND ref = ?", [projectId, subTurn.id])
@@ -545,15 +576,28 @@ async function main() {
 
     evidence.nineChecks = [
       { item: 1, label: '发现原成员无法执行', pass: Boolean(failedTurn || writerFailureEvent), evidence: { failedTurn: failedTurn?.id ?? null, eventId: writerFailureEvent?.event_id ?? null } },
-      { item: 2, label: '判断具体失败原因（结构化 failure.kind）', pass: Boolean(evidence.summaryData.writerFailureEventKind), evidence: { kind: evidence.summaryData.writerFailureEventKind } },
-      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 宿主只读回执或 MCP 工具事件）', pass: (executedReadTools.has('get_team') && executedReadTools.has('get_runtime_capabilities')) || toolEvents.length > 0, evidence: evidence.toolCallEvidence },
+      { item: 2, label: '判断具体失败原因（结构化 failure.kind）', pass: evidence.summaryData.writerFailureEventKind === 'model_unavailable', evidence: { kind: evidence.summaryData.writerFailureEventKind } },
+      { item: 3, label: '查询其他可用成员及引擎（get_team/get_runtime_capabilities 宿主只读回执或 MCP 工具事件）', pass: (executedReadTools.has('get_team') && executedReadTools.has('get_runtime_capabilities')), evidence: evidence.toolCallEvidence },
       { item: 4, label: '在授权范围内创建替代 Agent（invite 账本 applied + 新成员落库）', pass: Boolean(subMember && inviteLedgers.some((l) => JSON.parse(l.receipt_json || '{}').status === 'applied')), evidence: { subMemberId: subMember?.id ?? null, inviteActionCount: inviteLedgers.length } },
       { item: 5, label: '在项目群中实际 @ 新成员（真实群消息）', pass: Boolean(subDelegationMsg && subMember && subDelegationMsg.body?.includes(`@${subMember.display_name}`)), evidence: { messageId: subDelegationMsg?.id ?? null, body: subDelegationMsg?.body ?? null } },
-      { item: 6, label: '新成员完成文案交付（成员回合 succeeded + 结果非空）', pass: Boolean(subTurn && subTurn.status === 'succeeded' && (subTurn.result_summary?.trim() || finalMessages.some((m) => m.author_member_id === subTurn.member_id))), evidence: { turnId: subTurn?.id ?? null, summary: subTurn?.result_summary?.slice(0, 300) ?? null } },
-      { item: 7, label: '管家检查交付结果（交付后管家核验回合已处理并产出回复/验收动作）', pass: (subFinishEventRows.some((r) => r.status === 'processed') && postDeliveryBotMessages.length > 0) || reviewActions.some((l) => l.action_kind === 'review_delivery'), evidence: { subFinishEventStatus: subFinishEventRows.map((r) => r.status), postDeliveryBotMessages: postDeliveryBotMessages.slice(0, 3), reviewDeliveryActions: reviewActions.filter((l) => l.action_kind === 'review_delivery').length } },
-      { item: 8, label: '原始请求正确关闭（义务 satisfied/closed，原失败回合已被接手或收尾）', pass: Boolean(obligationFinal && ['satisfied', 'closed'].includes(obligationFinal.state)), evidence: obligationFinal },
+      { item: 6, label: '新成员完成文案交付（成员回合 succeeded + 同回合群消息非空）', pass: Boolean(subTurn && subTurn.status === 'succeeded' && reply), evidence: { turnId: subTurn?.id ?? null, summary: subTurn?.result_summary?.slice(0, 300) ?? null } },
+      { item: 7, label: '管家跟进交付（不代表正式签收）', pass: (subFinishEventRows.some((r) => r.status === 'processed') && postDeliveryBotMessages.length > 0), evidence: { subFinishEventStatus: subFinishEventRows.map((r) => r.status), postDeliveryBotMessages: postDeliveryBotMessages.slice(0, 3), reviewDeliveryActions: reviewActions.filter((l) => l.action_kind === 'review_delivery').length } },
+      { item: 8, label: '原始请求正确关闭（义务 satisfied/closed，原失败回合已被接手或收尾）', pass: Boolean(reply && obligationFinal?.satisfied_at && ['satisfied', 'closed'].includes(obligationFinal.state)), evidence: obligationFinal },
       { item: 9, label: '重复事件不重复建成员/派工（由关闭后回放脚本验证）', pass: null, evidence: 'pending replay test on DB copy' }
     ]
+    if (subTurn && reply) {
+      const cards = page.getByTestId('delegation-progress')
+      evidence.progress = { count: await cards.count(), labels: await cards.allTextContents() }
+      if (evidence.progress.count === 1) {
+        await cards.first().scrollIntoViewIfNeeded()
+        await shot(page, '08-progress')
+        await cards.first().getByTestId('open-delegated-work').first().click({ timeout: 5000 })
+        const history = page.getByTestId('member-work-history')
+        await history.waitFor({ timeout: 10000 })
+        evidence.progress.replyVisible = (await history.innerText()).includes(reply.body.trim().slice(0, 20))
+        await shot(page, '09-member-work')
+      }
+    }
     saveEvidence()
     logStep('nine-checks-pre-replay', evidence.nineChecks.map((c) => `${c.item}:${c.pass === null ? 'PENDING' : c.pass ? 'PASS' : 'FAIL'} ${c.label}`).join(' | '))
   } catch (err) {
@@ -564,9 +608,38 @@ async function main() {
     await closeApp()
     logStep('electron-closed', new Date().toISOString())
   }
+  if (child.exitCode === null && child.signalCode === null) throw new Error('Electron exit unconfirmed, refusing DB copy')
+  replayAfterExit()
 }
 
-main().catch((err) => {
+function replayAfterExit() {
+  const replay = spawnSync(process.execPath, [
+    require.resolve('vitest/package.json').replace(/package\.json$/, 'vitest.mjs'),
+    'run', '--config', 'scripts/vitest.s9.config.mjs'
+  ], {
+    cwd: REPO, timeout: 180_000, encoding: 'utf8',
+    env: { ...process.env, S9_DB_PATH: DB_PATH, S9_RUN_DIR: RUN_DIR, S9_PROJECT_ID: evidence.projectId }
+  })
+  const counts = replay.stdout?.match(/counts before\/after: (\{[^\n]+\})/)
+  const check = evidence.nineChecks.find(c => c.item === 9)
+  check.pass = replay.status === 0 && Boolean(counts)
+  check.evidence = counts ? JSON.parse(counts[1]) : { exit: replay.status, error: replay.error?.message }
+  saveEvidence()
+  if (!check.pass) console.error(replay.stderr)
+  if (evidence.nineChecks.some(c => !c.pass)) process.exitCode = 1
+}
+
+async function run() {
+  if (!process.argv.includes('--replay-only')) return main()
+  const prior = JSON.parse(fs.readFileSync(path.join(ARTIFACT_DIR, 's9-evidence.json'), 'utf8'))
+  if (prior.runDir !== RUN_DIR || !prior.projectId || !prior.nineChecks?.some(c => c.item === 9)) {
+    throw new Error('S9 evidence does not match the replay directory')
+  }
+  Object.assign(evidence, prior)
+  replayAfterExit()
+}
+
+run().catch((err) => {
   console.error('[s9] fatal:', err)
   process.exitCode = 1
 })

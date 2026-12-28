@@ -440,9 +440,16 @@ export class ConversationMessageReader {
       turnRows.push(
         ...(this.store.db
           .prepare(`
-            SELECT id, status, blocker_text, result_summary, obligation_id, delegation_message_id, source_message_id
-              FROM member_work_turns
-             WHERE project_id = ? AND (id IN (${ph}) OR delegation_message_id IN (${ph}))
+            SELECT w.id, w.status, w.blocker_text, w.result_summary, w.obligation_id, w.delegation_message_id,
+                   w.source_message_id, w.member_id, w.task_id, w.finished_at, prev.id AS retry_of
+              FROM member_work_turns w
+              LEFT JOIN manager_action_ledger a ON a.project_id = w.project_id AND a.action_id = w.manager_action_id
+                AND a.action_kind = 'delegate_member_work' AND w.kind = 'inquiry'
+              LEFT JOIN member_work_turns prev ON prev.project_id = w.project_id AND prev.kind = 'inquiry'
+                AND prev.obligation_id = w.obligation_id AND prev.source_message_id = w.source_message_id
+                AND prev.status = 'failed' AND prev.id = CASE WHEN json_valid(a.envelope_json)
+                  THEN json_extract(a.envelope_json, '$.action.payload.retryOfTurnId') END
+             WHERE w.project_id = ? AND (w.id IN (${ph}) OR w.delegation_message_id IN (${ph}))
           `)
           .all(env.projectId, ...part, ...part) as SqlRow[])
       )
@@ -457,6 +464,13 @@ export class ConversationMessageReader {
       const id = String(row.id)
       if (turnDetailById.has(id)) continue
       const detail: TurnDetail = {
+        work: {
+          id, status: String(row.status), memberId: String(row.member_id),
+          taskId: row.task_id == null ? null : String(row.task_id),
+          retryOfTurnId: row.retry_of == null ? null : String(row.retry_of),
+          finishedAt: row.finished_at == null ? null : String(row.finished_at),
+          hasResult: Boolean(String(row.result_summary ?? '').trim())
+        },
         id,
         status: String(row.status ?? ''),
         obligationId: row.obligation_id == null ? null : String(row.obligation_id),
@@ -1017,8 +1031,12 @@ export class ConversationMessageReader {
       }
     })
     for (const item of items) {
-      const turn = batchFacts.turnsByDelegationMessageId.get(item.id)?.[0]
-      if (turn) item.delegatedWork = { id: turn.id, status: turn.status }
+      const hint = hintByItemId.get(item.id)
+      const turnId = memberTurnIdFromSourceId(hint?.sourceId ?? null)
+      const turn = turnId ? batchFacts.turnById.get(turnId) : undefined
+      if (hint?.sourceKind === 'manager_delegation' && turn?.delegationMessageId === item.id &&
+          turn.work && item.mentionIds.includes(turn.work.memberId)) item.delegatedWork = turn.work
+      if (hint?.sourceKind === 'delegation_failed' && turn?.status === 'failed') item.failedTurnId = turn.id
     }
     attachPresentationAnchors(items, hintByItemId, batchFacts)
     applyDeliveryDeduplication(items)

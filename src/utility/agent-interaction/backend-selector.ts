@@ -51,7 +51,7 @@ export const AIE_SESSION_SUPPORTED_RUNTIMES: readonly string[] = Object.freeze([
   'cli_codex', 'cli_dsh', 'cli_kimi', 'cli_mcode', 'cli_agy'
 ])
 
-/** 未显式配置策略时的默认 backend：已支持的常驻会话 runtime 默认 AIE，未迁移 runtime（如 cli_zcode）保持 legacy。 */
+/** 未显式配置策略时的默认 backend：cli_codex 固定 AIE（T2-c），支持的 ACP 默认 AIE，其余 runtime 默认 legacy。 */
 export function defaultSessionBackendForRuntime(runtimeId: string): AgentInteractionBackend {
   return AIE_SESSION_SUPPORTED_RUNTIMES.includes(runtimeId) ? 'agent-interaction-ts' : 'legacy'
 }

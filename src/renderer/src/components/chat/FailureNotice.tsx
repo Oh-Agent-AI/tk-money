@@ -6,6 +6,7 @@ import { useI18n } from '../../i18n/I18nProvider'
 import { DiagnosticDisclosure } from './DiagnosticDisclosure'
 
 export interface FailureNoticeProps {
+  recovered?: boolean
   failure: ChatFailurePresentation
   defaultDiagnosticOpen?: boolean
   storageKey?: string
@@ -13,6 +14,7 @@ export interface FailureNoticeProps {
 
 export function FailureNotice({
   failure,
+  recovered,
   defaultDiagnosticOpen = false,
   storageKey
 }: FailureNoticeProps) {
@@ -31,6 +33,14 @@ export function FailureNotice({
     store.setSettingsTab('engine')
     store.setSettingsOpen(true)
   }
+
+  if (recovered) return (
+    <details className="text-xs text-fg-muted" open={defaultDiagnosticOpen}>
+      <summary className="cursor-pointer">{t(failure.title)} · {t('chat.progress.recovered')}</summary>
+      <p>{t(failure.summary)}</p>
+      <DiagnosticDisclosure detail={failure.detail} defaultOpen={defaultDiagnosticOpen} />
+    </details>
+  )
 
   return (
     <div

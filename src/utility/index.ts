@@ -181,7 +181,7 @@ import {
 } from './db/work-order-evidence'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
-import engineLock from '../../packaging/agent-interaction-lock.json'
+import { productionSidecarOptions } from './agent-interaction/process-manager'
 import { agentInteractionPolicyFromEnv } from './agent-interaction/lazy-handle'
 import { predictBotTurnMode } from './bot/turn-mode'
 import { createBotRuntime } from './bot/runtime'
@@ -365,14 +365,7 @@ export function createUtilityRuntime(options?: {
     mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1',
     agentInteraction: {
       ...agentInteractionPolicy,
-      processManagerOptions: {
-        lock: engineLock,
-        enforceHashForEntryPath: true,
-        ...(process.env.ADE_PACKAGED_RESOURCES ? {
-          resourcesRoot: process.env.ADE_PACKAGED_RESOURCES,
-          allowEnvOverride: false
-        } : {})
-      }
+      processManagerOptions: productionSidecarOptions()
     }
   })
   if (options?.onAgentSessionEvent) {

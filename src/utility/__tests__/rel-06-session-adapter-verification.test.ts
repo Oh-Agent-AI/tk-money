@@ -132,7 +132,7 @@ class ProbeDriver implements AgentSessionHandle {
     const runtimeId = this.behavior.runtimeId ?? 'cli_dsh'
     return createAgentDriverCapabilitySnapshot({
       runtimeId,
-      adapterVersion: this.behavior.adapterVersion ?? sessionAdapterVersion(runtimeId),
+      adapterVersion: this.behavior.adapterVersion ?? sessionAdapterVersion(runtimeId, runtimeId === 'cli_dsh' ? 'legacy' : undefined),
       claims: [
         { key: 'native_session', state: 'unverified' },
         { key: 'cancel.turn', state: 'unverified' }
@@ -218,6 +218,7 @@ function setup(
   const drivers: ProbeDriver[] = []
   const service = new AgentSessionService(store, {
     dataDir: dir,
+    agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' } },
     ...serviceOptions,
     createSession: (driverOptions) => {
       const driver = new ProbeDriver(driverOptions, behavior)
@@ -552,6 +553,7 @@ rl.on('line', (line) => {
     const store = new AdeStore(':memory:')
     const service = new AgentSessionService(store, {
       dataDir: dir,
+      agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' } },
       ...serviceOptions,
       createSession: (driverOptions) =>
         new DshAcpSession({

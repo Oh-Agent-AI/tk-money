@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
+import { probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
+import { isAieAcpRuntime } from '../agent-interaction/acp-launch'
 import { join } from 'node:path'
 import {
   getAgentModelChoices,
@@ -24,7 +26,6 @@ import {
 } from './model-probes/acp-model-probe'
 import type { AcpModelDiscovery } from './model-probes/acp-model-offers'
 import { probeAgyModelsCli } from './model-probes/agy-models-probe'
-import { isAieAcpModelRuntime, probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
 import type { AgentInteractionRuntimeModelsResult } from '../../shared/agent-interaction-contracts'
 import { probeClaudeModelList } from './model-probes/claude-model-probe'
 import { probeCodexModelList } from './model-probes/codex-model-probe'
@@ -552,9 +553,15 @@ function toAieRuntimeModelOptions(
   const sessionEffortOptions = runtimeId === 'cli_kimi' ? [] : result.effortOptions
   return result.models.map((model) => {
     const known = catalog.get(model.id)
+    const label = runtimeId === 'cli_dsh'
+      ? toRuntimeModelOption({
+          id: model.id, name: model.label, wireValue: model.id,
+          provider: model.provider ?? null, providerName: null
+        }, catalog).label
+      : known?.label ?? (model.label || model.id)
     return {
       id: model.id,
-      label: known?.label ?? (model.label || model.id),
+      label,
       ...(known?.description ? { description: known.description } : {}),
       ...(sessionEffortOptions.length > 0 ? { effortOptions: [...sessionEffortOptions] } : {}),
       ...(model.id === 'default' || known?.doNotPassAsFlag ? { doNotPassAsFlag: true } : {}),
@@ -568,7 +575,7 @@ async function probeAcpWithAieFallback(
   options: RuntimeModelListOptions,
   legacyProbe: () => Promise<RuntimeModelOption[]>
 ): Promise<RuntimeModelOption[]> {
-  if (!options.probeRunner && !options.commandOverride && isAieAcpModelRuntime(runtimeId)) {
+  if (!options.probeRunner && !options.commandOverride) {
     try {
       const result = await probeAieAcpModels(runtimeId, options)
       if (result && result.models.length > 0) {

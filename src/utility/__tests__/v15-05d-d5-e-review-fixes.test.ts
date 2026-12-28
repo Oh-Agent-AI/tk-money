@@ -1286,8 +1286,7 @@ describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原
     const pid = store.createProject({ name: 'R02b失败透传', category: 'SaaS', projectDir: dir }).id
     initializeTeamProject(store, pid)
     const member = createAgentMember(store, pid, '模型失败成员', 'research', 'cli_agy')
-    const { sessions } = buildSessions(store, dir, {
-      startError: () =>
+    const startError = vi.fn(() =>
         attachEngineFailure(new Error('model gpt-nonexistent-tk-s9-test-999 is not listed by session/new'), {
           runtime: 'cli_agy',
           kind: 'model_unavailable',
@@ -1295,7 +1294,9 @@ describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原
           retryable: false,
           message: 'model gpt-nonexistent-tk-s9-test-999 is not listed by session/new',
           source: 'agent_interaction_sidecar'
-        }),
+        }))
+    const { sessions } = buildSessions(store, dir, {
+      startError,
       prompt: async () => ({ stopReason: 'end_turn', text: '不应发出' })
     })
     const driver = createSessionTeamDeliveryDriver(sessions)
@@ -1320,7 +1321,16 @@ describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原
       thrown = error
     }
     expect(thrown).toBeTruthy()
-    expect(String((thrown as Error).message)).toContain('NATIVE_REBUILD_FAILED')
+    expect(String((thrown as Error).message)).toContain('MODEL_UNAVAILABLE')
+    expect(startError).toHaveBeenCalledTimes(1)
+    expect(readAttachedEngineFailure(thrown)?.retryable).toBe(false)
+    const request = { projectId: pid, memberId: member.id, runtimeId: 'cli_agy' as const, modelOverride: 'bad-model' }
+    await sessions.openMemberContext(request)
+    expect((await sessions.openMemberContext(request)).failure?.kind).toBe('model_unavailable')
+    expect(startError).toHaveBeenCalledTimes(2)
+    await sessions.openMemberContext({ ...request, fresh: true })
+    await sessions.openMemberContext({ ...request, modelOverride: 'different-model' })
+    expect(startError).toHaveBeenCalledTimes(4)
     expect(readAttachedEngineFailure(thrown)?.kind).toBe('model_unavailable')
   })
 

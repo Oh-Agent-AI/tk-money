@@ -272,6 +272,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       return (
         <FailureNotice
           failure={block.failure}
+          recovered={block.recovered}
           defaultDiagnosticOpen={props.defaultOpenDisclosure ?? false}
           {...(props.blockKey ? { storageKey: props.blockKey } : {})}
         />

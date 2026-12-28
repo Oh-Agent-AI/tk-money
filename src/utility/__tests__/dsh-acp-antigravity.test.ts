@@ -359,11 +359,11 @@ describe('Antigravity session adapter fingerprint', () => {
       expect(mcode).not.toBeNull()
       // 工具面相同：都是 session 通道 + 同一套宿主 MCP 工具（任务级六个 + 管家级五个）
       expect(agy!.configDigest).toBe(mcode!.configDigest)
-      expect(agy!.adapterVersion).toBe(sessionAdapterVersion('cli_agy'))
-      expect(agy!.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+      expect(agy!.adapterVersion).toBe(sessionAdapterVersion('cli_agy', 'agent-interaction-ts'))
+      expect(agy!.adapterVersion).toBe(sessionAdapterVersion('cli_mcode', 'agent-interaction-ts'))
       // V1.5 宿主策略默认解锁：ADE_WORKFLOW_KIT_TOOLS 未设置即为开，工具面含四个 Workflow 管家工具
       expect(agy!.configDigest).toBe(
-        sessionAdapterConfigDigest({
+        sessionAdapterConfigDigest({ backend: 'agent-interaction-ts',
           mcpToolNames: [
             ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
             ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
@@ -377,7 +377,7 @@ describe('Antigravity session adapter fingerprint', () => {
       try {
         const off = service.sessionAdapterFingerprint('cli_agy')!
         expect(off.configDigest).toBe(
-          sessionAdapterConfigDigest({
+          sessionAdapterConfigDigest({ backend: 'agent-interaction-ts',
             mcpToolNames: [
               ...ADE_MCP_TOOL_DEFINITIONS,
               ...ADE_BOT_TOOL_DEFINITIONS,

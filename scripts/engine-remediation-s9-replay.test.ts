@@ -15,9 +15,9 @@ describe('§9 第 9 条真实隔离库回放幂等', () => {
   it('同一失败事件与同一 actionId 重放不会重复建成员/派工/发群消息', async () => {
     const srcDb = process.env.S9_DB_PATH || '/tmp/tk-s9-run/user-data/ade-data/ade.sqlite'
     const runDir = process.env.S9_RUN_DIR || '/tmp/tk-s9-run'
-    const replayDir = path.join(runDir, 'replay-copy')
-    fs.rmSync(replayDir, { recursive: true, force: true })
-    fs.mkdirSync(replayDir, { recursive: true })
+    if (!fs.existsSync(srcDb)) throw new Error('S9_DB_PATH must point to an existing S9 database')
+    fs.mkdirSync(runDir, { recursive: true })
+    const replayDir = fs.mkdtempSync(path.join(runDir, 'replay-copy-'))
     const replayDbPath = path.join(replayDir, 'ade.sqlite')
     for (const suffix of ['', '-wal', '-shm']) {
       if (fs.existsSync(srcDb + suffix)) fs.copyFileSync(srcDb + suffix, replayDbPath + suffix)
@@ -26,7 +26,7 @@ describe('§9 第 9 条真实隔离库回放幂等', () => {
     const store = new AdeStore(replayDbPath, path.join(replayDir, 'ade-data'))
     try {
       const projects = store.db.prepare('SELECT id FROM projects ORDER BY created_at DESC LIMIT 1').all() as Array<{ id: string }>
-      const projectId = projects[0]?.id
+      const projectId = process.env.S9_PROJECT_ID || projects[0]?.id
       expect(projectId).toBeTruthy()
       if (!projectId) return
 
@@ -37,7 +37,7 @@ describe('§9 第 9 条真实隔离库回放幂等', () => {
 
       // 1. 真实失败事件重放：取业务链里真实入库的 member_turn_finished（或 task_failed）事件再入队
       const failureEvent = store.db
-        .prepare("SELECT event_id, type, ref, payload_json, state_version, occurred_at FROM manager_events WHERE project_id = ? AND type IN ('member_turn_finished', 'task_failed') ORDER BY received_at ASC LIMIT 1")
+        .prepare("SELECT event_id, type, ref, payload_json, state_version, occurred_at FROM manager_events WHERE project_id = ? AND (type = 'task_failed' OR (type = 'member_turn_finished' AND json_extract(payload_json, '$.outcome') = 'failed')) ORDER BY received_at ASC LIMIT 1")
         .get(projectId) as
         | { event_id: string; type: string; ref: string; payload_json: string | null; state_version: number; occurred_at: string }
         | undefined
@@ -62,8 +62,8 @@ describe('§9 第 9 条真实隔离库回放幂等', () => {
 
       // 2. 真实已执行 Manager 动作（invite / delegate_member_work）同 actionId 重放：走真实 createManagerActionTool
       const actionRows = store.db
-        .prepare("SELECT envelope_json FROM manager_action_ledger WHERE project_id = ? AND action_kind IN ('team_member_invite', 'delegate_member_work') ORDER BY created_at ASC")
-        .all(projectId) as Array<{ envelope_json: string }>
+        .prepare("SELECT envelope_json, receipt_json FROM manager_action_ledger WHERE project_id = ? AND action_kind IN ('team_member_invite', 'delegate_member_work') ORDER BY created_at ASC")
+        .all(projectId) as Array<{ envelope_json: string; receipt_json: string }>
       const policy = getManagerSettings(store, projectId).policy
       const tool = createManagerActionTool({
         store,
@@ -79,13 +79,15 @@ describe('§9 第 9 条真实隔离库回放幂等', () => {
           } as never
         }
       })
-      expect(actionRows.length).toBeGreaterThanOrEqual(1)
+      const kinds = actionRows.map(row => JSON.parse(row.envelope_json).action.kind)
+      expect(kinds).toContain('team_member_invite')
+      expect(kinds.filter(kind => kind === 'delegate_member_work').length).toBeGreaterThanOrEqual(2)
       const replayedKinds: string[] = []
       for (const row of actionRows) {
         const envelope = JSON.parse(row.envelope_json) as ManagerActionEnvelope
         const receipt = await tool.execute(envelope)
         expect(receipt.actionId).toBe(envelope.actionId)
-        expect(receipt.status).not.toBe('applied_new_duplicate_check_failed')
+        expect(receipt).toEqual(JSON.parse(row.receipt_json))
         replayedKinds.push(`${envelope.action.kind}:${receipt.status}`)
       }
 
@@ -94,6 +96,7 @@ describe('§9 第 9 条真实隔离库回放幂等', () => {
       expect(afterCounts).toEqual(beforeCounts)
     } finally {
       store.close()
+      fs.rmSync(replayDir, { recursive: true, force: true })
     }
   }, 120_000)
 })

@@ -1,3 +1,4 @@
+import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { randomUUID } from 'node:crypto'
 import { codexQuotaExceededError } from '../runtime/codex-errors'
 import type { AgentSessionHandle, AgentPromptOptions, AgentPromptResult, AgentSessionCapabilities, HostMcpAttachState } from '../agent-session/session-handle'
@@ -382,7 +383,11 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     if (this.startedFlag) return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
 
     const mcpServers = this.resolveHostMcpServers()
-    const effortParams = this.opts.effort ? { effort: this.opts.effort } : {}
+    const runtimeId = this.opts.runtimeId ?? 'cli_codex'
+    const acp = runtimeId !== 'cli_codex'
+    // ACP startup can consume the bundled DSH cold-start budget plus the MCP readiness window.
+    const openTimeoutMs = acp ? 145_000 : undefined
+    const engineParams = this.opts.effort ? { effort: this.opts.effort } : {}
     this.approvalBridge.setSessionContext({
       sessionId: this.protocolSessionId,
       generation: this.generation,
@@ -391,9 +396,10 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     this.hub.register(this)
 
     try {
-      const dshCredentials = this.opts.runtimeId === 'cli_dsh' && this.opts.resolveDshCredentials
-        ? await this.opts.resolveDshCredentials()
+      const dshCredentials = runtimeId === 'cli_dsh'
+        ? await (this.opts.resolveDshCredentials ?? resolveDshProvisionedCredentials)()
         : undefined
+      if (this.isClosed) throw new Error('agent-interaction closed during startup')
       const credentialParams = dshCredentials ? { dshCredentials } : {}
       // 显式 ephemeral 会话不续接旧原生线程（与 legacy DshAcpSession 一致；Codex 维持原行为）
       const allowNativeResume = this.opts.resumeSessionId && (this.opts.runtimeId === 'cli_codex' || this.opts.sessionPersistence !== 'ephemeral')
@@ -406,14 +412,14 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           attemptId: `open_${randomUUID().slice(0, 8)}`,
           nativeSessionId: this.opts.resumeSessionId,
           resumeToken: this.opts.resumeSessionId,
-          ...effortParams,
+          ...engineParams,
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           cwd: this.opts.workDir,
           model: this.opts.modelOverride ?? null,
           allowRecreate: true,
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {})
-        })
+        }, openTimeoutMs)
         if (recover.outcome === 'unrecoverable' || !recover.nativeSessionId) {
           throw new Error(`session recover unrecoverable for ${this.protocolSessionId}`)
         }
@@ -430,8 +436,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           model: this.opts.modelOverride ?? null,
           ephemeral: this.opts.sessionPersistence !== 'persistent',
-          ...effortParams
-        })
+          ...engineParams
+        }, openTimeoutMs)
         this.modelUsedValue = openInfo.modelUsed ?? this.opts.modelOverride ?? null
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
@@ -447,8 +453,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {}),
-          ...effortParams
-        })
+          ...engineParams
+        }, openTimeoutMs)
         this.nativeSessionIdValue = open.nativeSessionId ?? ''
         if (!this.nativeSessionIdValue) throw new Error('agent-interaction session/open returned no nativeSessionId')
         this.resumedNativeSession = false
@@ -461,6 +467,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     } catch (err) {
       this.approvalBridge.clearSessionContext(this.protocolSessionId)
       this.hub.unregister(this)
+      if (err instanceof AgentInteractionRpcError && err.failureKind) throw toPromptRpcError(runtimeId, err)
       throw err
     }
   }

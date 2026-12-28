@@ -526,16 +526,16 @@ export class AgentInteractionClient {
     return this.request('session/recover', params, { timeoutMs, schema: sessionRecoverResultSchema })
   }
 
-  runtimeCapabilities(runtimeId?: string): Promise<unknown> {
-    return this.request('runtime/capabilities', runtimeId ? { runtimeId } : {})
-  }
-
   runtimeModels(params: {
     runtimeId: string
     cwd: string
     dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
   }, timeoutMs: number): Promise<AgentInteractionRuntimeModelsResult> {
     return this.request('runtime/models', params, { timeoutMs, schema: runtimeModelsResultSchema })
+  }
+
+  runtimeCapabilities(runtimeId?: string): Promise<unknown> {
+    return this.request('runtime/capabilities', runtimeId ? { runtimeId } : {})
   }
 
   shutdown(timeoutMs = 5_000): Promise<{ ok: boolean }> {

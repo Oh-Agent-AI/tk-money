@@ -17,6 +17,7 @@ import { authorInfo, listTaskCommentRows } from '../db/team-collaboration'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import {
   buildRuntimeCapabilityProfile,
+  createRuntimeProfileReader,
   listRuntimeCapabilityProfiles,
   type RuntimeCapabilityProfile,
   type RuntimeCapabilityVerdict
@@ -1200,7 +1201,11 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
     // 与团队层同一条装配路径、同一个默认上限；all 是未截断的全量名册，单成员查找不受上限影响
     const roster = buildManagementTeamRoster(ctx.store, ctx.projectId, MANAGEMENT_CONTEXT_LIMITS.members)
     const targetByMemberId = new Map<string, GetTeamTargetRuntimeSummary>()
-    for (const item of roster.all) {
+    const profileFor = createRuntimeProfileReader(ctx.store)
+    const requested = input.memberId
+      ? roster.all.filter(item => item.memberId === input.memberId)
+      : roster.members.items
+    for (const item of requested) {
       targetByMemberId.set(item.memberId, buildGetTeamTargetRuntime(ctx.store, ctx.projectId, item))
     }
     const lastFailureByMember = buildLastFailureKindByMember(
@@ -1228,7 +1233,7 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
           failureKind
         }
       }
-      const profile = buildRuntimeCapabilityProfile(ctx.store, member.runtimeId)
+      const profile = profileFor(member.runtimeId)
       return {
         ...member,
         engineLiveTest: {
