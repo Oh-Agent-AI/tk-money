@@ -40,7 +40,7 @@
 | 字段 | 内容 |
 |---|---|
 | 工作包与责任 | AIE-03.1 / PR-04（`cli_dsh` 对照验证，不含默认切换）。执行：本会话与 3 个只读预研子代理；复核人：待负责人审查。目标平台：macOS x64（darwin），使用方式：常驻 ACP 会话（宿主 `AgentSessionService` 隔离 `verifyAdapter` 与 `AgentInteractionRuntimeHost` 驱动路径）。 |
-| 版本 | TK-Money：PR-04 代码基线 `d4f1bdc`，含 H5/4.3 收紧提交 `67b10a0`（最终全量验证冻结提交见第 5 节）。AIE：`v0.6.5` 正式发布 Release（非草稿，tag `41692557a2d0e84937b41cb3b3ff66cf4ef4db1c`），发布 CI run `52198560478` 通过；锁 `packaging/agent-interaction-lock.json`，入口 `agent-interaction-ts-0.6.5.cjs` SHA-256 `a52f5199416443c651d6d3ed9f9d3b9b2ddc54055ec008d08941d6009ce84f1f`；握手实测 `coreVersion/adapterVersion = 0.6.5`（进程内驱动指纹 `aie-ts-session/0.6.5` vs legacy `dsh-acp-session/v3`）。CLI：内置 DSH `0.3.0-rc.3`。模型：未调用真实模型（未指定模型探测时按兜底模型规则下发会话配置，未发模型回合）。 |
+| 版本 | TK-Money：PR-04 代码基线 `d4f1bdc`，含 H5/4.3 收紧提交 `67b10a0`（最终全量验证冻结提交为 `6e6d37c`（详见第 5 节））。AIE：`v0.6.5` 正式发布 Release（非草稿，tag `41692557a2d0e84937b41cb3b3ff66cf4ef4db1c`），发布 CI run `52198560478` 通过；锁 `packaging/agent-interaction-lock.json`，入口 `agent-interaction-ts-0.6.5.cjs` SHA-256 `a52f5199416443c651d6d3ed9f9d3b9b2ddc54055ec008d08941d6009ce84f1f`；握手实测 `coreVersion/adapterVersion = 0.6.5`（进程内驱动指纹 `aie-ts-session/0.6.5` vs legacy `dsh-acp-session/v3`）。CLI：内置 DSH `0.3.0-rc.3`。模型：未调用真实模型（未指定模型探测时按兜底模型规则下发会话配置，未发模型回合）。 |
 | 对照 | 旧路径 `DshAcpSession` 与新路径 `AgentInteractionSessionDriver` + AIE sidecar 在相同内置 DSH、相同 `dataDir`、相同 MCP 开关下对照：详见第 2 节表。样本：4 组零提示词 `verifyAdapter`（2 模式 × 2 MCP 开关）+ 1 组 AIE 持久原生会话关闭后 `session/recover` + 既有 H5 / ACP sidecar 集成夹具套件。已知限制：E-1（非 DSH inherit 被强制 isolated）、E-2（startupTimeoutMs）、E-4（tree_cleared pgid-only）、E-5（expectedTools）、E-6（recover effort）、E-7（ACP usage 丢失）。 |
 | 验证（AC 与证据级别） | 证据级别按 SPEC §6 标注：**L1 单测/护照与路由纯函数**、**L2 真 sidecar + 假 CLI**、**L3 真 sidecar + 真 CLI（不发模型 prompt）**、**L4 真模型**、**L5 真实业务**。本批最高证据级别为 **L3**（`cli_dsh` 真实握手/恢复），L4/L5 **未执行**（未获模型费用授权、未做隔离业务试点）。详见第 4 节矩阵。 |
 | 故障与费用 | 本批零模型回合调用，模型费用为 0（未发生推理）。故障分类仅观测到预期的启动/能力/取消协议行为与 AIE 模型未列出时的 `model_unavailable` 设计分支（L1 夹具）；真实缺 Key/模型不可用真机回合属 L4 未执行。既有缺口：AIE ACP 路径 `usage` 不上报，后续切灰度前凡有用量的任务成本必须保持 `unknown / null`。 |
@@ -72,7 +72,8 @@
 - 在 `7d470f2`（基线、锁 `0.6.5` 无 env override）全量 `pnpm test`：**全绿**（主套件 417 过 6 跳过 / 4252 测试过；串行 13 文件 120 过 1 跳过）。
 - 在 `d4f1bdc`（AIE-02 + PR-04 前置修正 + v42 超时余量）执行 `pnpm run check:legacy-boundary`、`check-parallel-test-split`、`verify:agent-interaction`、`typecheck`、`build`、无参数 `pnpm test`：**exit 0 全过**；主套件 417 过 6 跳过（4256 测试过、11 跳过，474.7s），串行组 13 文件全过（120 过 1 跳过，91.8s），总测试墙钟 568.8s。期间曾因并行插入 AIE-03 定向测试使机器 load 冲高导致 `db-migration-v42` 5s 超时一次，单独复跑 1.96s 通过后加 `20_000` 超时，本次全量一次零失败通过。
 - 在 `67b10a0`（含 H5/4.3 宿主收紧）开发时定向验证：`typecheck:node` 通过，5 个相关测试文件（`agent-interaction-session-driver`、`p5-driver-stop-verdict`、`aie-acp-launch-and-dsh-routing`、`agent-session-capability-passport`、`agent-interaction-backend-recovery`）36 测试全过。
-- 包含 `67b10a0` 与本文档的最终冻结提交完整 `typecheck` / `build` / `pnpm test` 结果，记录在随附提交说明或后续验收补充记录中（不在未跑完前预写“全绿”）。
+- 首次候选冻结提交 `f8b67c8`（含 `67b10a0`）完整 `typecheck`/`build` 通过，主套件 `4258` 过 / `1` 失败：AIE-02 新增 Stop Run 进程树测试的 PID 文件夹具先建文件后写内容，`existsSync` 轮询撞上写入间隙读到空串报 `Unexpected end of JSON input`（测试夹具竞态，非驱动回归）。
+- 夹具改为写临时文件后原子 `renameSync` 并等待非空再读，单文件连跑 3 次（每次 23/23）通过，形成冻结提交 **`6e6d37c50d84d5f5eff8be9d45217670fbd5c872`**。在 `6e6d37c` 上单独占用 CPU 执行完整 `check:legacy-boundary`、`check-parallel-test-split`、`verify:agent-interaction`、`typecheck`、`build`、无参数 `pnpm test`：**exit 0 全过、一次零失败**。主套件 417 过 6 跳过（文件）、**4259 测试过 / 11 跳过**（4270），384.7s；串行媒体组 13 文件全过、**120 测试过 / 1 跳过**（121），82.8s；合计 **430 文件过 / 6 跳过、4379 测试过 / 12 跳过、0 失败**，测试总墙钟 469.4s。跳过项均为仓库既有的 opt-in 真机/环境门控用例（与基线 `7d470f2` 的跳过原因一致），未新增跳过。
 
 ## 6. 进入 PR-05（DSH 受控切换）前的放行条件清单
 
