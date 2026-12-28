@@ -8,6 +8,8 @@ import {
   approvalDecisionSchema,
   initializeResultSchema,
   journalAckSchema,
+  runtimeModelsResultSchema,
+  type AgentInteractionRuntimeModelsResult,
   sessionOpenResultSchema,
   sessionRecoverResultSchema,
   sessionSendResultSchema,
@@ -522,6 +524,14 @@ export class AgentInteractionClient {
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionRecoverResult> {
     return this.request('session/recover', params, { timeoutMs, schema: sessionRecoverResultSchema })
+  }
+
+  runtimeModels(params: {
+    runtimeId: string
+    cwd: string
+    dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
+  }, timeoutMs: number): Promise<AgentInteractionRuntimeModelsResult> {
+    return this.request('runtime/models', params, { timeoutMs, schema: runtimeModelsResultSchema })
   }
 
   runtimeCapabilities(runtimeId?: string): Promise<unknown> {

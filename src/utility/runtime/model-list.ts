@@ -1,3 +1,5 @@
+import { probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
+import { isAieAcpRuntime } from '../agent-interaction/acp-launch'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -295,6 +297,28 @@ async function runRuntimeModelProbe(
   runtimeId: RuntimeProviderId,
   options: RuntimeModelListOptions
 ): Promise<RuntimeModelOption[]> {
+  if (isAieAcpRuntime(runtimeId)) {
+    const result = await probeAieAcpModels(runtimeId, options)
+    if (result?.models.length) {
+      const catalog = new Map(getAgentModelChoices(runtimeId).map(choice => [choice.id, choice]))
+      return result.models.map(model => {
+        const known = catalog.get(model.id)
+        const label = runtimeId === 'cli_dsh'
+          ? toRuntimeModelOption({
+              id: model.id, name: model.label, wireValue: model.id,
+              provider: model.provider ?? null, providerName: null
+            }, catalog).label
+          : known?.label ?? model.label
+        return {
+          id: model.id, label,
+          ...(known?.description ? { description: known.description } : {}),
+          ...(result.effortOptions.length ? { effortOptions: result.effortOptions } : {}),
+          ...(model.isDefault ? { isDefault: true } : {}),
+          ...(model.id === 'default' || known?.doNotPassAsFlag ? { doNotPassAsFlag: true } : {})
+        }
+      })
+    }
+  }
   switch (runtimeId) {
     case 'cli_dsh':
       return probeDshModelList(options)

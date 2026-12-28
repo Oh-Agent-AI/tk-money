@@ -123,6 +123,18 @@ export const journalAckSchema = z.object({
 })
 export type AgentInteractionJournalAck = z.infer<typeof journalAckSchema>
 
+export const runtimeModelsResultSchema = z.object({
+  runtimeId: z.string().min(1),
+  models: z.array(z.object({
+    id: z.string().min(1),
+    label: z.string(),
+    provider: z.string().optional(),
+    isDefault: z.boolean().optional()
+  })),
+  effortOptions: z.array(z.string())
+})
+export type AgentInteractionRuntimeModelsResult = z.infer<typeof runtimeModelsResultSchema>
+
 export const approvalRequestSchema = z.object({
   requestId: z.string().min(1),
   sessionId: z.string().min(1),

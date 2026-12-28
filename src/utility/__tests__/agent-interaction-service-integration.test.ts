@@ -1,3 +1,6 @@
+import { probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
+import { AGENT_INTERACTION_PROTOCOL_SOURCE } from '../../shared/agent-interaction-contracts'
+import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -99,7 +102,7 @@ rl.on('line', (line) => {
   return script
 }
 
-describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP opt-in verified)', () => {
+describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP default routing verified)', () => {
   it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env legacy', () => {
     expect(agentInteractionPolicyFromEnv({})).toBeUndefined()
     expect(agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: '  ' })).toBeUndefined()
@@ -144,8 +147,11 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       expect(defaultFp.adapterVersion).toBe(sessionAdapterVersion('cli_codex'))
       // cli_codex 已切唯一生产驱动，指纹不受 legacy 策略字段影响（零运行时回退开关）
       expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_codex')).toEqual(defaultFp)
-      // 未切 runtime（如 cli_kimi）仍保持 legacy 指纹与版本
-      expect(defaultService.sessionAdapterFingerprint('cli_kimi')!.adapterVersion).toBe(sessionAdapterVersion('cli_kimi', 'legacy'))
+      for (const runtimeId of ['cli_dsh', 'cli_kimi', 'cli_agy', 'cli_mcode'] as const) {
+        expect(defaultService.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+        expect(forcedLegacyPolicy.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(sessionAdapterVersion(runtimeId, 'legacy'))
+      }
+      expect(defaultService.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(sessionAdapterVersion('cli_zcode', 'legacy'))
       expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       defaultService.closeAll()
       forcedLegacyPolicy.closeAll()
@@ -160,6 +166,53 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       service.closeAll()
       store.close()
     }
+  }, 20_000)
+
+  it.runIf(Boolean(SIDECAR_ENTRY) && AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion !== '0.6.9')(
+    'reads ACP model options through the pinned sidecar without dispatching a prompt',
+    async () => {
+      const dir = makeTempDir('aie-acp-model-discovery-')
+      const script = join(dir, 'models.mjs')
+      writeFileSync(script, `
+import readline from 'node:readline'
+const io = readline.createInterface({ input: process.stdin })
+io.on('line', (line) => {
+  const request = JSON.parse(line)
+  const responses = {
+    initialize: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+    'session/new': { sessionId: 'models', models: {
+      currentModelId: 'actual-kimi', availableModels: [{ modelId: 'actual-kimi', name: 'Actual Kimi' }]
+    } },
+    'session/close': {}
+  }
+  if (request.method === 'session/prompt' || request.method === 'session/set_model') process.exit(1)
+  if (request.id !== undefined) process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0', id: request.id, result: responses[request.method] ?? {}
+  }) + '\\n')
+})
+`)
+      const result = await probeAieAcpModels('cli_kimi', {
+        workDir: dir,
+        commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
+      })
+      expect(result).toMatchObject({
+        runtimeId: 'cli_kimi', models: [{ id: 'actual-kimi', label: 'Actual Kimi', isDefault: true }], effortOptions: []
+      })
+    }
+  )
+
+  it.runIf(Boolean(SIDECAR_ENTRY))('runs one-shot ACP through the pinned sidecar', async () => {
+    const dir = makeTempDir('aie-acp-once-')
+    const script = writeMcpConnectedFakeAcp(dir)
+    const result = await runAieAcpOnce({
+      runtimeId: 'cli_kimi',
+      workDir: dir,
+      logPath: join(dir, 'once.log'),
+      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script },
+      prompt: 'one-shot structured route',
+      timeoutMs: 5_000
+    })
+    expect(result.text).toContain('NO_MCP_SERVER')
   }, 20_000)
 
   it.runIf(Boolean(SIDECAR_ENTRY))(
@@ -246,10 +299,10 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
     60_000
   )
 
-  it.runIf(Boolean(SIDECAR_ENTRY))(
-    'ACP cli_agy sidecar sessions pass real host MCP HTTP handshake via host/mcp/handshake bridge and invoke a real host MCP tool',
-    async (ctx) => {
-      if (!SIDECAR_ENTRY) return ctx.skip()
+  it.runIf(Boolean(SIDECAR_ENTRY)).each(['cli_dsh', 'cli_kimi', 'cli_agy', 'cli_mcode'] as const)(
+    '%s default sidecar route completes MCP handshake and calls a host MCP tool',
+    async (runtimeId) => {
+      if (!SIDECAR_ENTRY) throw new Error('missing sidecar')
       const dir = makeTempDir('t2a-ag-c-')
       const workDir = join(dir, 'work')
       mkdirSync(workDir, { recursive: true })
@@ -262,14 +315,13 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         dataDir: dir,
         mcpEnabled: true,
         agentInteraction: {
-          runtimeBackends: { cli_agy: 'agent-interaction-ts' },
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
             allowEnvOverride: false,
             extraEnv: {
               AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({
-                cli_agy: {
+                [runtimeId]: {
                   executable: process.execPath,
                   args: [fakeAcpScript, 'acp'],
                   env: { TEST_MCP_WIRE_LOG: mcpLog },
@@ -282,11 +334,11 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       })
 
       try {
-        const probe = await service.verifyAdapter('cli_agy', { timeoutMs: 25_000 })
+        const probe = await service.verifyAdapter(runtimeId, { timeoutMs: 25_000 })
         expect(probe).toMatchObject({
           ok: true,
           outcome: 'verified',
-          runtimeId: 'cli_agy',
+          runtimeId,
           mcpAttached: true,
           hostMcpStatus: 'ready',
           closed: true,
@@ -294,7 +346,7 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         })
 
         const project = store.createProject({ name: 'AIE ACP 真 MCP 会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
-        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_agy', surface: 'panel' })
+        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId, surface: 'panel' })
         expect(session.status).toBe('active')
         expect(service.hostToolsAttached(session.id)).toBe(true)
 

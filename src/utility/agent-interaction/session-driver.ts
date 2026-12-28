@@ -1,3 +1,4 @@
+import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { randomUUID } from 'node:crypto'
 import { codexQuotaExceededError } from '../runtime/codex-errors'
 import type { AgentSessionHandle, AgentPromptOptions, AgentPromptResult, AgentSessionCapabilities, HostMcpAttachState } from '../agent-session/session-handle'
@@ -329,7 +330,15 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     if (this.startedFlag) return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
 
     const mcpServers = this.resolveHostMcpServers()
-    const effortParams = this.opts.effort ? { effort: this.opts.effort } : {}
+    const runtimeId = this.opts.runtimeId ?? 'cli_codex'
+    const acp = runtimeId !== 'cli_codex'
+    const openTimeoutMs = acp ? 120_000 : undefined
+    const dshCredentials = runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : {}
+    if (this.isClosed) throw new Error('agent-interaction closed during startup')
+    const engineParams = {
+      ...(this.opts.effort ? { effort: this.opts.effort } : {}),
+      ...(Object.keys(dshCredentials).length ? { dshCredentials } : {})
+    }
     this.approvalBridge.setSessionContext({
       sessionId: this.protocolSessionId,
       generation: this.generation,
@@ -346,14 +355,14 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           attemptId: `open_${randomUUID().slice(0, 8)}`,
           nativeSessionId: this.opts.resumeSessionId,
           resumeToken: this.opts.resumeSessionId,
-          ...effortParams,
+          ...engineParams,
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           cwd: this.opts.workDir,
           model: this.opts.modelOverride ?? null,
           allowRecreate: true,
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {})
-        })
+        }, openTimeoutMs)
         if (recover.outcome === 'unrecoverable' || !recover.nativeSessionId) {
           throw new Error(`session recover unrecoverable for ${this.protocolSessionId}`)
         }
@@ -369,8 +378,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           model: this.opts.modelOverride ?? null,
           ephemeral: this.opts.sessionPersistence !== 'persistent',
-          ...effortParams
-        })
+          ...engineParams
+        }, openTimeoutMs)
         this.modelUsedValue = openInfo.modelUsed ?? this.opts.modelOverride ?? null
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
@@ -385,8 +394,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {}),
-          ...effortParams
-        })
+          ...engineParams
+        }, openTimeoutMs)
         this.nativeSessionIdValue = open.nativeSessionId ?? ''
         if (!this.nativeSessionIdValue) throw new Error('agent-interaction session/open returned no nativeSessionId')
         this.resumedNativeSession = false

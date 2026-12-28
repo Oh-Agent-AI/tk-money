@@ -56,6 +56,7 @@ import {
   type AgentInteractionServiceBackendOptions
 } from '../agent-interaction/lazy-handle'
 import { ACP_LAUNCH_PROFILES } from '../runtime/dsh-acp-client'
+import { isAieAcpRuntime, resolveAcpSidecarLaunch } from '../agent-interaction/acp-launch'
 import { resolveCliCommand } from '../runtime/cli-detector'
 import {
   AGENT_SESSION_RUNTIMES,
@@ -521,7 +522,7 @@ export class AgentSessionService {
    * 默认解锁后：未设置按打开，显式 0 关闭）；每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
    */
   private readonly workflowToolsRegistered: () => boolean
-  private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
+  private agentInteractionRuntimeHost: Promise<AgentInteractionRuntimeHost> | null = null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -3106,14 +3107,14 @@ export class AgentSessionService {
     this.lastBotTurnToolStats.clear()
     this.manager.closeAll()
     if (this.agentInteractionRuntimeHost) {
-      void this.agentInteractionRuntimeHost.stop().catch(() => undefined)
+      void this.agentInteractionRuntimeHost.then((host) => host.stop()).catch(() => undefined)
     }
   }
 
   async closeAllAndWait(timeoutMs = 3_000): Promise<void> {
     await Promise.all([
       this.manager.closeAllAndWait(timeoutMs),
-      this.agentInteractionRuntimeHost ? this.agentInteractionRuntimeHost.stop() : Promise.resolve()
+      this.agentInteractionRuntimeHost ? this.agentInteractionRuntimeHost.then((host) => host.stop()) : Promise.resolve()
     ])
     this.adeMcp.close()
     this.hostToolsAttachedSessions.clear()
@@ -3429,11 +3430,17 @@ export class AgentSessionService {
 
   private windowsCodexLaunchFailure: Error | null = null
 
-  private getAgentInteractionHost(isCodex: boolean): AgentInteractionRuntimeHost {
-    if (this.agentInteractionRuntimeHost) {
-      if (isCodex && this.windowsCodexLaunchFailure) throw this.windowsCodexLaunchFailure
-      return this.agentInteractionRuntimeHost
-    }
+  private async getAgentInteractionHost(isCodex: boolean): Promise<AgentInteractionRuntimeHost> {
+    this.agentInteractionRuntimeHost ??= this.createAgentInteractionHost().catch((error) => {
+      this.agentInteractionRuntimeHost = null
+      throw error
+    })
+    const host = await this.agentInteractionRuntimeHost
+    if (isCodex && this.windowsCodexLaunchFailure) throw this.windowsCodexLaunchFailure
+    return host
+  }
+
+  private async createAgentInteractionHost(): Promise<AgentInteractionRuntimeHost> {
     const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
     const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
     extraEnv.AGENT_INTERACTION_JOURNAL_DB ??= join(this.options.dataDir, 'agent-interaction', 'journal', 'agent-interaction.sqlite')
@@ -3454,7 +3461,6 @@ export class AgentSessionService {
           try {
             codexExecutable = windowsCodexExecutable(resolved)
           } catch (err) {
-            if (isCodex) throw err
             this.windowsCodexLaunchFailure = err instanceof Error ? err : new Error(String(err))
           }
         } else if (resolved.prefixArgs.length === 0) {
@@ -3471,39 +3477,19 @@ export class AgentSessionService {
       }
     }
 
-    // 对策略路由到 AIE 的 ACP runtime，若调用方未提供 launch 则按宿主 cli-detector + ACP profile 自动组装
-    const policyRuntimes = new Set<string>()
-    const policy = this.options.agentInteraction
-    if (policy) {
-      for (const rt of Object.keys(policy.runtimeBackends ?? {})) {
-        if (this.resolveSessionBackendForRuntime(rt) === 'agent-interaction-ts') policyRuntimes.add(rt)
-      }
-      if (policy.defaultBackend === 'agent-interaction-ts') {
-        for (const rt of Object.keys(ACP_LAUNCH_PROFILES)) policyRuntimes.add(rt)
-      }
-    }
     const defaultLaunches: Record<string, unknown> = {}
-    for (const rt of policyRuntimes) {
-      if (rt === 'cli_codex' || rt === 'cli_zcode') continue
-      if (!(rt in ACP_LAUNCH_PROFILES)) continue
-      const resolved = resolveCliCommand(rt as Parameters<typeof resolveCliCommand>[0])
-      if (resolved) {
-        defaultLaunches[rt] = {
-          executable: resolved.executable,
-          args: [...resolved.prefixArgs, ...ACP_LAUNCH_PROFILES[rt as keyof typeof ACP_LAUNCH_PROFILES].extraArgs],
-          envPolicy: 'inherit'
-        }
-      }
-    }
-    if (Object.keys(defaultLaunches).length > 0) {
-      let callerLaunches: Record<string, unknown> = {}
-      if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
-        try { callerLaunches = JSON.parse(extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) as Record<string, unknown> } catch { callerLaunches = {} }
-      }
-      extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON = JSON.stringify({ ...defaultLaunches, ...callerLaunches })
-    }
+    const callerLaunches = extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON
+      ? JSON.parse(extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) as Record<string, unknown>
+      : {}
+    await Promise.all(Object.keys(ACP_LAUNCH_PROFILES).map(async (runtimeId) => {
+      if (!isAieAcpRuntime(runtimeId) || this.resolveSessionBackendForRuntime(runtimeId) !== 'agent-interaction-ts'
+        || Object.hasOwn(callerLaunches, runtimeId)) return
+      const launch = await resolveAcpSidecarLaunch(runtimeId, this.options.dataDir)
+      if (launch) defaultLaunches[runtimeId] = launch
+    }))
+    extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON = JSON.stringify({ ...defaultLaunches, ...callerLaunches })
 
-    this.agentInteractionRuntimeHost = new AgentInteractionRuntimeHost({
+    return new AgentInteractionRuntimeHost({
       persistDurableEvent: receiptWriter(this.store.db),
       processManagerOptions: {
         ...explicitPmOptions,
@@ -3512,7 +3498,6 @@ export class AgentSessionService {
       },
       onMcpHandshake: (mcpSessionId) => this.adeMcp.readClientHandshake(mcpSessionId)
     })
-    return this.agentInteractionRuntimeHost
   }
 
   private buildAgentInteractionHandle(
@@ -3527,7 +3512,7 @@ export class AgentSessionService {
     const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
     const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-    const hostPromise = this.getAgentInteractionHost(isCodex).createDriver({
+    const hostPromise = this.getAgentInteractionHost(isCodex).then((host) => host.createDriver({
       hostSessionId: protocolSessionId,
       generation: `g_${randomUUID().slice(0, 8)}`,
       workDir: input.workDir,
@@ -3544,7 +3529,7 @@ export class AgentSessionService {
       structuredOutput: isCodex,
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
       onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined
-    })
+    }))
     // 防止句柄在 start 前被丢弃时产生 unhandled rejection；driver.start 内仍原样抛给调用方
     hostPromise.catch(() => undefined)
     return new LazyAgentInteractionSessionHandle(input.runtimeId, hostPromise, {
@@ -3606,8 +3591,8 @@ export class AgentSessionService {
     // 测试隔离统一由 options.createSession 注入 mock 句柄承担（退场 SPEC §7）。
     if (runtimeId === 'cli_codex') return 'agent-interaction-ts'
     const policy = this.options.agentInteraction
-    if (!policy) return 'legacy'
-    return policy.runtimeBackends?.[runtimeId] ?? policy.defaultBackend ?? 'legacy'
+    if (!isAieAcpRuntime(runtimeId)) return 'legacy'
+    return policy?.runtimeBackends?.[runtimeId] ?? policy?.defaultBackend ?? 'agent-interaction-ts'
   }
 
   sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null {
