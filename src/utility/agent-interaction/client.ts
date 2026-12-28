@@ -8,6 +8,7 @@ import {
   approvalDecisionSchema,
   initializeResultSchema,
   journalAckSchema,
+  runtimeModelsResultSchema,
   sessionOpenResultSchema,
   sessionRecoverResultSchema,
   sessionSendResultSchema,
@@ -19,6 +20,7 @@ import {
   type AgentInteractionProtocolErrorCode,
   type AgentInteractionFailureKind,
   type AgentInteractionRecoverResult,
+  type AgentInteractionRuntimeModelsResult,
   type AgentInteractionSessionOpenResult,
   type AgentInteractionSessionSendResult,
   type AgentInteractionStopReceipt,
@@ -526,6 +528,14 @@ export class AgentInteractionClient {
 
   runtimeCapabilities(runtimeId?: string): Promise<unknown> {
     return this.request('runtime/capabilities', runtimeId ? { runtimeId } : {})
+  }
+
+  runtimeModels(params: {
+    runtimeId: string
+    cwd: string
+    dshCredentials?: { DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }
+  }, timeoutMs: number): Promise<AgentInteractionRuntimeModelsResult> {
+    return this.request('runtime/models', params, { timeoutMs, schema: runtimeModelsResultSchema })
   }
 
   shutdown(timeoutMs = 5_000): Promise<{ ok: boolean }> {

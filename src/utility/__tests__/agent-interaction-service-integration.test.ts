@@ -144,8 +144,9 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       expect(defaultFp.adapterVersion).toBe(sessionAdapterVersion('cli_codex'))
       // cli_codex 已切唯一生产驱动，指纹不受 legacy 策略字段影响（零运行时回退开关）
       expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_codex')).toEqual(defaultFp)
-      // 未切 runtime（如 cli_kimi）仍保持 legacy 指纹与版本
-      expect(defaultService.sessionAdapterFingerprint('cli_kimi')!.adapterVersion).toBe(sessionAdapterVersion('cli_kimi', 'legacy'))
+      // cli_kimi 也已默认切 AIE；显式 legacy 策略仍可取回 legacy 适配器版本（回滚路径）
+      expect(defaultService.sessionAdapterFingerprint('cli_kimi')!.adapterVersion).toBe(sessionAdapterVersion('cli_kimi', 'agent-interaction-ts'))
+      expect(sessionAdapterVersion('cli_kimi', 'legacy')).not.toBe(defaultService.sessionAdapterFingerprint('cli_kimi')!.adapterVersion)
       expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       defaultService.closeAll()
       forcedLegacyPolicy.closeAll()

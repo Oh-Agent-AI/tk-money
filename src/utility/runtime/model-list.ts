@@ -24,6 +24,8 @@ import {
 } from './model-probes/acp-model-probe'
 import type { AcpModelDiscovery } from './model-probes/acp-model-offers'
 import { probeAgyModelsCli } from './model-probes/agy-models-probe'
+import { isAieAcpModelRuntime, probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
+import type { AgentInteractionRuntimeModelsResult } from '../../shared/agent-interaction-contracts'
 import { probeClaudeModelList } from './model-probes/claude-model-probe'
 import { probeCodexModelList } from './model-probes/codex-model-probe'
 
@@ -542,13 +544,50 @@ const PROBE_ERROR_LABELS: Record<string, string> = {
   cli_agy: 'Antigravity'
 }
 
+function toAieRuntimeModelOptions(
+  runtimeId: AcpProbeRuntimeId,
+  result: AgentInteractionRuntimeModelsResult
+): RuntimeModelOption[] {
+  const catalog = new Map(getAgentModelChoices(runtimeId).map((choice) => [choice.id, choice]))
+  const sessionEffortOptions = runtimeId === 'cli_kimi' ? [] : result.effortOptions
+  return result.models.map((model) => {
+    const known = catalog.get(model.id)
+    return {
+      id: model.id,
+      label: known?.label ?? (model.label || model.id),
+      ...(known?.description ? { description: known.description } : {}),
+      ...(sessionEffortOptions.length > 0 ? { effortOptions: [...sessionEffortOptions] } : {}),
+      ...(model.id === 'default' || known?.doNotPassAsFlag ? { doNotPassAsFlag: true } : {}),
+      ...(model.isDefault ? { isDefault: true } : {})
+    }
+  })
+}
+
+async function probeAcpWithAieFallback(
+  runtimeId: AcpProbeRuntimeId,
+  options: RuntimeModelListOptions,
+  legacyProbe: () => Promise<RuntimeModelOption[]>
+): Promise<RuntimeModelOption[]> {
+  if (!options.probeRunner && !options.commandOverride && isAieAcpModelRuntime(runtimeId)) {
+    try {
+      const result = await probeAieAcpModels(runtimeId, options)
+      if (result && result.models.length > 0) {
+        return toAieRuntimeModelOptions(runtimeId, result)
+      }
+    } catch {
+      // AIE 不可用或尚未支持 runtime/models 时回退到既有探测路径
+    }
+  }
+  return legacyProbe()
+}
+
 async function runRuntimeModelProbe(
   runtimeId: RuntimeProviderId,
   options: RuntimeModelListOptions
 ): Promise<RuntimeModelOption[]> {
   switch (runtimeId) {
     case 'cli_dsh':
-      return probeDshModelList(options)
+      return probeAcpWithAieFallback('cli_dsh', options, () => probeDshModelList(options))
     case 'cli_codex':
       return probeCodexModelList(options)
     case 'cli_claude': {
@@ -563,9 +602,9 @@ async function runRuntimeModelProbe(
     }
     case 'cli_kimi':
     case 'cli_mcode':
-      return probeKimiOrMcodeModelList(runtimeId, options)
+      return probeAcpWithAieFallback(runtimeId, options, () => probeKimiOrMcodeModelList(runtimeId, options))
     case 'cli_agy':
-      return probeAgyModelList(options)
+      return probeAcpWithAieFallback('cli_agy', options, () => probeAgyModelList(options))
     default:
       return listCatalogModels(runtimeId).models
   }

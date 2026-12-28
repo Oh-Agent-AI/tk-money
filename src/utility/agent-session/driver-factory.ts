@@ -1,4 +1,5 @@
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION as AIE_ADAPTER_VERSION } from '../agent-interaction/session-driver'
+import { defaultSessionBackendForRuntime } from '../agent-interaction/backend-selector'
 import {
   DshAcpSession,
   DSH_ACP_SESSION_ADAPTER_VERSION,
@@ -93,7 +94,8 @@ export function sessionAdapterVersion(
   runtimeId: SessionDriverRuntime,
   backend?: 'legacy' | 'agent-interaction-ts'
 ): string {
-  const useAie = backend === 'agent-interaction-ts' || (backend === undefined && runtimeId === 'cli_codex')
+  const useAie = backend === 'agent-interaction-ts' ||
+    (backend === undefined && defaultSessionBackendForRuntime(runtimeId) === 'agent-interaction-ts')
   if (useAie) {
     // 独立字符串，旧 legacy verified 观测记录不会跨 backend 借用到 sidecar（迁移规格 §13）
     return AIE_ADAPTER_VERSION

@@ -13,12 +13,16 @@ const VERSIONS = {
 }
 
 describe('BackendSelector (spec §13)', () => {
-  it('uses shared defaults (Codex AIE, others legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
+  it('uses shared defaults (supported ACP runtimes and Codex AIE, unmigrated zcode legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
     const selector = new BackendSelector()
-    // T2-c / SPEC 4.2.1: defaultSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts'
+    // T2-c / SPEC 4.2.1: 已迁移常驻会话 runtime 默认 AIE
     expect(selector.selectBackend({ runtimeId: 'cli_codex' })).toBe('agent-interaction-ts')
     expect(selector.selectBackend({ runtimeId: 'cli_codex', projectId: 'p1' })).toBe('agent-interaction-ts')
-    expect(selector.selectBackend({ runtimeId: 'cli_dsh' })).toBe('legacy')
+    expect(selector.selectBackend({ runtimeId: 'cli_kimi' })).toBe('agent-interaction-ts')
+    expect(selector.selectBackend({ runtimeId: 'cli_dsh' })).toBe('agent-interaction-ts')
+    expect(selector.selectBackend({ runtimeId: 'cli_agy' })).toBe('agent-interaction-ts')
+    expect(selector.selectBackend({ runtimeId: 'cli_mcode' })).toBe('agent-interaction-ts')
+    expect(selector.selectBackend({ runtimeId: 'cli_zcode' })).toBe('legacy')
 
     // Explicit policy still supported on generic selector (e.g. H5 cross-backend comparisons)
     const legacyCodex = new BackendSelector({ runtimeBackends: { cli_codex: 'legacy' } })
@@ -26,11 +30,12 @@ describe('BackendSelector (spec §13)', () => {
 
     const gated = new BackendSelector({
       projectBackends: { p_sidecar: 'agent-interaction-ts' },
-      runtimeBackends: { cli_dsh: 'agent-interaction-ts' }
+      runtimeBackends: { cli_agy: 'legacy' }
     })
     expect(gated.selectBackend({ runtimeId: 'cli_codex', projectId: 'p_sidecar' })).toBe('agent-interaction-ts')
     expect(gated.selectBackend({ runtimeId: 'cli_dsh' })).toBe('agent-interaction-ts')
-    expect(gated.selectBackend({ runtimeId: 'cli_kimi' })).toBe('legacy')
+    expect(gated.selectBackend({ runtimeId: 'cli_kimi' })).toBe('agent-interaction-ts')
+    expect(gated.selectBackend({ runtimeId: 'cli_agy' })).toBe('legacy')
     // Non-migrated runtime falls back to legacy on policy, or explicit error when explicitly requested
     expect(gated.selectBackend({ runtimeId: 'cli_zcode', projectId: 'p_sidecar' })).toBe('legacy')
     expect(() => gated.selectBackend({ runtimeId: 'cli_zcode', requestedBackend: 'agent-interaction-ts' })).toThrowError(/not migrated/)
