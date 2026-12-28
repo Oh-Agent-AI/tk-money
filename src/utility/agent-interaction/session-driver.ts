@@ -332,7 +332,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     const mcpServers = this.resolveHostMcpServers()
     const runtimeId = this.opts.runtimeId ?? 'cli_codex'
     const acp = runtimeId !== 'cli_codex'
-    const openTimeoutMs = acp ? 120_000 : undefined
+    // ACP startup can consume the bundled DSH cold-start budget plus the MCP readiness window.
+    const openTimeoutMs = acp ? 145_000 : undefined
     const dshCredentials = runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : {}
     if (this.isClosed) throw new Error('agent-interaction closed during startup')
     const engineParams = {

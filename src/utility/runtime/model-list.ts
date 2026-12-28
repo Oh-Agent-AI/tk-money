@@ -298,8 +298,18 @@ async function runRuntimeModelProbe(
   options: RuntimeModelListOptions
 ): Promise<RuntimeModelOption[]> {
   if (isAieAcpRuntime(runtimeId)) {
-    const result = await probeAieAcpModels(runtimeId, options)
-    if (result?.models.length) {
+    const result = await probeAieAcpModels(runtimeId, options).catch(async (error: unknown) => {
+      if (runtimeId !== 'cli_agy') throw error
+      const models = await probeAgyModelsCli(options)
+      return { runtimeId, models: models.map(model => ({ id: model.id, label: model.label, isDefault: undefined, provider: undefined })), effortOptions: [] }
+    })
+    if (result) {
+      if (!result.models.length) {
+        if (runtimeId === 'cli_agy') {
+          return (await probeAgyModelsCli(options)).map(model => ({ id: model.id, label: model.label }))
+        }
+        throw new Error('AIE 未收到 ACP 模型声明')
+      }
       const catalog = new Map(getAgentModelChoices(runtimeId).map(choice => [choice.id, choice]))
       return result.models.map(model => {
         const known = catalog.get(model.id)
