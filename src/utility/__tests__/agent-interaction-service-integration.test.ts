@@ -233,6 +233,10 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         expect(sent.text).toContain('hello-sidecar-business')
         expect(countTurnStarts(fakeCodex)).toBe(1)
 
+        const journal = readFileSync(join(dir, 'agent-interaction', 'journal', 'agent-interaction.sqlite'))
+        expect(journal.subarray(0, 16).toString()).toBe('SQLite format 3\0')
+        expect(journal.includes(Buffer.from('hello-sidecar-business'))).toBe(false)
+
         await sidecarService.closeSession(session.id, { timeoutMs: 6_000 })
       } finally {
         await sidecarService.closeAllAndWait(6_000)
