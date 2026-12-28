@@ -2,6 +2,8 @@
 
 记录日期：2026-12-28。用户要求「0.6.10 锁的验证状态先保留」后的落盘状态说明。
 
+> **2026-12-28 更新（已正式发布并推送宿主分支）**：AIE **`v0.6.10` 已正式发布**（tag `v0.6.10` → `d3106c93b55e224705982324162b0eb5ffb87732`，附注 tag 对象 `5c4c6c1c845c0381428798f7aa1a50f59a0a8710`；`feat/standalone-release` 快进至 `d3106c9`；tag CI run `52259324625` `verify`+`release` 全部成功），Release 地址 <https://github.com/Oh-Agent-AI/agent-interaction-engine/releases/tag/v0.6.10>（`isDraft: false`、`isPrerelease: false`，GitHub `/releases/latest` 已指向它，`targetCommitish` = `d3106c93...`）。正式 Release 的 `agent-interaction-lock.json` 与本文下面的候选锁**逐字节一致**（SHA-256 同为 `93f675df65a678ff0517da4c259fe72fb197afadd99c029782a53a342ea1b1aa`，入口 `agent-interaction-ts-0.6.10.cjs` SHA `3824cdb2...`、1,073,827 字节、schema `31966eb6...`）。宿主分支 `feat/aie-acp-production-routes` 已推送 GitHub（分支头 `e888bb96fd7851eaea07eaced52f61e71424ee08`：`a9868a7` + `3979776` + `e888bb9` 0.6.10 锁提交）；在 `/tmp` 干净克隆中实测 `pnpm install --frozen-lockfile`、`pnpm run fetch:agent-interaction`（从正式 Release 下载 0.6.10）、`verify:agent-interaction`、`typecheck`（node+web）与 `agent-interaction-service-integration.test.ts`（10/10，含默认 ACP 路由、模型发现、单次 ACP、四运行时 MCP 工具调用与 SIGKILL 恢复）全部通过。下文的「待发布」描述为发布前初稿状态，仅作历史保存。
+
 ## 状态摘要
 
 - AIE 源码分支 `feat/acp-runtime-model-discovery` 提交 `d3106c93b55e224705982324162b0eb5ffb87732`（`feat(acp): discover native models through the sidecar`，基于 `v0.6.9` `9d081fb`，`ts/package.json` 版本 `0.6.10`）**已推送到 GitHub**，但 **`0.6.10` 尚未打 tag、未发布 Github Release**（当前 Latest Release 仍是 `v0.6.9`）。因此 `0.6.10` 宿主锁仅作为本地候选验证状态保留，**未作为正式锁提交**。
