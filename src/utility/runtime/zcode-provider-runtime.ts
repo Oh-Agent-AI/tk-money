@@ -62,6 +62,52 @@ export function resolveZcodeModelSelection(
   }
 }
 
+
+/**
+ * 应用入口可选的 ZCode 默认模型配置（未配置时仍用 DEFAULT_CLI_ZCODE_MODEL_SELECTION）：
+ * - TK_MONEY_ZCODE_MODEL_SELECTION：JSON 对象 {providerId, modelId, reasoningLevel?} 或 "providerId/modelId"
+ *   （按最后一个 / 切分，可选后缀 "#reasoningLevel"）；
+ * - 或 TK_MONEY_ZCODE_PROVIDER_ID + TK_MONEY_ZCODE_MODEL_ID（可选 TK_MONEY_ZCODE_REASONING_LEVEL）。
+ */
+export function resolveZcodeModelSelectionFromEnv(env: NodeJS.ProcessEnv = process.env): ZcodeModelSelection | null {
+  const raw = env.TK_MONEY_ZCODE_MODEL_SELECTION?.trim()
+  if (raw) {
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        const providerId = typeof parsed.providerId === 'string' ? parsed.providerId.trim() : ''
+        const modelId = typeof parsed.modelId === 'string' ? parsed.modelId.trim() : ''
+        const reasoningLevel = typeof parsed.reasoningLevel === 'string' ? parsed.reasoningLevel.trim() : ''
+        if (providerId && modelId) {
+          return { providerId, modelId, ...(reasoningLevel ? { reasoningLevel } : {}) }
+        }
+      } catch {
+        return null
+      }
+      return null
+    }
+    const hash = raw.lastIndexOf('#')
+    const modelPart = hash > 0 ? raw.slice(0, hash) : raw
+    const reasoningLevel = hash > 0 ? raw.slice(hash + 1).trim() : ''
+    const slash = modelPart.lastIndexOf('/')
+    if (slash > 0 && slash < modelPart.length - 1) {
+      const providerId = modelPart.slice(0, slash).trim()
+      const modelId = modelPart.slice(slash + 1).trim()
+      if (providerId && modelId) {
+        return { providerId, modelId, ...(reasoningLevel ? { reasoningLevel } : {}) }
+      }
+    }
+    return null
+  }
+  const providerId = env.TK_MONEY_ZCODE_PROVIDER_ID?.trim() ?? ''
+  const modelId = env.TK_MONEY_ZCODE_MODEL_ID?.trim() ?? ''
+  const reasoningLevel = env.TK_MONEY_ZCODE_REASONING_LEVEL?.trim() ?? ''
+  if (providerId && modelId) {
+    return { providerId, modelId, ...(reasoningLevel ? { reasoningLevel } : {}) }
+  }
+  return null
+}
+
 export interface ZcodeProviderSpawnEnv {
   /** 传给子进程的额外环境变量（调用方与 process.env 合并后 spawn）。 */
   env: Record<string, string>

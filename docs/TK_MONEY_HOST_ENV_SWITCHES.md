@@ -21,6 +21,7 @@
 | 凭据落盘（默认关闭） | `ADE_ALLOW_INSECURE_SECRETS_FALLBACK` | 关闭（拒绝明文落盘） | `1` | 系统钥匙串加密不可用时，允许以 base64 明文回退保存密钥 | `src/main/secrets.ts:45` |
 | DSH Runtime 来源 | `TK_MONEY_DSH_SOURCE` | `auto`（空值按 auto） | `auto` / `bundled` / `external` | 选择 cli_dsh 使用内置还是本机外部 DSH | `src/utility/runtime/dsh-runtime.ts:474` |
 | DSH Runtime 来源 | `ADE_DSH_RUNTIME_DIR` | 按 resourcesPath / cwd 约定推断 | 目录路径 | 覆盖内置 DSH 暂存根目录的查找位置 | `src/utility/runtime/dsh-runtime.ts:160` |
+| ZCode 默认模型 | `TK_MONEY_ZCODE_MODEL_SELECTION` | 未配置（使用内置默认 `account:bigmodel-individual-coding-plan/GLM-5.4`） | JSON `{providerId, modelId, reasoningLevel?}` 或 `providerId/modelId[#reasoningLevel]`；也可用 `TK_MONEY_ZCODE_PROVIDER_ID` + `TK_MONEY_ZCODE_MODEL_ID`（可选 `TK_MONEY_ZCODE_REASONING_LEVEL`） | 覆盖宿主会话服务默认 ZCode 模型选择（`AgentSessionService.zcodeModelSelection`），写入每会话 Personal Provider Config 默认选择 | `src/utility/index.ts`、`src/utility/runtime/zcode-provider-runtime.ts` |
 | 数据与资源目录 | `ADE_DATA_DIR` | `<cwd>/.ade-data`（桌面应用内被主进程覆盖为用户数据目录） | 目录路径 | utility 运行时的数据根目录，SQLite 与内置 DSH 数据都放在其下 | `src/utility/index.ts:236` |
 | 数据与资源目录 | `ADE_DB_PATH` | `<dataDir>/ade.sqlite` | 文件路径 | 指定 SQLite 数据库文件位置 | `src/utility/index.ts:237` |
 | 数据与资源目录 | `ADE_SKILLS_DIR` | `<cwd>/skills`（桌面应用内被主进程覆盖为仓库 skills 目录） | 目录路径 | Skill 库目录；未设 `ADE_KNOWLEDGE_DIR` 时领域知识目录按其同级推导 | `src/utility/index.ts:238`、`src/utility/bot/manager-runtime.ts:305`、`src/utility/knowledge/domain-catalog.ts:24` |

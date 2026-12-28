@@ -555,6 +555,7 @@ export function renderManagerEventBatch(
             if (memberModelOverride) {
               lines.push(`   ↳ 成员模型覆盖：${memberModelOverride}（仅影响该成员；同引擎默认模型的新成员不继承该覆盖）`)
             }
+            lines.push('   ↳ 接续失败问询：delegate_member_work 必须沿用原 sourceMessageId 并带 retryOfTurnId=失败回合 turnId；缺少 retryOfTurnId 时原请求义务不会关闭。')
           }
         }
       }

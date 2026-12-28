@@ -184,6 +184,8 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       expect(batch).toContain('成员模型覆盖：gpt-nonexistent-tk-s9-test-999')
       expect(batch).toContain('failure.kind=model_unavailable')
       expect(batch).toContain('runtime=cli_kimi')
+      expect(batch).toContain('retryOfTurnId=失败回合 turnId')
+      expect(batch).toContain('原请求义务不会关闭')
       expect(batch).not.toContain('separateIdentity')
     } finally {
       store.close()

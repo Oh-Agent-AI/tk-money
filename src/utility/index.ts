@@ -1,3 +1,4 @@
+import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
@@ -360,9 +361,11 @@ export function createUtilityRuntime(options?: {
   // REL-04: 宿主生成并注入 ADE MCP 配置；ADE_DISABLE_ADE_MCP=1 为显式回退开关
   // （移除条件：真实 DSH 根/子代理与第二 Runtime 验收通过且无回归；责任人：发布负责人）。
   const agentInteractionPolicy = agentInteractionPolicyFromEnv()
+  const zcodeModelSelection = resolveZcodeModelSelectionFromEnv(process.env)
   const agentSessions = options?.createAgentSessions?.(store, dataDir) ?? new AgentSessionService(store, {
     dataDir,
     mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1',
+    ...(zcodeModelSelection ? { zcodeModelSelection } : {}),
     agentInteraction: {
       ...agentInteractionPolicy,
       processManagerOptions: productionSidecarOptions()
