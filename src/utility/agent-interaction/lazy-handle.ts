@@ -59,7 +59,7 @@ export class LazyAgentInteractionSessionHandle implements AgentSessionHandle {
   constructor(
     runtimeId: string,
     private readonly innerPromise: Promise<AgentInteractionSessionDriver>,
-    init: { structuredOutput: boolean; hostMcpConfigured: boolean }
+    init: { structuredOutput: boolean; hostMcpConfigured: boolean; acpUsageReportingSupported?: boolean }
   ) {
     this.hostMcpConfigured = init.hostMcpConfigured
     this.capabilities = { streams: true, structuredOutput: init.structuredOutput }
@@ -68,7 +68,8 @@ export class LazyAgentInteractionSessionHandle implements AgentSessionHandle {
       adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
       structuredOutput: init.structuredOutput,
       supportsTurnCancel: true,
-      hostMcpConfigured: init.hostMcpConfigured
+      hostMcpConfigured: init.hostMcpConfigured,
+      acpUsageReportingSupported: init.acpUsageReportingSupported
     })
     innerPromise.then((driver) => {
       this.inner = driver

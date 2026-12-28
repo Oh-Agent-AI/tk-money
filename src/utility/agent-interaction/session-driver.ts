@@ -43,6 +43,8 @@ export interface AgentInteractionSessionDriverOptions {
   mcpSessionId?: string
   hostMcpSettleTimeoutMs?: number
   expectedTools?: string[]
+  /** 锁定引擎 >= 0.6.6 时 ACP turn.completed 携带 usage（由宿主按 lock 版本传入） */
+  acpUsageReportingSupported?: boolean
   /** cli_dsh 专用：每次启动/恢复前向宿主安全配置读取白名单 DSH 凭据，经协议 dshCredentials 下发（不进全局 env） */
   resolveDshCredentials?: () => Promise<{ DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }>
   requireHostMcpReady?: boolean
@@ -93,12 +95,25 @@ function toHostMcpServers(server: AcpMcpHttpServer | null | undefined): Array<{ 
 
 const defaultHubByClient = new WeakMap<AgentInteractionClient, AgentInteractionSessionHub>()
 
+/** AIE >= 0.6.6 在 turn.completed.payload.usage 上报 ACP 回合用量；0.6.5 不上报（按锁定版本如实区分）。 */
+export function supportsAieAcpUsageReporting(version: string | null | undefined): boolean {
+  if (!version) return false
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim())
+  if (!m) return false
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3])
+  if (major !== 0) return true
+  return minor > 6 || (minor === 6 && patch >= 6)
+}
+
 export function aieSessionDriverCapabilitySnapshot(input: {
   runtimeId: string
   adapterVersion?: string
   structuredOutput: boolean
   supportsTurnCancel?: boolean
   hostMcpConfigured?: boolean
+  acpUsageReportingSupported?: boolean
 }): AgentCapabilitySnapshot {
   const isCodex = input.runtimeId === 'cli_codex'
   const supportsTurnCancel = input.supportsTurnCancel !== false
@@ -109,8 +124,8 @@ export function aieSessionDriverCapabilitySnapshot(input: {
     { key: 'events.stream', state: 'unverified' },
     { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: isCodex ? 'turn' : 'root_turn' },
     { key: 'cancel.descendants', state: isCodex ? 'unverified' : 'unsupported' },
-    // AIE 0.6.5 ACP 适配器不把 promptResult.usage / usage_update 上报为回合 usage 事件，用量不能声明可验证（费用保持未知）
-    { key: 'usage.turn', state: isCodex ? 'unverified' : 'unsupported' },
+    // AIE < 0.6.6 不上报 ACP 回合 usage 事件，标 unsupported（费用保持未知）；>= 0.6.6 上报后标 unverified 由宿主验证晋升
+    { key: 'usage.turn', state: isCodex || input.acpUsageReportingSupported ? 'unverified' : 'unsupported' },
     { key: 'usage.tree', state: 'unsupported' },
     { key: 'usage.cost', state: 'unsupported' },
     { key: 'mcp.stdio', state: 'unsupported' },
@@ -264,7 +279,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       adapterVersion: opts.adapterVersion,
       structuredOutput: this.capabilities.structuredOutput,
       supportsTurnCancel: this.supportsTurnCancel,
-      hostMcpConfigured: Boolean(mcpServers && mcpServers.length > 0)
+      hostMcpConfigured: Boolean(mcpServers && mcpServers.length > 0),
+      acpUsageReportingSupported: this.opts.acpUsageReportingSupported
     })
     this.approvalBridge = new AgentInteractionApprovalBridge({
       decide: async (req) => {

@@ -56,6 +56,8 @@ import {
   type AgentInteractionServiceBackendOptions
 } from '../agent-interaction/lazy-handle'
 import { buildDefaultAieAcpLaunches } from '../agent-interaction/acp-launch'
+import { supportsAieAcpUsageReporting } from '../agent-interaction/session-driver'
+import { loadAgentInteractionLock } from '../agent-interaction/process-manager'
 import { resolveSessionBackendChoice } from '../agent-interaction/backend-selector'
 import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { resolveCliCommand } from '../runtime/cli-detector'
@@ -3530,6 +3532,23 @@ export class AgentSessionService {
     return host
   }
 
+  private cachedAieAcpUsageSupported: boolean | null = null
+
+  private aieAcpUsageReportingSupported(): boolean {
+    if (this.cachedAieAcpUsageSupported !== null) return this.cachedAieAcpUsageSupported
+    const explicitLock = this.options.agentInteraction?.processManagerOptions?.lock
+    if (explicitLock?.coreVersion) {
+      this.cachedAieAcpUsageSupported = supportsAieAcpUsageReporting(explicitLock.coreVersion)
+      return this.cachedAieAcpUsageSupported
+    }
+    try {
+      this.cachedAieAcpUsageSupported = supportsAieAcpUsageReporting(loadAgentInteractionLock().coreVersion)
+    } catch {
+      this.cachedAieAcpUsageSupported = false
+    }
+    return this.cachedAieAcpUsageSupported
+  }
+
   private buildAgentInteractionHandle(
     input: { runtimeId: SessionDriverRuntime; mcpSessionId: string; workDir: string; logPath: string },
     driverOptions: Record<string, unknown>
@@ -3569,13 +3588,15 @@ export class AgentSessionService {
       structuredOutput: isCodex,
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
       onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined,
-      ...(input.runtimeId === 'cli_dsh' ? { resolveDshCredentials: () => resolveDshProvisionedCredentials() } : {})
+      ...(input.runtimeId === 'cli_dsh' ? { resolveDshCredentials: () => resolveDshProvisionedCredentials() } : {}),
+      acpUsageReportingSupported: this.aieAcpUsageReportingSupported()
     }))
     // 防止句柄在 start 前被丢弃时产生 unhandled rejection；driver.start 内仍原样抛给调用方
     hostPromise.catch(() => undefined)
     return new LazyAgentInteractionSessionHandle(input.runtimeId, hostPromise, {
       structuredOutput: isCodex,
-      hostMcpConfigured
+      hostMcpConfigured,
+      acpUsageReportingSupported: this.aieAcpUsageReportingSupported()
     })
   }
 

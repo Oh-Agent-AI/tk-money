@@ -460,3 +460,22 @@ describe('AIE driver H5 / SPEC 4.3 resource-hold and exit handling', () => {
     driver.close()
   })
 })
+
+describe('AIE ACP usage passport follows locked engine version', () => {
+  it('supportsAieAcpUsageReporting matches only >= 0.6.6 and valid semver', async () => {
+    const { supportsAieAcpUsageReporting: check } = await import('../agent-interaction/session-driver')
+    expect(check('0.6.5')).toBe(false)
+    expect(check('0.6.6')).toBe(true)
+    expect(check('0.6.10')).toBe(true)
+    expect(check('0.7.0')).toBe(true)
+    expect(check('1.0.0')).toBe(true)
+    expect(check('not-a-version')).toBe(false)
+    expect(check(undefined)).toBe(false)
+  })
+
+  it('marks ACP usage.turn unsupported by default and unverified when engine >= 0.6.6', async () => {
+    const { aieSessionDriverCapabilitySnapshot: snap } = await import('../agent-interaction/session-driver')
+    expect(resolveAgentCapability(snap({ runtimeId: 'cli_dsh', structuredOutput: false }), 'usage.turn').state).toBe('unsupported')
+    expect(resolveAgentCapability(snap({ runtimeId: 'cli_dsh', structuredOutput: false, acpUsageReportingSupported: true }), 'usage.turn').state).toBe('unverified')
+  })
+})
