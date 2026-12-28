@@ -414,3 +414,49 @@ it('does not report exit to an existing waiter on a requested-only close receipt
   expect((await driver.closeSession()).confirmed).toBe(false)
   expect(await exit).toBe(false)
 })
+
+describe('AIE driver H5 / SPEC 4.3 resource-hold and exit handling', () => {
+  it('maps process_exited receipt to confirmed=false and keeps resources held (root exit only)', async () => {
+    const { mustHoldResourcesForRunStop, classifyAgentRunStop } = await import('../agent-session/stop-result')
+    const fake = createFakeClient()
+    fake.client.processStop = async () => ({
+      state: 'process_exited', openToolCalls: [], lastConfirmedTurnId: null, lastConfirmedTurnStatus: null
+    }) as never
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_dsh' }))
+    await driver.start()
+    const res = await driver.stopOwnedProcess()
+    expect(res.confirmed).toBe(false)
+    expect(res.processExited).toBe(true)
+    expect(res.descendants).toBe('not_verified')
+    expect(classifyAgentRunStop(res)).toBe('unconfirmed')
+    expect(mustHoldResourcesForRunStop(res)).toBe(true)
+    expect(await driver.waitForExitConfirmed(500)).toBe(true)
+  })
+
+  it('handles non-durable engine.exited arriving through handleLiveEvent', async () => {
+    const fake = createFakeClient()
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_kimi' }))
+    await driver.start()
+    driver.handleLiveEvent({
+      kind: 'engine.exited',
+      payload: { failureKind: 'result_unknown' },
+      sessionId: 'ps1',
+      generation: 'g1'
+    } as never)
+    expect(driver.isClosed).toBe(true)
+    expect(await driver.waitForExitConfirmed(500)).toBe(true)
+  })
+
+  it('explicit ephemeral sessionPersistence never calls session/recover for ACP even with resumeSessionId', async () => {
+    const fake = createFakeClient()
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, {
+      runtimeId: 'cli_dsh',
+      resumeSessionId: 'native-ephemeral-stale',
+      sessionPersistence: 'ephemeral'
+    }))
+    await driver.start()
+    expect(fake.recoverSession).not.toHaveBeenCalled()
+    expect(fake.openSession).toHaveBeenCalledTimes(1)
+    driver.close()
+  })
+})

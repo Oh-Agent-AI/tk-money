@@ -164,6 +164,7 @@ describe('AIE-03.1 cli_dsh dshCredentials 协议下发', () => {
       workDir: dir,
       runtimeId: 'cli_dsh',
       resumeSessionId: 'native-prev-1',
+      sessionPersistence: 'persistent',
       resolveDshCredentials: async () => ({ DEEPSEEK_API_KEY: 'sk-resume-key' })
     })
     await driver.start()
@@ -243,7 +244,8 @@ describe('AIE-03.1 真实内置 DSH 0.3.0-rc.3 + 锁定 AIE sidecar 对照（零
         expect(resolveAgentCapability(aieCap, key).state).toBe(resolveAgentCapability(legacyCap, key).state)
       }
       expect(resolveAgentCapability(aieCap, 'cancel.turn').state).toBe('unverified')
-      expect(resolveAgentCapability(aieCap, 'usage.turn').state).toBe('unverified')
+      // AIE 0.6.5 ACP 不上报 usage 事件：用量能力声明 unsupported，费用保持未知不记 0
+      expect(resolveAgentCapability(aieCap, 'usage.turn').state).toBe('unsupported')
 
       try {
         for (const mcpEnabled of [false, true]) {

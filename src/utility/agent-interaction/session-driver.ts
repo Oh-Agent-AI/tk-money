@@ -106,13 +106,15 @@ export function aieSessionDriverCapabilitySnapshot(input: {
     { key: 'native_session', state: 'unverified' },
     { key: 'session.resume', state: 'unverified' },
     { key: 'events.stream', state: 'unverified' },
-    { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: 'turn' },
+    { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: isCodex ? 'turn' : 'root_turn' },
     { key: 'cancel.descendants', state: isCodex ? 'unverified' : 'unsupported' },
-    { key: 'usage.turn', state: 'unverified' },
+    // AIE 0.6.5 ACP 适配器不把 promptResult.usage / usage_update 上报为回合 usage 事件，用量不能声明可验证（费用保持未知）
+    { key: 'usage.turn', state: isCodex ? 'unverified' : 'unsupported' },
     { key: 'usage.tree', state: 'unsupported' },
     { key: 'usage.cost', state: 'unsupported' },
     { key: 'mcp.stdio', state: 'unsupported' },
-    { key: 'mcp.http', state: input.hostMcpConfigured ? 'unverified' : 'unsupported' },
+    // mcp.http 是 ACP session 通道协议能力；未配置仅表示本次会话未挂，运行态由 hostMcpStatus=null 表达
+    { key: 'mcp.http', state: !isCodex || input.hostMcpConfigured ? 'unverified' : 'unsupported' },
     { key: 'tools.workspace', state: 'unverified' },
     { key: 'attachments.image', state: 'unsupported' }
   ]
@@ -128,7 +130,8 @@ function mapReceiptToStopResult(receipt: AgentInteractionStopReceipt, scope: 'se
     return stopResult({ outcome: 'stopped', scope, confirmed: true, mechanism: 'process_tree', descendants: 'released', processExited: true, detail: 'tree_cleared verified by sidecar' })
   }
   if (receipt.state === 'process_exited') {
-    return stopResult({ outcome: 'stopped', scope, confirmed: true, mechanism: 'process_tree', descendants: 'not_verified', processExited: true, detail: 'process_exited reported; descendants not verified' })
+    // SPEC 4.3 / H5：process_exited 只证明根进程退出，后代未核实；不得据此确认整树停止或释放资源
+    return stopResult({ outcome: 'stopped', scope, confirmed: false, mechanism: 'process_tree', descendants: 'not_verified', processExited: true, detail: 'process_exited reported; descendants not verified (resource hold)' })
   }
   if (receipt.state === 'turn_ended') {
     return stopResult({ outcome: 'cancelled', scope: 'root_turn', confirmed: false, mechanism: 'turn_cancel', descendants: 'not_verified', processExited: false, detail: 'turn_ended only; process tree not verified' })
@@ -344,7 +347,9 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         ? await this.opts.resolveDshCredentials()
         : undefined
       const credentialParams = dshCredentials ? { dshCredentials } : {}
-      if (this.opts.resumeSessionId) {
+      // 显式 ephemeral 会话不续接旧原生线程（与 legacy DshAcpSession 一致；Codex 维持原行为）
+      const allowNativeResume = this.opts.resumeSessionId && (this.opts.runtimeId === 'cli_codex' || this.opts.sessionPersistence !== 'ephemeral')
+      if (allowNativeResume) {
         const recover = await this.opts.client.recoverSession({
           ...credentialParams,
           sessionId: this.protocolSessionId,
@@ -548,6 +553,11 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
   }
 
   handleLiveEvent(event: AgentInteractionEvent): void {
+    // AIE 0.6.5 对空闲崩溃发送 durable=false 的 engine.exited，live 分支同样必须结算退出事实
+    if (event.kind === 'engine.exited') {
+      this.handleEngineExited(event)
+      return
+    }
     if (event.kind === 'mcp.status') {
       const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {}
       const st = payload.status
@@ -613,21 +623,25 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     }
   }
 
+  private handleEngineExited(event: AgentInteractionEvent): void {
+    this.engineExited = true
+    this.closedFlag = true
+    this.approvalBridge.clearSessionContext(this.protocolSessionId)
+    this.hub.unregister(this)
+    this.notifyExitWaiters()
+    const active = this.currentPrompt()
+    if (active && !active.settled) {
+      active.settled = true
+      this.activePrompt = null
+      const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+      const kind = asFailureKind(payload.failureKind) ?? 'result_unknown'
+      active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'engine exited with unconfirmed turn outcome', kind, false))
+    }
+  }
+
   handleDurableEvent(event: AgentInteractionEvent): void {
     if (event.kind === 'engine.exited') {
-      this.engineExited = true
-      this.closedFlag = true
-      this.approvalBridge.clearSessionContext(this.protocolSessionId)
-      this.hub.unregister(this)
-      this.notifyExitWaiters()
-      const active = this.currentPrompt()
-      if (active && !active.settled) {
-        active.settled = true
-        this.activePrompt = null
-        const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
-        const kind = asFailureKind(payload.failureKind) ?? 'result_unknown'
-        active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'engine exited with unconfirmed turn outcome', kind, false))
-      }
+      this.handleEngineExited(event)
       return
     }
 
