@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { AdeStore } from '../src/utility/db/store'
 import { AgentSessionService } from '../src/utility/agent-session/service'
+import { setTeamWorkMemoryEnabled } from '../src/utility/db/team-contexts'
+import { ensureSessionAdapterVerified } from '../src/utility/agent-session/session-adapter-verification'
 
 const tempDirs: string[] = []
 
@@ -44,4 +46,56 @@ describe('AIE 0.7.0 ZCode 真机最小验收（本机 zcode app-server）', () =
       store.close()
     }
   }, 150_000)
+
+  it('真机持久会话跨进程续接保留记忆，活动回合可取消', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aie-zcode-resume-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'business.sqlite')
+    const workDir = join(dir, 'work')
+    mkdirSync(workDir, { recursive: true })
+    const modelSelection = { providerId: 'deepseek', modelId: 'deepseek-flash', reasoningLevel: 'max' }
+    const options = { dataDir: dir, mcpEnabled: false, zcodeModelSelection: modelSelection } as const
+
+    const store1 = new AdeStore(dbPath, dir)
+    const service1 = new AgentSessionService(store1, options)
+    let projectId = ''
+    try {
+      projectId = store1.createProject({ name: 'ZCode 持久会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0]).id
+      store1.updateAppSettings({ agentAutoName: false })
+      setTeamWorkMemoryEnabled(store1, projectId, true)
+      const verified = await ensureSessionAdapterVerified({ service: service1, store: store1, runtimeId: 'cli_zcode' })
+      expect(verified.status).toBe('verified')
+      expect(service1.resolveSessionPersistence({ projectId, runtimeId: 'cli_zcode', purpose: 'interactive' })).toBe('persistent')
+      const opened = await service1.open({ projectId, agentRole: 'coordinator', runtimeId: 'cli_zcode', surface: 'bot' })
+      expect(opened.nativeSessionId).toMatch(/^sess_/)
+      const first = await service1.send(opened.id, '记住代号 ZX-77，然后只回复 OK 两个字母。')
+      console.log('[AIE-ZCODE-PERSIST-FIRST]', JSON.stringify({ native: opened.nativeSessionId, text: first.text.slice(0, 80) }))
+      expect(first.text.trim().length).toBeGreaterThan(0)
+    } finally {
+      await service1.closeAllAndWait(10_000)
+      store1.close()
+    }
+
+    const store2 = new AdeStore(dbPath, dir)
+    const service2 = new AgentSessionService(store2, options)
+    try {
+      const resumed = await service2.open({ projectId, agentRole: 'coordinator', runtimeId: 'cli_zcode', surface: 'bot' })
+      console.log('[AIE-ZCODE-PERSIST-RESUME]', JSON.stringify({ id: resumed.id, native: resumed.nativeSessionId }))
+      const recall = await service2.send(resumed.id, '刚才让你记住的代号是什么？只回答代号。')
+      console.log('[AIE-ZCODE-PERSIST-RECALL]', JSON.stringify({ text: recall.text.slice(0, 120), stopReason: recall.stopReason }))
+      expect(recall.text).toContain('ZX-77')
+
+      const sending = service2.send(resumed.id, '请从 1 数到 500，每个数字单独一行，不要省略任何数字。', { timeoutMs: 60_000 })
+      await new Promise((resolve) => setTimeout(resolve, 1_500))
+      expect(service2.cancelTurn(resumed.id)).toBe(true)
+      const cancelled = await sending
+      console.log('[AIE-ZCODE-CANCEL]', JSON.stringify({ stopReason: cancelled.stopReason, textLen: cancelled.text.length }))
+      expect(cancelled.stopReason).toBe('cancelled')
+      const after = await service2.send(resumed.id, '只回复 OK 两个字母。')
+      expect(after.text.trim().length).toBeGreaterThan(0)
+    } finally {
+      await service2.closeAllAndWait(10_000)
+      store2.close()
+    }
+  }, 180_000)
 })

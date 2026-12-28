@@ -6,13 +6,13 @@
   "coreVersion": "0.7.0",
   "adapterVersion": "0.7.0",
   "repository": "https://github.com/Oh-Agent-AI/agent-interaction-engine",
-  "sourceCommit": "f5fcadb89074ad7c031ed6ab557e9fd1588758e3",
+  "sourceCommit": "8294084c15e3018bfe1bad5735d735d35516c135",
   "entryFile": "agent-interaction-ts-0.7.0.cjs",
   "schemaFile": "protocol-v1.schema.json",
   "artifacts": {
     "agent-interaction-ts-0.7.0.cjs": {
-      "sha256": "42e9845436edd180610a45794d5a253dbb8a9c0cc6e0867bd70b3100613118eb",
-      "sizeBytes": 1135597,
+      "sha256": "18debbab458410e129f1fbb7dd4482788d12a4a6014005968014b5c96fb306c8",
+      "sizeBytes": 1135749,
       "mode": "0755"
     },
     "protocol-v1.schema.json": {
