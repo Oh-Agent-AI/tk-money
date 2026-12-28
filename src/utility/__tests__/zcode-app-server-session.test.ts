@@ -33,6 +33,12 @@ function record(message) {
 function send(message) { process.stdout.write(JSON.stringify(message) + '\\n'); }
 function handle(message) {
   record(message);
+  if (message.method === 'session/create' && process.env.ENV_CAPTURE_FILE) {
+    fs.appendFileSync(process.env.ENV_CAPTURE_FILE, JSON.stringify({
+      builtin: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? null,
+      personal: process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? null
+    }) + '\\n');
+  }
   if (message.method === 'session/create') {
     createCount += 1;
     send({ id: 'server-pref', method: 'session/requestRuntimePreferences', params: { sessionId: 'sess-fake' } });
@@ -361,7 +367,7 @@ describe('ZCodeAppServerSession', () => {
 describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () => {
   it('createSessionDriver / sessionAdapterVersion 与 cli_zcode descriptor 同源', async () => {
     const { createSessionDriver, sessionAdapterVersion, sessionDriverSupportsAdeMcp } = await import('../agent-session/driver-factory')
-    const { isSessionDriverRuntime, isResumableCliRuntime } = await import('../../shared/runtime-descriptors')
+    const { isSessionDriverRuntime } = await import('../../shared/runtime-descriptors')
     const dir = tempDir()
     const driver = createSessionDriver('cli_zcode', { workDir: dir, logPath: join(dir, 'factory.log') })
     try {
@@ -370,7 +376,6 @@ describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () =>
       expect(driver.capabilityPassport?.adapterVersion).toBe(sessionAdapterVersion('cli_zcode'))
       expect(sessionDriverSupportsAdeMcp('cli_zcode')).toBe(false)
       expect(isSessionDriverRuntime('cli_zcode')).toBe(true)
-      expect(isResumableCliRuntime('cli_zcode')).toBe(false)
     } finally {
       driver.close()
       await driver.waitForExit(2_000)
@@ -428,4 +433,114 @@ describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () =>
       store.close()
     }
   }, 20_000)
+})
+
+describe('ZCodeAppServerSession Provider 环境、模型、关闭与参数校验（承接 AIE-02 旧用例）', () => {
+  it('injects providerEnvOverride into spawned app-server env and defaults to desktop model selection', async () => {
+    const dir = tempDir()
+    const captureFile = join(dir, 'rpc.jsonl')
+    const envCaptureFile = join(dir, 'env.jsonl')
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+      env: { CAPTURE_FILE: captureFile, ENV_CAPTURE_FILE: envCaptureFile },
+      providerEnvOverride: {
+        env: {
+          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/fake/builtin/zcode-builtin.json',
+          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: '/fake/state/zcode-provider-config.json'
+        },
+        personalProviderConfigPath: '/fake/state/zcode-provider-config.json'
+      }
+    })))
+    expect(session.modelSelection).toEqual({
+      providerId: 'account:bigmodel-individual-coding-plan',
+      modelId: 'GLM-5.4',
+      reasoningLevel: 'max'
+    })
+    const started = await session.start()
+    expect(started.modelUsed).toBe('GLM-5.4')
+    const envRecord = JSON.parse(readFileSync(envCaptureFile, 'utf-8').trim().split('\n')[0]!)
+    expect(envRecord).toEqual({
+      builtin: '/fake/builtin/zcode-builtin.json',
+      personal: '/fake/state/zcode-provider-config.json'
+    })
+    const calls = readFileSync(captureFile, 'utf-8').trim().split('\n').map((line) => JSON.parse(line))
+    const createCall = calls.find((c) => c.method === 'session/create')
+    expect(createCall?.params.model).toMatchObject({
+      providerId: 'account:bigmodel-individual-coding-plan',
+      modelId: 'GLM-5.4'
+    })
+    const thoughtCall = calls.find((c) => c.method === 'session/setThoughtLevel')
+    expect(thoughtCall?.params.thoughtLevel).toBe('max')
+    const log = readFileSync(join(dir, 'session.log'), 'utf-8')
+    expect(log).toContain('providerEnv=/fake/state/zcode-provider-config.json')
+  })
+
+  it('passes a host-configured modelSelection into session/create and session.modelSelection', async () => {
+    const dir = tempDir()
+    const captureFile = join(dir, 'rpc.jsonl')
+    const modelSelection = { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.3' }
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+      modelSelection,
+      env: { CAPTURE_FILE: captureFile }
+    })))
+    expect(session.modelSelection).toEqual(modelSelection)
+    await session.start()
+    const calls = readFileSync(captureFile, 'utf-8').trim().split('\n').map((line) => JSON.parse(line))
+    const createCall = calls.find((c) => c.method === 'session/create')
+    expect(createCall?.params.model).toEqual({
+      providerId: 'account:bigmodel-individual-coding-plan',
+      modelId: 'GLM-5.3'
+    })
+  })
+
+  it('resolves real provider env from environment and merges user rules into written personal config', async () => {
+    const dir = tempDir()
+    const captureFile = join(dir, 'rpc.jsonl')
+    const envCaptureFile = join(dir, 'env.jsonl')
+    const fakeBuiltin = join(dir, 'fake-builtin.json')
+    writeFileSync(fakeBuiltin, '{"schemaVersion":1}', 'utf-8')
+    const userConfigPath = join(dir, 'user-provider-config.json')
+    writeFileSync(
+      userConfigPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        config: { providerConfigRules: { providerRules: [{ providerId: 'user-rule' }] } }
+      }),
+      'utf-8'
+    )
+    const prevBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+    const prevPersonal = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+    process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = fakeBuiltin
+    process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = userConfigPath
+    let session: ZCodeAppServerSession | undefined
+    try {
+      session = trackSession(new ZCodeAppServerSession({
+        ...options(dir, writeFakeAppServer(dir), { env: { CAPTURE_FILE: captureFile, ENV_CAPTURE_FILE: envCaptureFile } }),
+        providerEnvOverride: undefined
+      }))
+      await session.start()
+    } finally {
+      if (prevBuiltin === undefined) delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+      else process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = prevBuiltin
+      if (prevPersonal === undefined) delete process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+      else process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = prevPersonal
+    }
+    const envRecord = JSON.parse(readFileSync(envCaptureFile, 'utf-8').trim().split('\n')[0]!)
+    expect(envRecord.builtin).toBe(fakeBuiltin)
+    expect(envRecord.personal).toBe(join(dir, 'zcode-provider-config.json'))
+    const written = JSON.parse(readFileSync(envRecord.personal, 'utf-8'))
+    expect(written.config.defaultModelSelection.modelId).toBe('GLM-5.4')
+    expect(written.config.providerConfigRules.providerRules).toEqual([{ providerId: 'user-rule' }])
+  })
+
+  it('rejects empty prompts, rejects prompts after close, and settles waitForExit after close', async () => {
+    const dir = tempDir()
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))
+    await session.start()
+    await expect(session.prompt('   ')).rejects.toThrow(/消息内容不能为空/)
+    session.close()
+    expect(session.isClosed).toBe(true)
+    await expect(session.prompt('after close')).rejects.toThrow(/already closed/)
+    await session.waitForExit(3_000)
+    expect(await session.waitForExitConfirmed(3_000)).toBe(true)
+  })
 })

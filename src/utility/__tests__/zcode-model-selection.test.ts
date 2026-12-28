@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentSessionHandle } from '../agent-session/session-handle'
-import type { CliResumeSessionOptions } from '../agent-session/cli-resume-session'
+import type { ZCodeAppServerSessionOptions } from '../agent-session/zcode-app-server-session'
 import { AgentSessionService } from '../agent-session/service'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam } from '../db/team-collaboration'
@@ -36,17 +36,18 @@ describe('ZCode 会话模型覆盖传递', () => {
     }).memberId
     store.db.prepare("UPDATE team_member_runtime_prefs SET model_override = 'GLM-5.3' WHERE member_id = ?").run(memberId)
 
-    const seen: CliResumeSessionOptions[] = []
+    const seen: ZCodeAppServerSessionOptions[] = []
     const service = new AgentSessionService(store, {
       dataDir: dir,
       mcpEnabled: false,
-      createCliSession: (options) => {
-        seen.push(options)
+      createSession: (options) => {
+        const zOptions = options as unknown as ZCodeAppServerSessionOptions
+        seen.push(zOptions)
         return {
           capabilities: { streams: true, structuredOutput: false },
           sessionId: 'native-zcode',
           isClosed: false,
-          async start() { return { sessionId: 'native-zcode', modelUsed: options.modelSelection?.modelId ?? null } },
+          async start() { return { sessionId: 'native-zcode', modelUsed: zOptions.modelSelection?.modelId ?? null } },
           async prompt() { return { stopReason: 'end_turn', text: 'ok' } },
           close() {},
           async waitForExit() {}

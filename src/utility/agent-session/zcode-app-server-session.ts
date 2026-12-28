@@ -18,7 +18,8 @@ import {
   buildZcodeProviderSpawnEnv,
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
   resolveZcodeModelSelection,
-  type ZcodeModelSelection
+  type ZcodeModelSelection,
+  type ZcodeProviderSpawnEnv
 } from '../runtime/zcode-provider-runtime'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
 import {
@@ -32,7 +33,6 @@ import type {
   AgentSessionCapabilities,
   SessionPersistenceMode
 } from './session-handle'
-import type { CliResumeSessionOptions } from './cli-resume-session'
 import type { DshPermissionDecision, DshPermissionRequest } from './driver-events'
 import {
   createStopTimeoutError,
@@ -49,7 +49,21 @@ export const ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION = 'zcode-app-server-sessio
 
 type JsonRecord = Record<string, unknown>
 
-export interface ZCodeAppServerSessionOptions extends CliResumeSessionOptions {
+export interface ZCodeAppServerSessionOptions {
+  runtimeId: 'cli_zcode'
+  workDir: string
+  /** 已落库的原生会话 id（zcode sess_...）；persistent 模式优先 session/resume */
+  resumeSessionId?: string | null
+  /** 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral */
+  sessionPersistence?: SessionPersistenceMode
+  logPath: string
+  onEvent?: (event: DshSessionEvent) => void
+  /** 宿主可配置的模型选择（写入 ZCode Personal Provider Config 并经 session/setModel 下发） */
+  modelSelection?: ZcodeModelSelection
+  /** 测试注入：跳过 resolveCliCommand */
+  commandOverride?: ResolvedCommand
+  /** 测试注入：null = 显式不注入 Provider 环境；undefined = 真实解析 */
+  providerEnvOverride?: ZcodeProviderSpawnEnv | null
   modelOverride?: string | null
   effort?: string | null
   onPermission?: (
@@ -299,7 +313,7 @@ export class ZCodeAppServerSession {
     this.reader.on('line', (line) => this.handleLine(line))
     safeAppendLog(
       this.opts.logPath,
-      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} transport=app-server exec=${resolved.executable} model=${modelSelectionLabel(this.modelSelection)}\n`
+      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} transport=app-server exec=${resolved.executable} model=${modelSelectionLabel(this.modelSelection)} providerEnv=${providerEnv?.personalProviderConfigPath ?? 'none'}\n`
     )
 
     try {

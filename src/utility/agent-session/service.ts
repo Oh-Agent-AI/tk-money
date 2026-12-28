@@ -38,7 +38,6 @@ import {
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
-import type { CliResumeSessionOptions } from './cli-resume-session'
 import {
   createSessionDriver,
   isSessionDriverRuntime,
@@ -183,15 +182,12 @@ export interface AgentSessionServiceOptions {
   autoNameTimeoutMs?: number
   /** 测试注入（常驻驱动：ACP、Codex app-server 与 ZCode app-server 都从这里过） */
   createSession?: (options: SessionDriverOptions) => AgentSessionHandle
-  /** 兼容注入：cli_zcode 且提供时优先于 createSession（生产默认走 createSessionDriver 的 ZCodeAppServerSession） */
-  createCliSession?: (options: CliResumeSessionOptions) => AgentSessionHandle
   /**
-   * cli_zcode（ZCode app-server 常驻会话）的宿主模型选择：写入 ZCode Personal Provider Config 的
-   * defaultModelSelection（ZCode 自己支持的环境变量机制，CLI 没有 --model 参数）。
-   * 不配置时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION（桌面版当前在用的账号模型）。
+   * cli_zcode（ZCode app-server 常驻会话）的宿主默认模型选择：写入 ZCode Personal Provider Config
+   * 的 defaultModelSelection 并经会话模型参数下发。不配置时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION。
    * 指纹含它：换模型即视为配置变化，验证记录按新指纹重新探测。
    */
-  cliResumeModelSelection?: ZcodeModelSelection
+  zcodeModelSelection?: ZcodeModelSelection
   /** 时间来源：合并落库与 status 时间戳用；测试可注入虚拟时钟 */
   now?: () => number
   /**
@@ -3377,10 +3373,7 @@ export class AgentSessionService {
       onPermission: input.onPermission
     }
     const create = (options: SessionDriverOptions): AgentSessionHandle => {
-      if (input.runtimeId === 'cli_zcode' && this.options.createCliSession) {
-        return this.options.createCliSession(options as unknown as CliResumeSessionOptions)
-      }
-      // 测试注入 createSession 优先级最高；生产未注入时才按 backend 策略选择 sidecar 或 legacy
+      // 测试注入 createSession 优先级最高；生产按 backend 策略选择 AIE sidecar 或常驻驱动
       if (this.options.createSession) {
         return this.options.createSession(options)
       }
@@ -3400,7 +3393,7 @@ export class AgentSessionService {
         ...base,
         runtimeId: 'cli_zcode',
         modelSelection: resolveZcodeModelSelection(
-          this.cliResumeModelSelection(),
+          this.zcodeDefaultModelSelection(),
           input.modelOverride,
           input.effort
         )
@@ -3640,7 +3633,7 @@ export class AgentSessionService {
               : null,
           ...(backend === 'agent-interaction-ts' ? { backend } : {}),
           ...(runtimeId === 'cli_zcode'
-            ? { cliResume: { kind: 'cli-resume-handshake/v1', modelSelection: this.cliResumeModelSelection() } }
+            ? { cliResume: { kind: 'cli-resume-handshake/v1', modelSelection: this.zcodeDefaultModelSelection() } }
             : {})
         })
       }
@@ -3649,8 +3642,8 @@ export class AgentSessionService {
   }
 
   /** 生效的 cli_zcode 模型选择：宿主配置优先，否则用桌面版当前模型的默认值。 */
-  private cliResumeModelSelection(): ZcodeModelSelection {
-    return this.options.cliResumeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
+  private zcodeDefaultModelSelection(): ZcodeModelSelection {
+    return this.options.zcodeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
   }
 
   /**

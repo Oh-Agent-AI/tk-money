@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
   AGENT_SESSION_RUNTIMES,
-  CLI_RESUME_RUNTIMES,
-  isResumableCliRuntime,
   isSessionCapableRuntime,
   isSessionDriverRuntime,
   NATIVE_SESSION_RUNTIME_IDS,
@@ -52,7 +50,6 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
       'cli_kimi',
       'cli_zcode'
     ])
-    expect([...CLI_RESUME_RUNTIMES]).toEqual([])
     expect([...AGENT_SESSION_RUNTIMES]).toEqual([
       'cli_dsh',
       'cli_mcode',
@@ -69,9 +66,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
       'cli_kimi',
       'cli_zcode'
     ])
-    expect((CLI_RESUME_RUNTIMES as readonly string[]).includes('cli_mcode')).toBe(false)
-    expect((CLI_RESUME_RUNTIMES as readonly string[]).includes('cli_agy')).toBe(false)
-    expect((CLI_RESUME_RUNTIMES as readonly string[]).includes('cli_zcode')).toBe(false)
+    expect(AGENT_SESSION_RUNTIMES).toEqual(SESSION_DRIVER_RUNTIMES)
   })
 
   it('keeps topology predicates structural and fail closed for unknown ids', () => {
@@ -81,7 +76,6 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
     expect(isSessionDriverRuntime('cli_agy')).toBe(true)
     expect(isSessionDriverRuntime('cli_kimi')).toBe(true)
     expect(isSessionDriverRuntime('cli_zcode')).toBe(true)
-    expect(isResumableCliRuntime('cli_zcode')).toBe(false)
     expect(RUNTIME_DESCRIPTORS.cli_zcode.driverKind).toBe('zcode_app_server')
     expect(isSessionCapableRuntime('cli_zcode')).toBe(true)
     expect(isSessionCapableRuntime('cli_agy')).toBe(true)

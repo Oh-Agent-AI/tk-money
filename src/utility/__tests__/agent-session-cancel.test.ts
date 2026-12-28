@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import { createAgentDriverCapabilitySnapshot } from '../../shared/agent-capabilities'
@@ -8,7 +9,6 @@ import type { AgentSessionEventRecord, AgentSessionStatusRecord } from '../../sh
 import { genericDocumentExecution } from '../../shared/execution'
 import { IPC_CHANNELS } from '../../shared/ipc'
 import type { AgentStopResult } from '../agent-session/stop-result'
-import { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
 import {
@@ -23,7 +23,14 @@ import type {
 import { AdeStore } from '../db/store'
 import { createUtilityRuntime } from '../index'
 import { DshAcpSession } from '../runtime/dsh-acp-client'
-import { createAbortError } from '../runtime/run-controller'
+import {
+  captureProcessTreeAsync,
+  createAbortError,
+  isProcessTreeExited,
+  killProcessTree,
+  waitForProcessTreeExit,
+  type ProcessTreeSnapshot
+} from '../runtime/run-controller'
 
 const tempDirs: string[] = []
 const cleanups: Array<() => void> = []
@@ -186,7 +193,7 @@ interface Fixture {
 function setup(
   behavior: FakeBehavior = {},
   options: {
-    createCliSession?: AgentSessionServiceOptions['createCliSession']
+    createSession?: AgentSessionServiceOptions['createSession']
     /** 空闲回收用例注入更短的空闲时限（默认 30 分钟，测试里等不到） */
     idleTimeoutMs?: number
   } = {}
@@ -199,12 +206,11 @@ function setup(
   const events: AgentSessionEventRecord[] = []
   const service = new AgentSessionService(store, {
     dataDir: dir,
-    createSession: (driverOptions) => {
+    createSession: options.createSession ?? ((driverOptions) => {
       const driver = new FakeDriver(driverOptions, behavior, drivers.length)
       drivers.push(driver)
       return driver
-    },
-    ...(options.createCliSession ? { createCliSession: options.createCliSession } : {}),
+    }),
     ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {})
   })
   service.onEvent((record) => events.push(record))
@@ -573,51 +579,48 @@ describe('AgentSessionService.cancelTurn', () => {
     expect(answer?.payload).toMatchObject({ optionId: null })
   })
 
-  it('returns false for the zcode CliResume driver (no cancel support), does not abort its signal, and lets the turn finish normally', async () => {
-    const dir = makeTempDir('agent-session-cancel-zcode-')
-    const script = join(dir, 'zcode.mjs')
-    writeFileSync(
-      script,
-      [
-        'setTimeout(() => {',
-        "  process.stdout.write(JSON.stringify({ status: 'completed', output: 'zcode 回复', sessionId: 'zcode-native-1' }) + '\\n')",
-        '}, 250)'
-      ].join('\n'),
-      'utf-8'
-    )
+  it('returns false for a cli_zcode handle without root-turn cancel support, does not abort its signal, and lets the turn finish normally', async () => {
     const started = deferred()
     let capturedSignal: AbortSignal | undefined
-    class ObservableCliResumeSession extends CliResumeSession {
-      override async prompt(
-        text: string,
-        options: { timeoutMs?: number } = {}
-      ): Promise<{ stopReason: string; text: string }> {
-        capturedSignal = (options as AgentPromptOptions).signal
+    const unsupportedCancelPassport = createAgentDriverCapabilitySnapshot({
+      runtimeId: 'cli_zcode',
+      adapterVersion: 'test-no-cancel-v1',
+      claims: [
+        { key: 'cancel.turn', state: 'unsupported' },
+        { key: 'cancel.descendants', state: 'unsupported' }
+      ]
+    })
+    class NonCancellableZcodeHandle implements AgentSessionHandle {
+      readonly capabilities = { streams: false, structuredOutput: false } as const
+      readonly supportsTurnCancel = false
+      readonly capabilityPassport = unsupportedCancelPassport
+      private currentId = 'zcode-native-pending'
+      private closed = false
+      constructor() {}
+      get sessionId(): string { return this.currentId }
+      get isClosed(): boolean { return this.closed }
+      async start(): Promise<{ sessionId: string }> { return { sessionId: this.currentId } }
+      async prompt(_text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
+        capturedSignal = options.signal
         started.resolve()
-        return super.prompt(text, options)
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        this.currentId = 'zcode-native-1'
+        return { stopReason: 'end_turn', text: 'zcode 回复' }
       }
+      close(): void { this.closed = true }
+      async waitForExit(): Promise<void> {}
     }
-    const fx = setup(
-      {},
-      {
-        createCliSession: (options) =>
-          new ObservableCliResumeSession({
-            ...options,
-            commandOverride: {
-              executable: process.execPath,
-              prefixArgs: [script],
-              resolvedPath: script
-            }
-          })
+    const fx = setup({}, {
+      createSession: (options) => {
+        return new NonCancellableZcodeHandle()
       }
-    )
+    })
     const session = await fx.service.open({
       projectId: fx.projectId,
       agentRole: 'coordinator',
       runtimeId: 'cli_zcode'
     })
     expect(session.runtimeId).toBe('cli_zcode')
-    // 能力护照：zcode 明确声明 cancel.turn / cancel.descendants 不支持，不能把业务 Stop Run 当成根取消
     expect(fx.service.getStopCapabilities(session.id)).toMatchObject({
       legacyTurnCancel: false,
       cancelTurn: { state: 'unsupported', verified: false },
@@ -628,7 +631,6 @@ describe('AgentSessionService.cancelTurn', () => {
 
     const sending = fx.service.send(session.id, 'zcode 长任务')
     await started.promise
-    // 没有声明取消能力的驱动：诚实返回 false，不 abort signal，也不假报成功
     expect(fx.service.cancelTurn(session.id)).toBe(false)
     expect(capturedSignal?.aborted).toBe(false)
 
@@ -637,7 +639,6 @@ describe('AgentSessionService.cancelTurn', () => {
     expect(result.text).toBe('zcode 回复')
     expect(fx.store.getAgentSession(session.id)?.nativeSessionId).toBe('zcode-native-1')
     expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
-    // 结束后仍是没有活动回合
     expect(fx.service.cancelTurn(session.id)).toBe(false)
   }, 20_000)
 
@@ -1349,19 +1350,6 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
           { key: 'cancel.descendants', state: 'unsupported' }
         ]
       })
-    }, {
-      createCliSession: (driverOptions) =>
-        new FakeDriver(driverOptions as unknown as SessionDriverOptions, {
-          supportsTurnCancel: false,
-          capabilityPassport: createAgentDriverCapabilitySnapshot({
-            runtimeId: 'cli_zcode',
-            adapterVersion: 'test-v1',
-            claims: [
-              { key: 'cancel.turn', state: 'unsupported' },
-              { key: 'cancel.descendants', state: 'unsupported' }
-            ]
-          })
-        }, 0)
     })
     const zcodeSession = await zcodeLike.service.open({
       projectId: zcodeLike.projectId,
@@ -1401,33 +1389,97 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     expect(fx.drivers[0]!.closeCalls).toBe(1)
   })
 
-  it('Stop Run on zcode (no root cancel) stops the host-owned CLI process tree and confirms isolation', async () => {
+  it('Stop Run on a zcode handle without root cancel kills and confirms its real child and grandchild process tree', async () => {
     const dir = makeTempDir('agent-session-stop-zcode-')
-    const script = join(dir, 'zcode-long.mjs')
-    const marker = join(dir, 'started.flag')
+    const pidFile = join(dir, 'pids.json')
+    const script = join(dir, 'zcode-tree.cjs')
     writeFileSync(
       script,
       [
-        "import { writeFileSync } from 'node:fs'",
-        `writeFileSync(${JSON.stringify(marker)}, 'started')`,
-        'setTimeout(() => {}, 30_000)'
+        "const { spawn } = require('node:child_process')",
+        "const { writeFileSync } = require('node:fs')",
+        "const grand = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })",
+        "writeFileSync(process.env.PID_FILE, JSON.stringify({ rootPid: process.pid, grandchildPid: grand.pid }))",
+        "setTimeout(() => {}, 30_000)"
       ].join('\n'),
       'utf-8'
     )
-    const fx = setup(
-      {},
-      {
-        createCliSession: (options) =>
-          new CliResumeSession({
-            ...options,
-            commandOverride: {
-              executable: process.execPath,
-              prefixArgs: [script],
-              resolvedPath: script
+    let treeSnapshot: ProcessTreeSnapshot | null = null
+    const handles: AgentSessionHandle[] = []
+    const fx = setup({}, {
+      createSession: (options) => {
+        const child = spawn(process.execPath, [script], {
+          cwd: dir,
+          shell: false,
+          detached: process.platform !== 'win32',
+          stdio: 'ignore',
+          env: { ...process.env, PID_FILE: pidFile }
+        })
+        let closed = false
+        let settled = false
+        let stopRequested = false
+        let resolvePrompt!: (value: AgentPromptResult) => void
+        const promptDone = new Promise<AgentPromptResult>((resolve) => { resolvePrompt = resolve })
+        const finish = (value: AgentPromptResult) => {
+          if (!settled) {
+            settled = true
+            resolvePrompt(value)
+          }
+        }
+        child.once('exit', () => finish({ stopReason: stopRequested ? 'cancelled' : 'end_turn', text: '' }))
+        const handle: AgentSessionHandle = {
+          capabilities: { streams: false, structuredOutput: false },
+          supportsTurnCancel: false,
+          capabilityPassport: createAgentDriverCapabilitySnapshot({
+            runtimeId: 'cli_zcode',
+            adapterVersion: 'test-no-cancel-tree-v1',
+            claims: [
+              { key: 'cancel.turn', state: 'unsupported' },
+              { key: 'cancel.descendants', state: 'unsupported' }
+            ]
+          }),
+          get sessionId() { return 'zcode-tree-native' },
+          get isClosed() { return closed },
+          async start() { return { sessionId: 'zcode-tree-native' } },
+          async prompt(_text: string, promptOptions: AgentPromptOptions = {}) {
+            promptOptions.signal?.addEventListener('abort', () => {
+              // 驱动不支持根回合取消语义：signal abort 不单独结束进程，由 Stop Run 回收进程树
+            }, { once: true })
+            return promptDone
+          },
+          close() {
+            closed = true
+            try { child.kill('SIGKILL') } catch { /* already exited */ }
+          },
+          async waitForExit() {
+            if (child.exitCode === null && child.signalCode === null) {
+              await new Promise<void>((resolve) => child.once('exit', () => resolve()))
             }
-          })
+          },
+          async stopOwnedProcess(stopOptions: { timeoutMs?: number } = {}) {
+            const timeoutMs = stopOptions.timeoutMs ?? 3_000
+            stopRequested = true
+            if (child.pid && child.exitCode === null && child.signalCode === null) {
+              treeSnapshot = await captureProcessTreeAsync(child.pid, { timeoutMs: 2_000 })
+              killProcessTree(child.pid)
+            }
+            closed = true
+            const exited = treeSnapshot ? await waitForProcessTreeExit(treeSnapshot, timeoutMs) : true
+            finish({ stopReason: 'cancelled', text: '' })
+            return {
+              outcome: exited ? 'stopped' : 'timeout',
+              scope: 'process',
+              confirmed: exited,
+              mechanism: 'process_tree',
+              descendants: exited ? 'isolated' : 'unknown',
+              processExited: exited
+            } as AgentStopResult
+          }
+        }
+        handles.push(handle)
+        return handle
       }
-    )
+    })
     const { runId } = createLinkedRun(fx, 'cli_zcode', dir)
     const session = await fx.service.openForRun({
       runId,
@@ -1444,11 +1496,15 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     })
 
     const sending = fx.service.send(session.id, 'zcode 长任务', { runId })
-    await waitFor(() => existsSync(marker))
-    // zcode 不支持根取消，Cancel Turn 如实返回 false
+    await waitFor(() => existsSync(pidFile))
+    const pids = JSON.parse(readFileSync(pidFile, 'utf-8')) as { rootPid: number; grandchildPid: number }
+    expect(pids.rootPid).toBeGreaterThan(0)
+    expect(pids.grandchildPid).toBeGreaterThan(0)
+    expect(pids.grandchildPid).not.toBe(pids.rootPid)
+    expect(() => process.kill(pids.grandchildPid, 0)).not.toThrow()
     expect(fx.service.cancelTurn(session.id)).toBe(false)
 
-    const stop = await fx.service.stopRun(runId, { timeoutMs: 3_000, settleTimeoutMs: 2_000 })
+    const stop = await fx.service.stopRun(runId, { timeoutMs: 5_000, settleTimeoutMs: 3_000 })
     expect(stop).toMatchObject({
       runId,
       outcome: 'stopped',
@@ -1460,9 +1516,13 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
       stage: 'stopped'
     })
     expect(stop.capabilities?.rootTurnCancelScope).toBe('none')
+    expect(treeSnapshot).not.toBeNull()
+    expect(treeSnapshot!.pids).toEqual(expect.arrayContaining([pids.rootPid, pids.grandchildPid]))
+    expect(isProcessTreeExited(treeSnapshot!)).toBe(true)
     const result = await sending
     expect(result.stopReason).toBe('cancelled')
     expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
     expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
+    expect(handles).toHaveLength(1)
   }, 20_000)
 })
