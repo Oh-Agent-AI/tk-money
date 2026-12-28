@@ -360,7 +360,7 @@ function sessionRows(store: AdeStore, runtimeId = 'cli_dsh') {
 
 /** 不含四个 Workflow 工具、但含 G15 团队工具的指纹摘要。 */
 function legacyDigest(): string {
-  return sessionAdapterConfigDigest({
+  return sessionAdapterConfigDigest({ backend: 'agent-interaction-ts',
     mcpToolNames: [
       ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
       ...ADE_BOT_TOOL_NAMES,
@@ -374,7 +374,7 @@ describe('B · 指纹与自动重新握手', () => {
     delete process.env.ADE_WORKFLOW_KIT_TOOLS
     const on = sessionFixture({}, { mcpEnabled: true })
     const onFingerprint = fingerprintOf(on.service)
-    expect(onFingerprint.configDigest).toBe(sessionAdapterConfigDigest({
+    expect(onFingerprint.configDigest).toBe(sessionAdapterConfigDigest({ backend: 'agent-interaction-ts',
       mcpToolNames: [
         ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
         ...ADE_BOT_TOOL_NAMES,

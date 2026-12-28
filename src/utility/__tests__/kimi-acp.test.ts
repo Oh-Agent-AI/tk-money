@@ -43,6 +43,6 @@ describe('Kimi Code ACP runtime wiring', () => {
     const snapshot = dshAcpSessionCapabilitySnapshot('cli_kimi')
     expect(snapshot.runtimeId).toBe('cli_kimi')
     expect(snapshot.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
-    expect(sessionAdapterVersion('cli_kimi')).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+    expect(sessionAdapterVersion('cli_kimi', 'legacy')).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
   })
 })
