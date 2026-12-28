@@ -62,6 +62,7 @@ export async function buildDefaultAieAcpLaunches(
 export interface AieZcodeLaunchResolveDeps extends AieAcpLaunchResolveDeps {
   selection?: ZcodeModelSelection
   env?: NodeJS.ProcessEnv
+  commandOverride?: ResolvedCommand
 }
 
 /**
@@ -74,8 +75,7 @@ export async function buildAieZcodeRuntimeLaunch(
 ): Promise<AieAcpLaunchSpec | null> {
   const resolveCommand = deps.resolveCommand ?? resolveCliCommand
   const toSpawnable = deps.toSpawnable ?? toSpawnableCommand
-  const base = resolveCommand('cli_zcode')
-  const spawnable = await toSpawnable(base)
+  const spawnable = deps.commandOverride ?? await toSpawnable(resolveCommand('cli_zcode'))
   if (!spawnable) return null
   const selection = deps.selection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
   const env: Record<string, string> = {

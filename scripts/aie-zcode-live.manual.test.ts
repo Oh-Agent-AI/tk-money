@@ -6,6 +6,8 @@ import { AdeStore } from '../src/utility/db/store'
 import { AgentSessionService } from '../src/utility/agent-session/service'
 import { setTeamWorkMemoryEnabled } from '../src/utility/db/team-contexts'
 import { ensureSessionAdapterVerified } from '../src/utility/agent-session/session-adapter-verification'
+import { runStructuredCli } from '../src/utility/runtime/cli-runner'
+import { z } from 'zod'
 
 const tempDirs: string[] = []
 
@@ -98,4 +100,26 @@ describe('AIE 0.7.0 ZCode 真机最小验收（本机 zcode app-server）', () =
       store2.close()
     }
   }, 180_000)
+
+  it('一次性结构化调用经 AIE ZCode 通道返回通过 Zod 校验的 JSON', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aie-zcode-oneshot-'))
+    tempDirs.push(dir)
+    const result = await runStructuredCli({
+      runtimeId: 'cli_zcode',
+      prompt: '请只返回一个 JSON 对象：{"ok": true}，不要任何其他文字。',
+      jsonSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+        required: ['ok'],
+        additionalProperties: false
+      },
+      zodSchema: z.object({ ok: z.boolean() }),
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      modelOverride: 'deepseek/deepseek-flash',
+      timeoutMs: 45_000
+    })
+    console.log('[AIE-ZCODE-ONESHOT]', JSON.stringify({ data: result.data, modelUsed: result.modelUsed }))
+    expect(result.data.ok).toBe(true)
+  }, 60_000)
 })

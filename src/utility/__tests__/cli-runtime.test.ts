@@ -757,42 +757,55 @@ process.stdin.on('end', () => {
       expect((error as Error).message).toContain('zcode login bigmodel')
     })
 
-    it('uses the ZCode app-server protocol for structured calls by default', async () => {
-      const workDir = join(tempRoot, 'e2e-zcode-app-server')
-      const mockScript = join(tempRoot, 'mock-zcode-app-server.cjs')
+    it('routes ZCode structured calls through AIE 0.7.0 by default', async () => {
+      const workDir = join(tempRoot, 'e2e-zcode-aie')
+      const logPath = join(workDir, 'run.log')
+      const builtinPath = join(tempRoot, 'fake-zcode-builtin.json')
+      const envOut = join(tempRoot, 'zcode-aie-env.json')
+      writeFileSync(builtinPath, '{"schemaVersion":1}', 'utf-8')
+      const mockScript = join(tempRoot, 'mock-zcode-aie.cjs')
       writeFileSync(
         mockScript,
         `
+const fs = require('node:fs');
 let buffer = '';
 function send(message) { process.stdout.write(JSON.stringify(message) + '\\n'); }
 function handle(message) {
+  if ('jsonrpc' in message) {
+    send({ id: 'invalid-message', error: { code: -32600, message: 'Invalid ZCode Protocol message' } });
+    return;
+  }
   if (message.method === 'session/create') {
-    send({ id: 'server-pref', method: 'session/requestRuntimePreferences', params: { sessionId: 'sess-app' } });
     send({ id: message.id, result: {
-      session: { sessionId: 'sess-app' },
-      settings: { model: { available: [{ modelId: 'GLM-5.4' }] } }
+      session: { sessionId: 'sess-aie-once' },
+      settings: { model: { available: [{
+        ref: { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.4' },
+        label: 'GLM-5.4', default: true
+      }] } }
     } });
     return;
   }
-  if (message.method === 'session/send') {
-    send({ id: message.id, result: { accepted: true, sessionId: message.params.sessionId } });
-    send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'turn-app' } });
-    return;
-  }
-  if (message.method === 'session/setModel' || message.method === 'session/setThoughtLevel') {
+  if (message.method === 'session/subscribe' || message.method === 'session/setModel' || message.method === 'session/setThoughtLevel') {
+    if (message.method === 'session/subscribe') {
+      fs.writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({
+        builtin: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? null,
+        personal: process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? null
+      }), 'utf8');
+    }
     send({ id: message.id, result: {} });
     return;
   }
-  if (message.method === 'session/messages') {
-    send({ id: message.id, result: { messages: [{ role: 'assistant', content: [{
-      type: 'text', text: '{"hook":"app-server hook","score":93,"echoPromptSnippet":"ok"}'
-    }] }] } });
+  if (message.method === 'session/send') {
+    send({ id: message.id, result: { accepted: true, sessionId: 'sess-aie-once', stateRevision: 1 } });
+    send({ method: 'session/event', params: { sessionId: 'sess-aie-once', turnId: 'turn-aie', type: 'model.streaming', payload: { kind: 'text_delta', delta: '{"hook":"aie zcode hook","score":93,"echoPromptSnippet":"ok"}' } } });
+    send({ method: 'v4/telemetry/event', params: { sessionId: 'sess-aie-once', turnId: 'turn-aie', kind: 'turn.terminal', status: 'success' } });
     return;
   }
   if (message.method === 'session/close') {
     send({ id: message.id, result: { closed: true } });
-    process.exit(0);
+    return;
   }
+  if (message.id !== undefined) send({ id: message.id, result: {} });
 }
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
@@ -808,7 +821,9 @@ process.stdin.on('data', (chunk) => {
         'utf-8'
       )
       const previousTransport = process.env.ADE_ZCODE_TRANSPORT
+      const previousBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
       delete process.env.ADE_ZCODE_TRANSPORT
+      process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtinPath
       try {
         const res = await runStructuredCli({
           runtimeId: 'cli_zcode',
@@ -816,7 +831,7 @@ process.stdin.on('data', (chunk) => {
           jsonSchema: OutputJsonSchema,
           zodSchema: OutputSchema,
           workDir,
-          logPath: join(workDir, 'run.log'),
+          logPath,
           commandOverride: {
             executable: process.execPath,
             prefixArgs: [mockScript],
@@ -824,16 +839,23 @@ process.stdin.on('data', (chunk) => {
           }
         })
         expect(res.data).toEqual({
-          hook: 'app-server hook',
+          hook: 'aie zcode hook',
           score: 93,
           echoPromptSnippet: 'ok'
         })
         expect(res.modelUsed).toBe('GLM-5.4')
+        const spawnedEnv = JSON.parse(readFileSync(envOut, 'utf-8')) as { builtin: string | null; personal: string | null }
+        expect(spawnedEnv.builtin).toBe(builtinPath)
+        expect(spawnedEnv.personal).toContain(join('agent-interaction', 'zcode'))
+        expect(existsSync(spawnedEnv.personal!)).toBe(true)
+        expect(readRunLogTail(logPath)).toContain('runtime=cli_zcode transport=acp')
       } finally {
         if (previousTransport === undefined) delete process.env.ADE_ZCODE_TRANSPORT
         else process.env.ADE_ZCODE_TRANSPORT = previousTransport
+        if (previousBuiltin === undefined) delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+        else process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = previousBuiltin
       }
-    })
+    }, 20_000)
 
     it('parses claude structured_output and fenced gemini response', async () => {
       // 1. cli_claude structured_output

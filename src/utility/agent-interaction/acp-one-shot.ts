@@ -4,19 +4,38 @@ import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
 import type { AgentInteractionSessionDriver } from './session-driver'
 import { createAbortError } from '../runtime/run-controller'
 import type { DshAcpRunOptions, DshAcpRunResult } from '../runtime/dsh-acp-client'
-import { isAieAcpRuntime, resolveAcpSidecarLaunch } from './acp-launch'
+import { isAieAcpRuntime, resolveAcpSidecarLaunch, buildAieZcodeRuntimeLaunch } from './acp-launch'
 import { AgentInteractionRuntimeHost } from './runtime-host'
+import { dirname } from 'node:path'
+import {
+  DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  resolveZcodeModelSelection
+} from '../runtime/zcode-provider-runtime'
 
-export async function runAieAcpOnce(options: Omit<DshAcpRunOptions, 'mcpServers'>): Promise<DshAcpRunResult> {
+type AieOnceRuntimeId = DshAcpRunOptions['runtimeId'] | 'cli_zcode'
+
+export async function runAieAcpOnce(
+  options: Omit<DshAcpRunOptions, 'mcpServers' | 'runtimeId'> & { runtimeId?: AieOnceRuntimeId }
+): Promise<DshAcpRunResult> {
   const { runtimeId = 'cli_dsh', signal } = options
-  if (!isAieAcpRuntime(runtimeId)) throw new Error(`Unsupported ACP runtime: ${runtimeId}`)
+  const isZcode = runtimeId === 'cli_zcode'
+  if (!isZcode && !isAieAcpRuntime(runtimeId)) throw new Error(`Unsupported ACP runtime: ${runtimeId}`)
   attachLocalProcessStopEvidence(signal, {
     started: false, processExited: true, detail: 'ACP 尚未派发'
   })
   if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
   const startedAt = Date.now()
-  const launch = await resolveAcpSidecarLaunch(runtimeId, undefined, options.commandOverride)
-  if (!launch) throw new Error(`${runtimeId} ACP 启动命令不可用`)
+  const zcodeSelection = isZcode
+    ? resolveZcodeModelSelection(DEFAULT_CLI_ZCODE_MODEL_SELECTION, options.modelOverride, options.effort)
+    : null
+  const launch = isZcode
+    ? await buildAieZcodeRuntimeLaunch({
+        dataDir: dirname(options.logPath),
+        commandOverride: options.commandOverride,
+        ...(zcodeSelection ? { selection: zcodeSelection } : {})
+      })
+    : await resolveAcpSidecarLaunch(runtimeId, undefined, options.commandOverride)
+  if (!launch) throw new Error(`${runtimeId} 启动命令不可用`)
   if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
@@ -31,7 +50,7 @@ export async function runAieAcpOnce(options: Omit<DshAcpRunOptions, 'mcpServers'
       generation: randomUUID(),
       runtimeId,
       workDir: options.workDir,
-      modelOverride: options.modelOverride,
+      modelOverride: zcodeSelection ? `${zcodeSelection.providerId}/${zcodeSelection.modelId}` : options.modelOverride,
       effort: options.effort,
       sessionPersistence: 'ephemeral',
       structuredOutput: false

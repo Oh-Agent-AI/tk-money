@@ -36,7 +36,6 @@ import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
-import { runZcodeAppServer } from '../agent-session/zcode-app-server-session'
 import {
   buildZcodeProviderSpawnEnv,
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
@@ -1137,18 +1136,16 @@ async function executeStructuredCli<T>(
       schemaJsonCompact
     ].join('\n')
     try {
-      const zcode = await runZcodeAppServer({
+      const zcode = await runAieAcpOnce({
+        runtimeId: 'cli_zcode',
         prompt: zcodePrompt,
         workDir: req.workDir,
         logPath: req.logPath,
         timeoutMs,
         signal: req.signal,
         commandOverride: resolved,
-        modelSelection: resolveZcodeModelSelection(
-          DEFAULT_CLI_ZCODE_MODEL_SELECTION,
-          req.modelOverride,
-          req.effort
-        )
+        modelOverride: req.modelOverride ?? null,
+        effort: req.effort ?? null
       })
       let validated: T
       try {
@@ -1161,7 +1158,7 @@ async function executeStructuredCli<T>(
       }
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [done] runtime=cli_zcode transport=app-server durationMs=${zcode.durationMs} chars=${zcode.text.length}\n`
+        `\n[${new Date().toISOString()}] [done] runtime=cli_zcode transport=acp durationMs=${zcode.durationMs} chars=${zcode.text.length}\n`
       )
       return {
         data: validated,
@@ -1173,7 +1170,7 @@ async function executeStructuredCli<T>(
       const msg = err instanceof Error ? err.message : String(err)
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [failed] runtime=cli_zcode transport=app-server ${msg}\n`
+        `\n[${new Date().toISOString()}] [failed] runtime=cli_zcode transport=acp ${msg}\n`
       )
       if (
         msg.includes('Select a model') ||
