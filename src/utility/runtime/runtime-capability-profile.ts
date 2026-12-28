@@ -220,7 +220,30 @@ function verifiedPassportClaims(
   return passport
 }
 
+// One synchronous read only. Never reuse observations across decisions or authorization checks.
+export function createRuntimeProfileReader(store: AdeStore): (runtimeId: string) => RuntimeCapabilityProfile {
+  const profiles = new Map<string, RuntimeCapabilityProfile>()
+  const observations = {
+    protocol: listRuntimeProtocolObservations(store),
+    live: listRuntimeLiveTestObservations(store)
+  }
+  return (id) => {
+    const cached = profiles.get(id)
+    if (cached) return cached
+    const profile = readProfile(store, id, observations)
+    profiles.set(id, profile)
+    return profile
+  }
+}
+
 export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string): RuntimeCapabilityProfile {
+  return readProfile(store, runtimeId)
+}
+
+function readProfile(store: AdeStore, runtimeId: string, observations?: {
+  protocol: ReturnType<typeof listRuntimeProtocolObservations>
+  live: ReturnType<typeof listRuntimeLiveTestObservations>
+}): RuntimeCapabilityProfile {
   // 数据来源只有三处，全部只读：探测缓存、设置键里的观测、能力验证记录。绝不触发探测。
   const cacheInfo = getCachedRuntimeDetection()?.runtimes.find((item) => item.id === runtimeId)
 
@@ -244,7 +267,7 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
     : null
   const storedProtocol =
     knownProviderId && knownProviderId !== 'local_builtin'
-      ? listRuntimeProtocolObservations(store)[knownProviderId as RuntimeCliId]
+      ? (observations?.protocol ?? listRuntimeProtocolObservations(store))[knownProviderId as RuntimeCliId]
       : undefined
   // 与当前引擎身份（探测缓存里的来源 / 路径 / 版本 / 内置内容哈希）比对；档案不重新解析文件系统
   const currentBinary = { resolvedPath: install.path, version: install.version }
@@ -265,7 +288,7 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
 
   const storedLiveTest =
     knownProviderId && knownProviderId !== 'local_builtin'
-      ? listRuntimeLiveTestObservations(store)[knownProviderId as RuntimeCliId]
+      ? (observations?.live ?? listRuntimeLiveTestObservations(store))[knownProviderId as RuntimeCliId]
       : undefined
   const liveTestRecordExpired =
     storedLiveTest !== undefined &&
@@ -330,7 +353,7 @@ export function buildRuntimeCapabilityProfile(store: AdeStore, runtimeId: string
 }
 
 export function listRuntimeCapabilityProfiles(store: AdeStore): RuntimeCapabilityProfile[] {
-  return RUNTIME_PROVIDER_IDS.map((id) => buildRuntimeCapabilityProfile(store, id))
+  return RUNTIME_PROVIDER_IDS.map(createRuntimeProfileReader(store))
 }
 
 /** 绑定行（规格 §2.2）与工具 note 之外的固定结论后缀：结论不是「可用」时原因每条截到 80 字。 */
