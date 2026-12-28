@@ -757,7 +757,7 @@ process.stdin.on('end', () => {
       expect((error as Error).message).toContain('zcode login bigmodel')
     })
 
-    it('routes ZCode structured calls through AIE 0.7.0 by default', async () => {
+    it('routes ZCode structured calls through AIE 0.7.1 by default', async () => {
       const workDir = join(tempRoot, 'e2e-zcode-aie')
       const logPath = join(workDir, 'run.log')
       const builtinPath = join(tempRoot, 'fake-zcode-builtin.json')

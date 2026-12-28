@@ -555,7 +555,6 @@ export function renderManagerEventBatch(
             if (memberModelOverride) {
               lines.push(`   ↳ 成员模型覆盖：${memberModelOverride}（仅影响该成员；同引擎默认模型的新成员不继承该覆盖）`)
             }
-            lines.push('   ↳ 恢复建议：不要对同一坏成员反复重试；优先用同一 runtimeId 通过 team_member_invite 新建替补成员（带 separateIdentity: true 与 parallelReason），成功后再用 delegate_member_work(retryOfTurnId=失败回合) 接续原问询。')
           }
         }
       }

@@ -160,7 +160,7 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
     }
   })
 
-  it('A4b model_unavailable + 成员模型覆盖时，事件提示指向同引擎新建替补而不是反复重试坏成员', () => {
+  it('A4b model_unavailable + 成员模型覆盖时，事件提供核查事实，替补策略由技能决定', () => {
     const { store, projectId } = setup()
     try {
       enqueueManagerEvent(store, projectId, event({
@@ -182,9 +182,9 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       })
       const batch = renderManagerEventBatch([getManagerEvent(store, 'model-override-failure')!])
       expect(batch).toContain('成员模型覆盖：gpt-nonexistent-tk-s9-test-999')
-      expect(batch).toContain('不要对同一坏成员反复重试')
-      expect(batch).toContain('team_member_invite')
-      expect(batch).toContain('separateIdentity: true')
+      expect(batch).toContain('failure.kind=model_unavailable')
+      expect(batch).toContain('runtime=cli_kimi')
+      expect(batch).not.toContain('separateIdentity')
     } finally {
       store.close()
     }

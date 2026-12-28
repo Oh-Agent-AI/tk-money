@@ -19,7 +19,7 @@
 
 - **桌面交互**：从 `src/renderer/src/` 找到用户入口。新增 IPC 时，沿 `src/shared/ipc.ts`、`src/preload/index.ts`、`src/main/index.ts` 和 `src/utility/index.ts` 核对契约与处理函数。
 - **任务与交付**：复用 `src/shared/execution-contract.ts` 和 `src/utility/coordinator/plan-validation.ts`。修改签收条件时，同时检查 `src/utility/db/task-lifecycle.ts` 的直接完成与人工验收路径。核对实际交付的项目、任务、运行和版本。
-- **会话驱动与 AIE**：`cli_codex` 生产会话唯一走 `agent-interaction-ts` sidecar（经 `service.ts` 与 `src/utility/agent-interaction/`，无 legacy 回退开关）。旧 Codex 驱动与停用的 `CliResumeSession` 单轮 ZCode 适配器（含 `createCliSession`、`CLI_RESUME_RUNTIMES` 等）均已删除，ZCode 常驻统一走 `ZCodeAppServerSession`。生产和测试均禁止重新引入（含类型引用），由 `pnpm run check:legacy-boundary` 检查。单测用 `AgentSessionServiceOptions.createSession` 注入 mock，集成测试使用锁定的 AIE 产物。
+- **会话驱动与 AIE**：`cli_codex` 生产会话唯一走 `agent-interaction-ts` sidecar（经 `service.ts` 与 `src/utility/agent-interaction/`，无 legacy 回退开关）。旧 Codex 驱动与停用的 `CliResumeSession` 单轮 ZCode 适配器（含 `createCliSession`、`CLI_RESUME_RUNTIMES` 等）均已删除，ZCode 常驻和一次性结构化调用统一走 AIE 的 ZCode Adapter。生产和测试均禁止重新引入（含类型引用），由 `pnpm run check:legacy-boundary` 检查。单测用 `AgentSessionServiceOptions.createSession` 注入 mock，集成测试使用锁定的 AIE 产物。
 - **Skill 与知识**：将可选工作方法放入 `skills/`，领域资料放入 `knowledge/`。规划与执行共用 `src/shared/skill-applicability.ts`。在装配记录中区分推荐、发送和实际读取。
 - **数据库**：迁移入口在 `src/utility/db/schema.ts`。新增迁移时核对主线已用编号，同步更新版本及迁移测试，用旧版数据库验证升级和数据保留。
 

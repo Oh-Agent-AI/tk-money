@@ -70,6 +70,8 @@ describe('resolveZcodeBuiltinProviderConfigPath', () => {
     utimesSync(newer, t, t)
 
     expect(resolveZcodeBuiltinProviderConfigPath({}, home)).toBe(newer)
+    utimesSync(join(olderDir, 'zcode-builtin.json'), t, t)
+    expect(resolveZcodeBuiltinProviderConfigPath({}, home)).toBe(newer)
   })
 
   it('home 下没有任何 Provider 运行时目录时返回 null', () => {

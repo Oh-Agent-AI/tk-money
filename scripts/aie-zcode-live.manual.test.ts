@@ -17,7 +17,7 @@ afterAll(() => {
   }
 })
 
-describe('AIE 0.7.0 ZCode 真机最小验收（本机 zcode app-server）', () => {
+describe('AIE 0.7.1 ZCode 真机最小验收（本机 zcode app-server）', () => {
   it('verifyAdapter 零 prompt 握手 + 真实回合发送 + closeSession', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'aie-zcode-live-'))
     tempDirs.push(dir)

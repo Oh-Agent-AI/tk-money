@@ -70,7 +70,7 @@ export interface ZcodeProviderSpawnEnv {
 }
 
 function newestZcodeBuiltinConfigUnder(dir: string): string | null {
-  let newest: { path: string; mtimeMs: number } | null = null
+  let newest: { path: string; mtimeMs: number; version: string } | null = null
   for (const platform of listDirNames(dir)) {
     const platformDir = join(dir, platform)
     for (const version of listDirNames(platformDir)) {
@@ -79,7 +79,10 @@ function newestZcodeBuiltinConfigUnder(dir: string): string | null {
         const candidate = join(versionDir, endpoint, 'zcode-builtin.json')
         if (!existsSync(candidate)) continue
         const mtimeMs = statSync(candidate).mtimeMs
-        if (!newest || mtimeMs > newest.mtimeMs) newest = { path: candidate, mtimeMs }
+        if (!newest || mtimeMs > newest.mtimeMs ||
+            (mtimeMs === newest.mtimeMs && version.localeCompare(newest.version, 'en', { numeric: true }) > 0)) {
+          newest = { path: candidate, mtimeMs, version }
+        }
       }
     }
   }
