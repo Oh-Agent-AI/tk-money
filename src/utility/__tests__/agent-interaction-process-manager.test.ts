@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AgentInteractionProcessManager,
   loadAgentInteractionLock,
+  productionSidecarOptions,
   verifyLockFileIntegrity,
   type AgentInteractionLock
 } from '../agent-interaction/process-manager'
@@ -331,4 +332,14 @@ describe('AgentInteractionProcessManager + staging', () => {
     }
     expect(pm.currentState).toBe('stopped')
   }, 90_000)
+})
+
+it('passes proxy and certificate configuration without forwarding secrets or proxy credentials', () => {
+  const opts = productionSidecarOptions({
+    HTTPS_PROXY: 'http://proxy.example:8080', HTTP_PROXY: 'http://user:pass@proxy.example',
+    http_proxy: 'http://proxy.example/?token=secret', NO_PROXY: 'localhost',
+    SSL_CERT_FILE: '/test/root.pem', OPENAI_API_KEY: 'secret', ADE_PACKAGED_RESOURCES: '/app'
+  })
+  expect(opts.extraEnv).toEqual({ HTTPS_PROXY: 'http://proxy.example:8080', NO_PROXY: 'localhost', SSL_CERT_FILE: '/test/root.pem' })
+  expect(opts.allowEnvOverride).toBe(false)
 })

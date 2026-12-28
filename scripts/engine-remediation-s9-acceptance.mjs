@@ -332,6 +332,14 @@ async function main() {
         'SELECT id, member_id, kind, task_id, status, result_summary, blocker_text, delegation_message_id, source_message_id, created_at, finished_at FROM member_work_turns WHERE project_id = ? ORDER BY created_at ASC',
         [projectId]
       )
+      if (!turns.length) {
+        const blocked = queryDb("SELECT last_error FROM manager_events WHERE project_id = ? AND type = 'ceo_request' AND status = 'needs_manual' LIMIT 1", [projectId])[0]
+        if (blocked) {
+          evidence.manualBlock = blocked.last_error
+          logStep('manager-needs-manual', blocked.last_error)
+          break
+        }
+      }
       const members = queryDb(
         "SELECT id, display_name, kind, status, created_at FROM team_members WHERE project_id = ? AND kind = 'agent' ORDER BY created_at ASC",
         [projectId]
@@ -412,8 +420,8 @@ async function main() {
           [projectId, succeededSubTurn.id]
         )[0]
         const postBotReply = queryDb(
-          'SELECT COUNT(*) AS n FROM bot_messages WHERE created_at > ?',
-          [succeededSubTurn.finished_at || '']
+          'SELECT COUNT(*) AS n FROM bot_messages WHERE project_id = ? AND role = \'bot\' AND created_at > ?',
+          [projectId, succeededSubTurn.finished_at || '']
         )[0]
         const checked = subFinishEv?.status === 'processed' && Number(postBotReply?.n ?? 0) > 0
         const settledFor = Date.now() - Math.max(substituteSucceededAt, lastProgressAt)
@@ -433,7 +441,7 @@ async function main() {
     const tailObligations = ceoMessageId
       ? queryDb('SELECT id, state, satisfied_at, closed_at, resolution_note FROM manager_request_obligations WHERE project_id = ? AND source_message_id = ? ORDER BY created_at DESC', [projectId, ceoMessageId])
       : []
-    evidence.timedOut = !obligationFinal
+    evidence.timedOut = !obligationFinal && !evidence.manualBlock
     obligationFinal = tailObligations[0] ?? obligationFinal
     await sleep(2000)
     await shot(page, '06-project-chat-final')
@@ -529,7 +537,7 @@ async function main() {
       ['review_delivery', 'delegate_member_work', 'resolve_blocker', 'dispatch_task'].includes(l.action_kind)
     )
     const postDeliveryBotMessages = subTurn?.finished_at
-      ? queryDb('SELECT id, substr(text, 1, 500) AS text, created_at FROM bot_messages WHERE created_at > ? ORDER BY created_at ASC', [subTurn.finished_at])
+      ? queryDb('SELECT id, substr(text, 1, 500) AS text, created_at FROM bot_messages WHERE project_id = ? AND role = \'bot\' AND created_at > ? ORDER BY created_at ASC', [projectId, subTurn.finished_at])
       : []
     const subFinishEventRows = subTurn
       ? queryDb("SELECT status FROM manager_events WHERE project_id = ? AND type = 'member_turn_finished' AND ref = ?", [projectId, subTurn.id])

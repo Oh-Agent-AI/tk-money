@@ -366,10 +366,24 @@ export class AgentInteractionProcessManager {
 }
 
 /** All production paths use the bundled lock, including model discovery and one-shot calls. */
-export function productionSidecarOptions(): AgentInteractionProcessManagerOptions {
-  const resourcesRoot = process.env.ADE_PACKAGED_RESOURCES
+export function productionSidecarOptions(env: NodeJS.ProcessEnv = process.env): AgentInteractionProcessManagerOptions {
+  const resourcesRoot = env.ADE_PACKAGED_RESOURCES
+  const extraEnv: Record<string, string> = {}
+  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) {
+    const value = env[name]
+    if (!value) continue
+    try {
+      const url = new URL(value)
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+          !url.search && !url.hash && url.pathname === '/') extraEnv[name] = url.origin
+    } catch { /* invalid proxy configuration is not a trusted launch parameter */ }
+  }
+  for (const name of ['NO_PROXY', 'no_proxy', 'SSL_CERT_FILE', 'CODEX_PROXY_CERT', 'NODE_EXTRA_CA_CERTS']) {
+    if (env[name]) extraEnv[name] = env[name]!
+  }
   return {
     lock: engineLock,
+    extraEnv,
     enforceHashForEntryPath: true,
     ...(resourcesRoot ? { resourcesRoot, allowEnvOverride: false } : {})
   }
