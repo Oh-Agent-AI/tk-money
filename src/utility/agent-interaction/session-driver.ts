@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { codexQuotaExceededError } from '../runtime/codex-errors'
 import type { AgentSessionHandle, AgentPromptOptions, AgentPromptResult, AgentSessionCapabilities, HostMcpAttachState } from '../agent-session/session-handle'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
 import { stopResult, createStopTimeoutError, type AgentStopResult } from '../agent-session/stop-result'
-import { createAbortError } from '../runtime/run-controller'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { attachEngineFailure, classifyEngineFailure, type EngineFailureKind, ENGINE_FAILURE_KINDS } from '../../shared/engine-failure'
 import {
@@ -139,7 +139,12 @@ function mapReceiptToStopResult(receipt: AgentInteractionStopReceipt, scope: 'se
 
 function failureError(runtime: string, message: string, kind: EngineFailureKind | null, retryable = false, code?: string | null): Error {
   const safeMessage = redact(message)
+  if (runtime === 'cli_codex' && kind === 'quota_exhausted') {
+    return codexQuotaExceededError(safeMessage, { runtime, source: 'agent_interaction_sidecar' })
+  }
   const base = new Error(safeMessage)
+  if (kind === 'timeout') base.name = 'TimeoutError'
+  if (kind === 'cancelled') base.name = 'AbortError'
   if (kind) {
     return attachEngineFailure(base, {
       runtime,
@@ -473,43 +478,44 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       options.signal?.addEventListener('abort', onAbort, { once: true })
     })
 
-    // 防止 sendSession RPC 响应前先到的 turn.error/turn.completed 导致内部 promise 提前 reject 形成 unhandledRejection
-    void done.catch(() => undefined)
-
+    // The prompt deadline and session closure also apply while sendSession is awaiting its ACK.
+    const pending = this.currentPrompt()
     const emit = (ev: AgentDriverEvent): void => {
       this.opts.onEvent?.(ev)
       this.activePrompt?.onEvent?.(ev)
     }
-    emit({ type: 'status', stage: 'submitted', attemptId })
-
-    try {
-      const receipt = await this.opts.client.sendSession({
-        sessionId: this.protocolSessionId,
-        generation: this.generation,
-        attemptId,
-        idempotencyKey: attemptId,
-        text,
-        ...(this.opts.effort ? { effort: this.opts.effort } : {}),
-        ...(this.capabilities.structuredOutput && options.outputSchema ? { outputSchema: options.outputSchema } : {}),
-        requireHostMcpReady: this.opts.requireHostMcpReady ?? false
-      })
-      const active = this.currentPrompt()
-      if (active && active.attemptId === attemptId && !active.settled) {
-        active.nativeTurnId = receipt.nativeTurnId
-        if (!receipt.accepted || receipt.cancelledBeforeDispatch) {
+    void (async () => {
+      try {
+        emit({ type: 'status', stage: 'submitted', attemptId })
+        if (!pending || pending.settled || this.isClosed) return
+        const receipt = await this.opts.client.sendSession({
+          sessionId: this.protocolSessionId,
+          generation: this.generation,
+          attemptId,
+          idempotencyKey: attemptId,
+          text,
+          ...(this.opts.effort ? { effort: this.opts.effort } : {}),
+          ...(this.capabilities.structuredOutput && options.outputSchema ? { outputSchema: options.outputSchema } : {}),
+          requireHostMcpReady: this.opts.requireHostMcpReady ?? false
+        })
+        const active = this.currentPrompt()
+        if (active && active === pending && !active.settled) {
+          active.nativeTurnId = receipt.nativeTurnId
+          if (!receipt.accepted || receipt.cancelledBeforeDispatch) {
+            active.settled = true
+            this.activePrompt = null
+            active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'prompt cancelled before dispatch by sidecar', 'cancelled'))
+          }
+        }
+      } catch (err) {
+        const active = this.currentPrompt()
+        if (active && active === pending && !active.settled) {
           active.settled = true
           this.activePrompt = null
-          active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'prompt cancelled before dispatch by sidecar', 'cancelled'))
+          active.reject(toPromptRpcError(this.opts.runtimeId ?? 'cli_codex', err))
         }
       }
-    } catch (err) {
-      const active = this.currentPrompt()
-      if (active && active.attemptId === attemptId && !active.settled) {
-        active.settled = true
-        this.activePrompt = null
-        active.reject(toPromptRpcError(this.opts.runtimeId ?? 'cli_codex', err))
-      }
-    }
+    })()
 
     return done
   }
@@ -585,13 +591,17 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     this.closedFlag = true
     this.approvalBridge.clearSessionContext(this.protocolSessionId)
     this.hub.unregister(this)
+    this.rejectPendingTurn('sidecar disconnected before confirmed completion')
+    // Transport loss is not evidence that the process tree exited.
+  }
+
+  private rejectPendingTurn(reason: string): void {
     const active = this.activePrompt
     this.activePrompt = null
     if (active && !active.settled) {
       active.settled = true
-      active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'sidecar disconnected before confirmed completion', 'result_unknown', false))
+      active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', reason, 'result_unknown', false))
     }
-    // Transport loss is not evidence that the process tree exited.
   }
 
   handleDurableEvent(event: AgentInteractionEvent): void {
@@ -728,6 +738,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       }
       return stopResult({ outcome: 'unknown', scope: 'session', confirmed: false, mechanism: 'session_close', descendants: 'unknown', detail: redact(err instanceof Error ? err.message : String(err)) })
     } finally {
+      this.rejectPendingTurn('session closed before confirmed completion')
       this.hub.unregister(this)
     }
   }
@@ -744,6 +755,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     } catch (err) {
       return stopResult({ outcome: 'unknown', scope: 'process', confirmed: false, mechanism: 'process_tree', descendants: 'unknown', detail: redact(err instanceof Error ? err.message : String(err)) })
     } finally {
+      this.rejectPendingTurn('session closed before confirmed completion')
       this.hub.unregister(this)
     }
   }
@@ -763,7 +775,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       if (typeof timer.unref === 'function') timer.unref()
       const wake = (): void => {
         clearTimeout(timer)
-        resolve(true)
+        resolve(this.engineExited)
       }
       this.exitWaiters.push(wake)
     })

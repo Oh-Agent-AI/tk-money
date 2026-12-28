@@ -1,12 +1,9 @@
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  CodexAppServerSession
-} from '../agent-session/legacy/codex-app-server-session'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
 import type { AgentPromptOptions, AgentPromptResult, HostMcpAttachState } from '../agent-session/session-handle'
 import { mustHoldResourcesForRunStop, type AgentStopResult } from '../agent-session/stop-result'
@@ -36,8 +33,7 @@ import {
   type SharedFakeCodexConfig
 } from './helpers/shared-fake-codex-app-server'
 
-type BackendId = 'legacy' | 'agent-interaction-ts'
-const BACKENDS: BackendId[] = ['legacy', 'agent-interaction-ts']
+const backend = 'agent-interaction-ts' as const
 const MCP_SERVER_NAME = 'tk-money-ade'
 
 const LOCKED_SIDECAR_ENTRY = resolveLockedSidecarEntry()
@@ -82,7 +78,6 @@ interface HarnessInit {
 }
 
 interface SessionHarness {
-  backend: BackendId
   dir: string
   start(): Promise<string>
   nativeSessionId(): string
@@ -98,7 +93,7 @@ interface SessionHarness {
   dispose(): Promise<void>
 }
 
-async function createHarness(backend: BackendId, init: HarnessInit = {}): Promise<SessionHarness> {
+async function createHarness(init: HarnessInit = {}): Promise<SessionHarness> {
   const dir = init.dir ?? newCaseDir()
   const scriptPath = existsSync(join(dir, 'fake-codex.cjs'))
     ? join(dir, 'fake-codex.cjs')
@@ -114,71 +109,7 @@ async function createHarness(backend: BackendId, init: HarnessInit = {}): Promis
   const hostMcpServer = init.withMcp === false ? null : makeHostMcpServer(init.mcpToken ?? 'token-initial-1')
   const generation = init.generation ?? 'g1'
 
-  if (backend === 'legacy') {
-    const logPath = join(dir, 'legacy-session.log')
-    const events: AgentDriverEvent[] = []
-    const handle = new CodexAppServerSession({
-      workDir,
-      logPath,
-      ...(init.modelOverride ? { modelOverride: init.modelOverride } : {}),
-      ...(init.resumeSessionId ? { resumeSessionId: init.resumeSessionId } : {}),
-      sessionPersistence: 'persistent',
-      hostMcpServer,
-      ...(init.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: init.hostMcpSettleTimeoutMs } : {}),
-      commandOverride: { executable: process.execPath, prefixArgs: [scriptPath], resolvedPath: scriptPath },
-      onEvent: (ev) => { events.push(ev); init.onEvent?.(ev) },
-      ...(init.onPermission ? { onPermission: init.onPermission } : {})
-    })
-    return {
-      backend,
-      dir,
-      async start() {
-        const r = await handle.start()
-        return r.sessionId
-      },
-      nativeSessionId: () => handle.sessionId,
-      resumedNativeSession: () => handle.resumedNativeSession === true,
-      hostMcpStatus: () => handle.hostMcpStatus ?? null,
-      prompt: (text, options) => handle.prompt(text, options),
-      getStopDiagnostic: () => handle.getStopDiagnostic(),
-      lastCancelStopState: () => {
-        const diag = handle.getStopDiagnostic()
-        if (!diag) return 'unknown'
-        if (!diag.confirmed) return diag.outcome === 'cancelled' ? 'requested' : 'unknown'
-        return diag.outcome === 'cancelled' ? 'turn_ended' : 'process_exited'
-      },
-      async closeSession() {
-        const res = await handle.stopOwnedProcess({ timeoutMs: 5_000 })
-        const protocolStopState: AgentInteractionStopState = res.confirmed && (res.descendants === 'isolated' || res.descendants === 'released')
-          ? 'tree_cleared'
-          : res.confirmed
-            ? 'process_exited'
-            : 'unknown'
-        return { confirmed: res.confirmed, protocolStopState }
-      },
-      async promptRequiringToolsGate(text) {
-        const before = countMethod(dir, 'turn/start')
-        // service.ts §3611/§3448 的门控：只有 hostMcpStatus === 'ready' 才挂载工具发送；未 ready 走信封回退不挂工具
-        if (handle.hostMcpStatus !== 'ready') {
-          return { blockedBeforeDispatch: countMethod(dir, 'turn/start') === before }
-        }
-        await handle.prompt(text, { timeoutMs: 5_000 })
-        return { blockedBeforeDispatch: false }
-      },
-      readHostDiagnosticLog: () => (existsSync(logPath) ? readFileSync(logPath, 'utf8') : ''),
-      isResultUnknownError: (err) => {
-        const attached = readAttachedEngineFailure(err)
-        return attached?.kind === 'result_unknown' || attached?.kind === 'engine_unavailable'
-      },
-      async dispose() {
-        handle.close()
-        await handle.waitForExit(4_000).catch(() => undefined)
-      }
-    }
-  }
-
   if (!LOCKED_SIDECAR_ENTRY) throw new Error('locked agent-interaction-ts bundle not available')
-  const lock = loadAgentInteractionLock()
   const pm = new AgentInteractionProcessManager({
     entryPath: LOCKED_SIDECAR_ENTRY,
     enforceHashForEntryPath: true,
@@ -195,7 +126,6 @@ async function createHarness(backend: BackendId, init: HarnessInit = {}): Promis
     onLiveEvent: (e) => bridgedEvents.push(JSON.stringify(e)),
     onDurableEvent: (e) => bridgedEvents.push(JSON.stringify(e))
   })
-  void lock
   const driver = new AgentInteractionSessionDriver({
     client: pm.client,
     hostSessionId: init.hostSessionId ?? `sess_${randomUUID().slice(0, 8)}`,
@@ -213,7 +143,6 @@ async function createHarness(backend: BackendId, init: HarnessInit = {}): Promis
   }, hub)
 
   return {
-    backend,
     dir,
     async start() {
       const r = await driver.start()
@@ -262,10 +191,9 @@ async function waitUntil(cond: () => boolean, timeoutMs = 5_000, label = 'condit
   }
 }
 
-describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) => {
-  it('H5-1 取消时机：发送前已取消绝不派发 turn/start；已发送则按协议 cancel 并跟踪回执', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
-    const h = await createHarness(backend)
+describe('AC-13 / H5 AIE conformance', () => {
+  it('H5-1 取消时机：发送前已取消绝不派发 turn/start；已发送则按协议 cancel 并跟踪回执', async () => {
+    const h = await createHarness()
     try {
       await h.start()
       const pre = new AbortController()
@@ -287,10 +215,9 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 30_000)
 
-  it('H5-2 回合隔离：旧 turn / 迟到事件不结束也不污染新回合正文与状态', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
+  it('H5-2 回合隔离：旧 turn / 迟到事件不结束也不污染新回合正文与状态', async () => {
     const streamedTexts: string[] = []
-    const h = await createHarness(backend, {
+    const h = await createHarness({
       onEvent: (ev) => { if (ev.type === 'text') streamedTexts.push(ev.text) }
     })
     try {
@@ -306,14 +233,13 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 30_000)
 
-  it('H5-3 会话恢复：区分实际续接与新建（非仅凭 ID），续接/重建都重签 MCP 令牌且不落明文日志', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
+  it('H5-3 会话恢复：区分实际续接与新建（非仅凭 ID），续接/重建都重签 MCP 令牌且不落明文日志', async () => {
     const sharedDir = newCaseDir()
     const tokenA = 'tok-session-A-111111'
     const tokenB = 'tok-session-B-222222'
     const tokenC = 'tok-session-C-333333'
 
-    const a = await createHarness(backend, { dir: sharedDir, mcpToken: tokenA, hostSessionId: 'sess_resume_a' })
+    const a = await createHarness({ dir: sharedDir, mcpToken: tokenA, hostSessionId: 'sess_resume_a' })
     let nativeId1 = ''
     try {
       nativeId1 = await a.start()
@@ -324,7 +250,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
 
     // 正常续接：实际 thread/resume 成功
-    const b = await createHarness(backend, { dir: sharedDir, mcpToken: tokenB, resumeSessionId: nativeId1, hostSessionId: 'sess_resume_b' })
+    const b = await createHarness({ dir: sharedDir, mcpToken: tokenB, resumeSessionId: nativeId1, hostSessionId: 'sess_resume_b' })
     try {
       const nativeIdB = await b.start()
       expect(b.resumedNativeSession()).toBe(true)
@@ -341,7 +267,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
 
     // 原线程失效：新建（recreated），不得伪报 resumed，也不得把旧 nativeSessionId 当新会话记忆连续
     updateFakeCodexConfig(sharedDir, { resumeFail: true })
-    const c = await createHarness(backend, { dir: sharedDir, mcpToken: tokenC, resumeSessionId: nativeId1, hostSessionId: 'sess_resume_c' })
+    const c = await createHarness({ dir: sharedDir, mcpToken: tokenC, resumeSessionId: nativeId1, hostSessionId: 'sess_resume_c' })
     try {
       const nativeIdC = await c.start()
       expect(c.resumedNativeSession()).toBe(false)
@@ -361,10 +287,9 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 45_000)
 
-  it('H5-4 MCP 握手就绪：按真实工具发现结果判定就绪并处理通知时序竞争；未就绪不得挂工具提示', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
+  it('H5-4 MCP 握手就绪：按真实工具发现结果判定就绪并处理通知时序竞争；未就绪不得挂工具提示', async () => {
     // 场景 1：前两次 list 仍 starting/空工具 + 先收到 starting 通知，随后通知与 list 就绪竞争，最终必须真实 ready
-    const hReady = await createHarness(backend, {
+    const hReady = await createHarness({
       withMcp: true,
       fakeConfig: { mcpEmptyPolls: 2, mcpReadyDelayMs: 120 },
       hostMcpSettleTimeoutMs: 6_000,
@@ -379,7 +304,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
 
     // 场景 2：工具始终未就绪且超时预算很短 → 状态保持 pending 不谎报 ready；工具依赖提示在派发前被门禁挡住
-    const hPending = await createHarness(backend, {
+    const hPending = await createHarness({
       withMcp: true,
       fakeConfig: { mcpNeverReady: true },
       hostMcpSettleTimeoutMs: 500,
@@ -395,9 +320,8 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 40_000)
 
-  it('H5-5 错误分类：结构化终态/结构化错误码优先于 stderr 横幅噪音（quota、model_unavailable）', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
-    const h1 = await createHarness(backend)
+  it('H5-5 错误分类：结构化终态/结构化错误码优先于 stderr 横幅噪音（quota、model_unavailable）', async () => {
+    const h1 = await createHarness()
     try {
       await h1.start()
       let quotaErr: unknown
@@ -410,7 +334,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
       await h1.dispose()
     }
 
-    const h2 = await createHarness(backend)
+    const h2 = await createHarness()
     try {
       await h2.start()
       let modelErr: unknown
@@ -424,10 +348,9 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 30_000)
 
-  it('H5-6 结果未知与权限边界：崩溃后不自动重发副作用请求、不改模型指定；审批故障 fail-closed 不越权限', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
+  it('H5-6 结果未知与权限边界：崩溃后不自动重发副作用请求、不改模型指定；审批故障 fail-closed 不越权限', async () => {
     const dir = newCaseDir()
-    const h1 = await createHarness(backend, { dir, modelOverride: 'gpt-configured-model' })
+    const h1 = await createHarness({ dir, modelOverride: 'gpt-configured-model' })
     try {
       await h1.start()
       let crashErr: unknown
@@ -441,11 +364,9 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
       const starts = readFakeLog(dir).filter((e) => e.kind === 'req' && e.method === 'turn/start')
       expect(starts).toHaveLength(1)
       expect(starts[0]!.params?.model).toBe('gpt-configured-model')
-      if (backend === 'agent-interaction-ts') {
-        expect(h1.isResultUnknownError(crashErr)).toBe(true)
-      }
+      expect(h1.isResultUnknownError(crashErr)).toBe(true)
 
-      const selector = new BackendSelector({ runtimeBackends: { cli_codex: backend === 'legacy' ? 'legacy' : 'agent-interaction-ts' } })
+      const selector = new BackendSelector({ runtimeBackends: { cli_codex: backend } })
       selector.selectBackendForDispatch({
         sessionKey: 's-crash',
         runtimeId: 'cli_codex',
@@ -460,7 +381,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
 
     // 权限边界：审批回调抛错必须 fail-closed 拒绝，而不是默认放行
-    const h2 = await createHarness(backend, {
+    const h2 = await createHarness({
       onPermission: async () => { throw new Error('authorization store unavailable') }
     })
     try {
@@ -475,9 +396,8 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 45_000)
 
-  it('H5-7 日志与诊断脱敏：错误消息、附加失败事实与宿主日志均不含 Bearer/API Key/Cookie/token 原文', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
-    const h = await createHarness(backend, { fakeConfig: { stderrBannerSecret: 'sk-stderrsecret1234567890' } })
+  it('H5-7 日志与诊断脱敏：错误消息、附加失败事实与宿主日志均不含 Bearer/API Key/Cookie/token 原文', async () => {
+    const h = await createHarness({ fakeConfig: { stderrBannerSecret: 'sk-stderrsecret1234567890' } })
     try {
       await h.start()
       let err: unknown
@@ -499,8 +419,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 30_000)
 
-  it('H5-8 预检与派工同源：计划预检、任务选择、会话派发/恢复共用同一 Runtime 解析规则，且不受 backend 切换影响', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
+  it('H5-8 预检与派工同源：计划预检、任务选择、会话派发/恢复共用同一 Runtime 解析规则，且不受 backend 切换影响', async () => {
     const prevDisable = process.env.ADE_DISABLE_AUTO_TEAM_DELIVERY
     process.env.ADE_DISABLE_AUTO_TEAM_DELIVERY = '1'
     const store = new AdeStore(':memory:')
@@ -548,8 +467,8 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
       expect(recovery.runtimeId).toBe(preflight.runtimeId)
       expect(preflight.runtimeId).toBe('cli_codex')
 
-      // 选择 legacy 或 sidecar backend 都不会改变成员/任务解析出的 Runtime，也不越界选择非本引擎
-      const selector = new BackendSelector(backend === 'agent-interaction-ts' ? { runtimeBackends: { cli_codex: 'agent-interaction-ts' } } : {})
+      // 选择 sidecar 不会改变成员/任务解析出的 Runtime，也不越界选择非本引擎
+      const selector = new BackendSelector({ runtimeBackends: { cli_codex: backend } })
       expect(selector.selectBackend({ runtimeId: preflight.runtimeId })).toBe(backend)
       const afterChoice = resolveTaskRuntime(store, task)
       expect(afterChoice.runtimeId).toBe(preflight.runtimeId)
@@ -571,8 +490,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
   }, 20_000)
 
-  it('H5-9 停止判决：未确认停止绝不显示已安全停止也不释放资源；只有 tree_cleared 级才允许安全停止展示', async (ctx) => {
-    if (backend === 'agent-interaction-ts' && !LOCKED_SIDECAR_ENTRY) return ctx.skip()
+  it('H5-9 停止判决：未确认停止绝不显示已安全停止也不释放资源；只有 tree_cleared 级才允许安全停止展示', async () => {
     // 纯协议状态机约束（两边共用同一展示判定函数）
     expect(canDisplaySafeStopped('tree_cleared')).toBe(true)
     for (const st of ['requested', 'turn_ended', 'process_exited', 'unknown'] as const) {
@@ -582,7 +500,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     // 场景 1：引擎不回 interrupt 确认 → 根回合停止未确认，诊断 confirmed=false，必须阻断资源释放/重派
     const dir = newCaseDir()
     createSharedFakeCodex(dir, { interruptNeverAck: true })
-    const h1 = await createHarness(backend, { dir })
+    const h1 = await createHarness({ dir })
     try {
       await h1.start()
       const controller = new AbortController()
@@ -603,7 +521,7 @@ describe.each(BACKENDS)('AC-13 / H5 cross-backend conformance on %s', (backend) 
     }
 
     // 场景 2：正常关闭回收会话/进程树后，display 映射严格遵循 confirmed 与 tree_cleared 一致性
-    const h2 = await createHarness(backend)
+    const h2 = await createHarness()
     try {
       await h2.start()
       const closed = await h2.closeSession()

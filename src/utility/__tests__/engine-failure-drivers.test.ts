@@ -6,7 +6,7 @@ import { z } from 'zod'
 import type { RuntimeInfo } from '../../shared/contracts'
 import { readAttachedEngineFailure } from '../../shared/engine-failure'
 import { runStructuredCli, StructuredCliJsonError } from '../runtime/cli-runner'
-import { CodexAppServerSession } from '../agent-session/legacy/codex-app-server-session'
+import { sidecarCodex } from './helpers/sidecar-codex'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentSessionHandle, AgentPromptOptions, AgentPromptResult } from '../agent-session/session-handle'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
@@ -227,15 +227,10 @@ const HANDSHAKE = (msg) => send({ id: msg.id, result: { userAgent: 'tk-money/0.1
 const HANDLE = (fn) => rl.on('line', (line) => { const msg = JSON.parse(line); fn(msg) })
 `
 
-async function startFakeCodexSession(dir: string, body: string): Promise<CodexAppServerSession> {
+async function startFakeCodexSession(dir: string, body: string) {
   const script = join(dir, 'app-server.mjs')
   writeFileSync(script, `${SESSION_PREAMBLE}\n${body}\n`, 'utf-8')
-  const session = new CodexAppServerSession({
-    workDir: dir,
-    logPath: join(dir, 'session.log'),
-    commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
-  })
-  await session.start()
+  const session = await sidecarCodex(dir, script)
   return session
 }
 
@@ -251,7 +246,7 @@ HANDLE((msg) => {
 })
 `
 
-describe('codex-app-server-session 挂接 EngineFailure（source=codex_session）', () => {
+describe('AIE Codex 会话挂接 EngineFailure', () => {
   it('turn/completed failed 额度错误：quota_exhausted（retryable=false）且原 message 含中文提示', async () => {
     const dir = makeTempDir('codex-s-quota-')
     const session = await startFakeCodexSession(
@@ -267,11 +262,10 @@ describe('codex-app-server-session 挂接 EngineFailure（source=codex_session�
         kind: 'quota_exhausted',
         retryable: false,
         runtime: 'cli_codex',
-        source: 'codex_session'
+        source: 'agent_interaction_sidecar'
       })
     } finally {
-      session.close()
-      await session.waitForExit()
+      await session.dispose()
     }
   }, 30_000)
 
@@ -299,20 +293,14 @@ HANDLE((msg) => {
 })`,
       'utf-8'
     )
-    const s2 = new CodexAppServerSession({
-      workDir: dir2,
-      logPath: join(dir2, 'session.log'),
-      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
-    })
+    const s2 = await sidecarCodex(dir2, script)
     try {
-      await s2.start()
       const err1 = await captureError(s2.prompt('第一次', { timeoutMs: 10_000 }))
-      expect(readAttachedEngineFailure(err1)).toMatchObject({ kind: 'schema_incompatible', runtime: 'cli_codex', source: 'codex_session' })
+      expect(readAttachedEngineFailure(err1)).toMatchObject({ kind: 'schema_incompatible', runtime: 'cli_codex', source: 'agent_interaction_sidecar' })
       const err2 = await captureError(s2.prompt('第二次', { timeoutMs: 10_000 }))
-      expect(readAttachedEngineFailure(err2)).toMatchObject({ kind: 'model_unavailable', runtime: 'cli_codex', source: 'codex_session' })
+      expect(readAttachedEngineFailure(err2)).toMatchObject({ kind: 'model_unavailable', runtime: 'cli_codex', source: 'agent_interaction_sidecar' })
     } finally {
-      s2.close()
-      await s2.waitForExit()
+      await s2.dispose()
     }
   }, 30_000)
 
@@ -326,7 +314,10 @@ let turns = 0
 HANDLE((msg) => {
   if (msg.method === 'initialize') HANDSHAKE(msg)
   else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
-  else if (msg.method === 'turn/interrupt') send({ id: msg.id, result: {} })
+  else if (msg.method === 'turn/interrupt') {
+    send({ id: msg.id, result: {} })
+    send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: msg.params.turnId, status: 'interrupted' } } })
+  }
   else if (msg.method === 'turn/start') {
     turns += 1
     if (turns === 1) {
@@ -339,32 +330,27 @@ HANDLE((msg) => {
 })`,
       'utf-8'
     )
-    const s = new CodexAppServerSession({
-      workDir: dir,
-      logPath: join(dir, 'session.log'),
-      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
-    })
+    const s = await sidecarCodex(dir, script)
     try {
-      await s.start()
       const authErr = await captureError(s.prompt('认证测试', { timeoutMs: 10_000 }))
-      expect(readAttachedEngineFailure(authErr)).toMatchObject({ kind: 'auth_required', retryable: false, source: 'codex_session' })
+      expect(readAttachedEngineFailure(authErr)).toMatchObject({ kind: 'auth_required', retryable: false, source: 'agent_interaction_sidecar' })
 
       const timeoutErr = await captureError(s.prompt('超时测试', { timeoutMs: 300 }))
       expect((timeoutErr as Error).name).toBe('TimeoutError')
-      expect(readAttachedEngineFailure(timeoutErr)).toMatchObject({ kind: 'timeout', retryable: true, source: 'codex_session' })
+      expect(readAttachedEngineFailure(timeoutErr)).toMatchObject({ kind: 'timeout', retryable: true, source: 'agent_interaction_sidecar' })
 
+      await vi.waitFor(() => expect(s.stopState).toBe('turn_ended'), { timeout: 5000 })
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 200)
       try {
         const cancelErr = await captureError(s.prompt('取消测试', { timeoutMs: 10_000, signal: controller.signal }))
         expect((cancelErr as Error).name).toBe('AbortError')
-        expect(readAttachedEngineFailure(cancelErr)).toMatchObject({ kind: 'cancelled', retryable: false, source: 'codex_session' })
+        expect(readAttachedEngineFailure(cancelErr)).toMatchObject({ kind: 'cancelled', retryable: false, source: 'agent_interaction_sidecar' })
       } finally {
         clearTimeout(timer)
       }
     } finally {
-      s.close()
-      await s.waitForExit()
+      await s.dispose()
     }
   }, 30_000)
 })

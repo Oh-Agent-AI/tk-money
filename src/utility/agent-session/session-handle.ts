@@ -2,7 +2,6 @@ import type { AgentTurnUsage } from '../../shared/contracts'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from './driver-events'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
-import type { ResolvedCommand } from '../runtime/cli-detector'
 import type { AgentStopResult } from './stop-result'
 
 /**
@@ -11,7 +10,6 @@ import type { AgentStopResult } from './stop-result'
  * 生产常驻驱动都在结构上满足它：
  * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code、agy、Kimi）；
  * - `AgentInteractionSessionDriver`：AIE sidecar 上的常驻会话（`cli_codex` 业务现行驱动）；
- * - `CodexAppServerSession`（已退役至 `legacy/` 隔离区，仅供历史测试对照，生产不再实例化）；
  * - `ZCodeAppServerSession`：常驻 `zcode app-server` 进程（zcode）。
  * `CliResumeSession` 仅保留为 legacy 按消息一进程的适配器与独立单测对象，生产不再实例化。
  */
@@ -32,8 +30,6 @@ export interface CodexSessionDriverOptions {
   onPermission?: (
     request: DshPermissionRequest
   ) => Promise<DshPermissionDecision> | DshPermissionDecision
-  /** 测试注入：跳过 resolveCliCommand（仅 legacy 驱动使用） */
-  commandOverride?: ResolvedCommand
   /** 通用宿主持久化策略；默认 ephemeral */
   sessionPersistence?: SessionPersistenceMode
   /** 兼容别名（优先读取 sessionPersistence）；默认 ephemeral */

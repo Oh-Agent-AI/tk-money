@@ -40,7 +40,9 @@ pnpm run verify:agent-interaction
 |---|---|
 | TK-Money 接入改造 | `717dfc0`，分支 `feat/engine-interaction-v0.2-phase2` |
 | Engine 发布流程改造 | `655b2df`，分支 `feat/standalone-release` |
-| TK-Money 当前选定产物 | `agent-interaction-ts@0.6.4`，来自 `9fc2f6d221bedec9211c7d5f00d9f0a80ba85f55` |
+| TK-Money 首次接入产物 | `agent-interaction-ts@0.6.4`，来自 `9fc2f6d221bedec9211c7d5f00d9f0a80ba85f55` |
+
+本次 Codex 驱动退役使用本地候选版本 `0.6.5`（来源 `4169255`）。发布前先确认引擎的提交、标签和工件在远端可用。具体回归范围见[退役记录](CODEX_SESSION_RETIREMENT.md)。
 
 引擎仓库新增构建和发布工具不会自动改变宿主锁。用新提交生成的清单会写入新的 Git HEAD。即便 CJS 字节相同，也应单独审核来源变更。上表仅作追溯，后续以目标宿主提交中的锁为准。
 

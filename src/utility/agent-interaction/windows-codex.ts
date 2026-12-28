@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { win32 } from 'node:path'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 
-// AIE 0.6.4 accepts one executable, without a shell or prefix arguments.
+// The AIE Codex launcher accepts one executable, without a shell or prefix arguments.
 // Resolve only the same npm installation's official native payload.
 export function windowsCodexExecutable(
   command: ResolvedCommand,

@@ -390,3 +390,27 @@ it('fails an interrupted ACP turn as result_unknown on the actual runtime withou
   expect(driver.isClosed).toBe(true)
   expect(fake.sendSession).toHaveBeenCalledTimes(1)
 })
+
+it('rejects overlapping sends and settles a pending turn on close even without a send ACK', async () => {
+  const fake = createFakeClient()
+  fake.sendSession.mockImplementationOnce(() => new Promise(() => {}))
+  const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake))
+  await driver.start()
+  const pending = driver.prompt('first').catch((err: unknown) => err)
+  await expect(driver.prompt('second')).rejects.toThrow(/busy/)
+  await driver.closeSession()
+  expect(readAttachedEngineFailure(await pending)).toMatchObject({ kind: 'result_unknown', retryable: false })
+  expect(fake.sendSession).toHaveBeenCalledOnce()
+})
+
+it('does not report exit to an existing waiter on a requested-only close receipt', async () => {
+  const fake = createFakeClient()
+  fake.client.closeSession = async () => ({
+    state: 'requested', openToolCalls: [], lastConfirmedTurnId: null, lastConfirmedTurnStatus: null
+  })
+  const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake))
+  await driver.start()
+  const exit = driver.waitForExitConfirmed()
+  expect((await driver.closeSession()).confirmed).toBe(false)
+  expect(await exit).toBe(false)
+})

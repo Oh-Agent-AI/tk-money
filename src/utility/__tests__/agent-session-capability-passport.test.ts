@@ -11,10 +11,9 @@ import {
 } from '../../shared/agent-capabilities'
 import { DshAcpSession, dshAcpSessionCapabilitySnapshot, DSH_ACP_SESSION_ADAPTER_VERSION } from '../runtime/dsh-acp-client'
 import {
-  CodexAppServerSession,
-  codexAppServerSessionCapabilitySnapshot,
-  CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
-} from '../agent-session/legacy/codex-app-server-session'
+  aieSessionDriverCapabilitySnapshot,
+  AIE_SESSION_DRIVER_ADAPTER_VERSION
+} from '../agent-interaction/session-driver'
 import {
   CliResumeSession,
   cliResumeSessionCapabilitySnapshot,
@@ -98,18 +97,10 @@ describe('agent-session capability passports (driver declarations)', () => {
     }
   })
 
-  it('CodexAppServerSession keeps its legacy booleans but does not borrow HC-16 workspace verification', () => {
-    const dir = tempDir('tk-money-cap-codex-')
-    const session = new CodexAppServerSession({
-      workDir: dir,
-      logPath: join(dir, 'codex.log')
-    })
-    expect(session.capabilities).toEqual({ streams: true, structuredOutput: true })
-    expect(session.capabilityPassport).toEqual(codexAppServerSessionCapabilitySnapshot())
-
-    const snapshot = session.capabilityPassport!
+  it('Codex AIE does not borrow HC-16 workspace verification', () => {
+    const snapshot = aieSessionDriverCapabilitySnapshot({ runtimeId: 'cli_codex', structuredOutput: true })
     expect(snapshot.runtimeId).toBe('cli_codex')
-    expect(snapshot.adapterVersion).toBe(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION)
+    expect(snapshot.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
     expect(snapshot.claims).toHaveLength(AGENT_CAPABILITY_KEYS.length)
     expectNoVerifiedClaims(snapshot)
 
@@ -120,8 +111,8 @@ describe('agent-session capability passports (driver declarations)', () => {
     expect(stateOf(snapshot, 'events.stream')).toBe('unverified')
     expect(stateOf(snapshot, 'cancel.turn')).toBe('unverified')
     expect(stateOf(snapshot, 'usage.turn')).toBe('unverified')
-    // The app-server session is read-only and has no MCP injection / image input.
-    expect(stateOf(snapshot, 'cancel.descendants')).toBe('unsupported')
+    // A process-tree receipt is possible, but no verification has been recorded.
+    expect(stateOf(snapshot, 'cancel.descendants')).toBe('unverified')
     expect(stateOf(snapshot, 'usage.tree')).toBe('unsupported')
     expect(stateOf(snapshot, 'usage.cost')).toBe('unsupported')
     expect(stateOf(snapshot, 'mcp.stdio')).toBe('unsupported')
