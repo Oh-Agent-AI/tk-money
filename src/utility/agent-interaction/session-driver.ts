@@ -324,13 +324,19 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         const decision = await this.opts.onPermission(permissionRequest)
         if (decision?.decision === 'allow') {
           if (typeof decision.optionId === 'string' && decision.optionId.trim()) {
-            // 用户选定的 optionId 原样透传给 sidecar，由 sidecar 按真实原生 options 复核合法性；
-            // 匹配到 allow_always 时标记 allow_session，其余统一 allow_once，绝不偷换成另一个 optionId。
             const matched = permissionRequest.options.find((o) => o.optionId === decision.optionId)
-            return {
-              decision: matched?.kind === 'allow_always' ? 'allow_session' : 'allow_once',
-              optionId: decision.optionId
+            const isSessionScope = matched?.kind === 'allow_always' || matched?.kind === 'allow_session'
+            if (isSessionScope) {
+              // 会话/长期授权由宿主记住有效期；原生只执行 allow_once（AIE >=0.6.7 只选原生 allow_once，
+              // 传原生 allow_once 选项 ID 在 0.6.6 与 0.6.7+ 均成立且不扩大单次原生授权）。
+              const nativeOnce = permissionRequest.options.find((o) => o.kind === 'allow_once')
+              return {
+                decision: 'allow_session',
+                ...(nativeOnce ? { optionId: nativeOnce.optionId } : { optionId: decision.optionId })
+              }
             }
+            // 原生 allow_once 或未列入选项：原样透传 optionId 由 sidecar 按真实原生 options 复核（未知项 fail-closed）
+            return { decision: 'allow_once', optionId: decision.optionId }
           }
           return { decision: 'allow_once' }
         }

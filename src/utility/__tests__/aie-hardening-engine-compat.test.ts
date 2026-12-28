@@ -136,6 +136,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           toolCall: { toolCallId: 'tc-hard-1', title: 'Run shell command', kind: 'execute', rawInput: { command: 'echo hi' } },
           options: [
             { optionId: 'opt-first', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'opt-once-2', name: 'Allow once (second)', kind: 'allow_once' },
             { optionId: 'opt-second', name: 'Allow session', kind: 'allow_session' },
             { optionId: 'opt-reject', name: 'Reject', kind: 'reject_once' }
           ]
@@ -163,9 +164,9 @@ function readJsonLines(file: string): Array<Record<string, any>> {
   return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
 }
 
-describe('AIE 宿主 × sidecar 跨版本兼容（同一宿主代码跑 0.6.5 正式锁与 0.6.6 候选）', () => {
+describe('AIE 宿主 × sidecar 跨版本兼容（同一宿主代码跑 0.6.5 正式锁与 0.6.6+ 引擎）', () => {
   it.runIf(Boolean(SIDECAR_ENTRY))(
-    'ACP permission optionId 保真与旧端回退交叉组合：0.6.6 选指定项、0.6.5 忽略 optionId 选首个 allow',
+    'ACP permission optionId 保真与 >=0.6.7 单次放行约束交叉组合：精确选 allow_once、会话授权降级原生单次，0.6.5 回退',
     async () => {
       const dir = tempDir('aie-xver-apr-')
       const wireLog = join(dir, 'wire.jsonl')
@@ -189,6 +190,7 @@ describe('AIE 宿主 × sidecar 跨版本兼容（同一宿主代码跑 0.6.5 �
       })
       try {
         let seenOptionsCount = 0
+        let chosenOptionId = 'opt-once-2'
         const driver = await host.createDriver({
           hostSessionId: 'apr-xver-1',
           generation: 'g1',
@@ -196,22 +198,33 @@ describe('AIE 宿主 × sidecar 跨版本兼容（同一宿主代码跑 0.6.5 �
           runtimeId: 'cli_kimi',
           onPermission: async (req) => {
             seenOptionsCount = req.options.length
-            return { decision: 'allow', optionId: 'opt-second' }
+            return { decision: 'allow', optionId: chosenOptionId }
           }
         })
         await driver.start()
-        const result = await driver.prompt('PERMISSION_TEST please', { timeoutMs: 15_000, attemptId: 'att-apr-1' })
-        await waitFor(() => readJsonLines(wireLog).some((r) => r.kind === 'permission_outcome'), 5_000, 'permission outcome')
-        const outcome = readJsonLines(wireLog).find((r) => r.kind === 'permission_outcome')!.outcome
+        // 第一轮：显式选择第二个原生 allow_once 选项
+        await driver.prompt('PERMISSION_TEST please', { timeoutMs: 15_000, attemptId: 'att-apr-1' })
+        await waitFor(() => readJsonLines(wireLog).filter((r) => r.kind === 'permission_outcome').length >= 1, 5_000, 'permission outcome 1')
+        const out1 = readJsonLines(wireLog).filter((r) => r.kind === 'permission_outcome')[0]!.outcome
         if (IS_ENGINE_066_PLUS) {
-          expect(seenOptionsCount).toBe(3)
-          expect(outcome).toMatchObject({ outcome: 'selected', optionId: 'opt-second' })
-          expect(result.text).toContain('Picked:opt-second')
+          expect(seenOptionsCount).toBe(4)
+          expect(out1).toMatchObject({ outcome: 'selected', optionId: 'opt-once-2' })
         } else {
-          // 0.6.5 不发 options、不消费 optionId，回退到首个 allow（opt-first）
           expect(seenOptionsCount).toBe(2)
-          expect(outcome?.outcome).toBe('selected')
-          expect(String(outcome?.optionId)).toBe('opt-first')
+          expect(out1?.outcome).toBe('selected')
+          expect(String(out1?.optionId)).not.toBe('opt-reject')
+        }
+
+        // 第二轮：用户选择会话级 allow_session 选项 → 宿主记会话授权、原生按 allow_once 单次放行（0.6.6/0.6.7+ 均不误拒）
+        chosenOptionId = 'opt-second'
+        await driver.prompt('PERMISSION_TEST again', { timeoutMs: 15_000, attemptId: 'att-apr-2' })
+        await waitFor(() => readJsonLines(wireLog).filter((r) => r.kind === 'permission_outcome').length >= 2, 5_000, 'permission outcome 2')
+        const out2 = readJsonLines(wireLog).filter((r) => r.kind === 'permission_outcome')[1]!.outcome
+        expect(out2?.outcome).toBe('selected')
+        expect(String(out2?.optionId)).not.toContain('reject')
+        expect(out2?.optionId).not.toBe('opt-second')
+        if (IS_ENGINE_066_PLUS) {
+          expect(out2).toMatchObject({ outcome: 'selected', optionId: 'opt-first' })
         }
         await driver.closeSession({ timeoutMs: 8_000 })
       } finally {

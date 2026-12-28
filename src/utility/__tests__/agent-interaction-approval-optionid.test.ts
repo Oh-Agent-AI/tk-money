@@ -342,7 +342,8 @@ describe('AgentInteractionSessionDriver approval options, binding and optionId',
     const res = await fake.handlers().onApproval!(params)
     expect(res).toMatchObject({
       decision: 'allow_session',
-      optionId: 'allow_always',
+      // AIE >=0.6.7 原生只执行 allow_once，宿主回传原生 allow_once 选项 ID（会话授权由宿主记住）
+      optionId: 'allow_once',
       requestId: 'req-1',
       generation: 'g1',
       paramsDigest: 'a'.repeat(64)
@@ -352,6 +353,29 @@ describe('AgentInteractionSessionDriver approval options, binding and optionId',
     expect(seen[0]!.options).toHaveLength(3)
     expect(seen[0]!.binding).toEqual(driverPermissionBindingFromAcpToolCall(toolCall))
     expect(seen[0]!.binding).toMatchObject({ action: 'shell.command', cwd: '/tmp' })
+    await driver.closeSession()
+  })
+
+  it('maps native allow_session kind option to native allow_once optionId with decision allow_session', async () => {
+    const fake = createFakeClient()
+    const driver = new AgentInteractionSessionDriver({
+      client: fake.client,
+      hostSessionId: 'ps1',
+      generation: 'g1',
+      workDir: '/tmp',
+      runtimeId: 'cli_kimi',
+      onPermission: (req) => {
+        expect(req.options.map((o) => o.optionId)).toEqual(['allow_once', 'opt-sess'])
+        return { decision: 'allow', optionId: 'opt-sess' }
+      }
+    })
+    await driver.start()
+    const options = [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'opt-sess', name: 'Allow session', kind: 'allow_session' }
+    ]
+    const res = await fake.handlers().onApproval!(makeApprovalRequest({ options }))
+    expect(res).toMatchObject({ decision: 'allow_session', optionId: 'allow_once' })
     await driver.closeSession()
   })
 
