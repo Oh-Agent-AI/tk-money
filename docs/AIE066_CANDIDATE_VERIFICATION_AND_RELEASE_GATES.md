@@ -2,7 +2,7 @@
 
 对应《TK-Money V1.5 · AIE 运行时迁移与旧驱动退役规格 V1.0》AIE-03.1 PR-04 门禁收口及 PR-05 前置准备。本文记录 0.6.6 **本地候选**的实测结果与正式发布前仍须满足的条件。关联文档：[AIE-03.1 PR-04 验收卡](AIE03_1_DSH_COMPARISON_AND_PR04_CARD.md)、[ACP 03.2～03.4 预研与 E-1～E-9 清单](AIE03_2_TO_03_4_ACP_PREMIGRATION_GAP_REVIEW.md)、[双仓维护手册](DUAL_REPO_MAINTENANCE.md)。
 
-> **发布状态（2026-12-28 更新）**：AIE **`0.6.6` 已正式发布上线**，正式 Release 地址 <https://github.com/Oh-Agent-AI/agent-interaction-engine/releases/tag/v0.6.6>（`isDraft: false`、`isPrerelease: false`，GitHub `/releases/latest` 已指向它）。TK-Money 分支当前提交的 `packaging/agent-interaction-lock.json` 仍锁定 `0.6.5`（宿主升锁提交与升锁 PR 尚未提交/推送）。下文第 1～2 节保留本地候选验证时的原始记录备查。
+> **发布状态（2026-12-28 更新）**：AIE **`0.6.6` 已正式发布上线**，正式 Release 地址 <https://github.com/Oh-Agent-AI/agent-interaction-engine/releases/tag/v0.6.6>（`isDraft: false`、`isPrerelease: false`，GitHub `/releases/latest` 已指向它）。TK-Money 主分支 `feat/engine-interaction-v0.2-phase2` 当前提交的 lock 仍锁定 `0.6.5`；正式锁升版已在本地独立分支 **`feat/aie-0.6.6-lock`**（提交 `b707975`）完成并通过全量、打包与 AC01 验收（尚未 push / 建 PR，详见第 6 节）。下文第 1～2 节保留本地候选验证时的原始记录备查。
 
 ## 0. 正式发布记录（2026-12-28 已完成）
 
@@ -63,9 +63,9 @@
 
 宿主模型列表缓存隔离修复（`ddb9f04`）另已验证：6 个相关测试文件 82 测试通过（新增隔离/围栏/lastGood/`errorKind` 测试 31 条），合并后与审批测试合跑 7 文件 112 测试全过，并包含在上述两轮全量中。
 
-## 5. 后续宿主升锁与 PR-05 的执行门禁（AIE 发布已完成，宿主升锁未执行）
+## 5. 后续宿主升锁与 PR-05 的执行门禁（升锁分支本地已验收，待 push/PR 与 PR-05 门禁）
 
-第 1 步（发布 AIE `0.6.6`）已按下面流程执行完毕（详见第 0 节）。以下步骤（第 2 步宿主升锁及第 3 步）**仍未执行**。按《双仓维护手册》，Engine 先发版、宿主再显式选版：
+第 1 步（发布 AIE `0.6.6`）已按下面流程执行完毕（详见第 0 节）。第 2 步的宿主升锁分支已在本地完成验收（见第 6 节），但**尚未 push / 建宿主 PR**；第 3 步（业务任务级工具门禁入口与真实模型/业务验收、PR-05 默认切换）**仍未执行**。按《双仓维护手册》，Engine 先发版、宿主再显式选版：
 
 1. **发布 AIE `0.6.6`（须用户明确授权 push/tag/Release）**
    - 审查本地分支 `feat/0.6.6-engine-hardening`（2 个提交，当前 HEAD `aa5fb1d`）。可按团队习惯合入/推送发布分支（如 `feat/standalone-release` 或 `main`，注意此前 `v0.6.5` tag 指在 `feat/standalone-release` 的 `4169255` 上，合并提交会改变 `sourceCommit` 但不改变源码内容下的确定性 bundle SHA——发布前以 CI 实际构建的 SHA 为准）。
@@ -80,3 +80,14 @@
    - **真实模型（L4）与真实业务（L5）验证**：须用户明确授权模型额度与隔离项目后执行（PR-05：DSH 新旧路径相同只读匿名样本对照、Manager/Worker/群聊/私聊实际 backend 记录、AC16/AC17/AC19/AC21、真实回滚演练、指标记录）。未执行前 `cli_dsh` 默认保持 `legacy`（灰度/默认切换/物理删除维持 PR-04 验收卡的「否/否/否」）。
    - 模型发现 `runtime/models`（SPEC 05.4 引擎方法实现、Codex `model/list` 与 ACP 轻量探测适配器、`capabilities.models` 协商）未在 `0.6.6` 实现，仍返回 `capability_unsupported`（宿主侧缓存 AC18 已在宿主本地修复），建议单列为下一引擎工作包，不在本次 0.6.6 安全加固里混入未验收新能力。
    - ZCode（AIE-04）适配器与 `JsonlRpcChannel` 裸帧模式尚未在 AIE 实现（04.1 调研已完成入库）；Windows/Linux 原生平台验收（AIE-01 剩余项）仍待对应环境。
+
+## 6. 本地宿主升锁验收记录（2026-12-28 已完成，尚未 push）
+
+- 升锁分支：本地分支 **`feat/aie-0.6.6-lock`**，冻结提交 **`b707975e9bea15e945453eec706c43dec058f661`**（基于 `feat/engine-interaction-v0.2-phase2` 的 `05a4c1a`，仅将 `packaging/agent-interaction-lock.json` 10 行替换为正式 GitHub Release `v0.6.6` 的 lock）。替换前已用 `git diff --no-index` 审阅差异：只有 `version/coreVersion/adapterVersion`（`0.6.5`→`0.6.6`）、`sourceCommit`（`aa5fb1d...`）、`entryFile`、CJS 哈希与大小、schema 哈希与大小变化；`THIRD_PARTY_NOTICES` 与 `Orca-LICENSE` 未变。
+- 在独立临时 worktree（独立 `resources/` 真实目录、`node_modules` 软链只读、不改动主仓共享 `resources/agent-interaction`）按严格 `set -euo pipefail` 执行完整链路，脚本 exit 0：
+  - 在线 `fetch:agent-interaction`（从 GitHub Release `v0.6.6` 下载）与 `verify:agent-interaction`、`check:legacy-boundary`、`check-parallel-test-split` 全部 PASS；
+  - `pnpm run typecheck`（node + web）与 `pnpm run build` 通过；
+  - 无参数 `pnpm test`：主套件 420 文件过 / 6 跳过（**4315 测试过 / 11 跳过**），串行媒体组 13 文件全过（**120 测试过 / 1 跳过**），合计 **4335 测试通过 / 12 跳过，0 失败**（测试墙钟 508.5s；全部 0.6.6 加固测试与内置 DSH 真实探测均实跑通过，跳过项仅为仓库既有 opt-in 用例）；
+  - macOS 打包 `package-darwin.mjs` 通过：`.app` 内 `agent-interaction-ts-0.6.6.cjs` SHA-256 为 `8d7b708f...`、schema 为 `31966eb6...`、`BUILD-INFO.json` 的 `agentInteraction` 为 `0.6.6` / `aa5fb1d...`，`codesign --verify --deep --strict` 通过（验证后已删除临时打包目录）。
+- AC01 干净机独立验收：另在 `/tmp` 用 `git clone --branch feat/aie-0.6.6-lock` 做全新克隆（remote 改为 GitHub 地址、无相邻引擎仓、初始无 `resources`、真实 `pnpm install --frozen-lockfile` 非软链 `node_modules`，6s 完成），运行 `fetch:agent-interaction` 在线取包、`verify:agent-interaction`、`check:legacy-boundary` 与真实 `AgentInteractionProcessManager`（`allowEnvOverride: false`）默认 `resources` 启动握手测试全部通过（`protocolVersion=agent-interaction/v1`、`coreVersion=0.6.6`、`backend=agent-interaction-ts`；2 测试文件 9 用例全过）。
+- 临时克隆与升锁临时 worktree 均已用普通 `git worktree remove`（不带 `--force`）清理，分支 `feat/aie-0.6.6-lock` 完整保留在本地供推送/建 PR；主分支 `feat/engine-interaction-v0.2-phase2` 的锁与远端分支均未改动。
