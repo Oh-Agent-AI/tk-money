@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { codexQuotaExceededError } from '../runtime/codex-errors'
 import type { AgentSessionHandle, AgentPromptOptions, AgentPromptResult, AgentSessionCapabilities, HostMcpAttachState } from '../agent-session/session-handle'
-import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
+import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from '../agent-session/driver-events'
+import { driverPermissionBindingFromAcpToolCall } from '../agent-session/permission-binding'
 import { stopResult, createStopTimeoutError, type AgentStopResult } from '../agent-session/stop-result'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { attachEngineFailure, classifyEngineFailure, type EngineFailureKind, ENGINE_FAILURE_KINDS } from '../../shared/engine-failure'
@@ -268,29 +269,54 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     this.approvalBridge = new AgentInteractionApprovalBridge({
       decide: async (req) => {
         if (!this.opts.onPermission) return 'reject'
+        const options: DshPermissionOption[] = Array.isArray(req.options) && req.options.length > 0
+          ? req.options.map((o) => ({
+              optionId: o.optionId,
+              name: o.name,
+              ...(o.kind ? { kind: o.kind } : {})
+            }))
+          : [
+              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject' }
+            ]
+        // ACP 优先用脱敏 toolCall 的结构化 kind/rawInput 生成 binding（缺资源事实时不伪造路径）；
+        // toolCall 缺省时回退到 Codex 结构化 toolName 映射。不解析 reasonSummary 文本；
+        // 只读沙箱下 shell/file.write 仍因 tools.workspace 未验证而不能自动放行。
+        let binding: DshPermissionRequest['binding']
+        if (req.toolCall || req.toolKind !== undefined) {
+          binding = driverPermissionBindingFromAcpToolCall({
+            kind: req.toolCall?.kind ?? req.toolKind,
+            title: req.toolCall?.title,
+            rawInput: req.toolCall?.rawInput
+          })
+        } else if (req.toolName === 'shell') {
+          binding = { action: 'shell.command' }
+        } else if (req.toolName === 'apply_patch') {
+          binding = { action: 'file.write' }
+        } else if (req.toolName === 'permissions') {
+          binding = { action: 'permission.request' }
+        } else if (req.toolName === 'mcp_elicitation') {
+          binding = { action: 'mcp.elicitation' }
+        }
         const permissionRequest: DshPermissionRequest = {
           requestId: req.requestId,
           sessionId: req.sessionId,
           title: req.reasonSummary ? redact(req.reasonSummary) : req.toolName,
-          options: [
-            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-            { optionId: 'reject', name: 'Reject', kind: 'reject' }
-          ],
-          // H2：不能缺 binding（缺了宿主统一判为 action='unknown'）。只按 sidecar 结构化 toolName 映射动作类型，
-          // 不解析 reasonSummary 文本；只读沙箱下 shell/file.write 仍因 tools.workspace 未验证而不能自动放行。
-          ...(req.toolName === 'shell'
-            ? { binding: { action: 'shell.command' } }
-            : req.toolName === 'apply_patch'
-              ? { binding: { action: 'file.write' } }
-              : req.toolName === 'permissions'
-                ? { binding: { action: 'permission.request' } }
-                : req.toolName === 'mcp_elicitation'
-                  ? { binding: { action: 'mcp.elicitation' } }
-                  : {})
+          options,
+          ...(binding ? { binding } : {})
         }
         const decision = await this.opts.onPermission(permissionRequest)
         if (decision?.decision === 'allow') {
-          return decision.optionId === 'allow_once' || decision.optionId ? 'allow_once' : 'reject'
+          if (typeof decision.optionId === 'string' && decision.optionId.trim()) {
+            // 用户选定的 optionId 原样透传给 sidecar，由 sidecar 按真实原生 options 复核合法性；
+            // 匹配到 allow_always 时标记 allow_session，其余统一 allow_once，绝不偷换成另一个 optionId。
+            const matched = permissionRequest.options.find((o) => o.optionId === decision.optionId)
+            return {
+              decision: matched?.kind === 'allow_always' ? 'allow_session' : 'allow_once',
+              optionId: decision.optionId
+            }
+          }
+          return { decision: 'allow_once' }
         }
         return 'reject'
       }

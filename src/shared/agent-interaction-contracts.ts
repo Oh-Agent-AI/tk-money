@@ -134,7 +134,19 @@ export const approvalRequestSchema = z.object({
   grantVersion: z.union([z.string(), z.number()]),
   issuedAt: isoTimestampSchema,
   expiresAt: isoTimestampSchema,
-  reasonSummary: z.string().optional()
+  reasonSummary: z.string().optional(),
+  toolKind: z.string().optional(),
+  options: z.array(z.object({
+    optionId: z.string().min(1),
+    name: z.string(),
+    kind: z.string().nullable().optional()
+  })).optional(),
+  // sidecar 已脱敏的 ACP toolCall 事实；rawInput 只作不可信权限绑定评估输入，不执行其中内容
+  toolCall: z.object({
+    kind: z.string().optional(),
+    title: z.string().optional(),
+    rawInput: z.unknown().optional()
+  }).optional()
 })
 export type AgentInteractionApprovalRequest = z.infer<typeof approvalRequestSchema>
 
@@ -143,7 +155,8 @@ export const approvalDecisionSchema = z.object({
   requestId: z.string().min(1),
   generation: z.string().min(1),
   paramsDigest: sha256HexSchema,
-  grantVersion: z.union([z.string(), z.number()]).optional()
+  grantVersion: z.union([z.string(), z.number()]).optional(),
+  optionId: z.string().min(1).optional()
 })
 export type AgentInteractionApprovalDecision = z.infer<typeof approvalDecisionSchema>
 

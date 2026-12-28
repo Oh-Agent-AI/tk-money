@@ -3363,8 +3363,12 @@ export class AgentSessionService {
     onPermission: (
       request: DshPermissionRequest
     ) => Promise<DshPermissionDecision> | DshPermissionDecision
+    /** 声明任务必须就绪的宿主 MCP 工具；普通交互对话不传（requireHostMcpReady 默认 false 走 §8.4 信封回退） */
+    expectedTools?: string[]
+    requireHostMcpReady?: boolean
   }): Promise<{ driver: AgentSessionHandle; hostToolsAttached: boolean }> {
     const persistence: SessionPersistenceMode = input.sessionPersistence ?? 'ephemeral'
+    const rawExpectedTools: unknown = input.expectedTools
     const base = {
       workDir: input.workDir,
       modelOverride: input.modelOverride,
@@ -3373,7 +3377,11 @@ export class AgentSessionService {
       sessionPersistence: persistence,
       logPath: input.logPath,
       onEvent: input.onEvent,
-      onPermission: input.onPermission
+      onPermission: input.onPermission,
+      ...(Array.isArray(rawExpectedTools) && rawExpectedTools.every((t): t is string => typeof t === 'string')
+        ? { expectedTools: rawExpectedTools }
+        : {}),
+      ...(input.requireHostMcpReady === true ? { requireHostMcpReady: true } : {})
     }
     const create = (options: SessionDriverOptions): AgentSessionHandle => {
       // 测试注入 createSession 优先级最高；生产按 backend 策略选择 AIE sidecar 或常驻驱动
@@ -3534,6 +3542,14 @@ export class AgentSessionService {
     const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
     const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const rawExpectedTools: unknown = driverOptions.expectedTools
+    const expectedTools = Array.isArray(rawExpectedTools) &&
+      rawExpectedTools.every((t): t is string => typeof t === 'string')
+      ? rawExpectedTools
+      : undefined
+    // 普通交互对话默认 requireHostMcpReady=false 走 §8.4 对话信封回退；
+    // 声明必须依赖宿主 MCP 工具的任务调用方应显式传 requireHostMcpReady: true 和 expectedTools。
+    const requireHostMcpReady = driverOptions.requireHostMcpReady === true
     const hostPromise = this.getAgentInteractionHost(isCodex).then((host) => host.createDriver({
       hostSessionId: protocolSessionId,
       generation: `g_${randomUUID().slice(0, 8)}`,
@@ -3548,6 +3564,8 @@ export class AgentSessionService {
       ...(!isCodex && mcpServers ? { mcpServers } : {}),
       mcpSessionId: input.mcpSessionId,
       hostMcpSettleTimeoutMs: 20_000,
+      ...(expectedTools ? { expectedTools } : {}),
+      requireHostMcpReady,
       structuredOutput: isCodex,
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
       onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined,
