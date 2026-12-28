@@ -1397,9 +1397,10 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
       script,
       [
         "const { spawn } = require('node:child_process')",
-        "const { writeFileSync } = require('node:fs')",
+        "const { writeFileSync, renameSync } = require('node:fs')",
         "const grand = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })",
-        "writeFileSync(process.env.PID_FILE, JSON.stringify({ rootPid: process.pid, grandchildPid: grand.pid }))",
+        "writeFileSync(process.env.PID_FILE + '.tmp', JSON.stringify({ rootPid: process.pid, grandchildPid: grand.pid }))",
+        "renameSync(process.env.PID_FILE + '.tmp', process.env.PID_FILE)",
         "setTimeout(() => {}, 30_000)"
       ].join('\n'),
       'utf-8'
@@ -1496,7 +1497,7 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     })
 
     const sending = fx.service.send(session.id, 'zcode 长任务', { runId })
-    await waitFor(() => existsSync(pidFile))
+    await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf-8').trim().length > 0)
     const pids = JSON.parse(readFileSync(pidFile, 'utf-8')) as { rootPid: number; grandchildPid: number }
     expect(pids.rootPid).toBeGreaterThan(0)
     expect(pids.grandchildPid).toBeGreaterThan(0)
