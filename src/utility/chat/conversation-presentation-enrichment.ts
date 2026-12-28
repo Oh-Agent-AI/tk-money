@@ -18,6 +18,7 @@ export interface TeamRowAnchorHint {
 }
 
 export interface PresentationTurnFact {
+  work?: ChatMessage['delegatedWork']
   id: string
   status: string
   obligationId: string | null

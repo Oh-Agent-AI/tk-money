@@ -160,6 +160,7 @@ export type ChatBlock =
     }
   | {
       kind: 'failure_notice'
+      recovered?: boolean
       failure: ChatFailurePresentation
       diagnosticCollapsedByDefault: true
     }
@@ -190,7 +191,16 @@ export interface ChatMessage {
   /** 回合归属锚点；仅 agent_session 投影填写，缺省/null 表示旧数据或无法核对 */
   turnAnchor?: ChatTurnAnchor | null
   /** 展示聚合锚点：只读内存/IPC 投影，不写回事实表 */
-  delegatedWork?: { id: string; status: string }
+  delegatedWork?: {
+    id: string
+    status: string
+    memberId: string
+    taskId: string | null
+    retryOfTurnId: string | null
+    hasResult: boolean
+    finishedAt: string | null
+  }
+  failedTurnId?: string
   presentationAnchor?: ChatPresentationAnchor | null
   /** 同义务逐字完整重复正文的展示替换提示；事实正文不变 */
   deliveryDeduplicated?: { copy: ChatCopy; targetMessageId: string } | null
