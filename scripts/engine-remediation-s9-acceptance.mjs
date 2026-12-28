@@ -155,6 +155,7 @@ async function main() {
     },
     timeout: 120_000
   })
+  const child = app.process()
   let closed = false
   const closeApp = async () => {
     if (closed) return
@@ -163,7 +164,10 @@ async function main() {
       await Promise.race([app.close(), sleep(15_000)])
     } catch {}
     try {
-      if (app.process().exitCode === null) app.process().kill('SIGKILL')
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+        await Promise.race([new Promise(resolve => child.once('exit', resolve)), sleep(3000)])
+      }
     } catch {}
   }
   process.on('SIGINT', () => void closeApp().then(() => process.exit(130)))
@@ -587,8 +591,11 @@ async function main() {
     await closeApp()
     logStep('electron-closed', new Date().toISOString())
   }
-  const child = app.process()
   if (child.exitCode === null && child.signalCode === null) throw new Error('Electron exit unconfirmed, refusing DB copy')
+  replayAfterExit()
+}
+
+function replayAfterExit() {
   const replay = spawnSync(process.execPath, [
     require.resolve('vitest/package.json').replace(/package\.json$/, 'vitest.mjs'),
     'run', '--config', 'scripts/vitest.s9.config.mjs'
@@ -605,7 +612,17 @@ async function main() {
   if (evidence.nineChecks.some(c => !c.pass)) process.exitCode = 1
 }
 
-main().catch((err) => {
+async function run() {
+  if (!process.argv.includes('--replay-only')) return main()
+  const prior = JSON.parse(fs.readFileSync(path.join(ARTIFACT_DIR, 's9-evidence.json'), 'utf8'))
+  if (prior.runDir !== RUN_DIR || !prior.projectId || !prior.nineChecks?.some(c => c.item === 9)) {
+    throw new Error('S9 evidence does not match the replay directory')
+  }
+  Object.assign(evidence, prior)
+  replayAfterExit()
+}
+
+run().catch((err) => {
   console.error('[s9] fatal:', err)
   process.exitCode = 1
 })
