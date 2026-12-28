@@ -77,7 +77,7 @@
 
 ## 6. 进入 PR-05（DSH 受控切换）前的放行条件清单
 
-> 进度更新（2026-12-28）：下文第 1 条中的 E-1～E-8 引擎侧修复已在 AIE 本地分支 `feat/0.6.6-engine-hardening`（`aa5fb1d`）实现并通过 AIE 全量（265 测试）与宿主双轮全量（0.6.6 候选锁与正式 0.6.5 锁各一次全绿），详见 [AIE 0.6.6 本地候选验证与正式发布门禁记录](AIE066_CANDIDATE_VERIFICATION_AND_RELEASE_GATES.md)。但 **`0.6.6` 尚未 push、未打 tag、未发布 GitHub Release**，宿主正式锁仍为 `0.6.5`；且业务任务级 `expectedTools` 入口接线、真实模型 L4/业务 L5 与回滚演练仍未完成，因此本节默认切换门禁继续全部维持关闭。
+> 进度更新（2026-12-28）：下文第 1 条中的 E-1～E-8 引擎侧修复已在 AIE 本地分支 `feat/0.6.6-engine-hardening`（`aa5fb1d`）实现并通过 AIE 全量（265 测试）与宿主双轮全量（0.6.6 候选锁与正式 0.6.5 锁各一次全绿），详见 [AIE 0.6.6 本地候选验证与正式发布门禁记录](AIE066_CANDIDATE_VERIFICATION_AND_RELEASE_GATES.md)。**`0.6.6` 现已正式发布 GitHub Release**（tag `v0.6.6` → `aa5fb1d`，详见 [发布记录](AIE066_CANDIDATE_VERIFICATION_AND_RELEASE_GATES.md) 第 0 节），但宿主分支提交的正式锁仍为 `0.6.5`（升锁提交未推送）；且业务任务级 `expectedTools` 入口接线、真实模型 L4/业务 L5 与回滚演练仍未完成，因此本节默认切换门禁继续全部维持关闭。
 
 按 SPEC 03.1 步骤 5、PR-05 要求与第 7 节指标，以下未完成前**不得默认切换 `cli_dsh`**：
 

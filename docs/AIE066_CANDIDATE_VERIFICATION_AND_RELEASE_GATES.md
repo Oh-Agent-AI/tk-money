@@ -2,7 +2,16 @@
 
 对应《TK-Money V1.5 · AIE 运行时迁移与旧驱动退役规格 V1.0》AIE-03.1 PR-04 门禁收口及 PR-05 前置准备。本文记录 0.6.6 **本地候选**的实测结果与正式发布前仍须满足的条件。关联文档：[AIE-03.1 PR-04 验收卡](AIE03_1_DSH_COMPARISON_AND_PR04_CARD.md)、[ACP 03.2～03.4 预研与 E-1～E-9 清单](AIE03_2_TO_03_4_ACP_PREMIGRATION_GAP_REVIEW.md)、[双仓维护手册](DUAL_REPO_MAINTENANCE.md)。
 
-> **当前发布状态**：截至本文提交，AIE 正式线上 Release 仍是 `v0.6.5`（提交 `4169255`），TK-Money 主分支提交的 `packaging/agent-interaction-lock.json` 仍锁定 `0.6.5`（CJS SHA-256 `a52f5199...`）。0.6.6 只存在于本地分支，**未 push、未打 tag、未发 GitHub Release，宿主正式锁未替换**。
+> **发布状态（2026-12-28 更新）**：AIE **`0.6.6` 已正式发布上线**，正式 Release 地址 <https://github.com/Oh-Agent-AI/agent-interaction-engine/releases/tag/v0.6.6>（`isDraft: false`、`isPrerelease: false`，GitHub `/releases/latest` 已指向它）。TK-Money 分支当前提交的 `packaging/agent-interaction-lock.json` 仍锁定 `0.6.5`（宿主升锁提交与升锁 PR 尚未提交/推送）。下文第 1～2 节保留本地候选验证时的原始记录备查。
+
+## 0. 正式发布记录（2026-12-28 已完成）
+
+- 远端发布分支：`refs/heads/feat/standalone-release` 从 `4169255` 快进 2 个提交推至 `aa5fb1dca531b136f76dabb72f481264ec60d838`（普通非强推快进；`main` 保持 `9fc2f6d` 未合并，与 `v0.6.5` 发布布局一致）。
+- 远端标签：附注 tag `v0.6.6`（tag object `1d1a09f51992c9fdacabee0b46a530c30da9e58b`），剥离提交 `refs/tags/v0.6.6^{}` = `aa5fb1dca531b136f76dabb72f481264ec60d838`。
+- 标签 CI：run **`52216216799`**（`completed / success`），`verify` 在 Ubuntu 上以 1m10s 全过（install、typecheck、全量 Test、build、SHA256SUMS、OI-1 确定性报告 `git diff` 检查、消费锁与 tag 版本检查），`release` 以 6s 生成草稿。仅有一条 GitHub Actions Node 20 action 弃用提示，不影响结果。
+- 草稿核对与发布：核对 6 件资产齐全、`shasum -a 256 -c SHA256SUMS` 全 OK、lock `version/coreVersion/adapterVersion = 0.6.6`、`sourceCommit = aa5fb1d...`；CI（Ubuntu）产出的 CJS SHA-256 为 **`8d7b708f90c95ef25aaba615d7db4ed211987697fda79ad604ddcd38439aab5f`**（1,055,370 字节），与本地 macOS 两次构建哈希**逐字节一致**。随后执行 `gh release edit v0.6.6 --draft=false --latest --target aa5fb1d...` 正式发布（publishedAt `2026-12-28T03:23:23Z`，`targetCommitish` = `aa5fb1d...`）。
+- Schema 变更复核：`protocol-v1.schema.json` SHA 从 `0.6.5` 的 `1d176b0f...` 变为 **`31966eb6419f958e7346c41e3d23136a7034a3efd52a022cabd1711e5337c57f`**（30,597 字节），差异仅为 0.6.6 已审核的可选字段（recover `effort`、ApprovalDecision `optionId`、ApprovalRequest `toolKind/options/toolCall`）；协议版本仍为 `agent-interaction/v1`，宿主侧契约已同步并通过测试。
+- 正式 Release 在线消费验证：在临时干净 worktree（检出宿主 `e067a6c`、无相邻引擎仓、无预置 `resources/agent-interaction`）放入从正式 Release 下载的 lock 后运行 `pnpm run fetch:agent-interaction`（走 `gh release download v0.6.6` 在线下载）与 `verify:agent-interaction` 均成功，下载入口 SHA 与上述正式哈希一致；`typecheck` 通过；sidecar 相关测试通过（其中新跨版本测试 5/5 全过，证明宿主完全消费正式发布包；该临时目录未链接 `dsh-runtime` 子目录，另 2 条内置 DSH 专项按 `runIf` 显式跳过，而同哈希 bundle 在上一节轮 A 全量中已实跑通过）。验证后临时 worktree 已用普通 `git worktree remove` 清理。
 
 ## 1. AIE 0.6.6 本地候选来源与版本
 
@@ -54,9 +63,9 @@
 
 宿主模型列表缓存隔离修复（`ddb9f04`）另已验证：6 个相关测试文件 82 测试通过（新增隔离/围栏/lastGood/`errorKind` 测试 31 条），合并后与审批测试合跑 7 文件 112 测试全过，并包含在上述两轮全量中。
 
-## 5. 正式发布 `0.6.6` 与后续 PR-05 的执行门禁（未执行，需明确授权）
+## 5. 后续宿主升锁与 PR-05 的执行门禁（AIE 发布已完成，宿主升锁未执行）
 
-以下步骤**本次均未执行**。按《双仓维护手册》，Engine 先发版、宿主再显式选版：
+第 1 步（发布 AIE `0.6.6`）已按下面流程执行完毕（详见第 0 节）。以下步骤（第 2 步宿主升锁及第 3 步）**仍未执行**。按《双仓维护手册》，Engine 先发版、宿主再显式选版：
 
 1. **发布 AIE `0.6.6`（须用户明确授权 push/tag/Release）**
    - 审查本地分支 `feat/0.6.6-engine-hardening`（2 个提交，当前 HEAD `aa5fb1d`）。可按团队习惯合入/推送发布分支（如 `feat/standalone-release` 或 `main`，注意此前 `v0.6.5` tag 指在 `feat/standalone-release` 的 `4169255` 上，合并提交会改变 `sourceCommit` 但不改变源码内容下的确定性 bundle SHA——发布前以 CI 实际构建的 SHA 为准）。
