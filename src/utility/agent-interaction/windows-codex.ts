@@ -15,7 +15,7 @@ export function windowsCodexExecutable(
   if (cpu && command.prefixArgs.length === 1 && entry && win32.isAbsolute(entry)
     && /[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.(?:m?js|cjs)$/i.test(entry)) {
     const root = win32.dirname(win32.dirname(entry))
-    const vendor = win32.join('vendor', cpu + '-pc-windows-msvc', 'codex', 'codex.exe')
+    const vendor = win32.join('vendor', cpu + '-pc-windows-msvc', 'bin', 'codex.exe')
     const pkg = 'codex-win32-' + arch
     const candidates = [
       win32.join(root, 'node_modules', '@openai', pkg, vendor),

@@ -12,7 +12,7 @@
 | 启动 Electron 桌面应用 | `pnpm dev` |
 | 运行单个回归文件（示例） | `pnpm test src/utility/__tests__/hc-04-delivery-contract.test.ts` |
 | 检查 Node 和 Web 类型 | `pnpm run typecheck` |
-| 运行全量回归 | `pnpm test` |
+| 运行全量回归（主套件并行 + 媒体/ffmpeg 名单串行） | `pnpm test`（带参数 `pnpm test <文件>` 时直接单次跑指定测试） |
 | 构建主进程、preload 和 renderer | `pnpm run build` |
 
 ## 从哪里改

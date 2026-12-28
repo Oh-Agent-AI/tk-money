@@ -11,7 +11,7 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
-    "test": "node scripts/check-legacy-boundary.mjs && vitest run",
+    "test": "node scripts/run-tests.mjs",
     "test:watch": "vitest",
     "stage:dsh-runtime": "node scripts/stage-dsh-runtime.mjs",
     "verify:dsh-runtime": "node scripts/stage-dsh-runtime.mjs --verify-only resources/dsh-runtime --shared-node resources/node/bin/node.exe",
@@ -23,7 +23,8 @@
     "fetch:agent-interaction": "node scripts/fetch-agent-interaction.mjs",
     "stage:agent-interaction": "node scripts/stage-agent-interaction.mjs",
     "verify:agent-interaction": "node scripts/stage-agent-interaction.mjs --verify-only",
-    "check:legacy-boundary": "node scripts/check-legacy-boundary.mjs"
+    "check:legacy-boundary": "node scripts/check-legacy-boundary.mjs",
+    "check:parallel-test-split": "node scripts/check-parallel-test-split.mjs"
   },
   "dependencies": {
     "playwright-core": "1.59.1",
