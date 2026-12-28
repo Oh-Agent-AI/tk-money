@@ -10,6 +10,7 @@ import {
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import {
   classifyEngineFailure,
+  detectEngineFailureInReply,
   readAttachedEngineFailure,
   toEngineFailureSummary,
   type EngineFailureSummary
@@ -878,12 +879,26 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
           selfReportNotApplicable: true
         })
       } else {
-        finishMemberWorkTurn(store, turn.id, {
-          status: 'succeeded',
-          resultSummary: receipt.replyText ?? '问询已回复',
-          sessionId: receipt.adeSessionId ?? null,
-          selfReportNotApplicable: true
-        })
+        const replyRuntime = receipt.adeSessionId ? store.getAgentSession(receipt.adeSessionId)?.runtimeId ?? null : null
+        const warningFailure = detectEngineFailureInReply(replyRuntime, receipt.replyText)
+        if (warningFailure) {
+          const warningText = receipt.replyText?.trim() ?? '引擎返回错误提示'
+          finishMemberWorkTurn(store, turn.id, {
+            status: 'failed',
+            resultSummary: warningText,
+            blockerText: `${warningFailure.kind}：${warningText}`.slice(0, 600),
+            sessionId: receipt.adeSessionId ?? null,
+            selfReportNotApplicable: true,
+            failure: toEngineFailureSummary(warningFailure)
+          })
+        } else {
+          finishMemberWorkTurn(store, turn.id, {
+            status: 'succeeded',
+            resultSummary: receipt.replyText ?? '问询已回复',
+            sessionId: receipt.adeSessionId ?? null,
+            selfReportNotApplicable: true
+          })
+        }
       }
     } catch (err) {
       const notSent = err instanceof TeamDeliveryDispatchError && err.phase === 'before_send'
@@ -914,7 +929,8 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
             ? `${failure.kind}：${err instanceof Error ? err.message : String(err)}`
             : null,
         resultSummary: err instanceof Error ? err.message : String(err),
-        selfReportNotApplicable: true
+        selfReportNotApplicable: true,
+        ...(failedTurn ? { failure: toEngineFailureSummary(failure) } : {})
       })
     }
   }

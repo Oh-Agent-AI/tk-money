@@ -886,6 +886,34 @@ describe('F 失败再入', () => {
     expect((await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'original' }))).status).toBe('rejected')
   })
 
+  it('引擎错误告警文本不被记为问询成功交付，按 model_unavailable 失败收口', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案写手')
+    const sourceMessageId = createCeoMessage(store, projectId, '请给我个文案', { mentionIds: [memberId] })
+    setMemberWorkDriver({
+      async dispatch(input) {
+        return {
+          turnRef: input.deliveryId,
+          replyText: '\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n'
+        }
+      }
+    })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const result = await tool.execute(delegateEnvelope(projectId, { actionId: 'warn-reply', memberId, sourceMessageId }))
+    expect(result.status).toBe('applied')
+    const { turnId, obligationId } = result.data as { turnId: string; obligationId: string }
+    const turn = getMemberWorkTurn(store, turnId)!
+    expect(turn.status).toBe('failed')
+    expect(turn.blockerText ?? '').toContain('model_unavailable')
+    expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
+    expect(getManagerEvent(store, memberTurnFinishedEventId(turnId))?.payloadJson ?? '').toContain('model_unavailable')
+    const warningReplies = store.db
+      .prepare("SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND author_kind = 'agent' AND body LIKE '%failed to construct executor%'")
+      .get(projectId) as { n: number }
+    expect(Number(warningReplies.n)).toBe(0)
+  })
+
   it('管家创建替补并真实委派，同一来源的无关成功不抵消失败', async () => {
     const { store, projectId } = setupProject()
     seedReadyRuntime(store)

@@ -1075,6 +1075,41 @@ it('starts backoff when the failed call ends', async () => {
   }
 })
 
+it('reschedules pending retry automatically when nextAttemptAt arrives', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(T0)
+  const { store, projectId, tasks } = setup()
+  try {
+    let attempts = 0
+    const dispatcher = createManagerEventDispatcher({
+      store,
+      windowMs: 0,
+      now: () => Date.now(),
+      runTurn: async () => {
+        attempts += 1
+        if (attempts === 1) {
+          const timeout = new Error('prompt timed out after 60000ms')
+          timeout.name = 'TimeoutError'
+          throw timeout
+        }
+        return turnResult()
+      }
+    })
+    enqueueManagerEvent(store, projectId, event({ eventId: 'auto-retry', type: 'task_failed', ref: tasks[0]!.id }))
+    const first = await dispatcher.drain(projectId)
+    expect(first).toMatchObject({ status: 'failed', failureKind: 'retryable' })
+    expect(first.retryScheduled?.[0]).toMatchObject({ eventId: 'auto-retry', attemptCount: 1 })
+    expect(getManagerEvent(store, 'auto-retry')?.status).toBe('pending')
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(attempts).toBe(2)
+    expect(getManagerEvent(store, 'auto-retry')?.status).toBe('processed')
+  } finally {
+    store.close()
+    vi.useRealTimers()
+  }
+})
+
 it('retries an unfinished read after tool exhaustion', async () => {
   const { store, projectId } = setup()
   try {

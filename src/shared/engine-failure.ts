@@ -416,6 +416,8 @@ const GENERIC_PATTERNS = {
     /\bLLM\s+not\s+set\b|\bis\s+not\s+a\s+valid\s+model\b|\bnot\s+a\s+valid\s+model\b/i,
     /\bmodel\b[^\n]{0,60}\bdoes\s+not\s+exist\b|\bdoes\s+not\s+exist\b[^\n]{0,40}\bmodel\b/i,
     /\bmodel\b[^\n]{0,40}(?:not\s+supported|unsupported|is\s+disabled|unavailable)|\bunsupported\s+model\b|\bunknown\s+model\s+id\b|\bunknown\s+model\b/i,
+    /\bmodel\b[^\n]{0,120}\bis\s+not\s+listed\s+by\s+session\/(?:new|resume|load)\b/i,
+    /\bmodel\b[^\n]{0,60}(?:not\s+specified|not\s+configured)|\bmust\s+specify\s+a\s+valid\s+model\b/i,
     /模型[^\n]{0,20}(?:不存在|未找到|不可用|未开通)|找不到模型/i
   ],
   engineNotInstalled: [
@@ -764,6 +766,31 @@ export function classifyEngineFailure(input: ClassifyEngineFailureInput): Engine
   }
 
   return build('unknown', { retryable: false })
+}
+
+const ENGINE_FAILURE_REPLY_MARKERS: readonly RegExp[] = [
+  /^\s*(?:⚠\ufe0f?\s*)?failed\s+to\s+construct\s+executor\b/im,
+  /^\s*(?:⚠\ufe0f?\s*)?(?:error|fatal(?:\s+error)?)\s*[:：]\s*\S/im,
+  /^\s*(?:⚠\ufe0f?\s*)?(?:plan\s+)?model\s+not\s+specified\b/im,
+  /^\s*(?:⚠\ufe0f?\s*)?you\s+must\s+specify\s+a\s+valid\s+model\b/im
+]
+
+/**
+ * 引擎把自身错误告警当作普通助手文本返回时（如 agy plan 模式构造失败），
+ * 识别为结构化失败，避免宿主把错误提示当作真实交付签收。
+ * 仅在短回复命中明确错误标记且能归入已知失败类型时返回，普通业务文本不受影响。
+ */
+export function detectEngineFailureInReply(
+  runtime: string | null | undefined,
+  text: string | null | undefined
+): EngineFailure | null {
+  const trimmed = text?.trim() ?? ''
+  if (!trimmed || trimmed.length > 2000) return null
+  const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  if (lines.length === 0 || lines.length > 4) return null
+  if (!ENGINE_FAILURE_REPLY_MARKERS.some((pattern) => pattern.test(trimmed))) return null
+  const classified = classifyEngineFailure({ runtime: runtime ?? null, message: trimmed, source: 'engine_reply_text' })
+  return classified.kind === 'unknown' ? null : classified
 }
 
 function matchesRuntimeOrGeneric(

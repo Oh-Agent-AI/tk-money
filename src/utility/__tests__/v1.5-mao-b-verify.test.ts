@@ -23,6 +23,7 @@ import {
 } from '../runtime/runtime-capability-profile'
 import {
   MEMBER_DELIVERY_LIVE_TEST_PROMPT,
+  liveTestTimeoutMsFor,
   runMemberDeliveryLiveTest
 } from '../runtime/member-delivery-live-test'
 import type { runStructuredCli } from '../runtime/cli-runner'
@@ -269,6 +270,31 @@ describe('C1 成员交付实测', () => {
     expect(result.error).toContain('交付缺 body')
     expect(MEMBER_DELIVERY_LIVE_TEST_PROMPT).toContain('请只输出一个 JSON 对象，字段为 summary 和 body')
     expect(MEMBER_DELIVERY_LIVE_TEST_PROMPT).toContain('交付键：delivery')
+  })
+
+  it('C1d0 ACP 交付实测超时放宽，首次 timeout 自动重试一次', async () => {
+    const store = newStore()
+    expect(liveTestTimeoutMsFor('cli_agy')).toBeGreaterThanOrEqual(150_000)
+    expect(liveTestTimeoutMsFor('cli_codex')).toBe(75_000)
+    let calls = 0
+    const runner = (async (req: { timeoutMs?: number }) => {
+      calls += 1
+      expect(req.timeoutMs).toBe(150_000)
+      if (calls === 1) throw new Error('CLI runtime "cli_agy" timed out after 150000ms')
+      return {
+        data: { summary: '交付完成', body: '这是完整正文' },
+        rawOutput: '{}',
+        modelUsed: null,
+        durationMs: 12
+      }
+    }) as unknown as typeof runStructuredCli
+    const result = await runMemberDeliveryLiveTest(store, 'cli_agy', {
+      cliRunnerOverride: runner,
+      identity: { resolvedPath: '/tmp/fake-agy', version: '1.6.4' }
+    })
+    expect(calls).toBe(2)
+    expect(result.ok).toBe(true)
+    expect(listRuntimeLiveTestObservations(store).cli_agy!.status).toBe('passed')
   })
 
   it('C1d 非推理引擎 / 缺少可执行入口 → failed 且不假装通过', async () => {

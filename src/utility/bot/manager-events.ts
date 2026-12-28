@@ -36,6 +36,7 @@ import {
   completeManagerEvents,
   countPendingManagerEvents,
   failManagerEvents,
+  getEarliestPendingManagerEventRetryAt,
   getManagerEvent,
   getLastManagerEventProcessedAt,
   listPendingManagerEvents,
@@ -783,6 +784,47 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? 100))
   const leaseMs = Math.max(30, Math.floor(options.leaseMs ?? DEFAULT_MANAGER_EVENT_LEASE_MS))
   const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS))
+  const retryTimers = new Map<string, { timer: NodeJS.Timeout; atMs: number }>()
+
+  function clearRetryTimer(projectId: string): void {
+    const entry = retryTimers.get(projectId)
+    if (!entry) return
+    clearTimeout(entry.timer)
+    retryTimers.delete(projectId)
+  }
+
+  function schedulePendingRetry(projectId: string): void {
+    try {
+      const at = getEarliestPendingManagerEventRetryAt(store, projectId)
+      if (!at) {
+        clearRetryTimer(projectId)
+        return
+      }
+      const atMs = Date.parse(at)
+      if (!Number.isFinite(atMs)) return
+      const existing = retryTimers.get(projectId)
+      if (existing && existing.atMs === atMs) return
+      clearRetryTimer(projectId)
+      const delay = Math.max(0, atMs - clock())
+      const timer = setTimeout(() => {
+        retryTimers.delete(projectId)
+        void drainPublic(projectId, { ignoreWindowMs: true }).catch(() => undefined)
+      }, delay)
+      timer.unref?.()
+      retryTimers.set(projectId, { timer, atMs })
+    } catch {
+      // 存储已关闭或查询失败时不影响本次 drain 结果，后续仍有定时检查兜底。
+    }
+  }
+
+  function drainPublic(
+    projectId: string,
+    drainOptions: { force?: boolean; nowMs?: number; ignoreWindowMs?: boolean } = {}
+  ): Promise<ManagerEventDrainResult> {
+    return gate.run(projectId, () => drainNow(projectId, drainOptions)).finally(() => {
+      if (drainOptions.nowMs === undefined) schedulePendingRetry(projectId)
+    })
+  }
 
   async function drainNow(
     projectId: string,
@@ -1165,7 +1207,7 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
 
   return {
     drain(projectId, drainOptions = {}) {
-      return gate.run(projectId, () => drainNow(projectId, drainOptions))
+      return drainPublic(projectId, drainOptions)
     },
     pendingCount(projectId) {
       return countPendingManagerEvents(store, projectId)

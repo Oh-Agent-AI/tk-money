@@ -103,7 +103,7 @@ import {
   normalizeManualSessionTitle
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
-import { classifyEngineFailure, ensureEngineFailureAttached, toEngineFailureSummary } from '../../shared/engine-failure'
+import { classifyEngineFailure, ensureEngineFailureAttached, readAttachedEngineFailure, toEngineFailureSummary, type EngineFailure } from '../../shared/engine-failure'
 import { appendEngineFailureLog, recordEngineFailureAudit, redactEngineFailureText, redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { recordRuntimeRealRunFailure } from '../runtime/real-run-registry'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
@@ -264,6 +264,8 @@ export interface MemberContextSessionResult {
   continuity: TeamContinuityRecord
   summaryRef: string | null
   summaryText: string | null
+  /** 打开成员会话被引擎拒绝时的结构化失败（kind/retryable/message），供投递层保留原分类 */
+  failure?: EngineFailure | null
 }
 
 export interface MemberRunInquiryResult {
@@ -1247,7 +1249,8 @@ export class AgentSessionService {
     const blocked = (
       reason: string,
       nextAction: string,
-      evidenceRefs: TeamContextEvidenceRef[] = []
+      evidenceRefs: TeamContextEvidenceRef[] = [],
+      failure: EngineFailure | null = null
     ): MemberContextSessionResult => {
       const ctx = getTeamContext(this.store, projectId, memberId, contextKey)
       const continuity = recordTeamContinuity(this.store, {
@@ -1261,8 +1264,10 @@ export class AgentSessionService {
         evidenceRefs,
         nextAction
       })
-      return { session: null, continuity, summaryRef: null, summaryText: null }
+      return { session: null, continuity, summaryRef: null, summaryText: null, ...(failure ? { failure } : {}) }
     }
+    const failureOf = (err: unknown): EngineFailure =>
+      readAttachedEngineFailure(err) ?? classifyEngineFailure({ runtime: runtimeId, error: err, source: 'member_session_open' })
 
     const project = this.store.getProject(projectId)
     if (!project) return blocked('PROJECT_NOT_FOUND', '确认项目存在后再打开成员会话')
@@ -1411,11 +1416,11 @@ export class AgentSessionService {
       } catch (error) {
         const msg = errorText(error)
         if (!errorSessionNativeStartFailed(error)) {
-          return blocked(`OPEN_FOR_RUN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理快照/占用/归属问题，不自动新开线程规避拒绝', baseEvidence)
+          return blocked(`OPEN_FOR_RUN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理快照/占用/归属问题，不自动新开线程规避拒绝', baseEvidence, failureOf(error))
         }
         const failedSession = this.store.getAgentSession(this.store.getAgentSessionRunLink(run.id)?.sessionId ?? ctxBefore?.adeSessionId ?? '')
         const targetId = failedSession?.id ?? null
-        if (!targetId) return blocked(`NATIVE_START_FAILED_NO_SESSION: ${msg.slice(0, 240)}`, '检查 Runtime 与目录配置后再试', baseEvidence)
+        if (!targetId) return blocked(`NATIVE_START_FAILED_NO_SESSION: ${msg.slice(0, 240)}`, '检查 Runtime 与目录配置后再试', baseEvidence, failureOf(error))
         try {
           session = await attemptEnsureRebuild(
             targetId,
@@ -1424,7 +1429,7 @@ export class AgentSessionService {
           )
           rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
         } catch (retryError) {
-          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
+          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence, readAttachedEngineFailure(retryError) ?? failureOf(retryError))
         }
       }
     } else {
@@ -1445,15 +1450,15 @@ export class AgentSessionService {
       } catch (error) {
         const msg = errorText(error)
         if (!errorSessionNativeStartFailed(error)) {
-          return blocked(`OPEN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理，不以新会话规避拒绝', baseEvidence)
+          return blocked(`OPEN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理，不以新会话规避拒绝', baseEvidence, failureOf(error))
         }
         const failedId = getTeamContext(this.store, projectId, memberId, contextKey)?.adeSessionId
-        if (!failedId) return blocked(`NATIVE_START_FAILED: ${msg.slice(0, 240)}`, '检查 Runtime 可用性', baseEvidence)
+        if (!failedId) return blocked(`NATIVE_START_FAILED: ${msg.slice(0, 240)}`, '检查 Runtime 可用性', baseEvidence, failureOf(error))
         try {
           session = await attemptEnsureRebuild(failedId, resolvedModelOverride, resolvedEffort)
           rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
         } catch (retryError) {
-          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
+          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence, readAttachedEngineFailure(retryError) ?? failureOf(retryError))
         }
       }
     }

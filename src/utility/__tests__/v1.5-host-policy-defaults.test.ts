@@ -27,7 +27,7 @@ import {
   managerBudgetToCheckpointBudget
 } from '../bot/manager-longrun'
 import { DEFAULT_MANAGER_EVENT_LEASE_MS, DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS } from '../db/manager-events'
-import { MANAGER_TIMEOUT_MS } from '../bot/manager-runtime'
+import { MANAGER_SESSION_TIMEOUT_MS, MANAGER_TIMEOUT_MS } from '../bot/manager-runtime'
 import {
   ensureSessionAdapterVerified,
   freshSessionAdapterVerification,
@@ -1059,6 +1059,9 @@ describe('D · 回合额度与事件租约', () => {
     expect(DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs + MANAGER_TIMEOUT_MS).toBeLessThan(DEFAULT_MANAGER_EVENT_LEASE_MS)
     expect(DEFAULT_MANAGER_EVENT_LEASE_MS - (DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs + MANAGER_TIMEOUT_MS))
       .toBeGreaterThanOrEqual(5 * 60_000)
+    // 常驻会话车道的单次调用超时放宽后仍须小于事件租约
+    expect(MANAGER_SESSION_TIMEOUT_MS).toBeGreaterThan(MANAGER_TIMEOUT_MS)
+    expect(DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs + MANAGER_SESSION_TIMEOUT_MS).toBeLessThan(DEFAULT_MANAGER_EVENT_LEASE_MS)
   })
 
   it('D3 旧检查点在额度变化后仍可续跑，按新总额计算剩余', () => {

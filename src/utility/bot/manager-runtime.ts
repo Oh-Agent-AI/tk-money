@@ -140,6 +140,8 @@ export interface ManagerRuntimeOptions {
 
 /** 单次模型调用超时；导出供「回合墙钟上限 + 单次调用超时 < 事件租约」的围栏用例核对（规格 §2.4）。 */
 export const MANAGER_TIMEOUT_MS = 60_000
+/** 常驻会话车道（ACP 等）单次模型调用超时；慢引擎首回合/恢复回合可超过 60 秒，仍须小于事件租约。 */
+export const MANAGER_SESSION_TIMEOUT_MS = 120_000
 
 /** 一次管理回合的输出结构（spec 5.2：与 ManagerTurnWireSchema 同源，同源校验测试见 structured-repair.test.ts）；
  * reply 可缺省（spec 5.1），动作在宿主侧逐个解析，信封层只约束数组与只读工具的取值 */
@@ -734,7 +736,6 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
-  const timeoutMs = options.timeoutMs ?? MANAGER_TIMEOUT_MS
   const effectiveDataDir = options.dataDir ?? options.store.dataDir ?? join(tmpdir(), 'tk-money-manager')
 
   return {
@@ -751,6 +752,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         options.sessions && !options.cliRunnerOverride && isSessionDriverRuntime(runtimeId)
           ? options.sessions
           : null
+      const timeoutMs = options.timeoutMs ?? (sessionPort ? MANAGER_SESSION_TIMEOUT_MS : MANAGER_TIMEOUT_MS)
       let modelReached = false
       const settings = getManagerSettings(options.store, input.projectId)
       const skills = options.getSkills?.()

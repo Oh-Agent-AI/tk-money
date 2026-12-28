@@ -31,7 +31,22 @@ import {
 } from './runtime-engine-identity'
 
 const LIVE_TEST_TIMEOUT_MS = 75_000
+const ACP_LIVE_TEST_TIMEOUT_MS = 150_000
+const ACP_LIVE_TEST_RUNTIMES: ReadonlySet<string> = new Set(['cli_dsh', 'cli_agy', 'cli_kimi', 'cli_mcode'])
 const LIVE_TEST_OUTPUTS = [{ key: 'delivery', kind: 'text', required: true, acceptanceCriteria: [] as string[] }]
+
+/** 交付实测单次超时：ACP 引擎冷启动/慢首轮放宽；允许环境变量显式覆盖（最小 5 秒）。 */
+export function liveTestTimeoutMsFor(runtimeId: RuntimeProviderId): number {
+  const override = Number(process.env.TK_MONEY_LIVE_TEST_TIMEOUT_MS)
+  if (Number.isFinite(override) && override >= 5_000) return Math.floor(override)
+  return ACP_LIVE_TEST_RUNTIMES.has(runtimeId) ? ACP_LIVE_TEST_TIMEOUT_MS : LIVE_TEST_TIMEOUT_MS
+}
+
+function isLiveTestTimeoutError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'TimeoutError') return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /timed?\s*out|\btimeout\b|ETIMEDOUT|超时/i.test(message)
+}
 
 export const MEMBER_DELIVERY_LIVE_TEST_PROMPT =
   `你是项目成员，请完成一次最小成员式交付。${genericSingleDeliveryPromptInstruction(LIVE_TEST_OUTPUTS)}`
@@ -165,17 +180,25 @@ export async function runMemberDeliveryLiveTest(
 
   const runner = options.cliRunnerOverride ?? runStructuredCli
   const workDir = mkdtempSync(join(tmpdir(), 'tk-money-member-live-test-'))
+  const timeoutMs = liveTestTimeoutMsFor(runtimeId)
+  const runOnce = () => runner({
+    runtimeId: brainId,
+    prompt: MEMBER_DELIVERY_LIVE_TEST_PROMPT,
+    jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA,
+    // 解析交给与真实成员交付同一套 GenericDeliverySchema / 路径安全规则，失败原因可按字段定位
+    zodSchema: z.unknown(),
+    workDir,
+    logPath: join(workDir, 'run.log'),
+    timeoutMs
+  })
   try {
-    const result = await runner({
-      runtimeId: brainId,
-      prompt: MEMBER_DELIVERY_LIVE_TEST_PROMPT,
-      jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA,
-      // 解析交给与真实成员交付同一套 GenericDeliverySchema / 路径安全规则，失败原因可按字段定位
-      zodSchema: z.unknown(),
-      workDir,
-      logPath: join(workDir, 'run.log'),
-      timeoutMs: LIVE_TEST_TIMEOUT_MS
-    })
+    let result: Awaited<ReturnType<typeof runner>>
+    try {
+      result = await runOnce()
+    } catch (error) {
+      if (!isLiveTestTimeoutError(error)) throw error
+      result = await runOnce()
+    }
     const parsed = parseMemberDeliveryLiveTestPayload(result.data, workDir)
     const modelPart = result.modelUsed ? `，模型 ${result.modelUsed}` : ''
     return writeResult(
