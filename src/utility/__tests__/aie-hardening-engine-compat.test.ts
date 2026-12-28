@@ -1,5 +1,4 @@
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
-import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -157,17 +156,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 })
 `, 'utf-8')
   return { script, wireLog, pidFile }
-}
-
-function makeHardLaunch(script: string, extraFakeEnv: Record<string, string> = {}) {
-  return JSON.stringify({
-    cli_kimi: {
-      executable: process.execPath,
-      args: [script],
-      env: { FAKE_WIRE_LOG: '__WIRE__', ...extraFakeEnv },
-      envPolicy: 'isolated'
-    }
-  })
 }
 
 function readJsonLines(file: string): Array<Record<string, any>> {
@@ -446,6 +434,24 @@ describe('AIE 宿主 × sidecar 跨版本兼容（同一宿主代码跑 0.6.5 �
         await driver.start()
         await expect(driver.prompt('blocked while missing tool', { timeoutMs: 6_000, attemptId: 'att-block-1' })).rejects.toThrow()
         expect(readJsonLines(wireLog).filter((r) => r.method === 'session/prompt')).toHaveLength(0)
+
+        // 补齐必需工具后，新的会话探测到真实工具清单包含全部 expectedTools 即可放行
+        lastToolNames = ['tool_present_only', 'ade_required_tool']
+        const driver2 = await host.createDriver({
+          hostSessionId: 'mcp-gate-2',
+          generation: 'g1',
+          workDir: dir,
+          runtimeId: 'cli_kimi',
+          mcpServers: [{ name: 'host-mcp', url: 'http://127.0.0.1:45999/mcp', token: 'gate-test-token' }],
+          mcpSessionId: 'mcp-gate-business',
+          expectedTools: ['tool_present_only', 'ade_required_tool'],
+          hostMcpSettleTimeoutMs: 4_000,
+          requireHostMcpReady: true
+        })
+        await driver2.start()
+        const okSent = await driver2.prompt('now ready, allow this prompt', { timeoutMs: 8_000, attemptId: 'att-allow-2' })
+        expect(okSent.stopReason).toBe('end_turn')
+        expect(readJsonLines(wireLog).filter((r) => r.method === 'session/prompt')).toHaveLength(1)
       } finally {
         await host.stop()
       }
