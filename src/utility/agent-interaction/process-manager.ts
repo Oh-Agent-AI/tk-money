@@ -1,3 +1,4 @@
+import engineLock from '../../../packaging/agent-interaction-lock.json'
 import { createHash } from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
@@ -361,5 +362,15 @@ export class AgentInteractionProcessManager {
       try { rmSync(this.ownedTechnicalCwd, { recursive: true, force: true }) } catch { /* best effort */ }
       this.ownedTechnicalCwd = null
     }
+  }
+}
+
+/** All production paths use the bundled lock, including model discovery and one-shot calls. */
+export function productionSidecarOptions(): AgentInteractionProcessManagerOptions {
+  const resourcesRoot = process.env.ADE_PACKAGED_RESOURCES
+  return {
+    lock: engineLock,
+    enforceHashForEntryPath: true,
+    ...(resourcesRoot ? { resourcesRoot, allowEnvOverride: false } : {})
   }
 }

@@ -467,6 +467,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     } catch (err) {
       this.approvalBridge.clearSessionContext(this.protocolSessionId)
       this.hub.unregister(this)
+      if (err instanceof AgentInteractionRpcError && err.failureKind) throw toPromptRpcError(runtimeId, err)
       throw err
     }
   }

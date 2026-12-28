@@ -1,3 +1,4 @@
+import { productionSidecarOptions } from './process-manager'
 import { tmpdir } from 'node:os'
 import { z } from 'zod'
 import type { DshAcpRuntimeId } from '../runtime/dsh-acp-client'
@@ -16,6 +17,7 @@ export async function probeAieAcpModels(runtimeId: DshAcpRuntimeId, options: Run
   if (!launch) throw new Error(`${runtimeId} ACP 启动命令不可用`)
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
+      ...productionSidecarOptions(),
       extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [runtimeId]: launch }) }
     }
   })

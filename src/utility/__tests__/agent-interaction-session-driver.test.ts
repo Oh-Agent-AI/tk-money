@@ -1,3 +1,4 @@
+import { AgentInteractionRpcError } from '../agent-interaction/client'
 import { readAttachedEngineFailure } from '../../shared/engine-failure'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentInteractionSessionDriver, AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
@@ -478,4 +479,15 @@ describe('AIE ACP usage passport follows locked engine version', () => {
     expect(resolveAgentCapability(snap({ runtimeId: 'cli_dsh', structuredOutput: false }), 'usage.turn').state).toBe('unsupported')
     expect(resolveAgentCapability(snap({ runtimeId: 'cli_dsh', structuredOutput: false, acpUsageReportingSupported: true }), 'usage.turn').state).toBe('unverified')
   })
+})
+
+it('preserves the sidecar rejection on open before any prompt is dispatched', async () => {
+  const fake = createFakeClient()
+  fake.openSession.mockRejectedValueOnce(new AgentInteractionRpcError({
+    rpcCode: -32000, message: 'rejected', data: { failureKind: 'model_unavailable', retryable: false }
+  }))
+  const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_agy' }))
+  const failure = await driver.start().catch(readAttachedEngineFailure)
+  expect(failure).toMatchObject({ kind: 'model_unavailable', retryable: false })
+  expect(fake.sendSession).not.toHaveBeenCalled()
 })

@@ -559,7 +559,7 @@ async function runRuntimeModelProbe(
         if (runtimeId === 'cli_agy') {
           return (await probeAgyModelsCli(options)).map(model => ({ id: model.id, label: model.label }))
         }
-        throw new Error('AIE 未收到 ACP 模型声明')
+        throw new Error('AIE 会话没有宣告任何可选模型')
       }
       const catalog = new Map(getAgentModelChoices(runtimeId).map(choice => [choice.id, choice]))
       return result.models.map(model => {

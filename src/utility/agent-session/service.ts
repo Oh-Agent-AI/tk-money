@@ -1,3 +1,4 @@
+import { computeModelListCacheContext } from '../runtime/model-list'
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { memberPauseBlockReason } from '../db/member-execution-pause-query'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
@@ -526,6 +527,7 @@ export class AgentSessionService {
    * 默认解锁后：未设置按打开，显式 0 关闭）；每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
    */
   private readonly workflowToolsRegistered: () => boolean
+  private readonly rejectedModels = new Map<string, { until: number; failure: EngineFailure }>()
   private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
   private agentInteractionHostPromise: Promise<AgentInteractionRuntimeHost> | null = null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
@@ -1387,6 +1389,23 @@ export class AgentSessionService {
       : sessionRuntimeResolution.endpointId
     const surface = input.surface ?? 'panel'
 
+    // Only cache an actual rejection. A partial model catalog cannot veto a valid model.
+    // Run snapshots and live bindings must go through their normal ownership checks.
+    let modelKey: string | undefined
+    if (!run && !boundSessionSnapshot && resolvedModelOverride) {
+      const context = await computeModelListCacheContext(runtimeId, { dataDir: this.options.dataDir }).catch(() => null)
+      if (context) {
+        modelKey = JSON.stringify([projectId, memberId, context.cacheKey, resolvedEndpointId, resolvedModelOverride,
+          input.configurationFingerprint, input.workDir ?? project.projectDir, this.resolveSessionBackendForRuntime(runtimeId, projectId)])
+        const rejection = this.rejectedModels.get(modelKey)
+        if (!input.fresh && rejection && rejection.until > Date.now()) {
+          return blocked('MODEL_UNAVAILABLE: ' + rejection.failure.message.slice(0, 240),
+            '此配置刚被引擎拒绝，请切换模型或刷新后重试', baseEvidence, rejection.failure)
+        }
+        this.rejectedModels.delete(modelKey)
+      }
+    }
+
     let session: AgentSession
     let rebuildBeforeOverride: string | null = null
     let rebuildFailureReason: string | null = null
@@ -1415,6 +1434,10 @@ export class AgentSessionService {
         })
       } catch (error) {
         const msg = errorText(error)
+        const failure = failureOf(error)
+        if (failure.kind === 'model_unavailable') {
+          return blocked('MODEL_UNAVAILABLE: ' + msg.slice(0, 240), '请选择可用模型或由获授权成员接手', baseEvidence, failure)
+        }
         if (!errorSessionNativeStartFailed(error)) {
           return blocked(`OPEN_FOR_RUN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理快照/占用/归属问题，不自动新开线程规避拒绝', baseEvidence, failureOf(error))
         }
@@ -1449,6 +1472,14 @@ export class AgentSessionService {
         })
       } catch (error) {
         const msg = errorText(error)
+        const failure = failureOf(error)
+        if (failure.kind === 'model_unavailable') {
+          if (modelKey && !failure.retryable) {
+            if (this.rejectedModels.size >= 128) this.rejectedModels.delete(this.rejectedModels.keys().next().value!)
+            this.rejectedModels.set(modelKey, { until: Date.now() + 30_000, failure })
+          }
+          return blocked('MODEL_UNAVAILABLE: ' + msg.slice(0, 240), '请选择可用模型或由获授权成员接手', baseEvidence, failure)
+        }
         if (!errorSessionNativeStartFailed(error)) {
           return blocked(`OPEN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理，不以新会话规避拒绝', baseEvidence, failureOf(error))
         }

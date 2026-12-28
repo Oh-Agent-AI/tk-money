@@ -13,12 +13,12 @@ const VERSIONS = {
 }
 
 describe('BackendSelector (spec §13)', () => {
-  it('uses shared defaults (Codex AIE, others legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
+  it('uses shared defaults (Codex and ACP AIE, ZCode legacy), honors explicit policy and never enables rs or unmigrated zcode', () => {
     const selector = new BackendSelector()
     // T2-c / SPEC 4.2.1: defaultSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts'
     expect(selector.selectBackend({ runtimeId: 'cli_codex' })).toBe('agent-interaction-ts')
     expect(selector.selectBackend({ runtimeId: 'cli_codex', projectId: 'p1' })).toBe('agent-interaction-ts')
-    expect(selector.selectBackend({ runtimeId: 'cli_dsh' })).toBe('legacy')
+    expect(selector.selectBackend({ runtimeId: 'cli_dsh' })).toBe('agent-interaction-ts')
 
     // Explicit policy still supported on generic selector (e.g. H5 cross-backend comparisons)
     const legacyCodex = new BackendSelector({ runtimeBackends: { cli_codex: 'legacy' } })
@@ -30,7 +30,7 @@ describe('BackendSelector (spec §13)', () => {
     })
     expect(gated.selectBackend({ runtimeId: 'cli_codex', projectId: 'p_sidecar' })).toBe('agent-interaction-ts')
     expect(gated.selectBackend({ runtimeId: 'cli_dsh' })).toBe('agent-interaction-ts')
-    expect(gated.selectBackend({ runtimeId: 'cli_kimi' })).toBe('legacy')
+    expect(gated.selectBackend({ runtimeId: 'cli_kimi' })).toBe('agent-interaction-ts')
     // Non-migrated runtime falls back to legacy on policy, or explicit error when explicitly requested
     expect(gated.selectBackend({ runtimeId: 'cli_zcode', projectId: 'p_sidecar' })).toBe('legacy')
     expect(() => gated.selectBackend({ runtimeId: 'cli_zcode', requestedBackend: 'agent-interaction-ts' })).toThrowError(/not migrated/)

@@ -1,3 +1,4 @@
+import { productionSidecarOptions } from './process-manager'
 import { randomUUID } from 'node:crypto'
 import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
 import type { AgentInteractionSessionDriver } from './session-driver'
@@ -19,6 +20,7 @@ export async function runAieAcpOnce(options: Omit<DshAcpRunOptions, 'mcpServers'
   if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
+      ...productionSidecarOptions(),
       extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [runtimeId]: launch }) }
     }
   })

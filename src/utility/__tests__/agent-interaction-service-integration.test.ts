@@ -103,12 +103,13 @@ rl.on('line', (line) => {
 }
 
 describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP default routing verified)', () => {
-  it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env legacy', () => {
+  it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env to the default policy', () => {
     expect(agentInteractionPolicyFromEnv({})).toBeUndefined()
     expect(agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: '  ' })).toBeUndefined()
     expect(
       agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: 'cli_codex, cli_kimi,cli_codex' })
     ).toEqual({
+      defaultBackend: 'legacy',
       runtimeBackends: { cli_codex: 'agent-interaction-ts', cli_kimi: 'agent-interaction-ts' }
     })
   })

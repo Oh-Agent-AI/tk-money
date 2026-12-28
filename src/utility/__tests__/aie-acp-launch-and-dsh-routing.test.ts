@@ -265,7 +265,7 @@ describe('AIE-03.1 真实内置 DSH 0.3.0-rc.3 + 锁定 AIE sidecar 对照（零
                     allowEnvOverride: false
                   }
                 }
-              } : {})
+              } : { agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' as const } } })
             })
             try {
               const probe = await service.verifyAdapter('cli_dsh', { timeoutMs: 25_000 })

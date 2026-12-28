@@ -1580,7 +1580,7 @@ async function executeStructuredCli<T>(
           `${baseMessage}\n请先在终端运行 zcode login bigmodel 完成一次独立 CLI 登录，或在成员资料中改用其他已配置引擎。`
         ),
         req.runtimeId,
-        { kind: 'model_unavailable', retryable: true }
+        { kind: 'model_unavailable', retryable: false }
       )
     }
     if (

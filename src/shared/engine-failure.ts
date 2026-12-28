@@ -473,7 +473,8 @@ const KIND_RETRYABLE: Record<EngineFailureKind, boolean> = {
   quota_exhausted: false,
   auth_required: false,
   permission_denied: false,
-  model_unavailable: true,
+  // Same configuration cannot fix a rejected model. Authorized substitution is a separate strategy.
+  model_unavailable: false,
   agent_execution_failed: true,
   result_unknown: false,
   timeout: true,

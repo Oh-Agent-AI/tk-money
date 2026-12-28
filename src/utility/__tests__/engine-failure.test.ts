@@ -230,11 +230,11 @@ const SAMPLES: Sample[] = [
   },
 
   // model_unavailable
-  { name: 'agy Unknown model ID', input: { runtime: 'cli_agy', message: 'Unknown model ID: gpt-nonexistent-tk-s9-test-999' }, kind: 'model_unavailable', retryable: true },
+  { name: 'agy Unknown model ID', input: { runtime: 'cli_agy', message: 'Unknown model ID: gpt-nonexistent-tk-s9-test-999' }, kind: 'model_unavailable', retryable: false },
   {
     name: 'AIE ACP 模型发现拒绝：model 未列入 session/new',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: {
       runtime: 'cli_agy',
       message:
@@ -245,25 +245,25 @@ const SAMPLES: Sample[] = [
   {
     name: 'ZCode LLM not set',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_zcode', message: 'Error: LLM not set, choose a model first' }
   },
   {
     name: 'ZCode Provider Registry 模型不存在',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_zcode', message: 'Provider Registry: model "foo/bar" does not exist in provider registry' }
   },
   {
     name: 'model_not_found HTTP 404',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_codex', message: 'HTTP 404 Not Found: model_not_found for gpt-9-nonexistent' }
   },
   {
     name: 'Kimi 裸模型名报 LLM not set / is not a valid model',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_kimi', message: 'selected model is not a valid model for provider' }
   },
 
