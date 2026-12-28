@@ -547,6 +547,16 @@ export function renderManagerEventBatch(
           lines.push(
             `   ↳ 失败分类：failure.kind=${kind}，runtime=${typeof record.runtime === 'string' ? record.runtime : 'unknown'}，retryable=${String(record.retryable === true)}${typeof record.code === 'string' && record.code ? `，code=${record.code}` : ''}。恢复指引：${engineRecoveryHint(kind)}`
           )
+          if (kind === 'model_unavailable') {
+            const payloadRecord = payload as Record<string, unknown>
+            const memberModelOverride = typeof payloadRecord.memberModelOverride === 'string'
+              ? payloadRecord.memberModelOverride.trim()
+              : ''
+            if (memberModelOverride) {
+              lines.push(`   ↳ 成员模型覆盖：${memberModelOverride}（仅影响该成员；同引擎默认模型的新成员不继承该覆盖）`)
+            }
+            lines.push('   ↳ 恢复建议：不要对同一坏成员反复重试；优先用同一 runtimeId 通过 team_member_invite 新建替补成员（带 separateIdentity: true 与 parallelReason），成功后再用 delegate_member_work(retryOfTurnId=失败回合) 接续原问询。')
+          }
         }
       }
     }
@@ -587,7 +597,7 @@ export function renderManagerEventBatch(
     lines.push('CEO 在任务卡上留了评论。先读评论和任务现状再决定：需要返工就退回或改派，需要回答就回答并说明你做了什么，不需要处理就说明理由。评论没有同步到项目聊天时，不要把原文复述到项目聊天里。')
   }
   if (events.some((event) => event.type === 'member_turn_finished' || event.type === 'task_failed')) {
-    lines.push('成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、重新委派，或自己处理），直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。')
+    lines.push('成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、新建替补成员并重新委派），只有确实无法通过团队完成时才自己处理，直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。')
     lines.push('失败事件 payload 里的 failure.kind 是宿主结构化失败分类（见上方「失败分类」行），优先结合它与恢复指引判断原因。')
   }
   if (events.some((event) => event.type === 'decision_resolved')) {

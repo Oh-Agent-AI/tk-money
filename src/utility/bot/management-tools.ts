@@ -1191,7 +1191,7 @@ const GET_TASK_BRIEFS_TOOL: ManagementToolDefinition = {
 const GET_TEAM_TOOL: ManagementToolDefinition = {
   id: 'get_team',
   description:
-    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、在办任务数、进行中回合数与最近简报结果，只读。另带 targetRuntime（按成员规则解析的目标引擎可用性及其 failureKind/recoveryHint）、lastFailureKind（最近一次失败回合/任务的 failureKind）与 failureKind（lastFailureKind 优先，否则取目标引擎不可用的 failureKind），用于按结构化 failureKind 判断原因并选替代成员/引擎。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
+    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、模型覆盖（modelOverride；null 表示使用 runtime 默认模型）、在办任务数、进行中回合数与最近简报结果，只读。另带 targetRuntime（按成员规则解析的目标引擎可用性及其 failureKind/recoveryHint）、lastFailureKind（最近一次失败回合/任务的 failureKind）与 failureKind（lastFailureKind 优先，否则取目标引擎不可用的 failureKind），用于按结构化 failureKind 判断原因并选替代成员/引擎。modelOverride 非空且 failureKind=model_unavailable 说明是该成员的模型覆盖不可用，引擎默认模型与新建成员不受影响。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
   risk: 'read',
   inputSchema: GET_TEAM_SCHEMA,
   execute: (input: z.infer<typeof GET_TEAM_SCHEMA>, ctx) => {

@@ -27,6 +27,7 @@ import { findManagerActionRecord } from './manager-state'
 import { getCostAuthorization } from './cost-authorization'
 import { authorizeTeamDeliveryCall, recordTeamDeliveryCallResult, type ManagerCallSpend } from '../bot/manager-cost-gate'
 import { inquiryRuntimeAllowed } from '../members/inquiry-runtime'
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import { TeamDeliveryDispatchError } from './team-delivery-error'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
@@ -378,6 +379,7 @@ function enqueueTurnFinished(
     stateVersion: 0
   }
   const failure = memberTurnFailureSummary(store, turn, failureOverride)
+  const memberRuntime = resolveMemberRuntimeForMember(store, { projectId: turn.projectId, memberId: turn.memberId })
   enqueueManagerEvent(store, turn.projectId, event, {
     turnId: turn.id,
     memberId: turn.memberId,
@@ -389,6 +391,8 @@ function enqueueTurnFinished(
     artifactRefs: JSON.parse(turn.artifactRefsJson || '[]'),
     blockerText: turn.blockerText,
     requiresHumanReview: turn.kind === 'task',
+    runtimeId: memberRuntime.runtimeId,
+    memberModelOverride: memberRuntime.modelOverride,
     failure,
     failureKind: failure?.kind ?? null,
     // V1.5 §5.7：失败再入时把原请求与预期结果带到事件里（来自回合列，可能为 null）

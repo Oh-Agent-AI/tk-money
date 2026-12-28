@@ -36,6 +36,7 @@ import {
   type WorkBriefOutcome
 } from '../../shared/work-brief'
 import { getManagerAuthorityBotProfile } from '../members/identity'
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { AdeStore } from '../db/store'
 import { getLatestPlanConfirmation } from '../db/analytics'
 import type { PlanConfirmationRecord } from '../db/store-shared'
@@ -416,6 +417,8 @@ export interface ManagementMemberSummary {
   responsibility: string | null
   status: 'active' | 'inactive'
   runtimeId: string | null
+  /** 按成员规则解析出的模型覆盖值；null 表示使用 runtime 默认模型 */
+  modelOverride: string | null
   /** 未到终态（todo / running / needs_you / review）且归属这个成员的任务数 */
   openTasks: number
   /** queued 与 running 的回合数 */
@@ -876,6 +879,9 @@ function summarizeRosterMember(
   // 最近简报复用任务摘要的 latestBriefSummaries（同一取行口径：finished_at / created_at / id 从新到旧）。
   // map 按这个顺序插入，第一个值就是这个成员在办任务里最新的一条；没有为 null。
   const latestBrief = latestBriefSummaries(store, openTasks.map((task) => task.id)).values().next().value ?? null
+  const resolvedRuntime = kind === 'agent'
+    ? resolveMemberRuntimeForMember(store, { projectId, memberId: entry.memberId })
+    : null
   return {
     memberId: entry.memberId,
     shortId: entry.shortId,
@@ -885,6 +891,7 @@ function summarizeRosterMember(
     responsibility: entry.responsibility || null,
     status: entry.status,
     runtimeId: entry.runtimeId || null,
+    modelOverride: resolvedRuntime?.modelOverride ?? null,
     openTasks: openTasks.length,
     openTurns,
     latestBrief
@@ -1645,6 +1652,7 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
           member.role ? `角色 ${member.role}` : '',
           `状态 ${member.status}`,
           member.runtimeId ? `引擎 ${member.runtimeId}` : '',
+          member.kind === 'agent' && member.runtimeId ? `模型覆盖 ${member.modelOverride ?? '默认'}` : '',
           `在办任务 ${member.openTasks}`,
           `进行中回合 ${member.openTurns}`,
           // 结果用 shared 的同一份标签（唤醒渲染、任务摘要行共用），不带自述正文

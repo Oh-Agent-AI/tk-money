@@ -891,6 +891,9 @@ describe('F 失败再入', () => {
     seedReadyRuntime(store)
     const memberId = addAgentMember(store, projectId, '文案写手')
     const sourceMessageId = createCeoMessage(store, projectId, '请给我个文案', { mentionIds: [memberId] })
+    store.db
+      .prepare('UPDATE team_member_runtime_prefs SET model_override = ? WHERE project_id = ? AND member_id = ?')
+      .run('gpt-nonexistent-tk-s9-test-999', projectId, memberId)
     setMemberWorkDriver({
       async dispatch(input) {
         return {
@@ -908,6 +911,12 @@ describe('F 失败再入', () => {
     expect(turn.blockerText ?? '').toContain('model_unavailable')
     expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
     expect(getManagerEvent(store, memberTurnFinishedEventId(turnId))?.payloadJson ?? '').toContain('model_unavailable')
+    const eventPayload = JSON.parse(getManagerEvent(store, memberTurnFinishedEventId(turnId))?.payloadJson ?? '{}') as {
+      memberModelOverride?: string | null
+      runtimeId?: string | null
+    }
+    expect(eventPayload.memberModelOverride).toBe('gpt-nonexistent-tk-s9-test-999')
+    expect(eventPayload.runtimeId).toBe('cli_codex')
     const warningReplies = store.db
       .prepare("SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND author_kind = 'agent' AND body LIKE '%failed to construct executor%'")
       .get(projectId) as { n: number }

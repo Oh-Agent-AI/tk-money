@@ -935,7 +935,7 @@ const RECOVERY_HINTS: Record<EngineFailureKind, string> = {
   quota_exhausted: '保留原请求待恢复，在授权范围内用替代引擎/成员继续，无替代时如实告知 CEO。',
   auth_required: '暂停该引擎重试，引导 CEO 亲手重新登录或配置 API Key。',
   permission_denied: '用 request_approval/request_decision 请求授权，不绕过权限边界。',
-  model_unavailable: '按模型目录校验并回退允许模型做一次策略重试，不静默换契约外模型。',
+  model_unavailable: '模型覆盖不可用时不要对同一成员反复重试：按模型目录选可用模型，或用同一 runtimeId 新建替补成员（新成员不继承坏成员的模型覆盖，带 separateIdentity+parallelReason）后重新委派；不静默换成契约外模型。',
   result_unknown: '先核对回执与外部动作对账，确认未执行前不重发。',
   timeout: '确认原执行已停止或隔离后有界重试最多一次；停止未确认保持 unknown。',
   cancelled: '走停止链确认取消结果，停止未确认保持 unknown。',

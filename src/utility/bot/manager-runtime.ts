@@ -272,7 +272,8 @@ const ACTION_PAYLOAD_GUIDE = [
   '- record_metrics: { csvText } 或 { rows } 或 { observation } 三选一。不要传 source。空字段保持未知。写入后必须再 query_metrics，用库里的数字回复，不要复述刚提交的草稿。',
   '【失败分类与恢复指引（结构化 failure.kind / failureKind）】',
   '- 成员/任务失败先看事件 payload.failure.kind（工具里看 failureKind）与原文，不靠猜；宿主已给出结构化分类和恢复方向。',
-  '- quota_exhausted / engine_unavailable / engine_not_installed / model_unavailable：先查 get_team（targetRuntime、failureKind）与 get_runtime_capabilities（failureKind、recoveryHint），在授权范围内选可用成员，或用 team_member_invite（可指定可用 runtimeId 或按能力选引擎，遵守 reuseExisting 去重、不滥用 separateIdentity）建替代成员，再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
+  '- model_unavailable：先看 get_team 的 modelOverride、failureKind 与 get_runtime_capabilities。CEO 指定成员尚未实际执行过时先正常委派一次，收到 failureKind=model_unavailable 的失败事件后再按下面处理，不要仅凭 get_team 的 modelOverride 猜测不可用而跳过 CEO 指定成员。已确认失败来自某成员的模型覆盖（modelOverride 非空且不在可用模型列表）时，不要反复重试同一成员；优先用同一 runtimeId 通过 team_member_invite 新建替补成员（带 separateIdentity: true 与 parallelReason，新成员使用 runtime 默认模型、不继承坏成员的模型覆盖），成功后再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
+  '- quota_exhausted / engine_unavailable / engine_not_installed：先查 get_team（targetRuntime、failureKind）与 get_runtime_capabilities（failureKind、recoveryHint），在授权范围内选可用成员，或用 team_member_invite（可指定可用 runtimeId 或按能力选引擎，遵守 reuseExisting 去重、不滥用 separateIdentity）建替代成员，再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
   '- auth_required：引导 CEO 亲手重新登录（如 codex login）或配置 API Key，认证只能由人完成，暂停该引擎重试；rate_limited / timeout：按 retryAfterMs 或 1/5/15 分钟有界退避/有界重试，不无限重发。',
   '- result_unknown：先核对回执/外部动作对账，未确认未执行前不盲目重跑；schema_incompatible：由宿主切兼容输出方式或做一次结构化修复，不删契约；cancelled：走停止链，停止未确认保持 unknown。',
   '- 边界：不静默更换任务契约钉死的 execution.runtimeId（改角色/团队绑定用 request_decision 带 role_binding proposal 或 request_approval 请 CEO 在决策卡决定）；不绕过预算与工具权限；发布/扣费/改预算/改目标四类受保护操作不自动授权；未完成交付不虚报完成（creation-claim 由宿主核对）。'

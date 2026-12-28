@@ -160,6 +160,36 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
     }
   })
 
+  it('A4b model_unavailable + 成员模型覆盖时，事件提示指向同引擎新建替补而不是反复重试坏成员', () => {
+    const { store, projectId } = setup()
+    try {
+      enqueueManagerEvent(store, projectId, event({
+        eventId: 'model-override-failure',
+        type: 'member_turn_finished',
+        ref: 'turn-model-override'
+      }), {
+        outcome: 'failed',
+        runtimeId: 'cli_kimi',
+        memberModelOverride: 'gpt-nonexistent-tk-s9-test-999',
+        failure: {
+          runtime: 'cli_kimi',
+          kind: 'model_unavailable',
+          code: null,
+          retryable: true,
+          message: 'model gpt-nonexistent-tk-s9-test-999 is not listed by session/new'
+        },
+        failureKind: 'model_unavailable'
+      })
+      const batch = renderManagerEventBatch([getManagerEvent(store, 'model-override-failure')!])
+      expect(batch).toContain('成员模型覆盖：gpt-nonexistent-tk-s9-test-999')
+      expect(batch).toContain('不要对同一坏成员反复重试')
+      expect(batch).toContain('team_member_invite')
+      expect(batch).toContain('separateIdentity: true')
+    } finally {
+      store.close()
+    }
+  })
+
   it('A5 member_turn_finished 与 task_failed 的事件提示含「继续解决」职责句；其它事件不带', () => {
     const { store, projectId } = setup()
     try {
@@ -167,7 +197,7 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       enqueueManagerEvent(store, projectId, event({ eventId: 'fail-a5', type: 'task_failed', ref: 'task-a5', stateVersion: 2 }))
       enqueueManagerEvent(store, projectId, event({ eventId: 'review-a5', type: 'task_review_ready', ref: 'task-rv', stateVersion: 3 }))
       const all = listPendingManagerEvents(store, projectId)
-      const dutyLine = '成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、重新委派，或自己处理），直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。'
+      const dutyLine = '成员回合失败或任务失败时，先核对原因与原 CEO 请求；按管理技能继续解决（恢复、改派、换人、新建替补成员并重新委派），只有确实无法通过团队完成时才自己处理，直到交付或确实没有可行方案；只有需要 CEO 授权、经营决策、缺少外部凭据，或可行方案已耗尽时才请求 CEO 介入。'
       const memberBatch = renderManagerEventBatch(all.filter((entry) => entry.type === 'member_turn_finished'))
       expect(memberBatch).toContain('继续解决')
       expect(memberBatch).toContain(dutyLine)
