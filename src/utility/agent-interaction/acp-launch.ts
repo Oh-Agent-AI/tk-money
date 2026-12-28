@@ -5,6 +5,7 @@ import { ACP_LAUNCH_PROFILES, type DshAcpRuntimeId } from '../runtime/dsh-acp-cl
 import { join } from 'node:path'
 import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  readUserZcodePersonalProviderConfig,
   resolveZcodeBuiltinProviderConfigPath,
   type ZcodeModelSelection
 } from '../runtime/zcode-provider-runtime'
@@ -88,8 +89,27 @@ export async function buildAieZcodeRuntimeLaunch(
       ? { AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: selection.reasoningLevel }
       : {})
   }
-  const builtin = resolveZcodeBuiltinProviderConfigPath(deps.env ?? process.env)
+  const resolvedEnv = deps.env ?? process.env
+  const builtin = resolveZcodeBuiltinProviderConfigPath(resolvedEnv)
   if (builtin) env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtin
+  // 用户自定义 Provider 规则（如 deepseek api-key 规则）只经受信启动 env 下发，
+  // 由 sidecar 写入每会话隔离的 0600 Personal Provider Config；默认模型仍由宿主覆盖。
+  const userConfig = readUserZcodePersonalProviderConfig(resolvedEnv)
+  const userSection = userConfig && typeof userConfig.config === 'object' && !Array.isArray(userConfig.config)
+    ? userConfig.config as Record<string, unknown>
+    : null
+  if (userSection) {
+    const rules: Record<string, unknown> = {}
+    if (userSection.providerConfigRules && typeof userSection.providerConfigRules === 'object') {
+      rules.providerConfigRules = userSection.providerConfigRules
+    }
+    if (userSection.modelConfigRules && typeof userSection.modelConfigRules === 'object') {
+      rules.modelConfigRules = userSection.modelConfigRules
+    }
+    if (Object.keys(rules).length > 0) {
+      env.AGENT_INTERACTION_ZCODE_PROVIDER_RULES_JSON = JSON.stringify(rules)
+    }
+  }
   if ((process.versions.electron && spawnable.executable === process.execPath) ||
       spawnable.env?.ELECTRON_RUN_AS_NODE === '1') {
     env.ELECTRON_RUN_AS_NODE = '1'

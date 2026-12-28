@@ -1,5 +1,5 @@
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -83,11 +83,21 @@ describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () =
     expect(map).toEqual({})
   })
 
-  it('cli_zcode launch pins app-server args and carries trusted default model and state dir env', async () => {
+  it('cli_zcode launch pins app-server args and carries trusted default model, state dir and provider rule template env', async () => {
+    const ruleDir = tempDir('aie-zcode-rules-')
+    const userConfigPath = join(ruleDir, 'provider_config.json')
+    const providerConfigRules = { providerRules: [{ providerId: 'deepseek', providerName: 'DeepSeek' }] }
+    writeFileSync(userConfigPath, JSON.stringify({
+      schemaVersion: 1,
+      config: { providerConfigRules, modelConfigRules: { providerModelRules: [] }, defaultModelSelection: { providerId: 'other', modelId: 'x' } }
+    }))
     const spec = await buildAieZcodeRuntimeLaunch({
       dataDir: '/state/data',
       selection: { providerId: 'acct', modelId: 'm1', reasoningLevel: 'high' },
-      env: { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json' },
+      env: {
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json',
+        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: userConfigPath
+      },
       resolveCommand: (() => ({ executable: '/bin/zcode', prefixArgs: [], resolvedPath: '/bin/zcode' })) as never,
       toSpawnable: (async (c: ResolvedCommand | null) => c) as never
     })
@@ -100,7 +110,11 @@ describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () =
         AGENT_INTERACTION_ZCODE_DEFAULT_PROVIDER_ID: 'acct',
         AGENT_INTERACTION_ZCODE_DEFAULT_MODEL_ID: 'm1',
         AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: 'high',
-        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json'
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json',
+        AGENT_INTERACTION_ZCODE_PROVIDER_RULES_JSON: JSON.stringify({
+          providerConfigRules,
+          modelConfigRules: { providerModelRules: [] }
+        })
       }
     })
   })
