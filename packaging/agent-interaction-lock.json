@@ -2,22 +2,22 @@
   "lockVersion": 1,
   "protocolVersion": "agent-interaction/v1",
   "implementation": "agent-interaction-ts",
-  "version": "0.6.5",
-  "coreVersion": "0.6.5",
-  "adapterVersion": "0.6.5",
+  "version": "0.6.9",
+  "coreVersion": "0.6.9",
+  "adapterVersion": "0.6.9",
   "repository": "https://github.com/Oh-Agent-AI/agent-interaction-engine",
-  "sourceCommit": "41692557a2d0e84937b41cb3b3ff66cf4ef4db1c",
-  "entryFile": "agent-interaction-ts-0.6.5.cjs",
+  "sourceCommit": "9d081fbf582a129536c5ebf080d949c3f4f1a0b2",
+  "entryFile": "agent-interaction-ts-0.6.9.cjs",
   "schemaFile": "protocol-v1.schema.json",
   "artifacts": {
-    "agent-interaction-ts-0.6.5.cjs": {
-      "sha256": "a52f5199416443c651d6d3ed9f9d3b9b2ddc54055ec008d08941d6009ce84f1f",
-      "sizeBytes": 1041288,
+    "agent-interaction-ts-0.6.9.cjs": {
+      "sha256": "25a586d5f3ee1957123dedc1b7a5ead72504c765ab5566dda60976a96fa43146",
+      "sizeBytes": 1068854,
       "mode": "0755"
     },
     "protocol-v1.schema.json": {
-      "sha256": "1d176b0f110b354feab7d671591dc68da4b355202dcaa77b15187c6295db5e8f",
-      "sizeBytes": 29531,
+      "sha256": "31966eb6419f958e7346c41e3d23136a7034a3efd52a022cabd1711e5337c57f",
+      "sizeBytes": 30597,
       "mode": "0644"
     },
     "THIRD_PARTY_NOTICES": {

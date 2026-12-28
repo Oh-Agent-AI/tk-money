@@ -3442,6 +3442,7 @@ export class AgentSessionService {
     }
     const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
     const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
+    extraEnv.AGENT_INTERACTION_JOURNAL_DB ??= join(this.options.dataDir, 'agent-interaction', 'journal', 'agent-interaction.sqlite')
     if (this.resolveSessionBackendForRuntime('cli_codex') === 'agent-interaction-ts' && !extraEnv.CODEX_HOME) {
       // H3：sidecar 进程环境只透传白名单变量，必须显式给 CODEX_HOME，
       // 使 AIE 的 open/recover Home 锁目录与实际 Codex 子进程使用的 Home 完全一致。
