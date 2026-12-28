@@ -13,7 +13,7 @@
  * below is the existing canonical Runtime id string.
  */
 
-export type RuntimeSessionAttachment = 'persistent' | 'resumable_cli' | 'none'
+export type RuntimeSessionAttachment = 'persistent' | 'none'
 
 export type RuntimeDriverKind =
   | 'acp'
@@ -32,7 +32,7 @@ export type RuntimeDriverKind =
 export type RuntimeToolChannel = 'session' | 'thread_config' | 'sdk' | 'none'
 
 export interface RuntimeDescriptor {
-  /** persistent = resident process (ACP / Codex app-server / ZCode app-server); resumable_cli = legacy union member, currently unused; none = no Agent session. */
+  /** persistent = resident process (ACP / Codex app-server / ZCode app-server); none = no Agent session. */
   readonly sessionAttachment: RuntimeSessionAttachment
   /** Which host driver protocol carries an Agent session for this Runtime. */
   readonly driverKind: RuntimeDriverKind
@@ -110,12 +110,6 @@ export type SessionDriverRuntime = {
     : never
 }[RuntimeProviderId]
 
-/**
- * @deprecated 保留导出类型兼容旧调用方；生产已无 resumable_cli Runtime（ZCode 为常驻 zcode_app_server），
- * `CLI_RESUME_RUNTIMES` 为空、`isResumableCliRuntime` 恒返回 false。
- */
-export type ResumableCliRuntime = 'cli_zcode'
-
 function runtimesWithAttachment(
   ...attachments: readonly RuntimeSessionAttachment[]
 ): RuntimeProviderId[] {
@@ -133,16 +127,8 @@ export const SESSION_DRIVER_RUNTIMES: readonly SessionDriverRuntime[] = Object.f
   runtimesWithAttachment('persistent') as SessionDriverRuntime[]
 )
 
-/** Legacy empty set (kept exported for import compatibility; ZCode uses persistent app-server). */
-export const CLI_RESUME_RUNTIMES: readonly ResumableCliRuntime[] = Object.freeze(
-  runtimesWithAttachment('resumable_cli') as ResumableCliRuntime[]
-)
-
 /** All Runtimes the Agent session service can open. */
-export const AGENT_SESSION_RUNTIMES: readonly RuntimeProviderId[] = Object.freeze([
-  ...SESSION_DRIVER_RUNTIMES,
-  ...CLI_RESUME_RUNTIMES
-])
+export const AGENT_SESSION_RUNTIMES: readonly RuntimeProviderId[] = SESSION_DRIVER_RUNTIMES
 
 /**
  * Structural session-capable Runtimes (host-only runtimeMode=native_session).
@@ -160,11 +146,6 @@ export function isSessionCapableRuntime(runtimeId: string): runtimeId is Runtime
 
 export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionDriverRuntime {
   return (SESSION_DRIVER_RUNTIMES as readonly string[]).includes(runtimeId)
-}
-
-/** @deprecated Always false for current descriptors; kept so legacy imports compile. */
-export function isResumableCliRuntime(runtimeId: string): runtimeId is ResumableCliRuntime {
-  return (CLI_RESUME_RUNTIMES as readonly string[]).includes(runtimeId)
 }
 
 /** Which session attachment a Runtime uses; unknown ids are 'none' (fail closed). */

@@ -15,10 +15,10 @@ import {
   AIE_SESSION_DRIVER_ADAPTER_VERSION
 } from '../agent-interaction/session-driver'
 import {
-  CliResumeSession,
-  cliResumeSessionCapabilitySnapshot,
-  CLI_RESUME_SESSION_ADAPTER_VERSION
-} from '../agent-session/cli-resume-session'
+  ZCodeAppServerSession,
+  zcodeAppServerSessionCapabilitySnapshot,
+  ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
+} from '../agent-session/zcode-app-server-session'
 
 const tempDirs: string[] = []
 
@@ -124,28 +124,27 @@ describe('agent-session capability passports (driver declarations)', () => {
     expect(resolveAgentCapability(snapshot, 'tools.workspace').verified).toBe(false)
   })
 
-  it('CliResumeSession declares the final-JSON-only shape and no unearned verified capability (zcode only after CLEANUP-07)', () => {
+  it('ZCode app-server declares streaming and no unearned verified capability (zcode only after CLEANUP-07)', () => {
     const dir = tempDir('tk-money-cap-resume-')
-    const zcode = new CliResumeSession({
+    const zcode = new ZCodeAppServerSession({
       runtimeId: 'cli_zcode',
       workDir: dir,
       logPath: join(dir, 'zcode.log')
     })
 
-    expect(zcode.capabilities).toEqual({ streams: false, structuredOutput: false })
-    expect(zcode.capabilityPassport).toEqual(cliResumeSessionCapabilitySnapshot('cli_zcode'))
+    expect(zcode.capabilities).toEqual({ streams: true, structuredOutput: false })
+    expect(zcode.capabilityPassport).toEqual(zcodeAppServerSessionCapabilitySnapshot())
 
     // 旧 MCode --session resume 分支已退役：cli_mcode 只剩 ACP 驱动的护照（见上面 DshAcpSession 用例）
     const snapshot = zcode.capabilityPassport
     expect(snapshot.runtimeId).toBe('cli_zcode')
-    expect(snapshot.adapterVersion).toBe(CLI_RESUME_SESSION_ADAPTER_VERSION)
+    expect(snapshot.adapterVersion).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
     expect(snapshot.claims).toHaveLength(AGENT_CAPABILITY_KEYS.length)
     expectNoVerifiedClaims(snapshot)
 
-    // The driver only parses final stdout JSON after the process exits.
     expect(stateOf(snapshot, 'structured_output')).toBe('unsupported')
-    expect(stateOf(snapshot, 'events.stream')).toBe('unsupported')
-    expect(stateOf(snapshot, 'cancel.turn')).toBe('unsupported')
+    expect(stateOf(snapshot, 'events.stream')).toBe('unverified')
+    expect(stateOf(snapshot, 'cancel.turn')).toBe('unverified')
     expect(stateOf(snapshot, 'cancel.descendants')).toBe('unsupported')
     expect(stateOf(snapshot, 'usage.turn')).toBe('unsupported')
     expect(stateOf(snapshot, 'usage.tree')).toBe('unsupported')
@@ -153,7 +152,6 @@ describe('agent-session capability passports (driver declarations)', () => {
     expect(stateOf(snapshot, 'mcp.stdio')).toBe('unsupported')
     expect(stateOf(snapshot, 'mcp.http')).toBe('unsupported')
     expect(stateOf(snapshot, 'attachments.image')).toBe('unsupported')
-    // CLI-level --resume exists, but no host verification record yet.
     expect(stateOf(snapshot, 'native_session')).toBe('unverified')
     expect(stateOf(snapshot, 'session.resume')).toBe('unverified')
     expect(stateOf(snapshot, 'tools.workspace')).toBe('unverified')

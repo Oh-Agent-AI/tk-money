@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { writeFakeZcodeAppServer } from './helpers/fake-zcode-app-server'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -19,104 +20,6 @@ function tempDir(): string {
   return dir
 }
 
-function writeFakeAppServer(dir: string): string {
-  const script = join(dir, 'fake-zcode-app-server.cjs')
-  writeFileSync(script, `
-const fs = require('node:fs');
-let buffer = '';
-let createCount = 0;
-function record(message) {
-  if (process.env.CAPTURE_FILE && message.method) {
-    fs.appendFileSync(process.env.CAPTURE_FILE, JSON.stringify({ method: message.method, params: message.params }) + '\\n');
-  }
-}
-function send(message) { process.stdout.write(JSON.stringify(message) + '\\n'); }
-function handle(message) {
-  record(message);
-  if (message.method === 'session/create') {
-    createCount += 1;
-    send({ id: 'server-pref', method: 'session/requestRuntimePreferences', params: { sessionId: 'sess-fake' } });
-    if (message.params.model?.modelId === 'bad-model') {
-      send({ id: message.id, error: { code: -32603, message: 'Provider Registry 中不存在 Model' } });
-      return;
-    }
-    send({ id: message.id, result: {
-      session: { sessionId: createCount > 1 || process.env.FAKE_NEW_ID ? 'sess-created-fallback' : 'sess-fake' },
-      settings: { model: { available: process.env.FAKE_EMPTY === '1' ? [] : [{ modelId: 'GLM-5.4' }] } }
-    } });
-    return;
-  }
-  if (message.method === 'session/resume') {
-    if (process.env.FAKE_RESUME_FAIL === '1' || message.params.sessionId === 'sess-missing') {
-      send({ id: message.id, error: { code: -32603, message: 'project.session-lineage-invalid' } });
-      return;
-    }
-    send({ id: message.id, result: {
-      session: { sessionId: message.params.sessionId },
-      settings: { model: { available: [{ modelId: 'GLM-5.4' }] } }
-    } });
-    return;
-  }
-  if (message.method === 'session/stop') {
-    if (process.env.FAKE_STOP_NO_ACK === '1') return;
-    if (process.env.FAKE_STOP_FAIL === '1') {
-      send({ id: message.id, error: { code: -32603, message: 'stop rejected by fake' } });
-      return;
-    }
-    send({ id: message.id, result: {} });
-    if (process.env.FAKE_STOP_TERMINAL === '1') {
-      send({ method: 'v4/telemetry/event', params: { kind: 'turn.terminal', status: 'cancelled' } });
-    }
-    return;
-  }
-  if (message.method === 'session/send') {
-    send({ id: message.id, result: { accepted: true, sessionId: message.params.sessionId } });
-    if (message.params.content.includes('SECOND')) {
-      send({ method: 'computer-use/operation-event', params: { kind: 'turn-started', turnId: 'new' } });
-      send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'old' } });
-      setTimeout(() => {
-        send({ method: 'model.streaming', params: { kind: 'text_delta', delta: 'NEW', turnId: 'new' } });
-        send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'new' } });
-      }, 30);
-      return;
-    }
-    if (message.params.content.includes('HANG')) {
-      return;
-    }
-    if (message.params.content.includes('FAIL')) {
-      send({ method: 'v4/telemetry/event', params: { kind: 'turn.terminal', status: 'failed', errorMessage: 'Select a model before sending a message' } });
-    } else {
-      send({ method: 'model.streaming', params: { kind: 'text_delta', delta: 'OK' } });
-      send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'turn-fake' } });
-    }
-    return;
-  }
-  if (message.method === 'session/setModel' || message.method === 'session/setThoughtLevel') {
-    send({ id: message.id, result: {} });
-    return;
-  }
-  if (message.method === 'session/messages') {
-    send({ id: message.id, result: { messages: [{ role: 'assistant', content: [{ type: 'text', text: 'OK' }] }] } });
-    return;
-  }
-  if (message.method === 'session/close') {
-    send({ id: message.id, result: { closed: true } });
-    return;
-  }
-}
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buffer += chunk;
-  let index;
-  while ((index = buffer.indexOf('\\n')) >= 0) {
-    const line = buffer.slice(0, index);
-    buffer = buffer.slice(index + 1);
-    if (line.trim()) handle(JSON.parse(line));
-  }
-});
-`, 'utf-8')
-  return script
-}
 
 function options(dir: string, script: string, extra: Record<string, unknown> = {}) {
   return {
@@ -162,7 +65,7 @@ afterEach(async () => {
 describe('ZCodeAppServerSession', () => {
   it('does not submit an already cancelled turn or reuse stale history/terminal events', async () => {
     const dir = tempDir()
-    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeZcodeAppServer(dir), {
       env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl') }
     })))
     await session.start()
@@ -175,7 +78,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('creates a native session, sends content, streams text and reads the completed turn', async () => {
     const dir = tempDir()
-    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeZcodeAppServer(dir))))
     const started = await session.start()
     expect(started.sessionId).toBe('sess-fake')
     const result = await session.prompt('请只回复 OK')
@@ -187,7 +90,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('resumes an existing native session instead of creating a replacement', async () => {
     const dir = tempDir()
-    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeZcodeAppServer(dir), {
       sessionPersistence: 'persistent',
       resumeSessionId: 'sess-resume'
     })))
@@ -197,7 +100,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('ephemeral 忽略旧原生会话并在本地关闭时请求 session/close', async () => {
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, {
       sessionPersistence: 'ephemeral',
       resumeSessionId: 'sess-old-native',
@@ -214,7 +117,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('fails before prompting when the registry has no available models', async () => {
     const dir = tempDir()
-    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeZcodeAppServer(dir), {
       env: { FAKE_EMPTY: '1' }
     })))
     await expect(session.start()).rejects.toThrow(/zcode login bigmodel/)
@@ -223,7 +126,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('surfaces the protocol terminal error for a failed turn', async () => {
     const dir = tempDir()
-    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeZcodeAppServer(dir))))
     await session.start()
     await expect(session.prompt('FAIL')).rejects.toThrow(/Select a model before sending a message/)
     session.close()
@@ -236,7 +139,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('capabilities 与 capabilityPassport 同源，cancel.turn 声明 unverified 且与机械 supportsTurnCancel 一致', () => {
     const dir = tempDir()
-    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeZcodeAppServer(dir))))
     expect(session.supportsTurnCancel).toBe(true)
     expect(session.capabilities).toEqual({ streams: true, structuredOutput: false })
     expect(session.capabilityPassport).toEqual(zcodeAppServerSessionCapabilitySnapshot())
@@ -254,7 +157,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('用户取消真实发送 session/stop 并等确认，诊断 confirmed=true，业务层可归一为 cancelled', async () => {
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, { env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl') } })))
     await session.start()
     const controller = new AbortController()
@@ -276,7 +179,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('取消时 session/stop 明确失败：停止未确认，诊断 outcome=failed confirmed=false，不虚报已取消', async () => {
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, {
       env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl'), FAKE_STOP_FAIL: '1' }
     })))
@@ -297,7 +200,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('回合超时同样发送 session/stop，但保持 TimeoutError 与 timeout/未确认诊断，不误报 cancelled', async () => {
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, { env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl') } })))
     await session.start()
     await expect(session.prompt('HANG 超时回合', { timeoutMs: 100 })).rejects.toSatisfy((err: unknown) => isTimeoutStopError(err))
@@ -314,7 +217,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('session/resume 失败回退 session/create，旧 nativeSessionId 不污染新会话；本地 close 不发 session/close', async () => {
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, {
       sessionPersistence: 'persistent',
       resumeSessionId: 'sess-missing',
@@ -343,7 +246,7 @@ describe('ZCodeAppServerSession', () => {
 
   it('显式 closeSession 发送 session/close 并返回已确认的原生会话关闭结果', async () => {
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const session = trackSession(new ZCodeAppServerSession(options(dir, script, { env: { CAPTURE_FILE: join(dir, 'rpc-calls.jsonl') } })))
     await session.start()
     const result = await session.closeSession({ timeoutMs: 5_000 })
@@ -361,7 +264,7 @@ describe('ZCodeAppServerSession', () => {
 describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () => {
   it('createSessionDriver / sessionAdapterVersion 与 cli_zcode descriptor 同源', async () => {
     const { createSessionDriver, sessionAdapterVersion, sessionDriverSupportsAdeMcp } = await import('../agent-session/driver-factory')
-    const { isSessionDriverRuntime, isResumableCliRuntime } = await import('../../shared/runtime-descriptors')
+    const { isSessionDriverRuntime } = await import('../../shared/runtime-descriptors')
     const dir = tempDir()
     const driver = createSessionDriver('cli_zcode', { workDir: dir, logPath: join(dir, 'factory.log') })
     try {
@@ -370,7 +273,6 @@ describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () =>
       expect(driver.capabilityPassport?.adapterVersion).toBe(sessionAdapterVersion('cli_zcode'))
       expect(sessionDriverSupportsAdeMcp('cli_zcode')).toBe(false)
       expect(isSessionDriverRuntime('cli_zcode')).toBe(true)
-      expect(isResumableCliRuntime('cli_zcode')).toBe(false)
     } finally {
       driver.close()
       await driver.waitForExit(2_000)
@@ -381,7 +283,7 @@ describe('ZCode 驱动工厂与 AgentSessionService 取消集成（P4）', () =>
     const { AgentSessionService } = await import('../agent-session/service')
     const { AdeStore } = await import('../db/store')
     const dir = tempDir()
-    const script = writeFakeAppServer(dir)
+    const script = writeFakeZcodeAppServer(dir)
     const captureFile = join(dir, 'rpc-calls.jsonl')
     const store = new AdeStore(':memory:')
     const service = new AgentSessionService(store, {

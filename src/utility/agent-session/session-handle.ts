@@ -11,7 +11,6 @@ import type { AgentStopResult } from './stop-result'
  * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code、agy、Kimi）；
  * - `AgentInteractionSessionDriver`：AIE sidecar 上的常驻会话（`cli_codex` 业务现行驱动）；
  * - `ZCodeAppServerSession`：常驻 `zcode app-server` 进程（zcode）。
- * `CliResumeSession` 仅保留为 legacy 按消息一进程的适配器与独立单测对象，生产不再实例化。
  */
 
 /** 一回合里交给驱动的选项；驱动不支持的部分（如原生 outputSchema 参数）由会话服务转成 prompt 契约 */
@@ -98,7 +97,7 @@ export type SessionPersistenceMode = 'ephemeral' | 'persistent'
 export interface AgentSessionHandle {
   /** Driver evidence from the actual resume RPC. Older drivers report only the native ID. */
   readonly resumedNativeSession?: boolean
-  /** 常驻驱动在此 spawn 并建立/续接原生会话；只有 legacy CliResumeSession 延后到首条消息后建会话 */
+  /** 常驻驱动在此 spawn 并建立/续接原生会话 */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
   prompt(text: string, options?: AgentPromptOptions): Promise<AgentPromptResult>
   close(): void
@@ -116,7 +115,7 @@ export interface AgentSessionHandle {
   readonly capabilityPassport?: AgentCapabilitySnapshot
   /**
    * 可选：驱动是否支持按 `AgentPromptOptions.signal` 取消当前正在运行的根回合。
-   * 缺省 / false 视为不支持（legacy `CliResumeSession` 就没有）；服务对这类驱动取消会返回 false，
+   * 缺省 / false 视为不支持；服务对这类驱动取消会返回 false，
    * 不会假装成功。只表示根回合可取消，不代表能停止已派生的后代。
    */
   readonly supportsTurnCancel?: boolean

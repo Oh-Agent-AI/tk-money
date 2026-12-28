@@ -1,3 +1,4 @@
+import type { ZCodeAppServerSessionOptions } from '../agent-session/zcode-app-server-session'
 /**
  * REL-06：会话适配器的宿主验证写入路径（真实 AgentSessionService + fake 驱动）。
  *
@@ -25,9 +26,7 @@ import { VERIFIED_CODEX_WORKSPACE_ADAPTERS } from '../../shared/runtime-adapter-
 import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
-import type { CliResumeSessionOptions } from '../agent-session/cli-resume-session'
 import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION, ZCodeAppServerSession as ZCodeAppServerSessionClass } from '../agent-session/zcode-app-server-session'
-import type { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { ZcodeModelSelection } from '../runtime/zcode-provider-runtime'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentSessionHandle } from '../agent-session/session-handle'
@@ -794,9 +793,9 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     readonly capabilities = { streams: true, structuredOutput: false } as const
     readonly supportsTurnCancel = true
     prompts: string[] = []
-    driverOptions: CliResumeSessionOptions
+    driverOptions: ZCodeAppServerSessionOptions
 
-    constructor(options: CliResumeSessionOptions, private readonly behavior: ZcodeProbeBehavior) {
+    constructor(options: ZCodeAppServerSessionOptions, private readonly behavior: ZcodeProbeBehavior) {
       this.driverOptions = options
     }
 
@@ -861,10 +860,11 @@ describe('REL-06 ZCode app-server 会话驱动的宿主验证（cli_zcode，统�
     const service = new AgentSessionService(store, {
       dataDir: dir,
       ...serviceOptions,
-      createCliSession: (cliOptions) => {
-        const fake = new FakeZcodeSessionDriver(cliOptions, behavior)
+      createSession: (cliOptions) => {
+        expect(cliOptions).toMatchObject({ runtimeId: 'cli_zcode' })
+        const fake = new FakeZcodeSessionDriver(cliOptions as ZCodeAppServerSessionOptions, behavior)
         drivers.push(fake)
-        return fake as unknown as CliResumeSession
+        return fake
       }
     })
     disposers.push(async () => {

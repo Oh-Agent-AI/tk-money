@@ -18,6 +18,7 @@ import {
   buildZcodeProviderSpawnEnv,
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
   resolveZcodeModelSelection,
+  type ZcodeProviderSpawnEnv,
   type ZcodeModelSelection
 } from '../runtime/zcode-provider-runtime'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
@@ -32,7 +33,6 @@ import type {
   AgentSessionCapabilities,
   SessionPersistenceMode
 } from './session-handle'
-import type { CliResumeSessionOptions } from './cli-resume-session'
 import type { DshPermissionDecision, DshPermissionRequest } from './driver-events'
 import {
   createStopTimeoutError,
@@ -49,7 +49,25 @@ export const ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION = 'zcode-app-server-sessio
 
 type JsonRecord = Record<string, unknown>
 
-export interface ZCodeAppServerSessionOptions extends CliResumeSessionOptions {
+export interface ZCodeAppServerSessionOptions {
+  runtimeId: 'cli_zcode'
+  workDir: string
+  /** 已落库的原生会话 id（zcode sess_...）；持久会话启动时可续接 */
+  resumeSessionId?: string | null
+  /** 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral */
+  sessionPersistence?: SessionPersistenceMode
+  logPath: string
+  onEvent?: (event: DshSessionEvent) => void
+  /**
+   * 宿主可配置的模型选择（ZCode Personal Provider Config 的 defaultModelSelection）。
+   * 不传时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION（桌面版当前在用的账号模型）。
+   * 用于选择会话的 Provider 和模型。
+   */
+  modelSelection?: ZcodeModelSelection
+  /** 测试注入：跳过 resolveCliCommand */
+  commandOverride?: ResolvedCommand
+  /** 测试注入：跳过真实的 Provider 环境解析/写文件（null = 显式不注入环境；undefined = 真实解析） */
+  providerEnvOverride?: ZcodeProviderSpawnEnv | null
   modelOverride?: string | null
   effort?: string | null
   onPermission?: (

@@ -38,7 +38,6 @@ import {
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
-import type { CliResumeSessionOptions } from './cli-resume-session'
 import {
   createSessionDriver,
   isSessionDriverRuntime,
@@ -183,8 +182,6 @@ export interface AgentSessionServiceOptions {
   autoNameTimeoutMs?: number
   /** 测试注入（常驻驱动：ACP、Codex app-server 与 ZCode app-server 都从这里过） */
   createSession?: (options: SessionDriverOptions) => AgentSessionHandle
-  /** 兼容注入：cli_zcode 且提供时优先于 createSession（生产默认走 createSessionDriver 的 ZCodeAppServerSession） */
-  createCliSession?: (options: CliResumeSessionOptions) => AgentSessionHandle
   /**
    * cli_zcode（ZCode app-server 常驻会话）的宿主模型选择：写入 ZCode Personal Provider Config 的
    * defaultModelSelection（ZCode 自己支持的环境变量机制，CLI 没有 --model 参数）。
@@ -3377,9 +3374,6 @@ export class AgentSessionService {
       onPermission: input.onPermission
     }
     const create = (options: SessionDriverOptions): AgentSessionHandle => {
-      if (input.runtimeId === 'cli_zcode' && this.options.createCliSession) {
-        return this.options.createCliSession(options as unknown as CliResumeSessionOptions)
-      }
       // 测试注入 createSession 优先级最高；生产未注入时才按 backend 策略选择 sidecar 或 legacy
       if (this.options.createSession) {
         return this.options.createSession(options)

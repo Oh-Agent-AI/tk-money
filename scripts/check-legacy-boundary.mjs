@@ -19,11 +19,11 @@ function walkTsFiles(dir, out = []) {
 
 // T4: no exceptions for tests or type imports. Historical passport version strings are data.
 const violations = []
-const retired = /\b(?:CodexAppServerSession|CODEX_APP_SERVER_SESSION_ADAPTER_VERSION|codexAppServerSessionCapabilitySnapshot|driverPermissionBindingFromCodexApproval)\b|agent-session\/legacy\/|\/codex-app-server-(?:session|protocol)(?:\.[jt]s)?['"`]/g
+const retired = /\b(?:CodexAppServerSession|CODEX_APP_SERVER_SESSION_ADAPTER_VERSION|codexAppServerSessionCapabilitySnapshot|driverPermissionBindingFromCodexApproval|CliResumeSession|CliResumeSessionOptions|createCliSession|CLI_RESUME_RUNTIMES|isResumableCliRuntime)\b|\/cli-resume-session(?:\.[jt]s)?['"`]|agent-session\/legacy\/|\/codex-app-server-(?:session|protocol)(?:\.[jt]s)?['"`]/g
 if (fs.existsSync(QUARANTINE_PREFIX)) violations.push('agent-session/legacy/ 已退役')
 for (const file of walkTsFiles(SRC_DIR)) {
   const rel = path.relative(ROOT, file)
-  if (/^codex-app-server-(session|protocol)\.ts$/.test(path.basename(file))) violations.push(rel)
+  if (/^(?:codex-app-server-(?:session|protocol)|cli-resume-session)\.ts$/.test(path.basename(file))) violations.push(rel)
   const content = fs.readFileSync(file, 'utf8')
   for (const match of content.matchAll(retired)) {
     violations.push(rel + ':' + content.slice(0, match.index).split('\n').length + ' ' + match[0])
@@ -33,4 +33,4 @@ if (violations.length) {
   console.error(violations.join('\n'))
   process.exit(1)
 }
-console.log('[check-legacy-boundary] PASS: Codex legacy 驱动及其引用已清除')
+console.log('[check-legacy-boundary] PASS: 已退役的 Codex 与 ZCode 旧驱动无源码引用')

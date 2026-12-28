@@ -982,15 +982,10 @@ describe('D5-E E2 身份会话与工作上下文', () => {
   it('通用 resolveSessionPersistence 统一覆盖 ACP（DSH/MiniMax Code/Antigravity）、Codex 与 ZCode，task_run 与未验证均保持 ephemeral', async () => {
     const f = makeFixture()
     const fleet = createFleet()
-    const cliResumeOptions: Array<{ runtimeId: string; sessionPersistence?: string }> = []
     const service = new AgentSessionService(f.store, {
       dataDir: f.dataDir,
       mcpEnabled: false,
-      createSession: (options) => new FakeDriver(options, fleet),
-      createCliSession: (options) => {
-        cliResumeOptions.push({ runtimeId: options.runtimeId, sessionPersistence: options.sessionPersistence })
-        return new FakeDriver(options as unknown as SessionDriverOptions, fleet) as unknown as import('../agent-session/cli-resume-session').CliResumeSession
-      }
+      createSession: (options) => new FakeDriver(options, fleet)
     })
     openServices.push(service)
 
@@ -1021,7 +1016,7 @@ describe('D5-E E2 身份会话与工作上下文', () => {
     expect((fleet.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('persistent')
 
     await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_zcode', memberId: member.id, contextKey: 'ctx-zcode' })
-    expect(cliResumeOptions.at(-1)).toEqual({ runtimeId: 'cli_zcode', sessionPersistence: 'persistent' })
+    expect(fleet.drivers.at(-1)!.opts).toMatchObject({ runtimeId: 'cli_zcode', sessionPersistence: 'persistent' })
 
     // 单个 Runtime 验证失效只降级该 Runtime，不影响其他已验证 Runtime
     markRuntimeVerified(f.store, service, 'cli_agy', 'failed')
