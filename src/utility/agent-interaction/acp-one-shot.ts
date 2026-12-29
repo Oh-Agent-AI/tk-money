@@ -9,7 +9,8 @@ import { AgentInteractionRuntimeHost } from './runtime-host'
 import { dirname } from 'node:path'
 import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
-  resolveZcodeModelSelection
+  resolveZcodeModelSelection,
+  resolveZcodeModelSelectionFromEnv
 } from '../runtime/zcode-provider-runtime'
 
 type AieOnceRuntimeId = DshAcpRunOptions['runtimeId'] | 'cli_zcode'
@@ -26,7 +27,11 @@ export async function runAieAcpOnce(
   if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
   const startedAt = Date.now()
   const zcodeSelection = isZcode
-    ? resolveZcodeModelSelection(DEFAULT_CLI_ZCODE_MODEL_SELECTION, options.modelOverride, options.effort)
+    ? resolveZcodeModelSelection(
+        resolveZcodeModelSelectionFromEnv() ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+        options.modelOverride,
+        options.effort
+      )
     : null
   const launch = isZcode
     ? await buildAieZcodeRuntimeLaunch({

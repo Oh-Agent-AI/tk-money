@@ -4,7 +4,7 @@
  *
  * 产出：一个便携目录（dist/TK-Money-ADE-<version>-win32-x64），包含
  *   - Electron 官方运行时（来自本仓 node_modules/electron/dist）
- *   - resources/app/：构建产物 out/ + package.json dependencies 的实际生产闭包
+ *   - resources/app/：构建产物 out/ + package.json dependencies 的实际生产闭包 + skills/ + knowledge/
  *   - resources/node/bin/node.exe：默认 shared 契约下全应用唯一一份共享 Node 24.22.3（win32-x64，固定 SHA256）
  *   - resources/dsh-runtime/：经 stage-dsh-runtime.mjs 固定的内置 DSH（默认 nodeSource=shared，仅 JS 依赖）
  *   - BUILD-INFO.json：本次打包的输入来源、共享 Node 路径/哈希与校验值（shared 模式不哈希 dsh-runtime/node）
@@ -223,6 +223,15 @@ function preflight(options) {
     problems.push(`共享 Node 不能放在 dsh-runtime 目录内：${sharedNodeSource}`)
   }
 
+  const skillsDir = join(REPO_ROOT, 'skills')
+  if (!existsSync(skillsDir)) problems.push(`缺少 skills 目录：${skillsDir}`)
+  facts.skillsDir = skillsDir
+  const knowledgeDir = join(REPO_ROOT, 'knowledge')
+  if (!existsSync(join(knowledgeDir, 'domain-knowledge.json'))) {
+    problems.push(`缺少领域知识文件：${join(knowledgeDir, 'domain-knowledge.json')}`)
+  }
+  facts.knowledgeDir = knowledgeDir
+
   return { problems, facts }
 }
 
@@ -366,7 +375,7 @@ function assemble(options, facts) {
   if (existsSync(join(outDir, exeName))) rmSync(join(outDir, exeName), { force: true })
   renameSync(oldExe, join(outDir, exeName))
 
-  info('2/4 写入 resources/app（构建产物 + 生产依赖）')
+  info('2/4 写入 resources/app（构建产物 + 生产依赖 + skills + knowledge）')
   const agentInteraction = loadAgentInteractionLock()
   const stagedEngine = stageAgentInteraction({
     fromDir: join(REPO_ROOT, 'resources', 'agent-interaction'),
@@ -392,6 +401,8 @@ function assemble(options, facts) {
     mkdirSync(dirname(target), { recursive: true })
     copyDir(dep.sourceDir, target)
   }
+  copyTreeSkippingLinks(facts.skillsDir, join(appDir, 'skills'))
+  copyTreeSkippingLinks(facts.knowledgeDir, join(appDir, 'knowledge'))
 
   info('3/4 复制共享 Node 与 resources/dsh-runtime 并核对')
   const sharedNodeTarget = join(outDir, 'resources', 'node', 'bin', 'node.exe')
@@ -440,7 +451,9 @@ function assemble(options, facts) {
         path: rel,
         bytes: statSync(join(REPO_ROOT, rel)).size,
         sha256: sha256File(join(REPO_ROOT, rel))
-      }))
+      })),
+      skillsDir: true,
+      knowledgeDir: true
     },
     productionDependencies: closure.map((dep) => ({ name: dep.name, version: dep.version })),
     sharedNode: nodeBuildInfo.sharedNode,
@@ -475,6 +488,8 @@ function assemble(options, facts) {
     join(outDir, exeName),
     join(outDir, 'resources', 'app', 'out', 'main', 'index.js'),
     join(outDir, 'resources', 'app', 'out', 'main', 'utility.js'),
+    join(outDir, 'resources', 'app', 'skills'),
+    join(outDir, 'resources', 'app', 'knowledge', 'domain-knowledge.json'),
     join(outDir, 'resources', 'dsh-runtime', 'manifest.json'),
     join(outDir, 'BUILD-INFO.json'),
     ...(copiedRuntime.nodeSource === 'shared' ? [sharedNodeTarget] : [])

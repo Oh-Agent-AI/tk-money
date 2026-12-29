@@ -7,6 +7,7 @@ import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
   readUserZcodePersonalProviderConfig,
   resolveZcodeBuiltinProviderConfigPath,
+  resolveZcodeModelSelectionFromEnv,
   type ZcodeModelSelection
 } from '../runtime/zcode-provider-runtime'
 
@@ -77,7 +78,7 @@ export async function buildAieZcodeRuntimeLaunch(
   const toSpawnable = deps.toSpawnable ?? toSpawnableCommand
   const spawnable = deps.commandOverride ?? await toSpawnable(resolveCommand('cli_zcode'))
   if (!spawnable) return null
-  const selection = deps.selection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
+  const selection = deps.selection ?? resolveZcodeModelSelectionFromEnv(deps.env ?? process.env) ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
   const env: Record<string, string> = {
     ...Object.fromEntries(
       Object.entries(spawnable.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)

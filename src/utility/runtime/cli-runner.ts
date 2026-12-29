@@ -39,7 +39,8 @@ import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
 import {
   buildZcodeProviderSpawnEnv,
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
-  resolveZcodeModelSelection
+  resolveZcodeModelSelection,
+  resolveZcodeModelSelectionFromEnv
 } from './zcode-provider-runtime'
 import {
   captureProcessTreeAsync,
@@ -1231,7 +1232,11 @@ async function executeStructuredCli<T>(
   const zcodeProviderEnv = req.runtimeId === 'cli_zcode'
     ? buildZcodeProviderSpawnEnv(
         dirname(req.logPath),
-        resolveZcodeModelSelection(DEFAULT_CLI_ZCODE_MODEL_SELECTION, req.modelOverride, req.effort),
+        resolveZcodeModelSelection(
+          resolveZcodeModelSelectionFromEnv() ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+          req.modelOverride,
+          req.effort
+        ),
         baseEnv
       )
     : null

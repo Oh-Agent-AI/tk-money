@@ -117,6 +117,21 @@ describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () =
         })
       }
     })
+
+    const fromEnv = await buildAieZcodeRuntimeLaunch({
+      dataDir: '/state/data',
+      env: {
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/state/builtin.json',
+        TK_MONEY_ZCODE_MODEL_SELECTION: 'deepseek/deepseek-flash#max'
+      },
+      resolveCommand: (() => ({ executable: '/bin/zcode', prefixArgs: [], resolvedPath: '/bin/zcode' })) as never,
+      toSpawnable: (async (c: ResolvedCommand | null) => c) as never
+    })
+    expect(fromEnv?.env).toMatchObject({
+      AGENT_INTERACTION_ZCODE_DEFAULT_PROVIDER_ID: 'deepseek',
+      AGENT_INTERACTION_ZCODE_DEFAULT_MODEL_ID: 'deepseek-flash',
+      AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: 'max'
+    })
   })
 })
 
