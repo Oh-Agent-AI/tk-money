@@ -23,17 +23,19 @@ import {
   type TeamMemberInviteResult
 } from '../../shared/manager-contracts'
 import { nonAutomaticReason } from '../../shared/execution'
+import { genericDocumentExecution } from '../../shared/execution'
+import { parseMessageAudience } from '../../shared/orchestrator-audience'
 import type { AdeStore } from '../db/store'
 import { nowIso, withTransaction } from '../db/store-shared'
 import { getPlanConfirmation } from '../db/analytics'
 import {
-  findConfirmedPlanForTask,
   findManagerActionRecord,
   isManagerActionRecorded,
   readManagerActionUsage,
   recordManagerActionApplied,
   resolvePlanTaskKey
 } from '../db/manager-state'
+import { isTaskAuthorizedForManagerDispatch } from '../db/task-execution-authorizations'
 import { TASK_DEPENDENCY_SOURCE_EXPLICIT } from '../db/task-dependencies'
 import { declaresWorkflowExecution, requiresHumanArtifactReview } from '../db/task-lifecycle'
 import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
@@ -52,7 +54,11 @@ import {
   type PlanIssue
 } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
-import { createManagerDecisionCard, describeRoleBindingProposal } from './manager-decisions'
+import {
+  createManagerDecisionCard,
+  describeRoleBindingProposal,
+  isLightweightRuntimeCostAllowed
+} from './manager-decisions'
 import type { ManagerDecisionOption } from '../../shared/manager-decision-contracts'
 import { confirmPlan } from '../coordinator/planner'
 import type { ConfirmPlanResult } from '../../shared/contracts'
@@ -119,10 +125,16 @@ import { ensureDefaultTeam, listTeamMembers, recordManagerDelegationMessage, rec
 import {
   addObligationLink,
   unresolvedInquiryIds,
+  ensureDeliveryFollowupObligation,
   ensureObligationForSourceMessage,
   findObligationForCeoEvent,
   markObligationInProgress
 } from '../db/manager-obligations'
+import {
+  computeTaskExecutionProposalHash,
+  createAuthorizedTaskExecutionAuthorization,
+  createPendingTaskExecutionAuthorization
+} from '../db/task-execution-authorizations'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import { buildRuntimeCapabilityProfile } from '../runtime/runtime-capability-profile'
 import {
@@ -1310,8 +1322,8 @@ function assertDispatchableTask(store: AdeStore, projectId: string, envelope: Ma
   if (task.status !== 'todo') {
     throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
   }
-  if (!findConfirmedPlanForTask(store, projectId, task.id)) {
-    throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+  if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
+    throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
   }
   if (!dependencySatisfied(store, task)) {
     throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
@@ -1382,6 +1394,267 @@ function performDelegateMemberWork(
   const source = resolveDelegateSourceMessageId(store, projectId, payload, options.turnId)
   if (!source.ok) {
     return blocked(source.code, source.reason, { memberId: member.id })
+  }
+
+  // PEU V0.2 方案 A：单交付物轻量正式任务草案（与 taskId / retry / independentInquiry / temporaryRuntimeId 互斥）。
+  if (payload.taskDraft) {
+    if (taskId || payload.retryOfTurnId || payload.independentInquiry || temporary) {
+      return blocked(
+        'DELEGATION_PAYLOAD_INVALID',
+        'taskDraft 不能与 taskId / retryOfTurnId / independentInquiry / temporaryRuntimeId 同时使用'
+      )
+    }
+    const sourceMsgRow = store.db
+      .prepare('SELECT audience FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(source.sourceMessageId, projectId) as { audience?: string | null } | undefined
+    const sourceAudience = parseMessageAudience(sourceMsgRow?.audience, 'team')
+    if (sourceAudience !== 'team') {
+      return blocked('DELEGATION_AUDIENCE_RESTRICTED', '受限或私密消息首期禁止创建公开正式任务')
+    }
+    const activeExisting = store.db
+      .prepare(
+        `SELECT id, title, status FROM tasks
+          WHERE project_id = ?
+            AND source_message_id = ?
+            AND origin_kind IN ('lightweight_delegation', 'chat_promotion')
+            AND status <> 'cancelled'
+          LIMIT 1`
+      )
+      .get(projectId, source.sourceMessageId) as { id?: string; title?: string; status?: string } | undefined
+    if (activeExisting?.id) {
+      return blocked(
+        'LIGHTWEIGHT_TASK_ALREADY_EXISTS',
+        `该消息已存在活跃正式任务「${activeExisting.title}」（${activeExisting.id}，${activeExisting.status}），请改用 taskId 关联或升级为计划`,
+        { existingTaskId: String(activeExisting.id) }
+      )
+    }
+
+    const draft = payload.taskDraft
+    const latestPolicy = getManagerSettings(store, projectId).policy
+    const usage = readManagerActionUsage(store, projectId)
+    const costAllowed = isLightweightRuntimeCostAllowed(store, projectId, runtimeGate.runtimeId)
+    const autoEligible =
+      options.policy.autoCreateLightweightTasks === true &&
+      latestPolicy.autoCreateLightweightTasks === true &&
+      options.policy.autoDispatchApprovedTasks === true &&
+      latestPolicy.autoDispatchApprovedTasks === true &&
+      usage.additionalTasksUsed < Math.min(options.policy.maxAdditionalTasks, latestPolicy.maxAdditionalTasks) &&
+      costAllowed
+
+    const baseExecution = genericDocumentExecution([], draft.acceptanceCriteria)
+    const execution = {
+      ...baseExecution,
+      runtimeId: runtimeGate.runtimeId as NonNullable<Task['execution']>['runtimeId'],
+      expectedOutputs: draft.expectedOutputs.map((out) => ({
+        key: out.key,
+        kind: out.kind,
+        label: out.label ?? draft.deliverable,
+        required: out.required !== false,
+        acceptanceCriteria: draft.acceptanceCriteria
+      }))
+    }
+    const roleForTask = (
+      ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst', 'channel_tiktok', 'channel_youtube', 'channel_x', 'channel_xiaohongshu'].includes(member.role)
+        ? member.role
+        : 'creative'
+    ) as Task['agentRole']
+
+    const { target: obligation } = ensureDeliveryFollowupObligation(store, {
+      projectId,
+      sourceMessageId: source.sourceMessageId,
+      designatedMemberId: member.id,
+      initialState: autoEligible ? 'in_progress' : 'waiting_ceo'
+    })
+
+    const createdTask = store.createTask({
+      projectId,
+      title: draft.title,
+      description: draft.description ?? instruction,
+      deliverable: draft.deliverable,
+      acceptanceCriteria: draft.acceptanceCriteria,
+      taskType: draft.taskType ?? 'content',
+      priority: draft.priority ?? 'P1',
+      agentRole: roleForTask,
+      assignee: member.displayName,
+      assigneeMemberId: member.id,
+      execution,
+      skuId: draft.skuId ?? null,
+      accountTrackId: draft.accountTrackId ?? null,
+      objectiveId: draft.objectiveId ?? null,
+      blockedReason: autoEligible ? null : '待 CEO 确认任务执行授权',
+      originKind: 'lightweight_delegation',
+      sourceMessageId: source.sourceMessageId,
+      obligationId: obligation.id
+    })
+
+    const proposalHash = computeTaskExecutionProposalHash({
+      projectId,
+      sourceMessageId: source.sourceMessageId,
+      memberId: member.id,
+      title: createdTask.title,
+      deliverable: createdTask.deliverable,
+      acceptanceCriteria: createdTask.acceptanceCriteria,
+      taskType: createdTask.taskType,
+      executionJson: createdTask.execution ? JSON.stringify(createdTask.execution) : null
+    })
+    const expectedVersion = managerTaskStateVersion(createdTask)
+
+    addObligationLink(store, {
+      projectId,
+      obligationId: obligation.id,
+      linkKind: 'task',
+      linkRef: createdTask.id
+    })
+
+    if (!autoEligible) {
+      const pendingAuth = createPendingTaskExecutionAuthorization(store, {
+        projectId,
+        taskId: createdTask.id,
+        proposalHash,
+        expectedVersion,
+        requestId: envelope.actionId,
+        reason: '待 CEO 确认轻量正式任务执行授权',
+        payloadJson: JSON.stringify({
+          memberId: member.id,
+          sourceMessageId: source.sourceMessageId,
+          instruction,
+          expectedResult,
+          obligationId: obligation.id,
+          managerActionId: envelope.actionId,
+          replyToConversation: payload.replyToConversation !== false
+        })
+      })
+      const card = createManagerDecisionCard({
+        store,
+        projectId,
+        taskId: createdTask.id,
+        obligationId: obligation.id,
+        decisionKind: 'request_approval',
+        subject: `确认创建正式任务：${createdTask.title}`,
+        detail: `执行成员：${member.displayName}\n交付物：${draft.deliverable}\n验收标准：${draft.acceptanceCriteria.join('；')}\n预期结果：${expectedResult}`,
+        reason: costAllowed
+          ? '项目当前未开启低风险轻量任务自动建单，需要 CEO 确认后才能启动执行。'
+          : '目标执行引擎当前未获项目费用授权，请确认预算后重试或改为仅回复。',
+        managerActionId: envelope.actionId,
+        options: [
+          {
+            key: 'confirm_task',
+            label: '确认并开始执行',
+            detail: '复验成员、引擎、能力与费用后，正式授权并派发该任务。',
+            recommended: true,
+            proposal: {
+              kind: 'confirm_lightweight_task',
+              taskId: createdTask.id,
+              authorizationId: pendingAuth.id,
+              proposalHash,
+              expectedVersion
+            }
+          },
+          {
+            key: 'reply_only',
+            label: '仅在群聊回复',
+            detail: '取消该正式任务提案，改为仅在群聊中进行问答。',
+            proposal: {
+              kind: 'reject_lightweight_task',
+              taskId: createdTask.id,
+              authorizationId: pendingAuth.id,
+              mode: 'reply_only'
+            }
+          },
+          {
+            key: 'cancel_task',
+            label: '暂不处理',
+            detail: '取消并关闭该正式任务提案。',
+            proposal: {
+              kind: 'reject_lightweight_task',
+              taskId: createdTask.id,
+              authorizationId: pendingAuth.id,
+              mode: 'cancel'
+            }
+          }
+        ]
+      })
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已创建待确认正式任务「${createdTask.title}」（${createdTask.id}），确认卡 ${card.approval.id} 等待 CEO 裁决后才会启动执行`,
+          data: {
+            taskId: createdTask.id,
+            authorizationId: pendingAuth.id,
+            approvalId: card.approval.id,
+            obligationId: obligation.id,
+            pendingConfirmation: true
+          }
+        },
+        wakeWorkflow: false
+      }
+    }
+
+    const auth = createAuthorizedTaskExecutionAuthorization(store, {
+      projectId,
+      taskId: createdTask.id,
+      proposalHash,
+      expectedVersion,
+      grantedBy: 'manager_policy',
+      requestId: envelope.actionId,
+      reason: '试点项目开启 autoCreateLightweightTasks 且通过门禁校验',
+      payloadJson: JSON.stringify({
+        memberId: member.id,
+        sourceMessageId: source.sourceMessageId,
+        instruction,
+        expectedResult,
+        obligationId: obligation.id
+      })
+    })
+    const team = ensureDefaultTeam(store, projectId)
+    const replyToConversation = payload.replyToConversation !== false
+    const turn = createMemberWorkTurn(store, {
+      projectId,
+      memberId: member.id,
+      managerActionId: envelope.actionId,
+      kind: 'task',
+      taskId: createdTask.id,
+      title: createdTask.title,
+      instructionText: instruction,
+      sourceMessageId: source.sourceMessageId,
+      expectedResult,
+      replyToConversation,
+      obligationId: obligation.id,
+      delegationMessageId: null
+    })
+    const message = recordManagerDelegationMessage(store, {
+      projectId,
+      managerMemberId: team.manager.id,
+      targetMemberId: member.id,
+      sourceId: `member_work_turn:${turn.id}`,
+      instruction,
+      expectedResult,
+      replyToId: source.sourceMessageId,
+      taskId: createdTask.id
+    })
+    setMemberWorkTurnDelegationMessage(store, turn.id, message.id)
+    addObligationLink(store, { projectId, obligationId: obligation.id, linkKind: 'delegation_message', linkRef: message.id })
+    addObligationLink(store, { projectId, obligationId: obligation.id, linkKind: 'member_turn', linkRef: turn.id })
+    markObligationInProgress(store, obligation.id)
+
+    return {
+      receipt: {
+        actionId: envelope.actionId,
+        status: 'applied',
+        reason: `已创建并委派轻量正式任务「${createdTask.title}」（${createdTask.id}，回合 ${turn.id}，群消息 ${message.id}）`,
+        data: {
+          taskId: createdTask.id,
+          authorizationId: auth.id,
+          turnId: turn.id,
+          messageId: message.id,
+          obligationId: obligation.id,
+          memberId: member.id,
+          pendingConfirmation: false
+        }
+      },
+      wakeWorkflow: true
+    }
   }
 
   if (payload.independentInquiry && (taskId || payload.retryOfTurnId)) {
@@ -2103,8 +2376,8 @@ function performManagerAction(
       if (task.status !== 'todo') {
         throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
       }
-      if (!findConfirmedPlanForTask(store, projectId, task.id)) {
-        throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+      if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
+        throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
       }
       if (!dependencySatisfied(store, task)) {
         throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
@@ -2207,10 +2480,11 @@ function performManagerAction(
       const proposal = action.payload.proposal ?? null
       const approveOption: ManagerDecisionOption = {
         key: 'approve',
-        label: proposal ? '批准并切换' : '批准',
-        detail: proposal
-          ? describeRoleBindingProposal(proposal)
-          : '同意这个请求，管家会按该请求继续。',
+        label: proposal?.kind === 'role_binding' ? '批准并切换' : '批准',
+        detail:
+          proposal?.kind === 'role_binding'
+            ? describeRoleBindingProposal(proposal)
+            : '同意这个请求，管家会按该请求继续。',
         recommended: true,
         ...(proposal ? { proposal } : {})
       }

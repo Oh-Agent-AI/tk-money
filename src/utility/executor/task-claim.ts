@@ -9,6 +9,7 @@ import {
 } from '../db/store-shared'
 import { recordArtifactInputSnapshot } from '../db/artifact-input-snapshots'
 import { bindTaskReviewExecution } from '../db/task-quality'
+import { isTaskAllowedByExecutionAuthorization } from '../db/task-execution-authorizations'
 import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 
 export interface TaskClaimSnapshot {
@@ -91,6 +92,9 @@ export function lockTaskForRunningClaim(
     const current = store.getTask(taskId)
     if (!current || taskContentDigest(current) !== snapshot.contentDigest) {
       throw new TaskClaimConflictError(taskId)
+    }
+    if (!isTaskAllowedByExecutionAuthorization(store, current)) {
+      throw new Error('TASK_EXECUTION_NOT_AUTHORIZED：该任务尚未获得执行授权或授权已撤销，不能启动运行')
     }
     const dependency = evaluateDependency(store, current)
     if (!dependency.satisfied) throw new TaskDependencyBlockedError(dependency)

@@ -135,11 +135,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_task_exec_auth_request
   2. 写入临时文件 `<target>.<uuid>.tmp` 并原子 `rename` 到 `<assetId>.<md|txt>`；
   3. 执行 DB 事务插入 `assets`；
   4. **若 DB 事务失败**：立即删除目标文件（失败则记孤儿文件清理审计日志，确保启动时或运维可回收），绝不留下悬空状态。
-- **并发版本唯一保护**：v63 为 `assets` 新增部分唯一索引：
+- **并发版本唯一保护**：为避免破坏 HC-04 / CORE-03 多伴生产物（如 `generated_video` + `jianying_draft` 或文案 + PNG + CSV 同一次运行共享 `version_no`），v63 对草稿资产新增部分唯一索引（配合重复点击去重索引）：
   ```sql
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_unique_task_version
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_unique_task_draft_version
     ON assets(task_id, version_no)
-    WHERE task_id IS NOT NULL;
+    WHERE task_id IS NOT NULL
+      AND json_extract(metadata_json, '$.source') = 'team_message_draft';
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_unique_message_draft_dedup
+    ON assets(
+      project_id,
+      json_extract(metadata_json, '$.sourceMessageId'),
+      COALESCE(task_id, ''),
+      kind,
+      sha256
+    )
+    WHERE json_extract(metadata_json, '$.source') = 'team_message_draft';
   ```
   遇到唯一键冲突时在事务内有限次重试计算 `MAX(version_no) + 1`。
 

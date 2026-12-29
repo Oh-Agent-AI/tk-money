@@ -64,6 +64,7 @@ export function defaultManagerPolicy(): ManagerPolicy {
     autoReassignTasks: true,
     autoCancelTasks: true,
     autoWriteMemory: true,
+    autoCreateLightweightTasks: false,
     maxConcurrentTaskRuns: DEFAULT_MAX_CONCURRENT_TASK_RUNS
   }
 }
@@ -86,6 +87,7 @@ function minimalPermissionSettings(): ManagerSettings {
       autoReassignTasks: false,
       autoCancelTasks: false,
       autoWriteMemory: false,
+      autoCreateLightweightTasks: false,
       // 蜂群调度包 B：记录损坏、项目归属无效时并发上限回到今天的逐个执行（基底缺键由这里显式给 1）
       maxConcurrentTaskRuns: 1
     },
@@ -158,6 +160,11 @@ function parseSettings(raw: unknown): ManagerSettings {
       // 管家写记忆（V1.5）：同理，旧记录缺这个键读作默认开启
       autoWriteMemory:
         policyRaw.autoWriteMemory === undefined ? true : asBoolean(policyRaw.autoWriteMemory),
+      // PEU V0.2：首轮一律默认关闭（缺键读作 false，仅显式设为 true 的试点项目开启）
+      autoCreateLightweightTasks:
+        policyRaw.autoCreateLightweightTasks === undefined
+          ? false
+          : asBoolean(policyRaw.autoCreateLightweightTasks),
       // 蜂群调度包 B：同理，旧记录缺这个键读作产品默认 2；存值按夹取规则收进 1–8
       maxConcurrentTaskRuns:
         policyRaw.maxConcurrentTaskRuns === undefined
@@ -217,6 +224,7 @@ export function updateManagerSettings(
       autoReassignTasks: mergedPolicy.autoReassignTasks === true,
       autoCancelTasks: mergedPolicy.autoCancelTasks === true,
       autoWriteMemory: mergedPolicy.autoWriteMemory === true,
+      autoCreateLightweightTasks: mergedPolicy.autoCreateLightweightTasks === true,
       maxConcurrentTaskRuns: normalizeMaxConcurrentTaskRuns(mergedPolicy.maxConcurrentTaskRuns)
     }
   }

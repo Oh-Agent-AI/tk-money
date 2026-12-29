@@ -90,6 +90,14 @@ export function DelegationsBoardPanel() {
 
   const [filter, setFilter] = useState<DelegationFilter>('all')
   const [includeClosed, setIncludeClosed] = useState(false)
+  const [actionNotice, setActionNotice] = useState<{
+    tone: 'ok' | 'error'
+    text: string
+    assetId?: string
+    taskId?: string
+  } | null>(null)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
+  const openAssetInLibrary = useUiShellStore((s) => s.openAssetInLibrary)
 
   const { data, loading, error, refresh } = useBoardDelegations(selectedProjectId, {
     includeClosed
@@ -131,6 +139,81 @@ export function DelegationsBoardPanel() {
   const openTaskOnBoard = (taskId: string) => {
     openProjectBoard('board')
     selectTask(taskId)
+  }
+
+  const handleSaveReplyDraft = async (
+    group: BoardDelegationGroupView,
+    attempt: BoardDelegationAttemptView
+  ) => {
+    if (!selectedProjectId || !attempt.replyMessageId) return
+    const api = typeof window !== 'undefined' ? window.ade?.assets?.saveMessageDraft : undefined
+    if (!api) return
+    const key = `draft:${attempt.turnId}`
+    setBusyKey(key)
+    setActionNotice(null)
+    try {
+      const result = await api({
+        projectId: selectedProjectId,
+        messageId: attempt.replyMessageId,
+        taskId: attempt.taskId ?? group.linkedTasks[0]?.taskId ?? null,
+        title: `${group.sourceExcerpt.slice(0, 40)} · 回复草稿`,
+        format: 'md'
+      })
+      await useAdeStore.getState().loadProjectData(selectedProjectId)
+      setActionNotice({
+        tone: 'ok',
+        text: result.deduplicated
+          ? `草稿已存在（未重复创建，v${result.asset.versionNo}）`
+          : `已保存为草稿 v${result.asset.versionNo}（未改变任务状态或验收绑定）`,
+        assetId: result.asset.id
+      })
+    } catch (err) {
+      setActionNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handlePromoteToTask = async (group: BoardDelegationGroupView) => {
+    if (!selectedProjectId) return
+    const api = typeof window !== 'undefined' ? window.ade?.team?.promoteDelegationToTask : undefined
+    if (!api) return
+    const key = `promote:${group.obligationId}`
+    setBusyKey(key)
+    setActionNotice(null)
+    const lastSucceededAttempt = group.attemptChains
+      .flat()
+      .filter((a) => a.status === 'succeeded' && a.replyMessageId)
+      .at(-1)
+    try {
+      const result = await api({
+        projectId: selectedProjectId,
+        sourceMessageId: group.sourceMessageId,
+        title: group.sourceExcerpt.slice(0, 48) || '群聊升级任务',
+        deliverable: group.sourceExcerpt.slice(0, 120) || '正式交付物',
+        acceptanceCriteria: ['按原需求内容交付可读文档并经 CEO 验收'],
+        assigneeMemberId: lastSucceededAttempt?.memberId ?? null
+      })
+      await useAdeStore.getState().loadProjectData(selectedProjectId)
+      refresh()
+      setActionNotice({
+        tone: 'ok',
+        text: result.deduplicated
+          ? `已关联现有正式任务「${result.task.title}」`
+          : `已升级为正式任务「${result.task.title}」${result.followupCreated ? '（原问询记录保持已回复）' : ''}`,
+        taskId: result.task.id
+      })
+    } catch (err) {
+      setActionNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      setBusyKey(null)
+    }
   }
 
   if (!selectedProjectId) {
@@ -235,6 +318,18 @@ export function DelegationsBoardPanel() {
             </button>
           )}
 
+          {group.audience === 'team' && attempt.replyMessageId && (
+            <button
+              type="button"
+              data-testid={`delegation-save-draft-${attempt.turnId}`}
+              disabled={busyKey === `draft:${attempt.turnId}`}
+              onClick={() => void handleSaveReplyDraft(group, attempt)}
+              className="text-fg-subtle hover:text-foreground hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              {busyKey === `draft:${attempt.turnId}` ? '保存中…' : '保存为草稿'}
+            </button>
+          )}
+
           {!attempt.replyMessageId && !attempt.delegationMessageId && (
             <button
               type="button"
@@ -300,6 +395,45 @@ export function DelegationsBoardPanel() {
       </div>
 
       <div className="flex-1 min-h-0 overflow-auto p-5">
+        {actionNotice && (
+          <div
+            role={actionNotice.tone === 'error' ? 'alert' : 'status'}
+            className={`mb-4 rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between gap-3 flex-wrap ${
+              actionNotice.tone === 'error'
+                ? 'border-danger-fg/30 bg-danger-surface text-danger-fg'
+                : 'border-success-fg/30 bg-success-surface text-success-fg'
+            }`}
+          >
+            <span>{actionNotice.text}</span>
+            <div className="flex items-center gap-2">
+              {actionNotice.assetId && (
+                <button
+                  type="button"
+                  onClick={() => openAssetInLibrary(selectedProjectId, actionNotice.assetId!)}
+                  className="underline cursor-pointer"
+                >
+                  在素材库查看
+                </button>
+              )}
+              {actionNotice.taskId && (
+                <button
+                  type="button"
+                  onClick={() => openTaskOnBoard(actionNotice.taskId!)}
+                  className="underline cursor-pointer"
+                >
+                  打开任务卡
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActionNotice(null)}
+                className="opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        )}
         {error && (
           <div
             role="alert"
@@ -348,6 +482,14 @@ export function DelegationsBoardPanel() {
                             ? '已完成'
                             : stateMeta.label}
                         </span>
+                        {group.progressionLabel && (
+                          <span
+                            data-testid={`delegation-progression-${group.obligationId}`}
+                            className="text-[10px] px-2 py-0.5 rounded-full border border-info-fg/30 bg-info-surface text-info-fg"
+                          >
+                            {group.progressionLabel}
+                          </span>
+                        )}
                         {group.hasUnlinkedInquiry && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-muted">
                             问询 · 未转任务
@@ -377,6 +519,17 @@ export function DelegationsBoardPanel() {
                         <MessageSquare className="w-3 h-3" aria-hidden="true" />
                         查看原消息
                       </button>
+                      {group.audience === 'team' && group.hasUnlinkedInquiry && group.linkedTasks.length === 0 && (
+                        <button
+                          type="button"
+                          data-testid={`delegation-promote-task-${group.obligationId}`}
+                          disabled={busyKey === `promote:${group.obligationId}`}
+                          onClick={() => void handlePromoteToTask(group)}
+                          className="px-2 py-1 rounded-md bg-primary text-primary-fg hover:opacity-90 text-[11px] font-medium cursor-pointer disabled:opacity-50 transition-opacity"
+                        >
+                          {busyKey === `promote:${group.obligationId}` ? '创建中…' : '转为正式任务'}
+                        </button>
+                      )}
                     </div>
                   </header>
 

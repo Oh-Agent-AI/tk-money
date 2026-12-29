@@ -456,6 +456,9 @@ export interface BoardDelegationGroupView {
   linkedTasks: BoardDelegationLinkedTaskView[]
   attemptChains: BoardDelegationAttemptView[][]
   hasUnlinkedInquiry: boolean
+  followupObligationId?: string | null
+  followupState?: BoardDelegationObligationState | null
+  progressionLabel?: string | null
   createdAt: string
   updatedAt: string
 }

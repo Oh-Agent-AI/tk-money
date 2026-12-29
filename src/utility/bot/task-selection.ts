@@ -7,6 +7,7 @@ import { declaresWorkflowExecution } from '../db/task-lifecycle'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { canAutoExecute, executionRuntimeGapReason } from '../../shared/execution'
 import { isTaskExecutionPaused } from '../db/member-execution-pause-query'
+import { isTaskAllowedByExecutionAuthorization } from '../db/task-execution-authorizations'
 
 const PRIORITY_ORDER: Record<TaskPriority, number> = { P0: 0, P1: 1, P2: 2 }
 
@@ -40,7 +41,13 @@ export function automaticRunAllowed(store: AdeStore, task: Task): boolean {
 export function pickReadyTask(store: AdeStore, projectId: string): Task | null {
   const tasks = store.listTasks(projectId)
   const candidates = sortByExecutionOrder(
-    tasks.filter((t) => t.status === 'todo' && automaticRunAllowed(store, t) && !isTaskExecutionPaused(store, t))
+    tasks.filter(
+      (t) =>
+        t.status === 'todo' &&
+        automaticRunAllowed(store, t) &&
+        !isTaskExecutionPaused(store, t) &&
+        isTaskAllowedByExecutionAuthorization(store, t)
+    )
   )
   for (const task of candidates) {
     if (dependencySatisfied(store, task)) return task
@@ -60,7 +67,14 @@ export function pickWorkflowStartTask(
   const candidates = sortByExecutionOrder(
     store
       .listTasks(projectId)
-      .filter((t) => t.status === 'todo' && !skip.has(t.id) && declaresWorkflowExecution(store, t) && !isTaskExecutionPaused(store, t))
+      .filter(
+        (t) =>
+          t.status === 'todo' &&
+          !skip.has(t.id) &&
+          declaresWorkflowExecution(store, t) &&
+          !isTaskExecutionPaused(store, t) &&
+          isTaskAllowedByExecutionAuthorization(store, t)
+      )
   )
   return candidates.find((task) => dependencySatisfied(store, task)) ?? null
 }

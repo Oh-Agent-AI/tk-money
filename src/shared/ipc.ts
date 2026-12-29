@@ -218,6 +218,7 @@ export const IPC_CHANNELS = {
   SKUS_CREATE: 'ade:skus:create',
   ASSETS_LIST: 'ade:assets:list',
   ASSETS_IMPORT: 'ade:assets:import',
+  ASSETS_SAVE_MESSAGE_DRAFT: 'ade:assets:saveMessageDraft',
   BENCHMARKS_LIST: 'ade:benchmarks:list',
   BENCHMARKS_ANALYZE: 'ade:benchmarks:analyze',
   BENCHMARKS_UPDATE_BLUEPRINT: 'ade:benchmarks:updateBlueprint',
@@ -253,6 +254,7 @@ export const IPC_CHANNELS = {
   TEAM_MEMBERS: 'ade:team:members',
   TEAM_LIST: 'ade:team:list',
   TEAM_DELEGATION_OVERVIEW: 'ade:team:delegationOverview',
+  TEAM_PROMOTE_DELEGATION_TO_TASK: 'ade:team:promoteDelegationToTask',
   TEAM_SEND: 'ade:team:send',
   TEAM_QUEUE_LIST: 'ade:team:queue:list',
   TEAM_QUEUE_CANCEL: 'ade:team:queue:cancel',
@@ -533,6 +535,9 @@ export interface AdeRendererApi {
   assets: {
     list(projectId: string, skuId?: string): Promise<Asset[]>
     import(input: ImportAssetInput): Promise<Asset>
+    saveMessageDraft(
+      input: import('./contracts').SaveMessageDraftInput
+    ): Promise<import('./contracts').SaveMessageDraftResult>
   }
   benchmarks: {
     list(projectId: string): Promise<Benchmark[]>
@@ -610,6 +615,9 @@ export interface AdeRendererApi {
     delegationOverview(
       input: import('./team-contracts').BoardDelegationOverviewInput
     ): Promise<import('./team-contracts').BoardDelegationOverviewResult>
+    promoteDelegationToTask(
+      input: import('./contracts').PromoteDelegationToTaskInput
+    ): Promise<import('./contracts').PromoteDelegationToTaskResult>
     send(input: TeamSend): Promise<import('./team-contracts').TeamSendResponse>
     /** 项目群用户输入队列（宿主权威，不持久化） */
     listQueuedInputs(projectId: string): Promise<import('./chat/input-queue').InputQueueView>

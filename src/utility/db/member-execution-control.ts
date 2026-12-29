@@ -3,7 +3,7 @@ import type { Task } from '../../shared/contracts'
 import { cancelTaskRun, stopTaskRun } from '../executor/task-executor'
 import type { NativeAgentSessionPort } from '../executor/generic-agent'
 import { appendBotMessage } from '../bot/messages'
-import { findConfirmedPlanForTask } from './manager-state'
+import { isTaskAuthorizedForManagerDispatch } from './task-execution-authorizations'
 import { getManagerSettings } from './manager-policy'
 import { getTeamMemberById } from './team-member-lifecycle'
 import {
@@ -307,8 +307,8 @@ async function assertDispatchableTask(store: AdeStore, projectId: string, task: 
   if (task.status !== 'todo') {
     throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以启动`)
   }
-  if (!findConfirmedPlanForTask(store, projectId, task.id)) {
-    throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+  if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
+    throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
   }
   if (!dependencySatisfied(store, task)) {
     throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)

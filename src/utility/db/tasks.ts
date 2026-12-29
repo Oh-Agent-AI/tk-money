@@ -196,7 +196,9 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
           objective_id, contributes_to, input_refs,
           agent_role, skills_json, execution_json, status, step_cursor,
           estimated_cost_usd, actual_cost_usd, retry_count,
-          output_summary, error_message, is_demo, started_at, completed_at,
+          output_summary, error_message, is_demo,
+          origin_kind, source_message_id, obligation_id,
+          started_at, completed_at,
           created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
@@ -206,7 +208,9 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
           ?, ?, ?,
           ?, ?, ?, 'todo', NULL,
           ?, 0, 0,
-          NULL, NULL, ?, NULL, NULL,
+          NULL, NULL, ?,
+          ?, ?, ?,
+          NULL, NULL,
           ?, ?
         )`
       )
@@ -238,6 +242,9 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         executionJson,
         input.estimatedCostUsd ?? 0,
         isDemo ? 1 : 0,
+        input.originKind ?? 'manual',
+        input.sourceMessageId ?? null,
+        input.obligationId ?? null,
         now,
         now
       )

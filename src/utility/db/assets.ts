@@ -28,7 +28,7 @@ export function getAsset(store: AdeStore, assetId: string): Asset | null {
 }
 
 export function createAsset(store: AdeStore, input: CreateAssetRecordInput): Asset {
-  const id = newId('ast')
+  const id = input.id ?? newId('ast')
   const now = nowIso()
 
   store.db

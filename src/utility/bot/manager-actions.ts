@@ -430,6 +430,34 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
           memberId: z.string().min(1),
           sourceMessageId: z.string().min(1).optional(),
           taskId: z.string().min(1).optional(),
+          taskDraft: z
+            .object({
+              title: z.string().trim().min(1).max(200),
+              description: z.string().max(4000).optional(),
+              deliverable: z.string().trim().min(1).max(1000),
+              acceptanceCriteria: z.array(z.string().trim().min(1).max(500)).min(1).max(20),
+              taskType: z.enum(['content', 'research', 'general', 'compliance']).optional(),
+              priority: TaskPrioritySchema.optional(),
+              expectedOutputs: z
+                .array(
+                  z
+                    .object({
+                      key: z.string().trim().min(1).max(80),
+                      kind: z.enum(['document', 'text']),
+                      label: z.string().trim().min(1).max(120).optional(),
+                      required: z.boolean().optional()
+                    })
+                    .strict()
+                )
+                .min(1)
+                .max(8),
+              skuId: z.string().min(1).nullable().optional(),
+              accountTrackId: z.string().min(1).nullable().optional(),
+              objectiveId: z.string().min(1).nullable().optional(),
+              contributesTo: z.string().min(1).nullable().optional()
+            })
+            .strict()
+            .optional(),
           instruction: z.string().min(1).max(4000),
           temporaryRuntimeId: RuntimeProviderIdSchema.optional(),
           independentInquiry: z.boolean().optional(),
@@ -438,6 +466,16 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
           replyToConversation: z.boolean().optional()
         })
         .strict()
+        .superRefine((val, ctx) => {
+          if (val.taskDraft) {
+            if (val.taskId || val.retryOfTurnId || val.independentInquiry || val.temporaryRuntimeId) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'taskDraft 不能与 taskId / retryOfTurnId / independentInquiry / temporaryRuntimeId 同时使用'
+              })
+            }
+          }
+        })
     })
     .strict(),
   z

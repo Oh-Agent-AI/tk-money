@@ -157,6 +157,25 @@ export interface AssignMemberWorkPayload {
   taskId?: string | null
 }
 
+export interface LightweightTaskDraft {
+  title: string
+  description?: string
+  deliverable: string
+  acceptanceCriteria: string[]
+  taskType?: 'content' | 'research' | 'general' | 'compliance'
+  priority?: TaskPriority
+  expectedOutputs: Array<{
+    key: string
+    kind: 'document' | 'text'
+    label?: string
+    required?: boolean
+  }>
+  skuId?: string | null
+  accountTrackId?: string | null
+  objectiveId?: string | null
+  contributesTo?: string | null
+}
+
 /**
  * V1.5 管家自主运营（规格 §5.4）：真实委派。宿主在同一事务校验成员与引擎、绑任务执行人、
  * 建成员回合、发布由宿主模板渲染的 @ 成员群消息，并挂到 CEO 请求义务上。
@@ -167,6 +186,8 @@ export interface DelegateMemberWorkPayload {
   sourceMessageId?: string
   /** 有：任务型委派（同 assign_member_work 任务口径）；无：问询型委派 */
   taskId?: string
+  /** PEU V0.2 方案 A：单交付物轻量正式任务草案（与 taskId / retryOfTurnId / independentInquiry / temporaryRuntimeId 互斥）。 */
+  taskDraft?: LightweightTaskDraft
   instruction: string
   expectedResult: string
   /** 重新接手同一 CEO 请求下失败的问询。 */
@@ -485,6 +506,11 @@ export interface ManagerPolicy {
    * 管家仍然没有修改或删除记忆的动作。
    */
   autoWriteMemory?: boolean
+  /**
+   * PEU V0.2：首轮对现有项目和新项目一律默认关闭（false），仅试点项目显式开启。
+   * 关闭时 delegate_member_work.taskDraft 先创建待确认任务与确认卡，CEO 确认复验后才授予执行授权。
+   */
+  autoCreateLightweightTasks?: boolean
   /**
    * V1.5 蜂群调度（包 B）：Project Loop 同时执行的正式任务数上限。
    * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（2），

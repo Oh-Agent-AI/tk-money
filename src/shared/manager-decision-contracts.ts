@@ -11,12 +11,26 @@ import type { RuntimeProviderId } from './runtime-descriptors'
 
 export const MANAGER_DECISION_APPROVAL_KIND = 'manager_decision' as const
 
-/** 选项可携带的结构化变更：CEO 选中该项后由宿主执行。当前只支持角色执行引擎绑定。 */
-export type ManagerApprovalProposal = {
-  kind: 'role_binding'
-  agentRole: AgentRole
-  runtimeId: RuntimeProviderId
-}
+/** 选项可携带的结构化变更：CEO 选中该项后由宿主执行。 */
+export type ManagerApprovalProposal =
+  | {
+      kind: 'role_binding'
+      agentRole: AgentRole
+      runtimeId: RuntimeProviderId
+    }
+  | {
+      kind: 'confirm_lightweight_task'
+      taskId: string
+      authorizationId: string
+      proposalHash: string
+      expectedVersion: number
+    }
+  | {
+      kind: 'reject_lightweight_task'
+      taskId: string
+      authorizationId: string
+      mode: 'reply_only' | 'cancel'
+    }
 
 export interface ManagerDecisionOption {
   /** 选项稳定 key（同一决策内唯一） */
@@ -45,13 +59,28 @@ export interface RequestApprovalPayload {
 
 export type ManagerDecisionKind = 'request_decision' | 'request_approval'
 
-export interface ManagerDecisionEffect {
-  kind: 'role_binding'
-  agentRole: AgentRole
-  runtimeId: RuntimeProviderId
-  from: string
-  to: string
-}
+export type ManagerDecisionEffect =
+  | {
+      kind: 'role_binding'
+      agentRole: AgentRole
+      runtimeId: RuntimeProviderId
+      from: string
+      to: string
+    }
+  | {
+      kind: 'confirm_lightweight_task'
+      taskId: string
+      authorizationId: string
+      turnId: string
+      delegationMessageId: string
+      obligationId: string
+    }
+  | {
+      kind: 'reject_lightweight_task'
+      taskId: string
+      authorizationId: string
+      mode: 'reply_only' | 'cancel'
+    }
 
 export interface ManagerDecisionResponse {
   optionKey: string
@@ -86,13 +115,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseProposal(raw: unknown): ManagerApprovalProposal | undefined | null {
   if (raw == null) return undefined
-  if (!isRecord(raw) || raw.kind !== 'role_binding') return null
-  if (typeof raw.agentRole !== 'string' || typeof raw.runtimeId !== 'string') return null
-  return {
-    kind: 'role_binding',
-    agentRole: raw.agentRole as AgentRole,
-    runtimeId: raw.runtimeId as RuntimeProviderId
+  if (!isRecord(raw) || typeof raw.kind !== 'string') return null
+  if (raw.kind === 'role_binding') {
+    if (typeof raw.agentRole !== 'string' || typeof raw.runtimeId !== 'string') return null
+    return {
+      kind: 'role_binding',
+      agentRole: raw.agentRole as AgentRole,
+      runtimeId: raw.runtimeId as RuntimeProviderId
+    }
   }
+  if (raw.kind === 'confirm_lightweight_task') {
+    if (
+      typeof raw.taskId !== 'string' ||
+      typeof raw.authorizationId !== 'string' ||
+      typeof raw.proposalHash !== 'string' ||
+      typeof raw.expectedVersion !== 'number'
+    ) {
+      return null
+    }
+    return {
+      kind: 'confirm_lightweight_task',
+      taskId: raw.taskId,
+      authorizationId: raw.authorizationId,
+      proposalHash: raw.proposalHash,
+      expectedVersion: raw.expectedVersion
+    }
+  }
+  if (raw.kind === 'reject_lightweight_task') {
+    if (
+      typeof raw.taskId !== 'string' ||
+      typeof raw.authorizationId !== 'string' ||
+      (raw.mode !== 'reply_only' && raw.mode !== 'cancel')
+    ) {
+      return null
+    }
+    return {
+      kind: 'reject_lightweight_task',
+      taskId: raw.taskId,
+      authorizationId: raw.authorizationId,
+      mode: raw.mode
+    }
+  }
+  return null
 }
 
 /** 解析决策卡审批记录的负载；形状不完整返回 null（不当作可执行决策）。 */
@@ -143,22 +207,57 @@ export function parseManagerDecisionApprovalPayload(
     const effectRaw = r.effect
     let effect: ManagerDecisionEffect | null = null
     if (effectRaw != null) {
-      if (!isRecord(effectRaw)) return null
-      if (
-        effectRaw.kind !== 'role_binding' ||
-        typeof effectRaw.agentRole !== 'string' ||
-        typeof effectRaw.runtimeId !== 'string' ||
-        typeof effectRaw.from !== 'string' ||
-        typeof effectRaw.to !== 'string'
-      ) {
+      if (!isRecord(effectRaw) || typeof effectRaw.kind !== 'string') return null
+      if (effectRaw.kind === 'role_binding') {
+        if (
+          typeof effectRaw.agentRole !== 'string' ||
+          typeof effectRaw.runtimeId !== 'string' ||
+          typeof effectRaw.from !== 'string' ||
+          typeof effectRaw.to !== 'string'
+        ) {
+          return null
+        }
+        effect = {
+          kind: 'role_binding',
+          agentRole: effectRaw.agentRole as AgentRole,
+          runtimeId: effectRaw.runtimeId as RuntimeProviderId,
+          from: effectRaw.from,
+          to: effectRaw.to
+        }
+      } else if (effectRaw.kind === 'confirm_lightweight_task') {
+        if (
+          typeof effectRaw.taskId !== 'string' ||
+          typeof effectRaw.authorizationId !== 'string' ||
+          typeof effectRaw.turnId !== 'string' ||
+          typeof effectRaw.delegationMessageId !== 'string' ||
+          typeof effectRaw.obligationId !== 'string'
+        ) {
+          return null
+        }
+        effect = {
+          kind: 'confirm_lightweight_task',
+          taskId: effectRaw.taskId,
+          authorizationId: effectRaw.authorizationId,
+          turnId: effectRaw.turnId,
+          delegationMessageId: effectRaw.delegationMessageId,
+          obligationId: effectRaw.obligationId
+        }
+      } else if (effectRaw.kind === 'reject_lightweight_task') {
+        if (
+          typeof effectRaw.taskId !== 'string' ||
+          typeof effectRaw.authorizationId !== 'string' ||
+          (effectRaw.mode !== 'reply_only' && effectRaw.mode !== 'cancel')
+        ) {
+          return null
+        }
+        effect = {
+          kind: 'reject_lightweight_task',
+          taskId: effectRaw.taskId,
+          authorizationId: effectRaw.authorizationId,
+          mode: effectRaw.mode
+        }
+      } else {
         return null
-      }
-      effect = {
-        kind: 'role_binding',
-        agentRole: effectRaw.agentRole as AgentRole,
-        runtimeId: effectRaw.runtimeId as RuntimeProviderId,
-        from: effectRaw.from,
-        to: effectRaw.to
       }
     }
     response = {

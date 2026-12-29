@@ -267,31 +267,83 @@ export function listBoardDelegationOverview(
           .all(projectId)
   ) as SqlRow[]
 
-  const groups: BoardDelegationGroupView[] = []
+  // 按 source_message_id 归组，使已 satisfied 的原问询与后续 delivery_followup 义务在同一卡片上展示推进关系。
+  const bySourceMessage = new Map<string, SqlRow[]>()
   for (const row of rows) {
     const sourceMessageId = String(row.source_message_id)
+    const bucket = bySourceMessage.get(sourceMessageId)
+    if (bucket) {
+      bucket.push(row)
+    } else {
+      bySourceMessage.set(sourceMessageId, [row])
+    }
+  }
+
+  const groups: BoardDelegationGroupView[] = []
+  for (const [sourceMessageId, bucket] of bySourceMessage.entries()) {
     const source = resolveSourceMessage(store, projectId, sourceMessageId)
     if (!source) continue
     if (!audienceReadableInTurn(source.audience, maxAudience)) continue
 
-    const obligationId = String(row.id)
-    const linkedTasks = loadLinkedTasks(store, projectId, obligationId)
-    const attempts = loadTurnAttempts(store, projectId, obligationId, maxAudience)
+    const primaryRow =
+      bucket.find((r) => String(r.obligation_kind ?? 'request') === 'request') ?? bucket[0]!
+    const followupRows = bucket.filter(
+      (r) => String(r.obligation_kind ?? 'request') === 'delivery_followup'
+    )
+    const latestFollowup = followupRows[0] ?? null
+
+    const linkedTaskMap = new Map<string, BoardDelegationLinkedTaskView>()
+    const attemptMap = new Map<string, BoardDelegationAttemptView>()
+    for (const row of bucket) {
+      const oblId = String(row.id)
+      for (const t of loadLinkedTasks(store, projectId, oblId)) {
+        if (!linkedTaskMap.has(t.taskId)) linkedTaskMap.set(t.taskId, t)
+      }
+      for (const a of loadTurnAttempts(store, projectId, oblId, maxAudience)) {
+        if (!attemptMap.has(a.turnId)) attemptMap.set(a.turnId, a)
+      }
+    }
+    const linkedTasks = [...linkedTaskMap.values()]
+    const attempts = [...attemptMap.values()].sort(
+      (a, b) => a.createdAt.localeCompare(b.createdAt) || a.turnId.localeCompare(b.turnId)
+    )
 
     // 纯问答（既无成员委派回合也无正式任务关联）只留在聊天，不进入看板委派页签。
     if (attempts.length === 0 && linkedTasks.length === 0) continue
 
+    const primaryState = String(primaryRow.state) as BoardDelegationObligationState
+    const followupState = latestFollowup
+      ? (String(latestFollowup.state) as BoardDelegationObligationState)
+      : null
+    let progressionLabel: string | null = null
+    if (primaryState === 'satisfied' && latestFollowup && followupState) {
+      if (followupState === 'satisfied') {
+        progressionLabel = '已回复 → 正式任务已交付'
+      } else if (followupState === 'waiting_ceo') {
+        progressionLabel = '已回复 → 待确认正式任务'
+      } else {
+        progressionLabel = '已回复 → 正式任务待交付'
+      }
+    }
+    const latestUpdatedAt = bucket.reduce(
+      (max, r) => (String(r.updated_at) > max ? String(r.updated_at) : max),
+      String(primaryRow.updated_at)
+    )
+
     groups.push({
-      obligationId,
+      obligationId: String(primaryRow.id),
       sourceMessageId,
       sourceExcerpt: source.excerpt,
       audience: source.audience,
-      state: String(row.state) as BoardDelegationObligationState,
+      state: primaryState,
       linkedTasks,
       attemptChains: buildAttemptChains(attempts),
       hasUnlinkedInquiry: attempts.some((attempt) => attempt.kind === 'inquiry' && !attempt.taskId),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
+      followupObligationId: latestFollowup ? String(latestFollowup.id) : null,
+      followupState,
+      progressionLabel,
+      createdAt: String(primaryRow.created_at),
+      updatedAt: latestUpdatedAt
     })
 
     if (groups.length >= limit) break

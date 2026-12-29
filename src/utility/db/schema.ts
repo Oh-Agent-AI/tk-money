@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 62
+export const SCHEMA_VERSION = 63
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -458,6 +458,8 @@ interface MigrationSpec {
   up: (db: DatabaseSync) => void
   /** 重建被外键引用的表时，在外键关闭的状态下执行（事务外切换）。 */
   disableForeignKeys?: boolean
+  /** 若指定，仅校验这些迁移涉及的表的外键完整性，避免历史旧库其他表既有悬空引用阻断升级。 */
+  foreignKeyCheckTables?: readonly string[]
 }
 
 function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
@@ -3189,6 +3191,19 @@ const MIGRATIONS: MigrationSpec[] = [
         );
       `)
     }
+  },
+  {
+    version: 63,
+    name: 'project_execution_unification_v63',
+    disableForeignKeys: true,
+    foreignKeyCheckTables: [
+      'manager_request_obligations',
+      'manager_obligation_links',
+      'task_execution_authorizations'
+    ],
+    up: (db) => {
+      migrateProjectExecutionUnificationV63(db)
+    }
   }
 ]
 
@@ -3392,6 +3407,124 @@ function migrateManagerAutonomousOperationsV61(db: DatabaseSync): void {
   addColumnIfMissing(db, 'member_work_turns', 'reply_to_conversation', 'INTEGER NOT NULL DEFAULT 0')
   addColumnIfMissing(db, 'member_work_turns', 'obligation_id', 'TEXT')
   addColumnIfMissing(db, 'member_work_turns', 'delegation_message_id', 'TEXT')
+}
+
+// v63：项目执行统一（PEU V0.2）。
+// 1. tasks 增加来源溯源列（origin_kind / source_message_id / obligation_id）与活跃轻量任务唯一索引。
+// 2. 新增 task_execution_authorizations 持久化执行授权表（origin_kind 仅作来源标记，不判权限）。
+// 3. 重建 manager_request_obligations：移除表级 UNIQUE (project_id, source_message_id)，增加 obligation_kind 与 parent_obligation_id，
+//    仅对 primary request 保留唯一约束，允许同一 source_message_id 追加 delivery_followup 后续义务。
+// 4. 为消息草稿资产（source='team_message_draft'）建立版本唯一与重复点击去重部分唯一索引。
+function migrateProjectExecutionUnificationV63(db: DatabaseSync): void {
+  addColumnIfMissing(
+    db,
+    'tasks',
+    'origin_kind',
+    "TEXT NOT NULL DEFAULT 'manual' CHECK (origin_kind IN ('plan', 'lightweight_delegation', 'manual', 'chat_promotion'))"
+  )
+  addColumnIfMissing(db, 'tasks', 'source_message_id', 'TEXT')
+  addColumnIfMissing(db, 'tasks', 'obligation_id', 'TEXT')
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tasks_project_origin
+      ON tasks(project_id, origin_kind, status);
+    CREATE INDEX IF NOT EXISTS idx_tasks_project_obligation
+      ON tasks(project_id, obligation_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_unique_active_lightweight_source
+      ON tasks(project_id, source_message_id)
+      WHERE source_message_id IS NOT NULL
+        AND origin_kind IN ('lightweight_delegation', 'chat_promotion')
+        AND status <> 'cancelled';
+
+    CREATE TABLE IF NOT EXISTS task_execution_authorizations (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      status TEXT NOT NULL CHECK (status IN ('pending_confirmation', 'authorized', 'revoked', 'superseded')),
+      proposal_hash TEXT NOT NULL,
+      expected_version INTEGER NOT NULL,
+      granted_by TEXT CHECK (granted_by IN ('ceo', 'manager_policy', 'plan_confirmation')),
+      request_id TEXT,
+      reason TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      granted_at TEXT,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_exec_auth_task_status
+      ON task_execution_authorizations(task_id, status, updated_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_task_exec_auth_request
+      ON task_execution_authorizations(project_id, request_id)
+      WHERE request_id IS NOT NULL;
+  `)
+
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'manager_request_obligations'")
+    .get() as { sql?: string } | undefined
+  if (tableRow?.sql) {
+    const hasKindCol = getTableColumns(db, 'manager_request_obligations').has('obligation_kind')
+    const hasTableLevelUnique = /UNIQUE\s*\(\s*project_id\s*,\s*source_message_id\s*\)/i.test(tableRow.sql)
+    if (!hasKindCol || hasTableLevelUnique) {
+      db.exec(`
+        DROP TABLE IF EXISTS manager_request_obligations_v63;
+        CREATE TABLE manager_request_obligations_v63 (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          source_message_id TEXT NOT NULL,
+          source_event_id TEXT,
+          designated_member_id TEXT,
+          state TEXT NOT NULL DEFAULT 'open' CHECK (state IN
+            ('open','answered','in_progress','needs_followup','waiting_ceo','satisfied','closed')),
+          replied_at TEXT,
+          satisfied_at TEXT,
+          closed_at TEXT,
+          resolution_note TEXT,
+          obligation_kind TEXT NOT NULL DEFAULT 'request' CHECK (obligation_kind IN ('request', 'delivery_followup')),
+          parent_obligation_id TEXT REFERENCES manager_request_obligations(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO manager_request_obligations_v63 (
+          id, project_id, source_message_id, source_event_id, designated_member_id,
+          state, replied_at, satisfied_at, closed_at, resolution_note,
+          obligation_kind, parent_obligation_id, created_at, updated_at
+        )
+        SELECT id, project_id, source_message_id, source_event_id, designated_member_id,
+               state, replied_at, satisfied_at, closed_at, resolution_note,
+               ${hasKindCol ? 'obligation_kind, parent_obligation_id' : "'request', NULL"},
+               created_at, updated_at
+          FROM manager_request_obligations;
+        DROP TABLE manager_request_obligations;
+        ALTER TABLE manager_request_obligations_v63 RENAME TO manager_request_obligations;
+      `)
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_manager_obligations_project_state
+        ON manager_request_obligations(project_id, state, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_manager_obligations_parent
+        ON manager_request_obligations(parent_obligation_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_manager_obligations_unique_request
+        ON manager_request_obligations(project_id, source_message_id)
+        WHERE obligation_kind = 'request';
+    `)
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_unique_task_draft_version
+      ON assets(task_id, version_no)
+      WHERE task_id IS NOT NULL
+        AND json_extract(metadata_json, '$.source') = 'team_message_draft';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_unique_message_draft_dedup
+      ON assets(
+        project_id,
+        json_extract(metadata_json, '$.sourceMessageId'),
+        COALESCE(task_id, ''),
+        kind,
+        sha256
+      )
+      WHERE json_extract(metadata_json, '$.source') = 'team_message_draft';
+  `)
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -3725,7 +3858,11 @@ export function applyMigrations(db: DatabaseSync): void {
     try {
       migration.up(db)
       if (migration.disableForeignKeys) {
-        const violations = db.prepare('PRAGMA foreign_key_check').all()
+        const violations = migration.foreignKeyCheckTables
+          ? migration.foreignKeyCheckTables.flatMap((table) =>
+              db.prepare(`PRAGMA foreign_key_check(${table})`).all()
+            )
+          : db.prepare('PRAGMA foreign_key_check').all()
         if (violations.length > 0) {
           throw new Error(`外键完整性检查失败: ${JSON.stringify(violations.slice(0, 3))}`)
         }
@@ -3829,7 +3966,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 59, suffix: 'member-work-brief-v59' },
       { exists: hasSchema, version: 60, suffix: 'context-search-index-v60' },
       { exists: hasSchema, version: 61, suffix: 'manager-obligations-v61' },
-      { exists: hasSchema, version: 62, suffix: 'agent-interaction-receipts-v62' }
+      { exists: hasSchema, version: 62, suffix: 'agent-interaction-receipts-v62' },
+      { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

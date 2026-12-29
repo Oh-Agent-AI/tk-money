@@ -138,7 +138,7 @@ function seedV36ThenDowngrade(): { dbPath: string; projectId: string; taskId: st
 
 describe('数据库迁移 v36：持久化调度与生命周期 Hooks', () => {
   it('v35 升级到 v36：备份、新表/索引/外键正确，既有 manager_events 与项目任务保留；重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(62)
+    expect(SCHEMA_VERSION).toBe(63)
     const { dbPath, projectId, taskId } = seedV36ThenDowngrade()
     const backupPath = dbPath + '.before-scheduler-hooks-v36.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -147,7 +147,7 @@ describe('数据库迁移 v36：持久化调度与生命周期 Hooks', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 62, name: 'agent_interaction_receipts_v62' })
+      expect(rows.at(-1)).toEqual({ version: 63, name: 'project_execution_unification_v63' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])
