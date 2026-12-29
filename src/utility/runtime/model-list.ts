@@ -605,7 +605,8 @@ async function runRuntimeModelProbe(
       return probeAcpWithAieFallback('cli_dsh', options, () => probeDshModelList(options))
     case 'cli_zcode':
     case 'cli_codex': {
-      if (!options.probeRunner && !options.commandOverride) {
+      if (!options.probeRunner && !options.commandOverride &&
+          !(runtimeId === 'cli_codex' && AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion === '0.7.6')) {
         const discovery = await probeAieAcpModels(runtimeId, options)
         if (discovery) return discovery.models
       }

@@ -1,8 +1,10 @@
+import { AGENT_INTERACTION_PROTOCOL_SOURCE } from '../../shared/agent-interaction-contracts'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { buildBundledDshEnv, resolveDshStartTimeoutPolicy } from '../runtime/dsh-runtime'
 import { resolveCliCommand, resolveCliDshRuntime, toSpawnableCommand } from '../runtime/cli-detector'
 import { ACP_LAUNCH_PROFILES, type DshAcpRuntimeId } from '../runtime/dsh-acp-client'
-import { join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join, win32 } from 'node:path'
 import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
   readUserZcodePersonalProviderConfig,
@@ -21,6 +23,7 @@ export interface AieAcpLaunchSpec {
   startupTimeoutMs: number
   env?: Record<string, string>
   envPolicy: 'inherit' | 'isolated'
+  electronRunAsNode?: boolean
 }
 
 export interface AieAcpLaunchResolveDeps {
@@ -128,6 +131,20 @@ export function isAieAcpRuntime(runtimeId: string): runtimeId is DshAcpRuntimeId
   return Object.hasOwn(ACP_LAUNCH_PROFILES, runtimeId)
 }
 
+export function windowsDshDesktopShim(
+  command: ResolvedCommand,
+  systemRoot = process.env.SystemRoot || 'C:\\Windows',
+  exists: (path: string) => boolean = existsSync
+): Pick<AieAcpLaunchSpec, 'executable' | 'args'> | null {
+  const shim = command.resolvedPath
+  if (!win32.isAbsolute(shim) || win32.basename(shim).toLowerCase() !== 'dsh.cmd' ||
+      /[%!^&|<>"()\x00-\x1f]/.test(shim) || !exists(shim)) return null
+  return {
+    executable: win32.join(systemRoot, 'System32', 'cmd.exe'),
+    args: ['/d', '/v:off', '/c', 'call', shim, ...ACP_LAUNCH_PROFILES.cli_dsh.extraArgs]
+  }
+}
+
 export async function resolveAcpSidecarLaunch(runtimeId: DshAcpRuntimeId, dataDir?: string, commandOverride?: ResolvedCommand) {
   const profile = ACP_LAUNCH_PROFILES[runtimeId]
   const command = commandOverride ?? await toSpawnableCommand(runtimeId === 'cli_dsh' ? resolveCliDshRuntime().command : resolveCliCommand(profile.resolveId))
@@ -145,9 +162,23 @@ export async function resolveAcpSidecarLaunch(runtimeId: DshAcpRuntimeId, dataDi
       command.env?.ELECTRON_RUN_AS_NODE === '1') {
     env.ELECTRON_RUN_AS_NODE = '1'
   }
+  let executable = command.executable
+  let args = [...command.prefixArgs, ...profile.extraArgs]
+  const needsElectronNodeMode = env.ELECTRON_RUN_AS_NODE === '1'
+  const legacySidecar = AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion === '0.7.6'
+  if (needsElectronNodeMode) delete env.ELECTRON_RUN_AS_NODE
+  if (legacySidecar && needsElectronNodeMode && runtimeId === 'cli_dsh' && process.platform === 'win32' &&
+      win32.basename(command.executable).toLowerCase() === 'deepseek harness.exe') {
+    // The 0.7.6 sidecar predates the trusted Node-mode flag.
+    const shim = windowsDshDesktopShim(command)
+    if (!shim) return null
+    executable = shim.executable
+    args = shim.args
+  }
   return {
-    executable: command.executable,
-    args: [...command.prefixArgs, ...profile.extraArgs],
+    executable,
+    args,
+    ...(!legacySidecar && needsElectronNodeMode ? { electronRunAsNode: true } : {}),
     startupTimeoutMs: resolveDshStartTimeoutPolicy({
       runtimeId, source: command.dshSource, defaultTimeoutMs: profile.startTimeoutMs, dataDir
     }).timeoutMs,

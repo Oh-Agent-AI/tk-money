@@ -55,6 +55,7 @@ import {
 } from '../db/runtime-setup'
 import {
   detectInstalledRuntimes,
+  getCachedRuntimeDetection,
   refreshRuntimeSearchEnvironment,
   resolveRuntimeCliDetailed,
   updateRuntimeCliOverrides
@@ -866,10 +867,15 @@ export class RuntimeSetupService {
     if (!id) throw new Error(`不支持的 Runtime：${runtimeId}`)
     if (level === 'binary') return this.getState(id)
     if (level === 'auth') {
-      const states = await this.listStates({ refresh: true })
-      const view = states.find((state) => state.runtimeId === id)!
-      if (id !== 'cli_codex') return view
-      return { ...view, accountObservation: await probeCodexAccount(this.dataDir) }
+      if (id !== 'cli_codex') {
+        const states = await this.listStates({ refresh: true })
+        return states.find((state) => state.runtimeId === id)!
+      }
+      const accountObservation = await probeCodexAccount(this.dataDir)
+      return {
+        ...this.toView(id, getCachedRuntimeDetection()?.runtimes ?? []),
+        accountObservation
+      }
     }
     const infos = await detectInstalledRuntimes()
     const binary = this.binaryState(id, infos.find((item) => item.id === id))

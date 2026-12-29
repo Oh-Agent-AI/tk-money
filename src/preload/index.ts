@@ -43,6 +43,7 @@ import {
   IPC_CHANNELS,
   type AdeRendererApi,
   type FilePickerOptions,
+  type UtilityStatusEvent,
   type WindowChromeState
 } from '@shared/ipc'
 import type {
@@ -63,6 +64,11 @@ import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
 import type { TeamChangedHint, TeamDeliveryState, TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
 
 const api: AdeRendererApi = {
+  onUtilityStatus: (listener) => {
+    const handler = (_event: IpcRendererEvent, status: UtilityStatusEvent) => listener(status)
+    ipcRenderer.on(IPC_CHANNELS.EVENT_UTILITY_STATUS, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.EVENT_UTILITY_STATUS, handler)
+  },
   projects: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
     listCosts: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_LIST, { projectId }),

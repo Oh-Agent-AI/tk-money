@@ -28,7 +28,7 @@ import {
 import {
   listCodexModelPages,
   parseCodexModelListPage,
-  probeCodexModelList
+  probeCodexModelList, readCodexAccountMetadata
 } from '../runtime/model-probes/codex-model-probe'
 import {
   listCatalogModels,
@@ -247,6 +247,23 @@ process.on('SIGTERM', () => process.exit(0))
       { limit: 100, includeHidden: false },
       { limit: 100, includeHidden: false, cursor: 'cursor-2' }
     ])
+  }, 15_000)
+
+  it('reads only a sanitized Codex account observation without creating a thread or refreshing login', async () => {
+    const dir = makeTempDir('codex-account-probe-')
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', line => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') send({ id: msg.id, result: {} })
+  else if (msg.method === 'account/read' && msg.params.refreshToken === false) {
+    send({ id: msg.id, result: { account: { type: 'chatgpt', email: 'private@example.invalid' } } })
+  } else if (msg.id != null) send({ id: msg.id, error: { code: -32601, message: 'unexpected RPC' } })
+})
+`)
+    const account = await readCodexAccountMetadata({ commandOverride: commandFor(script), workDir: dir })
+    expect(account).toEqual({
+      accountPresent: true, authStatus: 'unknown', quotaStatus: 'unknown', checkedAt: expect.any(String)
+    })
   }, 15_000)
 
   it('忽略 SIGTERM 的卡死 app-server 超时后被 SIGKILL 回收（pid 不存在）', async () => {

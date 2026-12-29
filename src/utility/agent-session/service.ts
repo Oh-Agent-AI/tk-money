@@ -1,4 +1,4 @@
-import { modelScope, observeModel } from '../runtime/model-readiness'
+import { beginModelScope, modelFailureHint, modelScope, observeModel } from '../runtime/model-readiness'
 import { computeModelListCacheContext } from '../runtime/model-list'
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { memberPauseBlockReason } from '../db/member-execution-pause-query'
@@ -2051,7 +2051,7 @@ export class AgentSessionService {
           return response
         } catch (error) {
           const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
-          observeModel(this.store, record, failure.kind, false, scope)
+          observeModel(this.store, record, failure.kind, false, scope, Date.now(), modelFailureHint(failure.kind, failure.message, 'turn'))
           throw error
         }
       })
@@ -3284,12 +3284,13 @@ export class AgentSessionService {
         throw new Error(`运行时 ${current.runtimeId} 不支持原生会话驱动`)
       }
       // Every open path (panel, member context, run) starts here, so blocking model failures are recorded once.
+      const modelTarget = { runtimeId: current.runtimeId, modelOverride, endpointId: current.endpointId ?? null }
+      let startScope = modelScope(modelTarget)
       const observeStartFailure = (error: unknown): void => {
         const failure = readAttachedEngineFailure(error) ??
           classifyEngineFailure({ runtime: current.runtimeId, error, source: 'agent_session_open' })
-        if (failure.kind === 'model_unavailable' || failure.kind === 'auth_required' || failure.kind === 'quota_exhausted') {
-          observeModel(this.store, { runtimeId: current.runtimeId, modelOverride, endpointId: current.endpointId ?? null }, failure.kind)
-        }
+        observeModel(this.store, modelTarget, failure.kind, false, startScope, Date.now(),
+          modelFailureHint(failure.kind, failure.message, 'open'))
       }
       // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server / ZCode app-server）
       try {
@@ -3329,6 +3330,7 @@ export class AgentSessionService {
         }
         this.capabilityPassports.set(current.id, resolvedPassport.passport)
         this.sessionWorkspaces.set(current.id, workDir)
+        startScope = await beginModelScope(modelTarget)
         const started = await session.start()
         const previousNativeId = current.nativeSessionId?.trim() ?? ''
         startedNativeIdForInfo = started.sessionId

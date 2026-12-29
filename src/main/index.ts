@@ -12,7 +12,7 @@ import type {
   StoryboardBlueprint,
   Task
 } from '@shared/contracts'
-import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@shared/ipc'
+import { IPC_CHANNELS, type FilePickerOptions, type UtilityStatusEvent, type WindowChromeState } from '@shared/ipc'
 import { AccountBrowserManager } from './browser/account-browser-manager'
 import { BrowserHarness, BrowserHarnessError } from './browser/browser-harness'
 import {
@@ -51,7 +51,7 @@ import {
 } from '@shared/dsh-credentials'
 import { collectDshProvisionedCredentials } from './dsh-credentials'
 import { SecretsStore } from './secrets'
-import { UtilityBridge, type UtilityStatusEvent } from './utility-bridge'
+import { UtilityBridge } from './utility-bridge'
 
 registerMediaScheme()
 
@@ -1184,7 +1184,7 @@ void app.whenReady().then(() => {
     skillsDir,
     dshRuntimeDir,
     dshNodeExecutable,
-    ...(app.isPackaged ? { packagedResources: resourcesDir } : {}),
+    packagedResources: resourcesDir,
     onStatusChange: (status) => {
       sendUtilityStatus(status)
     },

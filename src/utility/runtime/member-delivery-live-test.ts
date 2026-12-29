@@ -5,9 +5,10 @@
  * 结果写进 runtime_live_test_observations_v1，带引擎身份与 MEMBER_DELIVERY_CONTRACT_VERSION。
  * 真实调用会花钱；调用方（runRealProbe / 管家发起邀请）负责用户确认与费用授权。
  */
-import { beginModelScope, observeModel } from './model-readiness'
+import { beginModelScope, modelFailureHint, observeModel } from './model-readiness'
 import { classifyEngineFailure, readAttachedEngineFailure } from '../../shared/engine-failure'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -219,10 +220,15 @@ export async function runMemberDeliveryLiveTest(
     )
   } catch (error) {
     const failure = readAttachedEngineFailure(error) ?? classifyEngineFailure({ runtime: runtimeId, error, source: 'model_probe' })
-    observeModel(store, target, failure.kind, false, scope)
+    observeModel(store, target, failure.kind, false, scope, Date.now(), modelFailureHint(failure.kind, failure.message))
     const reason = error instanceof Error ? error.message : String(error)
     return writeResult(false, reason, `实测失败：${reason}`)
   } finally {
-    rmSync(workDir, { recursive: true, force: true })
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? 'unknown'
+      console.warn('[member-delivery-probe] temporary directory cleanup failed:', code)
+    }
   }
 }

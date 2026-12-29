@@ -9,7 +9,7 @@ import { AdeStore } from '../db/store'
 import type { runStructuredCli } from '../runtime/cli-runner'
 import { resolveDshProvisionedCredentials, setDshCredentialTransportForTest } from '../runtime/dsh-credentials'
 import { runMemberDeliveryLiveTest } from '../runtime/member-delivery-live-test'
-import { modelScope, modelReadiness, observeModel } from '../runtime/model-readiness'
+import { modelFailureHint, modelScope, modelReadiness, observeModel } from '../runtime/model-readiness'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -97,4 +97,12 @@ it('records blocking start failures from direct open and run sessions', async ()
   })
   await expect(service.openForRun({ runId: run.id, modelOverride: 'run-model', configurationFingerprint: 'fp', workDir: dir })).rejects.toThrow('model rejected')
   expect(modelReadiness(store, { runtimeId: 'cli_codex', modelOverride: 'run-model' })).toMatchObject({ status: 'unavailable', failureKind: 'model_unavailable' })
+})
+
+it('reports safe recovery hints for invalid keys and known timeout phases', () => {
+  expect(modelFailureHint('auth_required', 'Authentication Fails, your API key: ****1230 is invalid')).toBe('invalid_api_key')
+  expect(modelFailureHint('auth_required', 'login required')).toBeUndefined()
+  expect(modelFailureHint('timeout', 'request timed out: initialize', 'turn')).toBe('handshake_timeout')
+  expect(modelFailureHint('timeout', 'request timed out: thread/start')).toBe('session_open_timeout')
+  expect(modelFailureHint('timeout', 'request timed out: session/prompt')).toBe('response_timeout')
 })

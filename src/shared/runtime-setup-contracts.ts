@@ -84,6 +84,7 @@ export interface RuntimeSetupView {
     authStatus: 'expired' | 'missing' | 'unknown'
     quotaStatus: 'exhausted' | 'unknown'
     checkedAt: string
+    detail?: string
   } | null
   install: {
     available: boolean

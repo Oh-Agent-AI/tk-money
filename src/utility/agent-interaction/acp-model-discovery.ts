@@ -1,4 +1,8 @@
 import { resolveCliCommand } from '../runtime/cli-detector'
+import { windowsCodexExecutable } from './windows-codex'
+import { codexHomeDir } from '../agent-session/codex-host-tools'
+import { readCodexAccountMetadata } from '../runtime/model-probes/codex-model-probe'
+import type { RuntimeSetupView } from '../../shared/runtime-setup-contracts'
 import { AgentInteractionRpcError } from './client'
 import { productionSidecarOptions } from './process-manager'
 import { tmpdir } from 'node:os'
@@ -14,25 +18,37 @@ const capability = z.object({ capabilities: z.object({ models: z.boolean() }) })
 
 function codexDiscoveryHost() {
   const command = resolveCliCommand('cli_codex')
-  if (!command || command.prefixArgs.length) return null
+  if (!command || (process.platform !== 'win32' && command.prefixArgs.length)) return null
+  const options = productionSidecarOptions()
   return new AgentInteractionRuntimeHost({
-    processManagerOptions: { ...productionSidecarOptions(), codexExecutable: command.executable }
+    processManagerOptions: {
+      ...options,
+      extraEnv: { ...options.extraEnv, CODEX_HOME: codexHomeDir() },
+      codexExecutable: process.platform === 'win32' ? windowsCodexExecutable(command) : command.executable
+    }
   })
 }
 
-export async function probeCodexAccount(cwd: string) {
-  const host = codexDiscoveryHost()
-  if (!host) return null
+export async function probeCodexAccount(cwd: string): Promise<NonNullable<RuntimeSetupView['accountObservation']>> {
+  let host: AgentInteractionRuntimeHost | null = null
   try {
+    // The locked sidecar predates account/read. Reuse the bounded, read-only
+    // model metadata launcher until TK-Money ships a supporting release.
+    if (AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion === '0.7.6') {
+      return await readCodexAccountMetadata({ workDir: cwd })
+    }
+    host = codexDiscoveryHost()
+    if (!host) return await readCodexAccountMetadata({ workDir: cwd })
     const client = await host.getClient()
     return await client.readCodexAccount(cwd)
   } catch (error) {
-    if (error instanceof AgentInteractionRpcError && error.failureKind === 'auth_required') {
-      return { accountPresent: null, authStatus: 'expired' as const, quotaStatus: 'unknown' as const, checkedAt: new Date().toISOString() }
+    const expired = error instanceof AgentInteractionRpcError && error.failureKind === 'auth_required'
+    return {
+      accountPresent: null, authStatus: expired ? 'expired' : 'unknown', quotaStatus: 'unknown',
+      checkedAt: new Date().toISOString(), ...(expired ? {} : { detail: 'Codex 账户探测失败，请检查 CLI 是否可启动或稍后重试。' })
     }
-    return null
   } finally {
-    await host.stop()
+    await host?.stop()
   }
 }
 

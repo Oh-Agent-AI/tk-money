@@ -460,7 +460,17 @@ export interface FilePickerOptions {
   directory?: boolean
 }
 
+export interface UtilityStatusEvent {
+  state: 'starting' | 'running' | 'restarting' | 'stopped' | 'failed'
+  pid?: number
+  restartCount: number
+  maxRestarts: number
+  lastExitCode?: number
+  error?: string
+}
+
 export interface AdeRendererApi {
+  onUtilityStatus?(listener: (status: UtilityStatusEvent) => void): () => void
   projects: {
     list(): Promise<Project[]>
     listCosts(projectId: string): Promise<CostEntry[]>

@@ -7,4 +7,5 @@ export interface ModelReadiness {
   checkedAt: string | null
   expiresAt: string | null
   failureKind: EngineFailureKind | null
+  failureHint?: 'invalid_api_key' | 'handshake_timeout' | 'session_open_timeout' | 'response_timeout'
 }

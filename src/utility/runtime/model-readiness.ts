@@ -13,7 +13,7 @@ export interface ModelTarget {
   modelOverride?: string | null
   endpointId?: string | null
 }
-type Sample = { at: number; until: number; kind: EngineFailureKind | null; delivery: boolean }
+type Sample = { at: number; until: number; kind: EngineFailureKind | null; delivery: boolean; failureHint?: ModelReadiness['failureHint'] }
 // Deliberately ephemeral: a restart cannot inherit evidence from a previous login.
 const observations = new WeakMap<AdeStore, Map<string, Sample>>()
 const unknown: ModelReadiness = { status: 'unknown', evidence: null, checkedAt: null, expiresAt: null, failureKind: null }
@@ -46,14 +46,15 @@ export async function beginModelScope(target: ModelTarget): Promise<string> {
 }
 
 export function observeModel(store: AdeStore, target: ModelTarget, kind: EngineFailureKind | null,
-  delivery = false, startedScope = modelScope(target), now = Date.now()): void {
+  delivery = false, startedScope = modelScope(target), now = Date.now(),
+  failureHint?: ModelReadiness['failureHint']): void {
   if (startedScope !== modelScope(target) || kind === 'cancelled') return
   const samples = observations.get(store) ?? new Map<string, Sample>()
   observations.set(store, samples)
   const key = startedScope
   samples.delete(key)
   if (samples.size >= 256) samples.delete(samples.keys().next().value!)
-  samples.set(key, { at: now, until: now + (kind ? 60_000 : 600_000), kind, delivery })
+  samples.set(key, { at: now, until: now + (kind ? 60_000 : 600_000), kind, delivery, failureHint })
 }
 
 export function modelReadiness(store: AdeStore, target: ModelTarget, now = Date.now()): ModelReadiness {
@@ -65,6 +66,20 @@ export function modelReadiness(store: AdeStore, target: ModelTarget, now = Date.
     evidence: item.kind ? 'failure' : item.delivery ? 'delivery' : 'turn',
     checkedAt: new Date(item.at).toISOString(),
     expiresAt: new Date(item.until).toISOString(),
-    failureKind: item.kind
+    failureKind: item.kind,
+    ...(item.failureHint ? { failureHint: item.failureHint } : {})
   }
+}
+
+export function modelFailureHint(
+  kind: EngineFailureKind, message: string, phase?: 'open' | 'turn'
+): ModelReadiness['failureHint'] {
+  if (kind === 'auth_required' && /invalid[\s_-]+api[\s_-]?key|api[\s_-]?key[^\r\n]*\binvalid\b/i.test(message)) {
+    return 'invalid_api_key'
+  }
+  if (kind !== 'timeout') return undefined
+  if (/initialize|handshake/i.test(message)) return 'handshake_timeout'
+  if (phase === 'open' || /session[\s/]+(?:new|open)|thread\/start/i.test(message)) return 'session_open_timeout'
+  if (phase === 'turn' || /prompt|turn\/(?:start|completed)/i.test(message)) return 'response_timeout'
+  return undefined
 }

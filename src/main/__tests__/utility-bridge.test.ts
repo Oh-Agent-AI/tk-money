@@ -32,7 +32,8 @@ describe('UtilityBridge DSH resource environment', () => {
         ADE_DSH_RUNTIME_DIR: '/resources/dsh-runtime',
         ADE_DSH_NODE_EXECUTABLE: '/resources/node/bin/node'
       }),
-      serviceName: 'tk-money-utility'
+      serviceName: 'tk-money-utility',
+      stdio: 'pipe'
     })
   })
 })

@@ -200,11 +200,11 @@ function RuntimeCard({
                   : 'text-fg-muted'
             }`}
           >
-            引擎交付实测：
+            历史交付实测：
             {view.liveTest.status === 'passed'
               ? `通过（${view.liveTest.at}）`
               : view.liveTest.status === 'failed'
-                ? `失败：${view.liveTest.detail ?? '未知原因'}`
+                ? `失败（${view.liveTest.at ?? '时间未知'}）：${view.liveTest.detail ?? '未知原因'}`
                 : '未执行'}
           </span>
           {view.accountObservation !== undefined && (
@@ -213,6 +213,12 @@ function RuntimeCard({
                 : view.accountObservation?.authStatus === 'missing' ? '未登录'
                 : view.accountObservation?.accountPresent ? '检测到账户，实际访问待验证' : '无法确认账户状态'}
               {view.accountObservation?.quotaStatus === 'exhausted' ? ' · 额度已用尽' : ' · 额度未知'}
+              {view.accountObservation?.detail && ` · ${view.accountObservation.detail}`}
+            </span>
+          )}
+          {view.runtimeId === 'cli_dsh' && view.binary.source && (
+            <span className="block text-fg-muted">
+              {view.binary.source === 'bundled' ? '内置 DSH · 独立配置和凭据，不继承外部登录' : '外部 DSH · 使用外部配置和登录'}
             </span>
           )}
           <span className="block">默认模型 · <ModelObservation sample={view.modelReadiness} /></span>
@@ -414,7 +420,9 @@ function RuntimeCard({
         ) : null}
         {view.runtimeId === 'cli_codex' && (
           <button type="button" className={button} disabled={busy !== null}
-            onClick={() => void run('verify', () => verify(view.runtimeId, 'auth'))}>检查账户</button>
+            onClick={() => void run('account', () => verify(view.runtimeId, 'auth'))}>
+            {busy === 'account' ? '检查中…' : '检查账户'}
+          </button>
         )}
         {view.protocol.status === 'unverified' || view.protocol.status === 'failed' ? (
           <button
