@@ -90,7 +90,7 @@ describe('Runtime lifecycle UI', () => {
     expect(html).toContain('Agent Runtime 与 CLI 生命周期')
     expect(html).toContain('Binary Path')
     expect(html).toContain('登录 · 协议')
-    expect(html).toContain('真实实测：未执行')
+    expect(html).toContain('引擎交付实测：未执行')
     expect(html).toContain('已就绪')
     expect(html).toContain('data-testid="binary-path-input-cli_codex"')
     expect(html).not.toContain('本机 CLI 探测矩阵')
@@ -109,8 +109,8 @@ describe('Runtime lifecycle UI', () => {
       loading: false
     })
     const html = renderToStaticMarkup(createElement(RuntimeSetupPanel))
-    expect(html).toContain('真实实测：通过（2026-12-25T08:30:00.000Z）')
-    expect(html).toContain('真实实测：失败：模型返回了不合法的 JSON')
+    expect(html).toContain('引擎交付实测：通过（2026-12-25T08:30:00.000Z）')
+    expect(html).toContain('引擎交付实测：失败：模型返回了不合法的 JSON')
   })
 
   it('renders Kimi Code through the unified CLI install/auth/protocol flow', () => {

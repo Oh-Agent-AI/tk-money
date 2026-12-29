@@ -160,8 +160,15 @@ function mapReceiptToStopResult(receipt: AgentInteractionStopReceipt, scope: 'se
   return stopResult({ outcome: 'unknown', scope, confirmed: false, mechanism: 'none', descendants: 'unknown', detail: 'stop state unknown' })
 }
 
+// Sidecars up to 0.7.6 report DeepSeek's invalid-key rejection as a generic execution failure.
+const DSH_INVALID_KEY_PATTERN = /authentication[\s_-]+(?:fails?|failed|failure|error)|invalid[\s_-]+api[\s_-]?key|api[\s_-]?key(?::\s*\S+)?\s+(?:is\s+)?invalid/i
+
 function failureError(runtime: string, message: string, kind: EngineFailureKind | null, retryable = false, code?: string | null): Error {
   const safeMessage = redact(message)
+  if (runtime === 'cli_dsh' && (kind === 'agent_execution_failed' || kind === 'unknown') && DSH_INVALID_KEY_PATTERN.test(message)) {
+    kind = 'auth_required'
+    retryable = false
+  }
   if (runtime === 'cli_codex' && kind === 'quota_exhausted') {
     return codexQuotaExceededError(safeMessage, { runtime, source: 'agent_interaction_sidecar' })
   }

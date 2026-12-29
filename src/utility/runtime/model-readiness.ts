@@ -6,7 +6,7 @@ import type { EngineFailureKind } from '../../shared/engine-failure'
 import type { ModelReadiness } from '../../shared/model-readiness'
 import type { AdeStore } from '../db/store'
 import { currentEngineIdentityForRuntime } from './runtime-engine-identity'
-import { dshCredentialRevision } from './dsh-credentials'
+import { dshCredentialRevision, resolveDshProvisionedCredentials } from './dsh-credentials'
 
 export interface ModelTarget {
   runtimeId: string
@@ -37,6 +37,12 @@ export function modelScope(target: ModelTarget) {
       : []
   return createHash('sha256').update(JSON.stringify([id, target.modelOverride?.trim() || null,
     target.endpointId || null, binary.identityKey, provider])).digest('hex')
+}
+
+/** Capture the scope before a call; DSH credentials must be resolved first or the call itself changes the scope. */
+export async function beginModelScope(target: ModelTarget): Promise<string> {
+  if (target.runtimeId === 'cli_dsh') await resolveDshProvisionedCredentials()
+  return modelScope(target)
 }
 
 export function observeModel(store: AdeStore, target: ModelTarget, kind: EngineFailureKind | null,

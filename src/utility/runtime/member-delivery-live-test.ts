@@ -5,7 +5,7 @@
  * 结果写进 runtime_live_test_observations_v1，带引擎身份与 MEMBER_DELIVERY_CONTRACT_VERSION。
  * 真实调用会花钱；调用方（runRealProbe / 管家发起邀请）负责用户确认与费用授权。
  */
-import { modelScope, observeModel } from './model-readiness'
+import { beginModelScope, observeModel } from './model-readiness'
 import { classifyEngineFailure, readAttachedEngineFailure } from '../../shared/engine-failure'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -148,7 +148,7 @@ export async function runMemberDeliveryLiveTest(
     identity = currentEngineIdentityForRuntime(runtimeId)
   }
   const target = { runtimeId, modelOverride: options.modelOverride }
-  const scope = modelScope(target)
+  const scope = await beginModelScope(target)
   const writeResult = (ok: boolean, detail: string | null, output: string): RuntimeTestResult => {
     if (ok) observeModel(store, target, null, true, scope)
     // A named-model probe must not grant or revoke the runtime-wide default delivery gate.

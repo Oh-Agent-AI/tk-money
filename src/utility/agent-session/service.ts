@@ -1478,9 +1478,6 @@ export class AgentSessionService {
       } catch (error) {
         const msg = errorText(error)
         const failure = failureOf(error)
-        if (failure.kind === 'model_unavailable' || failure.kind === 'auth_required' || failure.kind === 'quota_exhausted') {
-          observeModel(this.store, { runtimeId, modelOverride: resolvedModelOverride, endpointId: resolvedEndpointId }, failure.kind)
-        }
         if (failure.kind === 'model_unavailable') {
           if (modelKey && !failure.retryable) {
             if (this.rejectedModels.size >= 128) this.rejectedModels.delete(this.rejectedModels.keys().next().value!)
@@ -3286,6 +3283,14 @@ export class AgentSessionService {
         this.store.updateAgentSession(current.id, { status: 'failed' })
         throw new Error(`运行时 ${current.runtimeId} 不支持原生会话驱动`)
       }
+      // Every open path (panel, member context, run) starts here, so blocking model failures are recorded once.
+      const observeStartFailure = (error: unknown): void => {
+        const failure = readAttachedEngineFailure(error) ??
+          classifyEngineFailure({ runtime: current.runtimeId, error, source: 'agent_session_open' })
+        if (failure.kind === 'model_unavailable' || failure.kind === 'auth_required' || failure.kind === 'quota_exhausted') {
+          observeModel(this.store, { runtimeId: current.runtimeId, modelOverride, endpointId: current.endpointId ?? null }, failure.kind)
+        }
+      }
       // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server / ZCode app-server）
       try {
         const built = await this.buildSessionDriver({
@@ -3304,6 +3309,7 @@ export class AgentSessionService {
         session = built.driver
         builtHostToolsAttached = built.hostToolsAttached
       } catch (error) {
+        observeStartFailure(error)
         this.store.updateAgentSession(current.id, { status: 'failed' })
         throw error
       }
@@ -3360,6 +3366,7 @@ export class AgentSessionService {
         }
         return session
       } catch (error) {
+        observeStartFailure(error)
         markSessionNativeStartFailed(error)
         this.capabilityPassports.delete(current.id)
         this.adeMcp.revokeSession(current.id)
