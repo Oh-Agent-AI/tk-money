@@ -757,7 +757,7 @@ process.stdin.on('end', () => {
       expect((error as Error).message).toContain('zcode login bigmodel')
     })
 
-    it('routes ZCode structured calls through AIE 0.7.2 by default', async () => {
+    it('routes ZCode structured calls through AIE and cleans up ephemeral provider configuration', async () => {
       const workDir = join(tempRoot, 'e2e-zcode-aie')
       const logPath = join(workDir, 'run.log')
       const builtinPath = join(tempRoot, 'fake-zcode-builtin.json')
@@ -789,6 +789,7 @@ function handle(message) {
     if (message.method === 'session/subscribe') {
       fs.writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({
         builtin: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? null,
+        presentDuringSession: fs.existsSync(process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE),
         personal: process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? null
       }), 'utf8');
     }
@@ -844,10 +845,11 @@ process.stdin.on('data', (chunk) => {
           echoPromptSnippet: 'ok'
         })
         expect(res.modelUsed).toBe('GLM-5.4')
-        const spawnedEnv = JSON.parse(readFileSync(envOut, 'utf-8')) as { builtin: string | null; personal: string | null }
+        const spawnedEnv = JSON.parse(readFileSync(envOut, 'utf-8')) as { builtin: string | null; personal: string | null; presentDuringSession: boolean }
         expect(spawnedEnv.builtin).toBe(builtinPath)
         expect(spawnedEnv.personal).toContain(join('agent-interaction', 'zcode'))
-        expect(existsSync(spawnedEnv.personal!)).toBe(true)
+        expect(spawnedEnv.presentDuringSession).toBe(true)
+        expect(existsSync(spawnedEnv.personal!)).toBe(false)
         expect(readRunLogTail(logPath)).toContain('runtime=cli_zcode transport=acp')
       } finally {
         if (previousTransport === undefined) delete process.env.ADE_ZCODE_TRANSPORT
