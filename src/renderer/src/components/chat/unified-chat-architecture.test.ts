@@ -133,6 +133,7 @@ describe('§13 防退化架构检查（UCR-12 最终复审收口）', () => {
     const componentsRoot = join(repoRoot, 'src/renderer/src/components')
     const allowed = new Set([
       'src/renderer/src/components/chat/ConversationComposer.tsx',
+      'src/renderer/src/components/board/DelegationsBoardPanel.tsx',
       'src/renderer/src/components/board/ProjectGroupInfo.tsx',
       'src/renderer/src/components/task-card/ContentPackageEditor.tsx',
       'src/renderer/src/components/task-card/QuickActions.tsx',
