@@ -137,6 +137,7 @@ interface AdeState {
   // Core lifecycle actions
   bootstrap: () => Promise<void>
   loadProjectData: (projectId: string) => Promise<void>
+  refreshProjectOperationalData: (projectId: string) => Promise<void>
   selectProject: (id: string) => Promise<void>
   createProject: (input: CreateProjectInput) => Promise<Project | null>
   createSku: (input: CreateSkuInput) => Promise<Sku | null>
@@ -467,6 +468,10 @@ export const useAdeStore = create<AdeState>((set, get) => {
       } catch (err) {
         set({ error: extractErrorMessage(err), loading: false })
       }
+    },
+
+    refreshProjectOperationalData: async (projectId: string) => {
+      await syncProjectOperationalData(projectId)
     },
 
     loadProjectData: async (projectId: string) => {

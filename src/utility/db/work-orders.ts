@@ -737,7 +737,7 @@ export function confirmOrder(store: AdeStore, input: ConfirmOrderInput): WorkOrd
         criterion.scope,
         criterion.source,
         JSON.stringify(criterion.target),
-        criterion.window === null ? null : JSON.stringify(criterion.window),
+        criterion.window == null ? null : JSON.stringify(criterion.window),
         criterion.verifier,
         criterion.weight ?? 1
       )

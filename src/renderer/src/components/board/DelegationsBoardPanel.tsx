@@ -140,6 +140,59 @@ function AttemptIcon({ attempt }: { attempt: BoardDelegationAttemptView }) {
   return <AlertCircle className="w-3.5 h-3.5 text-warning-fg shrink-0 mt-0.5" aria-hidden="true" />
 }
 
+export function resolveDelegationGroupBadges(
+  group: Pick<
+    BoardDelegationGroupView,
+    'state' | 'linkedTasks' | 'hasUnlinkedInquiry' | 'followupState'
+  >
+): {
+  primaryLabel: string
+  primaryState: BoardDelegationObligationState
+  showUnlinkedInquiryTag: boolean
+} {
+  const hasLinkedTasks = group.linkedTasks.length > 0
+  const allTasksDone =
+    hasLinkedTasks && group.linkedTasks.every((task) => task.status === 'done')
+  const followupDone =
+    group.followupState === 'satisfied' || (group.followupState === null && allTasksDone)
+
+  if (group.state === 'satisfied' && hasLinkedTasks) {
+    if (followupDone) {
+      return {
+        primaryLabel: '已完成',
+        primaryState: 'satisfied',
+        showUnlinkedInquiryTag: false
+      }
+    }
+    const primaryState: BoardDelegationObligationState = group.followupState ?? 'in_progress'
+    return {
+      primaryLabel:
+        primaryState === 'waiting_ceo'
+          ? '待确认'
+          : primaryState === 'needs_followup'
+            ? '待跟进'
+            : primaryState === 'in_progress'
+              ? '进行中'
+              : (OBLIGATION_STATE_META[primaryState] ?? OBLIGATION_STATE_META.in_progress).label,
+      primaryState,
+      showUnlinkedInquiryTag: false
+    }
+  }
+
+  const stateMeta = OBLIGATION_STATE_META[group.state] ?? OBLIGATION_STATE_META.open
+  return {
+    primaryLabel: stateMeta.label,
+    primaryState: group.state,
+    showUnlinkedInquiryTag: group.hasUnlinkedInquiry && !hasLinkedTasks
+  }
+}
+
+export function isUnlinkedInquiryGroup(
+  group: Pick<BoardDelegationGroupView, 'hasUnlinkedInquiry' | 'linkedTasks'>
+): boolean {
+  return group.hasUnlinkedInquiry && group.linkedTasks.length === 0
+}
+
 export function DelegationsBoardPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
@@ -193,7 +246,7 @@ export function DelegationsBoardPanel() {
 
   const groups = data?.groups ?? []
   const filteredGroups = useMemo(() => {
-    if (filter === 'inquiry') return groups.filter((g) => g.hasUnlinkedInquiry)
+    if (filter === 'inquiry') return groups.filter(isUnlinkedInquiryGroup)
     if (filter === 'task') return groups.filter((g) => g.linkedTasks.length > 0)
     return groups
   }, [filter, groups])
@@ -432,7 +485,7 @@ export function DelegationsBoardPanel() {
         {(
           [
             { id: 'all', label: `全部（${groups.length}）` },
-            { id: 'inquiry', label: `未转任务问询（${groups.filter((g) => g.hasUnlinkedInquiry).length}）` },
+            { id: 'inquiry', label: `未转任务问询（${groups.filter(isUnlinkedInquiryGroup).length}）` },
             { id: 'task', label: `已关联任务（${groups.filter((g) => g.linkedTasks.length > 0).length}）` }
           ] as const
         ).map((item) => (
@@ -572,7 +625,8 @@ export function DelegationsBoardPanel() {
         ) : (
           <div className="space-y-4 max-w-4xl">
             {filteredGroups.map((group) => {
-              const stateMeta = OBLIGATION_STATE_META[group.state] ?? OBLIGATION_STATE_META.open
+              const badges = resolveDelegationGroupBadges(group)
+              const stateMeta = OBLIGATION_STATE_META[badges.primaryState] ?? OBLIGATION_STATE_META.open
               return (
                 <article
                   key={group.obligationId}
@@ -583,11 +637,10 @@ export function DelegationsBoardPanel() {
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span
+                          data-testid={`delegation-state-${group.obligationId}`}
                           className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${stateMeta.className}`}
                         >
-                          {group.state === 'satisfied' && group.linkedTasks.length > 0
-                            ? '已完成'
-                            : stateMeta.label}
+                          {badges.primaryLabel}
                         </span>
                         {group.progressionLabel && (
                           <span
@@ -597,7 +650,7 @@ export function DelegationsBoardPanel() {
                             {group.progressionLabel}
                           </span>
                         )}
-                        {group.hasUnlinkedInquiry && (
+                        {badges.showUnlinkedInquiryTag && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-muted">
                             问询 · 未转任务
                           </span>

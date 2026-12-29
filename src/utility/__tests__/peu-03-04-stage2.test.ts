@@ -402,6 +402,8 @@ describe('PEU Stage 2 (PEU-03 confirmation path + PEU-04 decoupled drafts)', () 
 
     const overviewBefore = listBoardDelegationOverview(store, { projectId })
     expect(overviewBefore.groups[0]!.state).toBe('satisfied')
+    expect(overviewBefore.groups[0]!.hasUnlinkedInquiry).toBe(true)
+    expect(overviewBefore.unlinkedInquiryGroups).toBe(1)
     const replyMessageId = overviewBefore.groups[0]!.attemptChains[0]![0]!.replyMessageId!
 
     // 升级 S9 历史已 satisfied 的问询
@@ -427,12 +429,14 @@ describe('PEU Stage 2 (PEU-03 confirmation path + PEU-04 decoupled drafts)', () 
     expect(followup.parentObligationId).toBe(primary.id)
     expect(followup.state).toBe('in_progress')
 
-    // 看板展示「已回复 → 正式任务待交付」
+    // 看板展示「已回复 → 正式任务待交付」，且已升级后不再计入未转任务问询
     const overviewAfter = listBoardDelegationOverview(store, { projectId })
     expect(overviewAfter.groups).toHaveLength(1)
     expect(overviewAfter.groups[0]!.state).toBe('satisfied')
     expect(overviewAfter.groups[0]!.followupState).toBe('in_progress')
     expect(overviewAfter.groups[0]!.progressionLabel).toBe('已回复 → 正式任务待交付')
+    expect(overviewAfter.groups[0]!.hasUnlinkedInquiry).toBe(false)
+    expect(overviewAfter.unlinkedInquiryGroups).toBe(0)
     expect(overviewAfter.groups[0]!.linkedTasks[0]!.taskId).toBe(promoted.task.id)
 
     // 重复点击升级应被防重拦截

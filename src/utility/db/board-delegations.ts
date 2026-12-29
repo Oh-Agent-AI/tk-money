@@ -364,7 +364,9 @@ export function listBoardDelegationOverview(
       state: primaryState,
       linkedTasks,
       attemptChains: buildAttemptChains(attempts),
-      hasUnlinkedInquiry: attempts.some((attempt) => attempt.kind === 'inquiry' && !attempt.taskId),
+      hasUnlinkedInquiry:
+        linkedTasks.length === 0 &&
+        attempts.some((attempt) => attempt.kind === 'inquiry' && !attempt.taskId),
       followupObligationId: latestFollowup ? String(latestFollowup.id) : null,
       followupState,
       progressionLabel,
