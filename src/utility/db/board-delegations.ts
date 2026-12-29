@@ -8,6 +8,7 @@
  * - 问询重试链口径与 src/shared/chat/request-progress.ts 一致：仅依据已应用 delegate_member_work 的 retryOfTurnId
  *   指向同义务下失败问询链尾部且非 independentInquiry 时串联；并行与独立问询各自独立成链。
  */
+import { rowVisibleOnUserProjectTimeline } from './team-collaboration'
 import {
   audienceReadableInTurn,
   parseMessageAudience,
@@ -47,14 +48,16 @@ function resolveSourceMessage(
   sourceMessageId: string
 ): { audience: MessageAudience; excerpt: string } | null {
   const teamRow = store.db
-    .prepare('SELECT body, source_id, audience FROM team_messages WHERE id = ? AND project_id = ?')
+    .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
     .get(sourceMessageId, projectId) as { body?: string | null; source_id?: string | null; audience?: string | null } | undefined
   if (teamRow) {
+    if (!rowVisibleOnUserProjectTimeline(store, teamRow)) return null
     let body = teamRow.body == null ? '' : String(teamRow.body).trim()
     if (!body && teamRow.source_id) {
       const bot = store.db
-        .prepare('SELECT text FROM bot_messages WHERE id = ? AND project_id = ?')
-        .get(String(teamRow.source_id), projectId) as { text?: string | null } | undefined
+        .prepare('SELECT text, audience FROM bot_messages WHERE id = ? AND project_id = ?')
+        .get(String(teamRow.source_id), projectId) as { text?: string | null; audience?: string | null } | undefined
+      if (bot && !audienceReadableInTurn(parseMessageAudience(bot.audience, 'private'), parseMessageAudience(teamRow.audience, 'team'))) return null
       body = bot?.text == null ? '' : String(bot.text).trim()
     }
     return {
@@ -214,7 +217,7 @@ function loadTurnAttempts(
 
   const seen = new Set<string>()
   const replyStmt = store.db.prepare(
-    `SELECT id, body, audience FROM team_messages
+    `SELECT * FROM team_messages
       WHERE project_id = ? AND source_kind = 'member_reply' AND source_id = ?
       ORDER BY seq DESC LIMIT 1`
   )
@@ -229,10 +232,10 @@ function loadTurnAttempts(
       | { id?: string; body?: string | null; audience?: string | null }
       | undefined
     const replyVisible =
-      replyRow && audienceReadableInTurn(parseMessageAudience(replyRow.audience, 'team'), maxAudience)
+      replyRow && rowVisibleOnUserProjectTimeline(store, replyRow) && audienceReadableInTurn(parseMessageAudience(replyRow.audience, 'team'), maxAudience)
     const replyBody = replyVisible && replyRow?.body != null ? String(replyRow.body).trim() : ''
     const resultSummary = row.result_summary == null ? '' : String(row.result_summary).trim()
-    const previewSource = replyBody || resultSummary
+    const previewSource = replyRow && !replyVisible ? '' : replyBody || resultSummary
 
     attempts.push({
       turnId,
@@ -249,7 +252,7 @@ function loadTurnAttempts(
       delegationMessageId: row.delegation_message_id == null ? null : String(row.delegation_message_id),
       replyMessageId: replyVisible && replyRow?.id ? String(replyRow.id) : null,
       replyPreview: previewSource ? clampText(previewSource, REPLY_PREVIEW_MAX_CHARS) : null,
-      blockerText: row.blocker_text == null ? null : String(row.blocker_text).trim() || null,
+      blockerText: (replyRow && !replyVisible) || row.blocker_text == null ? null : String(row.blocker_text).trim() || null,
       hasResult: Boolean(previewSource),
       createdAt: String(row.created_at),
       finishedAt: row.finished_at == null ? null : String(row.finished_at)

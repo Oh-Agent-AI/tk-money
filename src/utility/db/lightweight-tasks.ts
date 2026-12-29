@@ -10,6 +10,7 @@
  * - 同 (project_id, source_message_id) 在活跃状态下最多允许 1 条轻量/升级任务；
  *   取消后可新建活跃任务（由 v63 部分唯一索引与此处检查双重保证）。
  */
+import { isRowAllowedInProjectAudience } from './team-collaboration'
 import type {
   AgentRole,
   PromoteDelegationToTaskInput,
@@ -21,7 +22,7 @@ import { managerTaskStateVersion } from '../bot/manager-versions'
 import { addObligationLink, ensureDeliveryFollowupObligation } from './manager-obligations'
 import { saveMessageDraft } from './message-drafts'
 import {
-  computeTaskExecutionProposalHash,
+  taskProposalDigest,
   createAuthorizedTaskExecutionAuthorization,
   findTaskExecutionAuthorizationByRequestId
 } from './task-execution-authorizations'
@@ -30,11 +31,12 @@ import type { AdeStore } from './store'
 
 function resolveSourceAudience(store: AdeStore, projectId: string, sourceMessageId: string): 'team' | 'control' | 'private' {
   const row = store.db
-    .prepare('SELECT audience FROM team_messages WHERE id = ? AND project_id = ?')
+    .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
     .get(sourceMessageId, projectId) as { audience?: string | null } | undefined
   if (!row) {
     throw new Error(`PROMOTE_SOURCE_NOT_FOUND：来源消息不存在或不属于当前项目：${sourceMessageId}`)
   }
+  if (!isRowAllowedInProjectAudience(store, row)) return 'private'
   return parseMessageAudience(row.audience, 'team')
 }
 
@@ -169,16 +171,7 @@ export function promoteDelegationToTask(
       obligationId: target.id
     })
 
-    const proposalHash = computeTaskExecutionProposalHash({
-      projectId,
-      sourceMessageId,
-      memberId: member?.id ?? null,
-      title: task.title,
-      deliverable: task.deliverable,
-      acceptanceCriteria: task.acceptanceCriteria,
-      taskType: task.taskType,
-      executionJson: task.execution ? JSON.stringify(task.execution) : null
-    })
+    const proposalHash = taskProposalDigest(task)
 
     createAuthorizedTaskExecutionAuthorization(store, {
       projectId,

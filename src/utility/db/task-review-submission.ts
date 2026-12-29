@@ -4,6 +4,7 @@
  * 「保存草稿」只登记文件；本服务才绑定候选并走既有 `transitionTask(..., 'review')` 门禁。
  * 不新建任务，不绕过停止阻断、工作流、发布或候选检查。
  */
+import { isProjectMessageReadable } from './team-collaboration'
 import type { Asset, SubmitTaskCandidateInput, SubmitTaskCandidateResult, Task } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { checkAssetReadability, withTransaction } from './store-shared'
@@ -90,8 +91,12 @@ export function submitTaskCandidateForReview(
         `CANDIDATE_ASSET_FOREIGN_TASK：候选产物已归属其他任务（${asset.taskId}），不能绑定到当前任务`
       )
     }
+    const metadata = parseMetadata(asset)
+    if (metadata.source === 'team_message_draft' &&
+      !isProjectMessageReadable(store, currentTask.projectId, String(metadata.sourceMessageId ?? ''))) {
+      throw new Error('DRAFT_AUDIENCE_RESTRICTED：草稿来源不再对项目可见')
+    }
     if (!asset.taskId) {
-      const metadata = parseMetadata(asset)
       if (metadata.source !== 'team_message_draft') {
         throw new Error('CANDIDATE_ASSET_UNBOUND：未归属任务的产物必须是群聊草稿，才能提交验收')
       }

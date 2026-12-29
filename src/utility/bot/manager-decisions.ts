@@ -8,6 +8,7 @@
  * - 响应 = 第一次选中的 optionKey + 可选备注；宿主在同一事务里执行该选项的结构化 proposal、
  *   把 response 写回 payload_json、写审计，并投递 decision_resolved 事件把结果交还管家。
  */
+import { isProjectMessageReadable } from '../db/team-collaboration'
 import { createHash } from 'node:crypto'
 import type { Approval, AgentRole, BotMessage } from '../../shared/contracts'
 import { AGENT_ROLES } from '../../shared/contracts'
@@ -40,7 +41,7 @@ import {
 import { getCostAuthorization } from '../db/cost-authorization'
 import {
   authorizePendingTaskExecution,
-  computeTaskExecutionProposalHash,
+  taskProposalDigest,
   getTaskExecutionAuthorization,
   revokeTaskExecutionAuthorization
 } from '../db/task-execution-authorizations'
@@ -344,16 +345,10 @@ function applyDecisionProposal(
   }
   const memberId = meta.memberId ?? task.assigneeMemberId
   if (!memberId) throw new Error('待确认任务缺少执行成员')
-  const recomputedHash = computeTaskExecutionProposalHash({
-    projectId,
-    sourceMessageId: meta.sourceMessageId ?? task.sourceMessageId ?? null,
-    memberId,
-    title: task.title,
-    deliverable: task.deliverable,
-    acceptanceCriteria: task.acceptanceCriteria,
-    taskType: task.taskType,
-    executionJson: task.execution ? JSON.stringify(task.execution) : null
-  })
+  if (memberId !== task.assigneeMemberId || !isProjectMessageReadable(store, projectId, task.sourceMessageId ?? '')) {
+    throw new Error('任务成员已变更或来源消息不再对项目可见，请重新发起确认')
+  }
+  const recomputedHash = taskProposalDigest(task, !proposal.proposalHash.startsWith('v2:'))
   if (recomputedHash !== proposal.proposalHash) {
     throw new Error('任务提案内容已被修改（摘要不一致），请让管家重新发起确认')
   }

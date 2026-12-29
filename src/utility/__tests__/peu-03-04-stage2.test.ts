@@ -251,6 +251,9 @@ describe('PEU Stage 2 (PEU-03 confirmation path + PEU-04 decoupled drafts)', () 
     expect(isTaskAuthorizedForManagerDispatch(store, projectId, authorizedTask)).toBe(true)
     expect(pickReadyTask(store, projectId)?.id).toBe(data.taskId)
 
+    store.updateTask({ taskId: data.taskId, deliverable: 'changed after confirmation', actor: 'user' })
+    expect(store.getTask(data.taskId)?.deliverable).toBe('changed after confirmation')
+    expect(pickReadyTask(store, projectId)?.id).not.toBe(data.taskId)
     const obl = getObligationById(store, data.obligationId)!
     expect(obl.state).toBe('in_progress')
   })
@@ -475,6 +478,14 @@ describe('PEU Stage 2 (PEU-03 confirmation path + PEU-04 decoupled drafts)', () 
       })
     ).toThrow(/DRAFT_AUDIENCE_RESTRICTED/)
 
+    store.db.prepare("UPDATE team_messages SET task_id=?, visibility='task', published_to_project_at=NULL WHERE id=?")
+      .run(task.id, teamMsg.messageId)
+    expect(() => saveMessageDraft(store, dataDir, {
+      projectId, messageId: teamMsg.messageId, title: 'hidden', format: 'md'
+    })).toThrow(/DRAFT_AUDIENCE_RESTRICTED/)
+    store.db.prepare("UPDATE team_messages SET task_id=NULL, visibility='project', published_to_project_at=created_at WHERE id=?")
+      .run(teamMsg.messageId)
+
     // 保存草稿不改任务状态和 targetArtifactId，文件名使用不可碰撞的 assetId
     const first = saveMessageDraft(store, dataDir, {
       projectId,
@@ -599,6 +610,7 @@ describe('PEU Stage 2 (PEU-03 confirmation path + PEU-04 decoupled drafts)', () 
     const data = receipt.data as { taskId: string; pendingConfirmation: boolean; turnId: string }
     expect(data.pendingConfirmation).toBe(false)
     expect(data.turnId).toBeTruthy()
+    expect(store.db.prepare('SELECT SUM(added_tasks) AS n FROM manager_action_ledger').get()).toMatchObject({ n: 1 })
     expect(pickReadyTask(store, projectId)?.id).toBe(data.taskId)
   })
 })

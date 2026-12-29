@@ -23,6 +23,8 @@ import { saveMessageDraft } from '../db/message-drafts'
 import { promoteDelegationToTask } from '../db/lightweight-tasks'
 import { submitTaskCandidateForReview } from '../db/task-review-submission'
 import { getTaskTimeline } from '../db/task-timeline'
+import { readManagerActionUsage } from '../db/manager-state'
+import { isTaskAllowedByExecutionAuthorization } from '../db/task-execution-authorizations'
 import { getManagerSettings, updateManagerSettings } from '../db/manager-policy'
 import { createManagerActionTool } from '../bot/manager-executor'
 import { respondManagerDecision } from '../bot/manager-decisions'
@@ -253,14 +255,14 @@ describe('PEU Stage 3 (PEU-05 same-task substitute + PEU-07 review loop)', () =>
 
     const substitute = inviteWriter(store, projectId, '替补写手', 'cli_agy', 'inv-s3-b')
     const failedTask = store.getTask(task.id)!
-    const receipt = await created.tool.execute({
+    const takeover = {
       projectId,
       actionId: 'act-s3-substitute',
       targetRef: failedTask.id,
       expectedVersion: managerTaskStateVersion(failedTask),
       reason: '原写手失败，改派替补接手同一任务',
       action: {
-        kind: 'delegate_member_work',
+        kind: 'delegate_member_work' as const,
         payload: {
           memberId: substitute.memberId,
           sourceMessageId: msg.messageId,
@@ -269,9 +271,18 @@ describe('PEU Stage 3 (PEU-05 same-task substitute + PEU-07 review loop)', () =>
           expectedResult: '一份 Markdown 文案'
         }
       }
-    })
+    }
+    updateManagerSettings(store, projectId, { policy: { maxRecoveryAttempts: 0 } })
+    const limited = await created.tool.execute({ ...takeover, actionId: 'act-s3-over-limit' })
+    expect(limited.status).toBe('rejected')
+    expect(store.getTask(task.id)?.status).toBe('failed')
+    expect(readManagerActionUsage(store, projectId).recoveryAttemptsUsed).toBe(0)
+    updateManagerSettings(store, projectId, { policy: { maxRecoveryAttempts: 1 } })
+    const receipt = await created.tool.execute(takeover)
     expect(receipt.status).toBe('applied')
     const updated = store.getTask(task.id)!
+    expect(readManagerActionUsage(store, projectId).recoveryAttemptsUsed).toBe(1)
+    expect(isTaskAllowedByExecutionAuthorization(store, updated)).toBe(true)
     expect(updated.id).toBe(task.id)
     expect(updated.status).toBe('todo')
     expect(updated.assigneeMemberId).toBe(substitute.memberId)

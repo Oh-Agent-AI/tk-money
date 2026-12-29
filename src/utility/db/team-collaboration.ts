@@ -775,7 +775,7 @@ function userProjectTimelineSql(): string {
   )`
 }
 
-function rowVisibleOnUserProjectTimeline(store: AdeStore, row: SqlRow): boolean {
+export function rowVisibleOnUserProjectTimeline(store: AdeStore, row: SqlRow): boolean {
   const audience = parseMessageAudience(row.audience, 'team')
   if (
     (audience === 'control' || audience === 'private') &&
@@ -801,6 +801,12 @@ function rowAllowedInProjectAudience(store: AdeStore, row: SqlRow): boolean {
     rowId: String(row.id)
   })
   return result.canProjectNow
+}
+
+export function isProjectMessageReadable(store: AdeStore, projectId: string, messageId: string): boolean {
+  const row = store.db.prepare('SELECT * FROM team_messages WHERE project_id = ? AND id = ?')
+    .get(projectId, messageId) as SqlRow | undefined
+  return !!row && parseMessageAudience(row.audience, 'team') === 'team' && rowAllowedInProjectAudience(store, row)
 }
 
 export function isRowAllowedInProjectAudience(store: AdeStore, row: SqlRow): boolean {

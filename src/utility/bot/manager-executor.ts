@@ -24,7 +24,6 @@ import {
 } from '../../shared/manager-contracts'
 import { nonAutomaticReason } from '../../shared/execution'
 import { genericDocumentExecution } from '../../shared/execution'
-import { parseMessageAudience } from '../../shared/orchestrator-audience'
 import type { AdeStore } from '../db/store'
 import { nowIso, withTransaction } from '../db/store-shared'
 import { getPlanConfirmation } from '../db/analytics'
@@ -121,7 +120,7 @@ import {
   validateTeamMemberTools,
   type TeamMemberLifecyclePorts
 } from '../db/team-member-lifecycle'
-import { ensureDefaultTeam, listTeamMembers, recordManagerDelegationMessage, recordTeamSystemEvent } from '../db/team-collaboration'
+import { isProjectMessageReadable, ensureDefaultTeam, listTeamMembers, recordManagerDelegationMessage, recordTeamSystemEvent } from '../db/team-collaboration'
 import {
   addObligationLink,
   unresolvedInquiryIds,
@@ -132,7 +131,7 @@ import {
   markObligationInProgress
 } from '../db/manager-obligations'
 import {
-  computeTaskExecutionProposalHash,
+  taskProposalDigest,
   createAuthorizedTaskExecutionAuthorization,
   createPendingTaskExecutionAuthorization
 } from '../db/task-execution-authorizations'
@@ -1465,11 +1464,7 @@ function performDelegateMemberWork(
         'taskDraft 不能与 taskId / retryOfTurnId / independentInquiry / temporaryRuntimeId 同时使用'
       )
     }
-    const sourceMsgRow = store.db
-      .prepare('SELECT audience FROM team_messages WHERE id = ? AND project_id = ?')
-      .get(source.sourceMessageId, projectId) as { audience?: string | null } | undefined
-    const sourceAudience = parseMessageAudience(sourceMsgRow?.audience, 'team')
-    if (sourceAudience !== 'team') {
+    if (!isProjectMessageReadable(store, projectId, source.sourceMessageId)) {
       return blocked('DELEGATION_AUDIENCE_RESTRICTED', '受限或私密消息首期禁止创建公开正式任务')
     }
     const activeExisting = store.db
@@ -1547,16 +1542,7 @@ function performDelegateMemberWork(
       obligationId: obligation.id
     })
 
-    const proposalHash = computeTaskExecutionProposalHash({
-      projectId,
-      sourceMessageId: source.sourceMessageId,
-      memberId: member.id,
-      title: createdTask.title,
-      deliverable: createdTask.deliverable,
-      acceptanceCriteria: createdTask.acceptanceCriteria,
-      taskType: createdTask.taskType,
-      executionJson: createdTask.execution ? JSON.stringify(createdTask.execution) : null
-    })
+    const proposalHash = taskProposalDigest(createdTask)
     const expectedVersion = managerTaskStateVersion(createdTask)
 
     addObligationLink(store, {
@@ -1745,6 +1731,10 @@ function performDelegateMemberWork(
         throw new Error('发布任务必须走发布门禁，Manager 不得自动重试或改派发布任务')
       }
       assertTaskControlCommonPrecheck(store, projectId, task.id, '接续委派')
+      const limit = Math.min(options.policy.maxRecoveryAttempts, getManagerSettings(store, projectId).policy.maxRecoveryAttempts)
+      if (readManagerActionUsage(store, projectId).recoveryAttemptsUsed >= limit) {
+        return blocked('TASK_RECOVERY_LIMIT', '自动恢复次数已用尽，请由 CEO 处理', { taskId })
+      }
       if (
         (!task.assigneeMemberId || task.assigneeMemberId === member.id) &&
         (!options.policy.autoRecoverFailedTasks || !getManagerSettings(store, projectId).policy.autoRecoverFailedTasks)
@@ -1862,6 +1852,7 @@ function performDelegateMemberWork(
         turnId: turn.id,
         messageId: message.id,
         taskId,
+        recoveredFailedTask: task?.status === 'failed',
         obligationId: obligation.id,
         memberId: member.id,
         engine

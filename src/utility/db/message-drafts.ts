@@ -10,6 +10,7 @@
  * - 重复点击按 (project_id, sourceMessageId, COALESCE(task_id, ''), kind, sha256) 幂等去重；
  * - 若 DB 事务失败，立即清理已落盘文件；清理失败则记录孤儿文件审计日志。
  */
+import { isRowAllowedInProjectAudience } from './team-collaboration'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
@@ -123,7 +124,7 @@ export function saveMessageDraft(
 
   const msgRow = store.db
     .prepare(
-      `SELECT id, body, source_id, source_kind, audience, author_member_id, task_id
+      `SELECT *
          FROM team_messages
         WHERE id = ? AND project_id = ?`
     )
@@ -133,7 +134,7 @@ export function saveMessageDraft(
   }
 
   const sourceAudience = parseMessageAudience(msgRow.audience, 'team')
-  if (sourceAudience !== 'team') {
+  if (sourceAudience !== 'team' || !isRowAllowedInProjectAudience(store, msgRow)) {
     throw new Error('DRAFT_AUDIENCE_RESTRICTED：受限或私密消息首期禁止保存为项目草稿或复制到更宽受众')
   }
 

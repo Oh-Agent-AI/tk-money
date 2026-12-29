@@ -1,3 +1,4 @@
+import type { PromoteDelegationToTaskInput } from '@shared/contracts'
 import { useMemo, useState } from 'react'
 import {
   AlertCircle,
@@ -22,6 +23,66 @@ import { useTeamStore } from '@renderer/store/useTeamStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { buildMemberChatTargetFromMember } from '@renderer/store/conversation-quote'
 import { useBoardDelegations } from './useBoardDelegations'
+
+type PromotionFields = Pick<PromoteDelegationToTaskInput,
+  'title' | 'deliverable' | 'acceptanceCriteria' | 'assigneeMemberId'>
+
+function PromotionForm({ group, members, busy, onCancel, onConfirm }: {
+  group: BoardDelegationGroupView
+  members: Map<string, TeamMemberView>
+  busy: boolean
+  onCancel: () => void
+  onConfirm: (fields: PromotionFields) => void
+}) {
+  const candidates = new Set<string>()
+  for (const chain of group.attemptChains) {
+    const last = chain.filter((a) => a.status === 'succeeded' && a.replyMessageId).at(-1)
+    if (last) candidates.add(last.memberId)
+  }
+  const agents = [...members.values()].filter((m) => m.kind === 'agent' && m.status === 'active')
+  const [assignee, setAssignee] = useState(() => {
+    const id = [...candidates][0]
+    return candidates.size === 1 && agents.some((m) => m.id === id) ? id : ''
+  })
+  const [title, setTitle] = useState('')
+  const [deliverable, setDeliverable] = useState('')
+  const [criteria, setCriteria] = useState('')
+  const acceptanceCriteria = criteria.split('\n').map((line) => line.trim()).filter(Boolean)
+  const valid = title.trim() && deliverable.trim() && acceptanceCriteria.length > 0 &&
+    (assignee === 'unassigned' || agents.some((m) => m.id === assignee))
+  const field = 'block w-full mt-1 rounded border border-border bg-surface p-2 text-foreground'
+  return (
+    <form className="grid gap-2 rounded-lg border border-border p-3 text-xs" onSubmit={(event) => {
+      event.preventDefault()
+      if (!valid || busy) return
+      onConfirm({
+        title: title.trim(), deliverable: deliverable.trim(), acceptanceCriteria,
+        assigneeMemberId: assignee === 'unassigned' ? null : assignee
+      })
+    }}>
+      <strong>确认正式任务 · 文档交付</strong>
+      <p className="text-fg-muted">请对照原消息填写。确认后将创建并授权执行文档任务。图片、视频等请另建计划。</p>
+      <label>任务标题<input className={field} required value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+      <label>交付物说明<textarea className={field} required value={deliverable} onChange={(e) => setDeliverable(e.target.value)} /></label>
+      <label>验收标准（每行一条）<textarea className={field} required value={criteria} onChange={(e) => setCriteria(e.target.value)} /></label>
+      <label>执行成员
+        <select className={field} required value={assignee} onChange={(e) => setAssignee(e.target.value)}>
+          <option value="" disabled>请选择执行成员</option>
+          {agents.map((m) => <option key={m.id} value={m.id}>
+            {m.displayName}{candidates.has(m.id) ? '（已回复）' : ''}
+          </option>)}
+          <option value="unassigned">不指定成员</option>
+        </select>
+      </label>
+      <div className="flex gap-3 justify-end">
+        <button type="button" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="submit" disabled={!valid || busy} className="rounded bg-primary text-primary-fg px-3 py-1 disabled:opacity-50">
+          {busy ? '创建中…' : '确认创建并授权'}
+        </button>
+      </div>
+    </form>
+  )
+}
 
 type DelegationFilter = 'all' | 'inquiry' | 'task'
 
@@ -188,26 +249,21 @@ export function DelegationsBoardPanel() {
     }
   }
 
-  const handlePromoteToTask = async (group: BoardDelegationGroupView) => {
+  const [promotion, setPromotion] = useState<{ projectId: string; id: string } | null>(null)
+  const handlePromoteToTask = async (group: BoardDelegationGroupView, fields: PromotionFields) => {
     if (!selectedProjectId) return
     const api = typeof window !== 'undefined' ? window.ade?.team?.promoteDelegationToTask : undefined
     if (!api) return
     const key = `promote:${group.obligationId}`
     setBusyKey(key)
     setActionNotice(null)
-    const lastSucceededAttempt = group.attemptChains
-      .flat()
-      .filter((a) => a.status === 'succeeded' && a.replyMessageId)
-      .at(-1)
     try {
       const result = await api({
         projectId: selectedProjectId,
         sourceMessageId: group.sourceMessageId,
-        title: group.sourceExcerpt.slice(0, 48) || '群聊升级任务',
-        deliverable: group.sourceExcerpt.slice(0, 120) || '正式交付物',
-        acceptanceCriteria: ['按原需求内容交付可读文档并经 CEO 验收'],
-        assigneeMemberId: lastSucceededAttempt?.memberId ?? null
+        ...fields
       })
+      setPromotion(null)
       await useAdeStore.getState().loadProjectData(selectedProjectId)
       refresh()
       setActionNotice({
@@ -575,7 +631,7 @@ export function DelegationsBoardPanel() {
                           type="button"
                           data-testid={`delegation-promote-task-${group.obligationId}`}
                           disabled={busyKey === `promote:${group.obligationId}`}
-                          onClick={() => void handlePromoteToTask(group)}
+                          onClick={() => setPromotion({ projectId: selectedProjectId, id: group.obligationId })}
                           className="px-2 py-1 rounded-md bg-primary text-primary-fg hover:opacity-90 text-[11px] font-medium cursor-pointer disabled:opacity-50 transition-opacity"
                         >
                           {busyKey === `promote:${group.obligationId}` ? '创建中…' : '转为正式任务'}
@@ -583,6 +639,18 @@ export function DelegationsBoardPanel() {
                       )}
                     </div>
                   </header>
+
+                  {promotion?.projectId === selectedProjectId && promotion.id === group.obligationId &&
+                    group.audience === 'team' && group.hasUnlinkedInquiry && !group.linkedTasks.length && (
+                      <PromotionForm
+                        key={group.obligationId}
+                        group={group}
+                        members={memberById}
+                        busy={busyKey === `promote:${group.obligationId}`}
+                        onCancel={() => setPromotion(null)}
+                        onConfirm={(fields) => void handlePromoteToTask(group, fields)}
+                      />
+                    )}
 
                   {group.linkedTasks.length > 0 && (
                     <div className="flex items-center gap-2 flex-wrap">

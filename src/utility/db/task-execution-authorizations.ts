@@ -6,7 +6,7 @@
  * - 待确认的轻量委派/升级任务必须在 task_execution_authorizations 写入 pending_confirmation，
  *   且在 CEO 确认复验通过写入 authorized 之前，禁止被任何入口（pickReadyTask / pickNextReadyTask /
  *   pickWorkflowStartTask / lockTaskForRunningClaim / dispatch_task / delegate_member_work / startMemberExecution）启动。
- * - 对存在授权记录的任务，一律以最新一条记录的 status === 'authorized' 为准；
+ * - 对存在授权记录的任务，核对最新授权状态及任务提案摘要；
  *   对无授权记录的 lightweight_delegation / chat_promotion 任务按 fail-closed 返回 false；
  *   无授权记录的历史 manual / plan 任务保持既有兼容性。
  */
@@ -64,6 +64,43 @@ export function computeTaskExecutionProposalHash(input: TaskExecutionProposalHas
     executionJson: input.executionJson ?? null
   })
   return createHash('sha256').update(canonical).digest('hex')
+}
+
+// 生命周期、进度、优先级变化不改变执行范围。旧版摘要仍按原字段复验。
+export function taskProposalDigest(task: Task, legacy = false, memberId = task.assigneeMemberId): string {
+  const base = computeTaskExecutionProposalHash({
+    projectId: task.projectId,
+    sourceMessageId: task.sourceMessageId ?? null,
+    memberId: memberId ?? null,
+    title: task.title,
+    deliverable: task.deliverable,
+    acceptanceCriteria: task.acceptanceCriteria,
+    taskType: task.taskType,
+    executionJson: task.execution ? JSON.stringify(task.execution) : null
+  })
+  if (legacy) return base
+  const scope = [base, task.description, task.skuId, task.accountTrackId, task.objectiveId, task.agentRole]
+  return 'v2:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex')
+}
+
+function matchesAuthorizedTask(store: AdeStore, auth: TaskExecutionAuthorization): boolean {
+  // 改派预检可能传入候选成员。先验证持久化任务，改派本身另走策略及成员授权。
+  const task = store.getTask(auth.taskId)
+  if (!task || task.projectId !== auth.projectId) return false
+  const legacy = !auth.proposalHash.startsWith('v2:')
+  if (taskProposalDigest(task, legacy) === auth.proposalHash) return true
+  if (!task.assigneeMemberId) return false
+  let original: unknown
+  try {
+    original = JSON.parse(auth.payloadJson).memberId
+  } catch {
+    return false
+  }
+  if (original !== null && typeof original !== 'string') return false
+  if (taskProposalDigest(task, legacy, original) !== auth.proposalHash) return false
+  return Boolean(store.db.prepare(
+    'SELECT 1 FROM team_member_task_grants WHERE project_id = ? AND task_id = ? AND member_id = ?'
+  ).get(task.projectId, task.id, task.assigneeMemberId))
 }
 
 function rowToAuth(row: SqlRow): TaskExecutionAuthorization {
@@ -268,18 +305,18 @@ export function hasActiveTaskExecutionAuthorization(
   taskId: string
 ): boolean {
   const latest = getLatestTaskExecutionAuthorization(store, projectId, taskId)
-  return latest?.status === 'authorized'
+  return latest?.status === 'authorized' && matchesAuthorizedTask(store, latest)
 }
 
 /**
  * 调度器、领取锁与手动运行共用的执行授权底线：
- * - 若该任务存在任何 task_execution_authorizations 记录，则必须最新一条为 'authorized'；
+ * - 最新授权必须有效，任务执行范围必须与已批准提案一致；
  * - 若无记录且来源为 lightweight_delegation / chat_promotion，则 fail-closed 拒绝；
  * - 若无记录且来源为历史 manual / plan，沿用既有兼容行为返回 true。
  */
 export function isTaskAllowedByExecutionAuthorization(store: AdeStore, task: Task): boolean {
   const latest = getLatestTaskExecutionAuthorization(store, task.projectId, task.id)
-  if (latest) return latest.status === 'authorized'
+  if (latest) return latest.status === 'authorized' && matchesAuthorizedTask(store, latest)
   if (task.originKind === 'lightweight_delegation' || task.originKind === 'chat_promotion') {
     return false
   }
@@ -295,7 +332,9 @@ export function isTaskAuthorizedForManagerDispatch(
   projectId: string,
   task: Task
 ): boolean {
-  if (!isTaskAllowedByExecutionAuthorization(store, task)) return false
-  if (hasActiveTaskExecutionAuthorization(store, projectId, task.id)) return true
+  if (task.projectId !== projectId) return false
+  const latest = getLatestTaskExecutionAuthorization(store, projectId, task.id)
+  if (latest) return latest.status === 'authorized' && matchesAuthorizedTask(store, latest)
+  if (task.originKind === 'lightweight_delegation' || task.originKind === 'chat_promotion') return false
   return Boolean(findConfirmedPlanForTask(store, projectId, task.id))
 }
