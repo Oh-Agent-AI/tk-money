@@ -113,7 +113,13 @@ export type ManagerAction =
   | { kind: 'dispatch_task'; payload: { taskId: string } }
   | {
       kind: 'review_delivery'
-      payload: { taskId: string; decision: 'accept' | 'rework'; feedback: string }
+      payload: {
+        taskId: string
+        decision: 'accept' | 'rework'
+        feedback: string
+        candidateArtifactId?: string
+        candidateVersionNo?: number
+      }
     }
   | {
       kind: 'resolve_blocker'

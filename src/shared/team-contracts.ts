@@ -445,6 +445,11 @@ export interface BoardDelegationLinkedTaskView {
   title: string
   status: string
   assignee: string
+  assigneeMemberId?: string | null
+  targetArtifactId?: string | null
+  targetArtifactVersionNo?: number | null
+  targetArtifactLabel?: string | null
+  reviewFeedback?: string | null
 }
 
 export interface BoardDelegationGroupView {

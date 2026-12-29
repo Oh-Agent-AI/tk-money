@@ -400,6 +400,62 @@ export function TaskDetailDrawer() {
             <span className="break-words min-w-0">{progress.text}</span>
           </div>
 
+          {originDelegationGroup && (
+            <section
+              aria-label="工作记录"
+              data-testid="task-work-attempts-timeline"
+              className="rounded-xl bg-surface border border-border p-3 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-foreground">工作记录（尝试与交付演进）</h3>
+                {task.targetArtifactId && (
+                  <span className="text-[10px] text-fg-subtle">
+                    当前候选 {linkedArtifacts.find((asset) => asset.id === task.targetArtifactId)?.versionNo != null
+                      ? `v${linkedArtifacts.find((asset) => asset.id === task.targetArtifactId)!.versionNo}`
+                      : '已绑定'}
+                  </span>
+                )}
+              </div>
+              {task.reviewFeedback && (
+                <p className="text-[11px] text-warning-fg leading-snug">退回意见：{task.reviewFeedback}</p>
+              )}
+              <ol className="space-y-1.5">
+                {originDelegationGroup.attemptChains
+                  .flat()
+                  .filter(
+                    (attempt) =>
+                      attempt.taskId === task.id ||
+                      originDelegationGroup.linkedTasks.some((linked) => linked.taskId === task.id && attempt.taskId === task.id)
+                  )
+                  .map((attempt) => (
+                    <li key={attempt.turnId} className="text-[11px] text-fg-subtle leading-snug">
+                      <span className="text-foreground">{attempt.memberName}</span>
+                      {' · '}
+                      {attempt.kind === 'inquiry' ? '问询' : '任务'}
+                      {' · '}
+                      {attempt.status === 'failed'
+                        ? `失败${attempt.blockerText ? `：${attempt.blockerText}` : ''}`
+                        : attempt.status === 'succeeded'
+                          ? '已执行'
+                          : attempt.status}
+                      {attempt.delegationMessageId && (
+                        <button
+                          type="button"
+                          className="ml-2 text-info-fg hover:underline cursor-pointer"
+                          onClick={() => {
+                            selectTask(null)
+                            useUiShellStore.getState().openChatMessage(task.projectId, attempt.delegationMessageId!)
+                          }}
+                        >
+                          查看执行过程
+                        </button>
+                      )}
+                    </li>
+                  ))}
+              </ol>
+            </section>
+          )}
+
           {boardD5D && (
             <div className="flex items-center justify-between text-xs">
               <span role="status" className="text-warning-fg">

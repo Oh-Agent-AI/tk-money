@@ -174,6 +174,8 @@ const api: AdeRendererApi = {
     assembleContentPackage: (input: ContentPackageInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE, input),
     review: (input: ReviewTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_REVIEW, input),
+    submitCandidate: (input: import('../shared/contracts').SubmitTaskCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_SUBMIT_CANDIDATE, input),
     runExecutor: (taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_RUN_EXECUTOR, {
         taskId,

@@ -2,7 +2,7 @@
  * PEU-01：项目看板「群聊委派」只读投影（基于既有 manager_request_obligations / links / member_work_turns / team_messages）。
  *
  * 约定：
- * - 不写库，不新建表，保持 SCHEMA_VERSION = 62。
+ * - 不写库，不新建表，沿用当前 SCHEMA_VERSION。
  * - 无成员回合且无关联任务的纯问答不进入看板委派视图（留在聊天中）。
  * - 严格按 project_id 与 audienceReadableInTurn 过滤，不跨项目、不泄露受限消息。
  * - 问询重试链口径与 src/shared/chat/request-progress.ts 一致：仅依据已应用 delegate_member_work 的 retryOfTurnId
@@ -124,19 +124,32 @@ function loadLinkedTasks(
 ): BoardDelegationLinkedTaskView[] {
   const rows = store.db
     .prepare(
-      `SELECT DISTINCT t.id, t.title, t.status, t.assignee
+      `SELECT DISTINCT t.id, t.title, t.status, t.assignee, t.assignee_member_id,
+              t.target_artifact_id, t.review_feedback,
+              a.version_no AS target_version_no, a.output_label AS target_label, a.file_path AS target_path
          FROM manager_obligation_links l
          JOIN tasks t ON t.id = l.link_ref AND t.project_id = l.project_id
+         LEFT JOIN assets a ON a.id = t.target_artifact_id AND a.project_id = t.project_id
         WHERE l.project_id = ? AND l.obligation_id = ? AND l.link_kind = 'task'
         ORDER BY t.created_at ASC, t.rowid ASC`
     )
     .all(projectId, obligationId) as SqlRow[]
-  return rows.map((row) => ({
-    taskId: String(row.id),
-    title: String(row.title ?? ''),
-    status: String(row.status ?? 'todo'),
-    assignee: String(row.assignee ?? '未指派')
-  }))
+  return rows.map((row) => {
+    const filePath = row.target_path == null ? '' : String(row.target_path)
+    const basename = filePath ? filePath.split(/[/\\]/).pop() ?? filePath : ''
+    const label = (row.target_label == null ? '' : String(row.target_label).trim()) || basename || null
+    return {
+      taskId: String(row.id),
+      title: String(row.title ?? ''),
+      status: String(row.status ?? 'todo'),
+      assignee: String(row.assignee ?? '未指派'),
+      assigneeMemberId: row.assignee_member_id == null ? null : String(row.assignee_member_id),
+      targetArtifactId: row.target_artifact_id == null ? null : String(row.target_artifact_id),
+      targetArtifactVersionNo: row.target_version_no == null ? null : Number(row.target_version_no),
+      targetArtifactLabel: label,
+      reviewFeedback: row.review_feedback == null ? null : String(row.review_feedback).trim() || null
+    }
+  })
 }
 
 interface TurnRow extends SqlRow {
@@ -184,10 +197,20 @@ function loadTurnAttempts(
                  AND l.link_kind = 'member_turn'
                  AND l.link_ref = w.id
             )
+            OR (
+              w.task_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM manager_obligation_links lt
+                 WHERE lt.project_id = w.project_id
+                   AND lt.obligation_id = ?
+                   AND lt.link_kind = 'task'
+                   AND lt.link_ref = w.task_id
+              )
+            )
           )
         ORDER BY w.created_at ASC, w.rowid ASC`
     )
-    .all(projectId, obligationId, obligationId) as TurnRow[]
+    .all(projectId, obligationId, obligationId, obligationId) as TurnRow[]
 
   const seen = new Set<string>()
   const replyStmt = store.db.prepare(

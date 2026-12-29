@@ -569,6 +569,19 @@ export interface PromoteDelegationToTaskInput {
   draftFormat?: 'md' | 'txt'
 }
 
+export interface SubmitTaskCandidateInput {
+  projectId: string
+  taskId: string
+  assetId: string
+  actor?: string
+  summary?: string
+}
+
+export interface SubmitTaskCandidateResult {
+  task: Task
+  asset: Asset
+}
+
 export interface PromoteDelegationToTaskResult {
   task: Task
   asset: Asset | null

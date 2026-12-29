@@ -329,7 +329,9 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
         .object({
           taskId: z.string().min(1),
           decision: z.enum(['accept', 'rework']),
-          feedback: z.string()
+          feedback: z.string(),
+          candidateArtifactId: z.string().min(1).optional(),
+          candidateVersionNo: z.number().int().positive().optional()
         })
         .strict()
     })

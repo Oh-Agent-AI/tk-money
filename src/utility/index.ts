@@ -3,6 +3,7 @@ import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/ma
 import { listBoardDelegationOverview } from './db/board-delegations'
 import { saveMessageDraft } from './db/message-drafts'
 import { promoteDelegationToTask } from './db/lightweight-tasks'
+import { submitTaskCandidateForReview } from './db/task-review-submission'
 import { isMessageAudience } from '../shared/orchestrator-audience'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
@@ -1066,6 +1067,9 @@ export function createUtilityRuntime(options?: {
         if (issue) throw new Error(issue)
         return readContentPackage(asset)
       }
+
+      case IPC_CHANNELS.TASKS_SUBMIT_CANDIDATE:
+        return submitTaskCandidateForReview(store, unwrapSingle<import('../shared/contracts').SubmitTaskCandidateInput>(params))
 
       case IPC_CHANNELS.TASKS_REVIEW:
         return await applyReviewDecision(

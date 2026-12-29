@@ -128,6 +128,7 @@ import {
   ensureDeliveryFollowupObligation,
   ensureObligationForSourceMessage,
   findObligationForCeoEvent,
+  getObligationById,
   markObligationInProgress
 } from '../db/manager-obligations'
 import {
@@ -1333,6 +1334,64 @@ function assertDispatchableTask(store: AdeStore, projectId: string, envelope: Ma
   }
 }
 
+function isLightweightOriginTask(task: Task): boolean {
+  return task.originKind === 'lightweight_delegation' || task.originKind === 'chat_promotion'
+}
+
+function assertRecoveredTaskDispatchable(store: AdeStore, projectId: string, task: Task): void {
+  if (task.status !== 'todo') {
+    throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
+  }
+  if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
+    throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
+  }
+  if (!dependencySatisfied(store, task)) {
+    throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
+  }
+  if (!automaticRunAllowed(store, task)) {
+    throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
+  }
+}
+
+function resolveDelegateObligation(
+  store: AdeStore,
+  projectId: string,
+  sourceMessageId: string,
+  memberId: string,
+  task: Task | null
+) {
+  if (task?.obligationId) {
+    const existing = getObligationById(store, task.obligationId)
+    if (
+      existing &&
+      existing.projectId === projectId &&
+      existing.state !== 'satisfied' &&
+      existing.state !== 'closed'
+    ) {
+      return existing
+    }
+  }
+  if (task && isLightweightOriginTask(task)) {
+    const { target } = ensureDeliveryFollowupObligation(store, {
+      projectId,
+      sourceMessageId,
+      designatedMemberId: memberId,
+      initialState: 'in_progress'
+    })
+    if (!task.obligationId) {
+      store.db
+        .prepare('UPDATE tasks SET obligation_id = ? WHERE id = ? AND obligation_id IS NULL')
+        .run(target.id, task.id)
+    }
+    return target
+  }
+  return ensureObligationForSourceMessage(store, {
+    projectId,
+    sourceMessageId,
+    initialState: 'in_progress'
+  })
+}
+
 /**
  * delegate_member_work 的执行（规格 §5.4，全部在同事务内）：校验成员与引擎 → 校验来源消息 →
  * 任务型校验并设任务执行人 → 建成员回合 → 宿主渲染 @ 群消息 → 义务关联 → 回执。
@@ -1379,7 +1438,9 @@ function performDelegateMemberWork(
   if (taskId && (!task || task.projectId !== projectId)) {
     throw new Error(`任务不存在或不属于当前项目：${taskId}`)
   }
-  const explicit = task?.execution?.runtimeId ?? temporary
+  const explicit = task && isLightweightOriginTask(task)
+    ? temporary
+    : (task?.execution?.runtimeId ?? temporary)
   const runtimeGate = delegateRuntimeGate(store, projectId, member, explicit, Boolean(temporary))
   if (!runtimeGate.ok) {
     const authorized = getCostAuthorization(store, projectId).allowedRuntimeIds
@@ -1444,7 +1505,6 @@ function performDelegateMemberWork(
     const baseExecution = genericDocumentExecution([], draft.acceptanceCriteria)
     const execution = {
       ...baseExecution,
-      runtimeId: runtimeGate.runtimeId as NonNullable<Task['execution']>['runtimeId'],
       expectedOutputs: draft.expectedOutputs.map((out) => ({
         key: out.key,
         kind: out.kind,
@@ -1679,23 +1739,60 @@ function performDelegateMemberWork(
         wakeWorkflow: false
       }
     }
-    assertDispatchableTask(store, projectId, envelope, { ...task, assigneeMemberId: member.id })
+    if (task.status === 'failed') {
+      assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+      if (task.taskType === 'publish') {
+        throw new Error('发布任务必须走发布门禁，Manager 不得自动重试或改派发布任务')
+      }
+      assertTaskControlCommonPrecheck(store, projectId, task.id, '接续委派')
+      if (
+        (!task.assigneeMemberId || task.assigneeMemberId === member.id) &&
+        (!options.policy.autoRecoverFailedTasks || !getManagerSettings(store, projectId).policy.autoRecoverFailedTasks)
+      ) {
+        return {
+          receipt: recordTeamActionBlockedAudit(
+            options,
+            envelope,
+            'approval_required',
+            'TASK_RETRY_NOT_AUTHORIZED',
+            '未授权 Manager 自动恢复失败任务（autoRecoverFailedTasks 关闭），请由 CEO 处理',
+            { taskId, memberId: member.id }
+          ),
+          wakeWorkflow: false
+        }
+      }
+    } else {
+      assertDispatchableTask(store, projectId, envelope, { ...task, assigneeMemberId: member.id })
+    }
   }
 
   // ---- 以下开始写库（在同一事务内，任何一步失败整体回滚）----
   const team = ensureDefaultTeam(store, projectId)
-  const obligation = ensureObligationForSourceMessage(store, {
+  let activeTask = task
+  if (activeTask && taskId && activeTask.status === 'failed') {
+    activeTask = store.transitionTask({
+      taskId: activeTask.id,
+      toStatus: 'todo',
+      actor: 'manager',
+      reason: `Manager 委派「${member.displayName}」接续失败任务：${envelope.reason}`
+    })
+    options.resetTaskFailures?.(activeTask.id)
+    assertRecoveredTaskDispatchable(store, projectId, { ...activeTask, assigneeMemberId: member.id })
+  }
+  const obligation = resolveDelegateObligation(
+    store,
     projectId,
-    sourceMessageId: source.sourceMessageId,
-    initialState: 'in_progress'
-  })
-  if (task && taskId) {
+    source.sourceMessageId,
+    member.id,
+    activeTask
+  )
+  if (activeTask && taskId) {
     // 执行器按 tasks.assignee_member_id 解析成员（resolveTaskAgentMember）；已归属该成员时不重复写归属
-    if (task.assigneeMemberId && task.assigneeMemberId !== member.id) {
+    if (activeTask.assigneeMemberId && activeTask.assigneeMemberId !== member.id) {
       registerTaskReassignment(store, projectId, envelope, {
         taskId, toMemberId: member.id, reason: envelope.reason
       })
-    } else if (!task.assigneeMemberId) {
+    } else if (!activeTask.assigneeMemberId) {
       assignTeamMemberTask(store, { projectId, taskId, memberId: member.id, actor: 'manager' })
     }
   }
@@ -1928,6 +2025,16 @@ function registerTaskReassignment(
         toMemberId: payload.toMemberId,
         statusAtRegistration: precheck.task.status
       })
+    })
+    const fromName = fromMemberId ? (getTeamMemberRow(store, projectId, fromMemberId)?.displayName ?? null) : null
+    const fromClause = fromName ? `由「${fromName}」` : ''
+    recordTeamSystemEvent(store, {
+      projectId,
+      taskId: precheck.task.id,
+      sourceKind: 'task_reassigned',
+      sourceId: `manager_reassign:${envelope.actionId}`,
+      revision: 1,
+      body: `项目管家将任务「${precheck.task.title}」${fromClause}改派给「${precheck.toMemberName}」接手：${payload.reason}`
     })
     return { fromMemberId, toMemberName: precheck.toMemberName, statusAtRegistration: precheck.task.status }
   })
@@ -2425,7 +2532,10 @@ function performManagerAction(
         decision,
         feedback: action.payload.feedback,
         actor: 'manager',
-        candidateArtifactId: task.targetArtifactId
+        candidateArtifactId: action.payload.candidateArtifactId ?? task.targetArtifactId,
+        ...(action.payload.candidateVersionNo !== undefined
+          ? { candidateVersionNo: action.payload.candidateVersionNo }
+          : {})
       })
       return decision === 'approve'
         ? applied(`已验收任务「${task.title}」`, true)

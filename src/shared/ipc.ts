@@ -233,6 +233,7 @@ export const IPC_CHANNELS = {
   TASKS_UPDATE_STATUS: 'ade:tasks:updateStatus',
   TASKS_TRANSITION: 'ade:tasks:transition',
   TASKS_REVIEW: 'ade:tasks:review',
+  TASKS_SUBMIT_CANDIDATE: 'ade:tasks:submitCandidate',
   TASKS_ASSEMBLE_CONTENT_PACKAGE: 'ade:tasks:assembleContentPackage',
   TASKS_READ_CONTENT_PACKAGE: 'ade:tasks:readContentPackage',
   TASKS_RUN_EXECUTOR: 'ade:tasks:runExecutor',
@@ -560,6 +561,7 @@ export interface AdeRendererApi {
     updateStatus(taskId: string, status: TaskStatus, summary?: string): Promise<Task>
     transition(input: TransitionTaskInput): Promise<Task>
     review(input: ReviewTaskInput): Promise<ReviewTaskResult>
+    submitCandidate(input: import('./contracts').SubmitTaskCandidateInput): Promise<import('./contracts').SubmitTaskCandidateResult>
     assembleContentPackage(input: ContentPackageInput): Promise<Asset>
     readContentPackage(assetId: string): Promise<ContentPackageManifest>
     /** 普通任务返回 {task, run}；工作流任务走启动路径，登记后立即返回（05D D2）。 */

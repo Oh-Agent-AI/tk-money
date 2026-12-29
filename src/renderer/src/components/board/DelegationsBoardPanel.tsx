@@ -95,6 +95,7 @@ export function DelegationsBoardPanel() {
     text: string
     assetId?: string
     taskId?: string
+    submitCandidate?: { taskId: string; assetId: string }
   } | null>(null)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const openAssetInLibrary = useUiShellStore((s) => s.openAssetInLibrary)
@@ -152,20 +153,30 @@ export function DelegationsBoardPanel() {
     setBusyKey(key)
     setActionNotice(null)
     try {
+      const linkedTaskId = attempt.taskId ?? group.linkedTasks[0]?.taskId ?? null
+      const linkedTask = group.linkedTasks.find((task) => task.taskId === linkedTaskId) ?? group.linkedTasks[0]
       const result = await api({
         projectId: selectedProjectId,
         messageId: attempt.replyMessageId,
-        taskId: attempt.taskId ?? group.linkedTasks[0]?.taskId ?? null,
+        taskId: linkedTaskId,
         title: `${group.sourceExcerpt.slice(0, 40)} · 回复草稿`,
         format: 'md'
       })
       await useAdeStore.getState().loadProjectData(selectedProjectId)
+      const canSubmit =
+        Boolean(linkedTaskId) &&
+        Boolean(linkedTask) &&
+        ['todo', 'needs_you', 'failed', 'review'].includes(linkedTask!.status)
       setActionNotice({
         tone: 'ok',
         text: result.deduplicated
           ? `草稿已存在（未重复创建，v${result.asset.versionNo}）`
           : `已保存为草稿 v${result.asset.versionNo}（未改变任务状态或验收绑定）`,
-        assetId: result.asset.id
+        assetId: result.asset.id,
+        taskId: linkedTaskId ?? undefined,
+        ...(canSubmit && linkedTaskId
+          ? { submitCandidate: { taskId: linkedTaskId, assetId: result.asset.id } }
+          : {})
       })
     } catch (err) {
       setActionNotice({
@@ -424,6 +435,46 @@ export function DelegationsBoardPanel() {
                   打开任务卡
                 </button>
               )}
+              {actionNotice.submitCandidate && selectedProjectId && (
+                <button
+                  type="button"
+                  data-testid="delegation-submit-saved-draft"
+                  disabled={busyKey === 'submit-draft'}
+                  onClick={() => {
+                    const submit = actionNotice.submitCandidate
+                    if (!submit) return
+                    const api = window.ade?.tasks?.submitCandidate
+                    if (!api) return
+                    setBusyKey('submit-draft')
+                    void api({
+                      projectId: selectedProjectId,
+                      taskId: submit.taskId,
+                      assetId: submit.assetId,
+                      actor: 'user'
+                    })
+                      .then(async (result) => {
+                        await useAdeStore.getState().loadProjectData(selectedProjectId)
+                        await refresh()
+                        setActionNotice({
+                          tone: 'ok',
+                          text: `已将草稿 v${result.asset.versionNo} 提交至待验收`,
+                          assetId: result.asset.id,
+                          taskId: result.task.id
+                        })
+                      })
+                      .catch((err: unknown) => {
+                        setActionNotice({
+                          tone: 'error',
+                          text: err instanceof Error ? err.message : String(err)
+                        })
+                      })
+                      .finally(() => setBusyKey(null))
+                  }}
+                  className="underline cursor-pointer disabled:opacity-50"
+                >
+                  提交该草稿验收
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setActionNotice(null)}
@@ -537,14 +588,37 @@ export function DelegationsBoardPanel() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-[11px] text-fg-muted">关联任务：</span>
                       {group.linkedTasks.map((task) => (
-                        <button
-                          key={task.taskId}
-                          type="button"
-                          onClick={() => openTaskOnBoard(task.taskId)}
-                          className="px-2 py-0.5 rounded-md bg-info-surface border border-info-fg/30 text-[11px] text-info-fg hover:underline cursor-pointer"
-                        >
-                          {task.title} · {task.status}
-                        </button>
+                        <div key={task.taskId} className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => openTaskOnBoard(task.taskId)}
+                            className="px-2 py-0.5 rounded-md bg-info-surface border border-info-fg/30 text-[11px] text-info-fg hover:underline cursor-pointer"
+                          >
+                            {task.title} · {task.status}
+                            {task.targetArtifactVersionNo != null ? ` · v${task.targetArtifactVersionNo}` : ''}
+                          </button>
+                          {task.targetArtifactId && selectedProjectId && (
+                            <button
+                              type="button"
+                              onClick={() => openAssetInLibrary(selectedProjectId, task.targetArtifactId!)}
+                              className="px-2 py-0.5 rounded-md bg-surface border border-border text-[11px] text-fg-subtle hover:underline cursor-pointer"
+                            >
+                              查看交付物
+                            </button>
+                          )}
+                          {task.status === 'review' && (
+                            <button
+                              type="button"
+                              onClick={() => openTaskOnBoard(task.taskId)}
+                              className="px-2 py-0.5 rounded-md bg-primary text-primary-fg text-[11px] cursor-pointer"
+                            >
+                              去验收
+                            </button>
+                          )}
+                          {task.reviewFeedback && (
+                            <span className="text-[11px] text-warning-fg">退回意见：{task.reviewFeedback}</span>
+                          )}
+                        </div>
                       ))}
                     </div>
                   )}
