@@ -9,6 +9,7 @@ import {
   Film,
   History,
   Loader2,
+  MessageSquare,
   Users,
   X
 } from 'lucide-react'
@@ -19,6 +20,7 @@ import { WORKFLOW_KIT_EXECUTOR_ID } from '@shared/execution-contract'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { useBoardDelegations } from '@renderer/components/board/useBoardDelegations'
 import { QuickActions } from '@renderer/components/task-card/QuickActions'
 import { WorkflowRunPanel } from '@renderer/components/task-card/WorkflowRunPanel'
 import { ArtifactCard, ArtifactEmptyState } from '@renderer/components/task-card/ArtifactCard'
@@ -137,6 +139,17 @@ export function TaskDetailDrawer() {
   const candidateCheckByTaskId = useTaskCandidateChecks(Boolean(task), summaryTasks, assets)
   const quality = selectedTaskId ? candidateCheckByTaskId[selectedTaskId]?.quality : undefined
   const { context: workContext, planHistory, stale, refresh } = useTaskWorkContext(boardD5D, task, null)
+  const { data: delegationOverview } = useBoardDelegations(task?.projectId ?? null)
+  const originDelegationGroup = useMemo(() => {
+    if (!task || !delegationOverview) return null
+    return (
+      delegationOverview.groups.find(
+        (group) =>
+          group.linkedTasks.some((linked) => linked.taskId === task.id) ||
+          group.attemptChains.some((chain) => chain.some((attempt) => attempt.taskId === task.id))
+      ) ?? null
+    )
+  }, [delegationOverview, task])
 
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [bannerFeedback, setBannerFeedback] = useState<InlineFeedback | null>(null)
@@ -346,6 +359,22 @@ export function TaskDetailDrawer() {
               )}
               <span className="text-fg-muted font-mono text-[10px]">{task.id}</span>
               <span className="text-fg-muted font-mono text-[10px]">更新于 {formatDateTime(task.updatedAt)}</span>
+              {originDelegationGroup && (
+                <button
+                  type="button"
+                  data-testid="task-drawer-open-source-chat"
+                  onClick={() => {
+                    selectTask(null)
+                    useUiShellStore
+                      .getState()
+                      .openChatMessage(task.projectId, originDelegationGroup.sourceMessageId)
+                  }}
+                  className="inline-flex items-center gap-1 text-[10px] text-info-fg hover:underline cursor-pointer"
+                >
+                  <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                  查看来源对话
+                </button>
+              )}
             </div>
           </div>
 

@@ -1,5 +1,7 @@
 import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
+import { listBoardDelegationOverview } from './db/board-delegations'
+import { isMessageAudience } from '../shared/orchestrator-audience'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
 import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver, setMemberTurnFinishedWake } from './db/member-work-turns'
@@ -1234,6 +1236,20 @@ export function createUtilityRuntime(options?: {
           ...(includeWelcome ? { items: [welcome, ...page.items] } : {}),
           welcome
         }
+      }
+
+      case IPC_CHANNELS.TEAM_DELEGATION_OVERVIEW: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const includeClosed = rec.includeClosed === true
+        const limit = typeof rec.limit === 'number' ? rec.limit : undefined
+        const maxAudience = isMessageAudience(rec.maxAudience) ? rec.maxAudience : undefined
+        return listBoardDelegationOverview(store, {
+          projectId,
+          includeClosed,
+          limit,
+          maxAudience
+        })
       }
 
       case IPC_CHANNELS.TEAM_SEND: {

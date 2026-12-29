@@ -87,4 +87,32 @@ describe('useUiShellStore', () => {
     expect(useUiShellStore.getState().mainView).toBe('project-team')
     expect(useUiShellStore.getState().projectBoardTab).toBe('board')
   })
+
+  it('supports delegations tab and bidirectional chat/asset focus actions', () => {
+    useUiShellStore.getState().openProjectBoard('delegations')
+    expect(useUiShellStore.getState().mainView).toBe('project-board')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('delegations')
+
+    useUiShellStore.getState().openChatMessage('proj-1', 'tmsg-123')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    expect(useUiShellStore.getState().chatFocusMessage).toMatchObject({
+      projectId: 'proj-1',
+      messageId: 'tmsg-123'
+    })
+    useUiShellStore.getState().clearChatFocusMessage()
+    expect(useUiShellStore.getState().chatFocusMessage).toBeNull()
+
+    useUiShellStore.getState().openAssetInLibrary('proj-1', 'ast-456')
+    expect(useUiShellStore.getState().mainView).toBe('asset-library')
+    expect(useUiShellStore.getState().assetLibraryProjectFilter).toBe('proj-1')
+    expect(useUiShellStore.getState().assetFocus).toMatchObject({
+      projectId: 'proj-1',
+      assetId: 'ast-456'
+    })
+
+    useUiShellStore.getState().resetForTests()
+    expect(useUiShellStore.getState().chatFocusMessage).toBeNull()
+    expect(useUiShellStore.getState().assetFocus).toBeNull()
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
+  })
 })

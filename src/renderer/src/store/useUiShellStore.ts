@@ -11,8 +11,20 @@ export type MainWorkspaceView =
   | 'project-team'
   | 'agent-session'
 
-/** 项目看板内的任务、目标、工单、收件箱与项目设置页签。 */
-export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'inbox' | 'settings'
+/** 项目看板内的任务、群聊委派、目标、工单、收件箱与项目设置页签。 */
+export type ProjectBoardTab = 'board' | 'delegations' | 'okr' | 'work-orders' | 'inbox' | 'settings'
+
+export interface ChatFocusMessageTarget {
+  projectId: string
+  messageId: string
+  nonce: number
+}
+
+export interface AssetFocusTarget {
+  projectId: string
+  assetId: string
+  nonce: number
+}
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint' | 'group'
 
@@ -154,6 +166,8 @@ export interface UiShellState {
   shellMenuOpen: boolean
   assetLibraryProjectFilter: string
   memberChat: MemberChatTarget | null
+  chatFocusMessage: ChatFocusMessageTarget | null
+  assetFocus: AssetFocusTarget | null
   projectBoardTab: ProjectBoardTab
   boardStages: boolean
   boardCollaboration: boolean
@@ -191,6 +205,10 @@ export interface UiShellState {
   setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
   openMemberChat: (target: MemberChatTarget) => void
+  openChatMessage: (projectId: string, messageId: string) => void
+  clearChatFocusMessage: () => void
+  openAssetInLibrary: (projectId: string, assetId: string) => void
+  clearAssetFocus: () => void
   closeMemberFollowUp: () => void
   clearMemberChat: () => void
   setBoardStages: (enabled: boolean) => void
@@ -233,6 +251,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
     memberChat: null,
+    chatFocusMessage: null,
+    assetFocus: null,
     projectBoardTab: 'board',
     boardStages: initialPrefs.boardStages,
     boardCollaboration: initialPrefs.boardCollaboration,
@@ -436,6 +456,33 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
       })
     },
 
+    openChatMessage: (projectId, messageId) => {
+      if (!projectId || !messageId) return
+      set({
+        mainView: 'project-team',
+        memberChat: null,
+        needsYouOpen: false,
+        rightPanelExpanded: false,
+        chatFocusMessage: { projectId, messageId, nonce: Date.now() }
+      })
+    },
+
+    clearChatFocusMessage: () => set({ chatFocusMessage: null }),
+
+    openAssetInLibrary: (projectId, assetId) => {
+      if (!projectId || !assetId) return
+      set({
+        assetLibraryProjectFilter: projectId,
+        mainView: 'asset-library',
+        memberChat: null,
+        needsYouOpen: false,
+        rightPanelExpanded: false,
+        assetFocus: { projectId, assetId, nonce: Date.now() }
+      })
+    },
+
+    clearAssetFocus: () => set({ assetFocus: null }),
+
     closeMemberFollowUp: () =>
       set({
         mainView: 'project-team',
@@ -480,6 +527,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
         memberChat: null,
+        chatFocusMessage: null,
+        assetFocus: null,
         projectBoardTab: 'board',
         boardStages: false,
         boardCollaboration: false,

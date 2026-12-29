@@ -252,6 +252,7 @@ export const IPC_CHANNELS = {
   // D5-D DE-Base / D5-E E1：统一项目群与任务评论入口
   TEAM_MEMBERS: 'ade:team:members',
   TEAM_LIST: 'ade:team:list',
+  TEAM_DELEGATION_OVERVIEW: 'ade:team:delegationOverview',
   TEAM_SEND: 'ade:team:send',
   TEAM_QUEUE_LIST: 'ade:team:queue:list',
   TEAM_QUEUE_CANCEL: 'ade:team:queue:cancel',
@@ -606,6 +607,9 @@ export interface AdeRendererApi {
       latest?: boolean
       limit?: number
     }): Promise<TeamPage>
+    delegationOverview(
+      input: import('./team-contracts').BoardDelegationOverviewInput
+    ): Promise<import('./team-contracts').BoardDelegationOverviewResult>
     send(input: TeamSend): Promise<import('./team-contracts').TeamSendResponse>
     /** 项目群用户输入队列（宿主权威，不持久化） */
     listQueuedInputs(projectId: string): Promise<import('./chat/input-queue').InputQueueView>

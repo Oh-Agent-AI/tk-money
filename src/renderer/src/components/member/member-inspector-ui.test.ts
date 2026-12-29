@@ -317,6 +317,7 @@ describe('U16 · 项目群保持独立 mainView=project-team，不嵌回看板�
   it('PROJECT_BOARD_TABS 不含工作群；项目群独立渲染且无看板页签栏；左栏入口进 project-team', () => {
     expect(PROJECT_BOARD_TABS.map((t) => t.id)).toEqual([
       'board',
+      'delegations',
       'okr',
       'work-orders',
       'inbox',

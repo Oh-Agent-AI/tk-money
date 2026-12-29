@@ -165,6 +165,16 @@ export function GlobalAssetLibrary() {
   const projectFilter = useUiShellStore((s) => s.assetLibraryProjectFilter)
   const setProjectFilter = useUiShellStore((s) => s.setAssetLibraryProjectFilter)
   const openRightPanel = useUiShellStore((s) => s.openRightPanel)
+  const assetFocus = useUiShellStore((s) => s.assetFocus)
+  const openProjectBoard = useUiShellStore((s) => s.openProjectBoard)
+
+  useEffect(() => {
+    if (!assetFocus) return
+    const el = document.querySelector(`[data-asset-id="${assetFocus.assetId}"]`)
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  }, [assetFocus, byProjectId, liveAssets])
 
   const [category, setCategory] = useState<LibraryCategory>('all')
   const [searchQuery, setSearchQuery] = useState('')
@@ -801,10 +811,17 @@ export function GlobalAssetLibrary() {
                 asset.verificationStatus === 'unplayable' ||
                 isMediaBroken
 
+              const isFocused = assetFocus?.assetId === asset.id
+
               return (
                 <article
                   key={entry.key}
-                  className="rounded-xl border border-border bg-card overflow-hidden flex flex-col hover:border-border-hover transition-colors"
+                  data-asset-id={asset.id}
+                  className={`rounded-xl border bg-card overflow-hidden flex flex-col transition-colors ${
+                    isFocused
+                      ? 'border-primary ring-2 ring-primary/40'
+                      : 'border-border hover:border-border-hover'
+                  }`}
                 >
                   {/* Media Preview */}
                   <div className="h-36 bg-surface border-b border-border relative flex items-center justify-center overflow-hidden">
@@ -911,23 +928,45 @@ export function GlobalAssetLibrary() {
                       </div>
                     </div>
 
-                    <div className="pt-2 border-t border-border flex items-center justify-between gap-2">
+                    <div className="pt-2 border-t border-border flex items-center justify-between gap-2 flex-wrap">
                       <span
-                        className="text-[10px] text-fg-muted font-mono truncate"
+                        className="text-[10px] text-fg-muted font-mono truncate flex-1 min-w-0"
                         title={asset.filePath}
                       >
                         {asset.filePath}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => handleRevealPath(asset.filePath)}
-                        title="在文件夹中显示"
-                        aria-label={`在文件夹中显示 ${fileName}`}
-                        className="px-2 py-1 rounded-md bg-surface hover:bg-surface-hover border border-border text-[11px] text-foreground inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
-                      >
-                        <FolderOpen className="w-3 h-3" aria-hidden="true" />
-                        打开目录
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {asset.taskId && (
+                          <button
+                            type="button"
+                            data-testid={`asset-open-task-${asset.id}`}
+                            onClick={() => {
+                              const open = () => {
+                                openProjectBoard('board')
+                                useAdeStore.getState().selectTask(asset.taskId!)
+                              }
+                              if (selectedProjectId === project.id) {
+                                open()
+                              } else {
+                                void selectProject(project.id).then(open)
+                              }
+                            }}
+                            className="px-2 py-1 rounded-md bg-surface hover:bg-surface-hover border border-border text-[11px] text-info-fg inline-flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            查看关联任务
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRevealPath(asset.filePath)}
+                          title="在文件夹中显示"
+                          aria-label={`在文件夹中显示 ${fileName}`}
+                          className="px-2 py-1 rounded-md bg-surface hover:bg-surface-hover border border-border text-[11px] text-foreground inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                        >
+                          <FolderOpen className="w-3 h-3" aria-hidden="true" />
+                          打开目录
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </article>

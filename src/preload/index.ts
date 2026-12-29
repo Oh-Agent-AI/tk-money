@@ -216,6 +216,9 @@ const api: AdeRendererApi = {
       latest?: boolean
       limit?: number
     }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
+    delegationOverview: (
+      input: import('../shared/team-contracts').BoardDelegationOverviewInput
+    ) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELEGATION_OVERVIEW, input),
     send: (input: TeamSend) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_SEND, input),
     listQueuedInputs: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_QUEUE_LIST, { projectId }),

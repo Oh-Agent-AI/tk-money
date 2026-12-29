@@ -11,6 +11,7 @@ import {
 } from '@renderer/components/okr/okr-helpers'
 import { PROJECT_BOARD_TABS } from '@renderer/lib/workspace-views'
 import { BoardView } from './BoardView'
+import { DelegationsBoardPanel } from './DelegationsBoardPanel'
 import { OkrPanel } from '../okr/OkrPanel'
 import { ProjectSettingsPanel } from '../settings/ProjectSettingsPanel'
 import { WorkOrdersPanel } from '../work-orders/WorkOrdersPanel'
@@ -141,6 +142,8 @@ export function ProjectBoardView() {
       <div className="flex-1 min-h-0 flex flex-col">
         {tab === 'board' ? (
           <BoardView />
+        ) : tab === 'delegations' ? (
+          <DelegationsBoardPanel />
         ) : tab === 'okr' ? (
           <OkrPanel />
         ) : tab === 'work-orders' ? (

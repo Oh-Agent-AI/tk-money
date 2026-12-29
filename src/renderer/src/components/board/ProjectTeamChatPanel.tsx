@@ -171,6 +171,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const [composerExtrasOpen, setComposerExtrasOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
   const [hashMessageId, setHashMessageId] = useState<string | null>(readHashMessageId)
+  const chatFocusMessage = useUiShellStore((s) => s.chatFocusMessage)
+  const effectiveDeepLinkMessageId =
+    chatFocusMessage && chatFocusMessage.projectId === projectId
+      ? chatFocusMessage.messageId
+      : hashMessageId
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
   const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
@@ -219,6 +224,12 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
+
+  useEffect(() => {
+    if (chatFocusMessage && chatFocusMessage.projectId === projectId) {
+      setMessageFilter('all')
+    }
+  }, [chatFocusMessage, projectId])
 
   useEffect(() => {
     receiptsGenRef.current += 1
@@ -931,7 +942,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           projectId,
           messages: visibleMessages,
           groupWorkRounds: true,
-          deepLinkMessageId: hashMessageId,
+          deepLinkMessageId: effectiveDeepLinkMessageId,
           linkedBotMessages,
           linkedHandoffs: transcript.page.linkedHandoffs,
           pendingToken,

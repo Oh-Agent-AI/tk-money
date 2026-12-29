@@ -23,11 +23,14 @@ import { useCollaborationSummaries } from './useCollaborationSummaries'
 import { useTaskStopSummaries } from './useTaskStopSummaries'
 import { useTaskCandidateChecks } from './useTaskCandidateChecks'
 import { useTaskBoardSummaries } from './useTaskBoardSummaries'
+import { useBoardDelegations } from './useBoardDelegations'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
 export function BoardView() {
+  const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const tasks = useAdeStore((s) => s.tasks)
+  const { data: delegationOverview } = useBoardDelegations(selectedProjectId)
   const accounts = useAdeStore((s) => s.accounts)
   const skus = useAdeStore((s) => s.skus)
   const assets = useAdeStore((s) => s.assets)
@@ -291,14 +294,32 @@ export function BoardView() {
               <p className="text-xs text-fg-subtle leading-relaxed">
                 {EMPTY_PROJECT_TEXT}
               </p>
-              <button
-                type="button"
-                onClick={() => setCenterView('chat')}
-                className="px-3.5 py-2 rounded-lg bg-primary hover:opacity-90 text-primary-fg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-opacity"
-              >
-                <MessageSquare className="w-3.5 h-3.5" />
-                去对话
-              </button>
+              {delegationOverview && delegationOverview.totalGroups > 0 && (
+                <p className="text-[11px] text-fg-muted leading-relaxed">
+                  当前项目有 {delegationOverview.totalGroups} 条群聊委派记录（问询不计入任务完成数）。
+                </p>
+              )}
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                {delegationOverview && delegationOverview.totalGroups > 0 && (
+                  <button
+                    type="button"
+                    data-testid="board-empty-open-delegations"
+                    onClick={() => useUiShellStore.getState().openProjectBoard('delegations')}
+                    className="px-3.5 py-2 rounded-lg bg-surface hover:bg-hover border border-border text-foreground text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 text-info-fg" />
+                    查看群聊委派（{delegationOverview.totalGroups}）
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCenterView('chat')}
+                  className="px-3.5 py-2 rounded-lg bg-primary hover:opacity-90 text-primary-fg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-opacity"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  去对话
+                </button>
+              </div>
             </div>
           </div>
         ) : (
