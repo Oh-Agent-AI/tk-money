@@ -2,17 +2,17 @@
   "lockVersion": 1,
   "protocolVersion": "agent-interaction/v1",
   "implementation": "agent-interaction-ts",
-  "version": "0.7.2",
-  "coreVersion": "0.7.2",
-  "adapterVersion": "0.7.2",
+  "version": "0.7.5",
+  "coreVersion": "0.7.5",
+  "adapterVersion": "0.7.5",
   "repository": "https://github.com/Oh-Agent-AI/agent-interaction-engine",
-  "sourceCommit": "9d51a1a922deaa685cef71a3bc2c35293885d160",
-  "entryFile": "agent-interaction-ts-0.7.2.cjs",
+  "sourceCommit": "1761afaadd3bf432e1382f6bd84a1bf264398b1e",
+  "entryFile": "agent-interaction-ts-0.7.5.cjs",
   "schemaFile": "protocol-v1.schema.json",
   "artifacts": {
-    "agent-interaction-ts-0.7.2.cjs": {
-      "sha256": "310316b51de8f0236519174e941eb1d33eb336e63c1d166bf037c7b4e3bf1cd4",
-      "sizeBytes": 1137919,
+    "agent-interaction-ts-0.7.5.cjs": {
+      "sha256": "acc0ce18cda8a1f9505ba8341b27e2869cf6df798d6b2e4c781aad9a2b85191d",
+      "sizeBytes": 886103,
       "mode": "0755"
     },
     "protocol-v1.schema.json": {
