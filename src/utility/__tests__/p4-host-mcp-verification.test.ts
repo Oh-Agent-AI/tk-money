@@ -140,6 +140,7 @@ rl.on('line', (line) => {
     const service = new AgentSessionService(store, {
       dataDir: dir,
       mcpEnabled: true,
+      agentInteraction: { runtimeBackends: { cli_agy: 'legacy' } },
       createSession: (options) =>
         new DshAcpSession({
           ...options,

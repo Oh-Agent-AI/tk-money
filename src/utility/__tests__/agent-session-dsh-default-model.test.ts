@@ -93,6 +93,7 @@ function createService(store: AdeStore, dataDir: string, capture: string): Agent
   return new AgentSessionService(store, {
     dataDir,
     mcpEnabled: false, // 本夹具只提供模型与会话协议，不提供 MCP 客户端
+    agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' } },
     createSession: (options) => new DshAcpSession({ ...options, commandOverride: fakeDsh(capture) })
   })
 }

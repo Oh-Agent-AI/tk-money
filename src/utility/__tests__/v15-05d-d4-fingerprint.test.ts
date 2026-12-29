@@ -165,6 +165,7 @@ describe('G15 · Team 工具名单进入会话适配器指纹', () => {
       const teamNames = TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
       expect(teamNames).toHaveLength(5)
       const withTeam = sessionAdapterConfigDigest({
+        backend: 'agent-interaction-ts',
         mcpToolNames: [
           ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
           ...ADE_BOT_TOOL_NAMES,
@@ -172,6 +173,7 @@ describe('G15 · Team 工具名单进入会话适配器指纹', () => {
         ]
       })
       const reversedOrder = sessionAdapterConfigDigest({
+        backend: 'agent-interaction-ts',
         mcpToolNames: [
           ...teamNames,
           ...ADE_BOT_TOOL_NAMES,
@@ -191,6 +193,7 @@ describe('G15 · Team 工具名单进入会话适配器指纹', () => {
     try {
       const current = fx.service.sessionAdapterFingerprint('cli_codex')!
       const withoutOneTeamTool = sessionAdapterConfigDigest({
+        backend: 'agent-interaction-ts',
         mcpToolNames: [
           ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
           ...ADE_BOT_TOOL_NAMES,
