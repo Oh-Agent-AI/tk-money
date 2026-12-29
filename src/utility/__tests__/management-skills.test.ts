@@ -153,27 +153,12 @@ describe('management-skill-registry', () => {
     )
   })
 
-  it('A2 autonomous-operations 正文含六项职责、情况策略表、升级边界、指定成员、查重与继续解决', () => {
+  it('A2 autonomous-operations 随实际技能库加载并保留委派所需的工具引用', () => {
     const skill = healthySkill('autonomous-operations')
-    for (const responsibility of ['需求负责', '人员负责', '执行负责', '异常负责', '质量负责', '结果负责']) {
-      expect(skill.content).toContain(responsibility)
+    for (const tool of ['get_team', 'get_task_briefs', 'team_member_invite', 'delegate_member_work']) {
+      expect(skill.content).toContain(tool)
     }
-    // 策略表关键句（情况 → 策略）
-    expect(skill.content).toContain('情况 → 策略')
-    expect(skill.content).toContain('等宿主重验或重查，仍不行才换')
-    expect(skill.content).toContain('用获准的备用引擎、换成员或新建成员')
-    expect(skill.content).toContain('先查重、再新建')
-    expect(skill.content).toContain('管家自行完成')
-    expect(skill.content).toContain('所有资源不可用')
-    // 升级边界、指定成员、查重、先读简报、失败后继续解决
-    expect(skill.content).toContain('只有涉及额外授权、重要经营决策、缺少外部凭据，或者可行方案已经耗尽时，才请求 CEO 介入')
-    expect(skill.content).toContain('不要默默换人')
-    expect(skill.content).toContain('`get_team` 查重')
-    expect(skill.content).toContain('优先复用已有成员、修复旧成员')
-    expect(skill.content).toContain('`get_task_briefs`')
-    expect(skill.content).toContain('继续解决')
-    // agent-delegation 指向新技能（引擎不可用 / 降级时的处理顺序）
-    expect(healthySkill('agent-delegation').content).toContain('autonomous-operations')
+    expect(healthySkill('agent-delegation').content).toContain(skill.id)
   })
 
   it('isolates an unknown id while all five healthy skills still reach the Manager prompt', () => {

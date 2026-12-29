@@ -213,6 +213,7 @@ function delegateEnvelope(
     instruction?: string
     temporaryRuntimeId?: RuntimeInfo['id']
     retryOfTurnId?: string
+    independentInquiry?: boolean
     expectedResult?: string
     replyToConversation?: boolean
   }
@@ -231,6 +232,7 @@ function delegateEnvelope(
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
         temporaryRuntimeId: input.temporaryRuntimeId,
         retryOfTurnId: input.retryOfTurnId,
+        independentInquiry: input.independentInquiry,
         instruction: input.instruction ?? '写一条 30 秒口播文案',
         expectedResult: input.expectedResult ?? '一份可直接发布的文案',
         ...(input.replyToConversation !== undefined
@@ -950,7 +952,13 @@ describe('F 失败再入', () => {
     setMemberWorkDriver({ async dispatch(input) {
       return { turnRef: input.deliveryId, replyText: '替补完成文案' }
     } })
-    await tool.execute(delegateEnvelope(projectId, { sourceMessageId, memberId: replacement, actionId: 'unrelated' }))
+    const missing = await tool.execute(delegateEnvelope(projectId, { sourceMessageId, memberId: replacement, actionId: 'missing' }))
+    expect(missing.status).toBe('rejected')
+    expect(missing.data).toMatchObject({ retryCandidates: [turnId] })
+    const independent = await tool.execute(delegateEnvelope(projectId, {
+      sourceMessageId, memberId: replacement, actionId: 'unrelated', independentInquiry: true
+    }))
+    expect(independent.status).toBe('applied')
     expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
     const result = await tool.execute(delegateEnvelope(projectId, {
       actionId: 'replacement', sourceMessageId, memberId: replacement, retryOfTurnId: turnId

@@ -214,12 +214,16 @@ async function main() {
     const codexVerify = await callAde(page, async (a, ade) => ade.runtimes.verify(a.engineId, 'protocol'), { engineId: ENGINE_ID })
     logStep('protocol-verify', { engineId: ENGINE_ID, protocol: codexVerify?.protocol, status: codexVerify?.status ?? null })
 
+    if (!['verified', 'not_applicable'].includes(codexVerify?.protocol?.status)) {
+      throw new Error('S9 protocol verification failed before live probe')
+    }
     const codexLiveProbe = await callAde(page, async (a, ade) => ade.runtimes.runRealProbe(a.engineId), { engineId: ENGINE_ID })
     logStep('live-probe', {
       liveTest: codexLiveProbe?.liveTest,
       protocol: codexLiveProbe?.protocol,
       install: codexLiveProbe?.install
     })
+    if (codexLiveProbe?.liveTest?.status !== 'passed') throw new Error('S9 live probe failed')
     evidence.codexSetupAfterProbe = {
       liveTest: codexLiveProbe?.liveTest ?? null,
       protocol: codexLiveProbe?.protocol ?? null
@@ -587,6 +591,7 @@ async function main() {
     ]
     if (subTurn && reply) {
       const cards = page.getByTestId('delegation-progress')
+      await cards.first().waitFor({ state: 'visible', timeout: 10000 })
       evidence.progress = { count: await cards.count(), labels: await cards.allTextContents() }
       if (evidence.progress.count === 1) {
         await cards.first().scrollIntoViewIfNeeded()
@@ -594,7 +599,10 @@ async function main() {
         await cards.first().getByTestId('open-delegated-work').first().click({ timeout: 5000 })
         const history = page.getByTestId('member-work-history')
         await history.waitFor({ timeout: 10000 })
-        evidence.progress.replyVisible = (await history.innerText()).includes(reply.body.trim().slice(0, 20))
+        const result = history.getByTestId('member-work-result')
+        await result.waitFor({ state: 'visible', timeout: 10000 })
+        evidence.progress.turnId = await result.getAttribute('data-work-turn-id')
+        evidence.progress.replyVisible = (await result.innerText()).trim().startsWith(reply.body.trim().slice(0, 80))
         await shot(page, '09-member-work')
       }
     }
@@ -626,6 +634,12 @@ function replayAfterExit() {
   check.evidence = counts ? JSON.parse(counts[1]) : { exit: replay.status, error: replay.error?.message }
   saveEvidence()
   if (!check.pass) console.error(replay.stderr)
+  const progress = evidence.progress
+  if (progress?.count !== 1 || !progress.turnId || progress.turnId !== evidence.summaryData?.substituteTurn?.id ||
+      progress.replyVisible !== true) {
+    console.error('[s9] Expected one progress card opening the substitute turn and its visible result')
+    process.exitCode = 1
+  }
   if (evidence.nineChecks.some(c => !c.pass)) process.exitCode = 1
 }
 
