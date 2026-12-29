@@ -178,7 +178,7 @@ describe('buildRepairPrompt（spec 5.3）', () => {
     expect(prompt).toContain('你上一次的回复程序读不了')
     expect(prompt).toContain('- goalText：Required')
     expect(prompt).toContain('- actions.0.actionId：Expected string')
-    expect(prompt).toContain('只返回修正后的 JSON')
+    expect(prompt.slice(prompt.indexOf('【格式修复】'))).toMatch(/只返回[^。\n]*JSON 对象/)
   })
 
   it('最多列五条；附上一次回复时截到 12000 字符以内', () => {
@@ -203,12 +203,14 @@ describe('buildSessionRepairPrompt（会话上下文注入规格 §5.4）', () =
     { path: '', message: '顶层不合格' }
   ]
 
-  it('只给修复说明本身：不带原提示词，含不合格项与「只返回修正后的 JSON」', () => {
+  it('只给修复说明本身：不带原提示词，含不合格项并限制为单个 JSON 对象', () => {
     const prompt = buildSessionRepairPrompt(issues)
     expect(prompt.startsWith('【格式修复】你上一次的回复程序读不了：')).toBe(true)
     expect(prompt).toContain('- reply：Expected string, received number')
     expect(prompt).toContain('- (整体)：顶层不合格')
-    expect(prompt).toContain('。只返回修正后的 JSON，不要输出任何其他内容。')
+    expect(prompt).toMatch(/只返回[^。\n]*JSON 对象/)
+    expect(prompt).toContain('不要 Markdown')
+    expect(prompt).toContain('不要 JSON 之外')
     expect(prompt).not.toContain('【输出约定】')
   })
 
