@@ -7,6 +7,7 @@
  * finishMemberWorkTurn / latestBriefSummaries），不在测试里另造事实。
  * D3（既有管理上下文与只读工具用例仍通过）由验证命令覆盖，见证据文档。
  */
+import { createRuntimeProfileReader } from '../runtime/runtime-capability-profile'
 import { afterEach, describe, expect, it } from 'vitest'
 import { genericDocumentExecution } from '../../shared/execution'
 import { MANAGER_READ_TOOL_IDS } from '../../shared/manager-contracts'
@@ -313,6 +314,7 @@ describe('B 渲染', () => {
       responsibility: null,
       status: 'active',
       runtimeId: null,
+      modelOverride: null,
       openTasks: 0,
       openTurns: 0,
       latestBrief: null
@@ -402,6 +404,26 @@ describe('C get_team', () => {
     expect(data.truncated).toBe(ctx.team.members.truncated)
     expect(data.truncationNote).toBe(ctx.team.members.truncationNote)
     expect(data.truncated).toBe(false)
+  })
+
+  it('C1a get_team 与团队层暴露成员模型覆盖，可区分成员级模型不可用', () => {
+    const { store, projectId } = makeStore('C1a 模型覆盖项目')
+    const memberA = addAgentMember(store, projectId, '成员A', { runtimeId: 'cli_kimi' })
+    const memberB = addAgentMember(store, projectId, '成员B', { runtimeId: 'cli_kimi' })
+    store.db
+      .prepare('UPDATE team_member_runtime_prefs SET model_override = ? WHERE project_id = ? AND member_id = ?')
+      .run('gpt-nonexistent-tk-s9-test-999', projectId, memberA)
+    const ctx = buildManagementContext(store, projectId)
+    const rendered = renderManagementContextAsText(ctx)
+    expect(rendered).toContain('模型覆盖 gpt-nonexistent-tk-s9-test-999')
+    expect(ctx.team.members.items.find((member) => member.memberId === memberA)?.modelOverride)
+      .toBe('gpt-nonexistent-tk-s9-test-999')
+    expect(ctx.team.members.items.find((member) => member.memberId === memberB)?.modelOverride).toBeNull()
+    const result = executeManagementTool('get_team', { memberId: memberA }, { store, projectId })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const data = result.result as GetTeamMemberResult
+    expect(data.member.modelOverride).toBe('gpt-nonexistent-tk-s9-test-999')
   })
 
   it('C1b get_team 受与团队层同一份上限约束：超过默认上限时同样截断', () => {
@@ -572,4 +594,13 @@ describe('D 不变量', () => {
   it('D2 不升 schema：SCHEMA_VERSION 仍是 59，本包没有新迁移', () => {
     expect(SCHEMA_VERSION).toBe(62)
   })
+})
+
+it('shares one runtime profile inside a roster read and refreshes on the next read', () => {
+  const { store } = makeStore('读侧缓存')
+  const read = createRuntimeProfileReader(store)
+  const first = read('cli_codex')
+  expect(read('cli_codex')).toBe(first)
+  expect(read('cli_dsh')).not.toBe(first)
+  expect(createRuntimeProfileReader(store)('cli_codex')).not.toBe(first)
 })

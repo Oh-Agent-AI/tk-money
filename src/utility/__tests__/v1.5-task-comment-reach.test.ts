@@ -458,8 +458,9 @@ describe('E 任务卡评论不变量', () => {
       ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
       ...ADE_BOT_WORKFLOW_TOOL_NAMES
     ]
-    const withoutTeam = sessionAdapterConfigDigest({ mcpToolNames: hostNames })
+    const withoutTeam = sessionAdapterConfigDigest({ backend: 'agent-interaction-ts', mcpToolNames: hostNames })
     const withAllTeam = sessionAdapterConfigDigest({
+      backend: 'agent-interaction-ts',
       mcpToolNames: [...hostNames, ...TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)]
     })
     expect(fingerprint!.configDigest).toBe(withAllTeam)
@@ -467,6 +468,7 @@ describe('E 任务卡评论不变量', () => {
     for (const teamTool of TEAM_MCP_TOOL_DEFINITIONS) {
       expect(fingerprint).not.toBeNull()
       const partialTeam = sessionAdapterConfigDigest({
+        backend: 'agent-interaction-ts',
         mcpToolNames: [...hostNames, teamTool.name]
       })
       expect(fingerprint!.configDigest).not.toBe(partialTeam)

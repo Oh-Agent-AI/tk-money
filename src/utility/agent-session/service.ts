@@ -1,3 +1,4 @@
+import { computeModelListCacheContext } from '../runtime/model-list'
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { memberPauseBlockReason } from '../db/member-execution-pause-query'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
@@ -55,7 +56,15 @@ import {
   toProtocolMcpServersFromAcp,
   type AgentInteractionServiceBackendOptions
 } from '../agent-interaction/lazy-handle'
-import { ACP_LAUNCH_PROFILES } from '../runtime/dsh-acp-client'
+import {
+  buildAieZcodeRuntimeLaunch,
+  buildDefaultAieAcpLaunches,
+  type AieAcpLaunchSpec
+} from '../agent-interaction/acp-launch'
+import { supportsAieAcpUsageReporting } from '../agent-interaction/session-driver'
+import { loadAgentInteractionLock } from '../agent-interaction/process-manager'
+import { resolveSessionBackendChoice } from '../agent-interaction/backend-selector'
+import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { resolveCliCommand } from '../runtime/cli-detector'
 import {
   AGENT_SESSION_RUNTIMES,
@@ -99,7 +108,7 @@ import {
   normalizeManualSessionTitle
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
-import { classifyEngineFailure, ensureEngineFailureAttached, toEngineFailureSummary } from '../../shared/engine-failure'
+import { classifyEngineFailure, ensureEngineFailureAttached, readAttachedEngineFailure, toEngineFailureSummary, type EngineFailure } from '../../shared/engine-failure'
 import { appendEngineFailureLog, recordEngineFailureAudit, redactEngineFailureText, redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { recordRuntimeRealRunFailure } from '../runtime/real-run-registry'
 import { refreshRuntimeProtocolRecordAfterSuccessfulTurn } from '../runtime/protocol-refresh'
@@ -183,12 +192,11 @@ export interface AgentSessionServiceOptions {
   /** 测试注入（常驻驱动：ACP、Codex app-server 与 ZCode app-server 都从这里过） */
   createSession?: (options: SessionDriverOptions) => AgentSessionHandle
   /**
-   * cli_zcode（ZCode app-server 常驻会话）的宿主模型选择：写入 ZCode Personal Provider Config 的
-   * defaultModelSelection（ZCode 自己支持的环境变量机制，CLI 没有 --model 参数）。
-   * 不配置时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION（桌面版当前在用的账号模型）。
+   * cli_zcode（ZCode app-server 常驻会话）的宿主默认模型选择：写入 ZCode Personal Provider Config
+   * 的 defaultModelSelection 并经会话模型参数下发。不配置时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION。
    * 指纹含它：换模型即视为配置变化，验证记录按新指纹重新探测。
    */
-  cliResumeModelSelection?: ZcodeModelSelection
+  zcodeModelSelection?: ZcodeModelSelection
   /** 时间来源：合并落库与 status 时间戳用；测试可注入虚拟时钟 */
   now?: () => number
   /**
@@ -210,7 +218,7 @@ export interface AgentSessionServiceOptions {
    * 测试可注入替身，不必改动进程环境。
    */
   workflowTools?: () => boolean
-  /** T2-a：AIE sidecar 后端策略与进程参数；默认未配置时保持 'legacy' 驱动 */
+  /** T2-a：AIE sidecar 后端策略与进程参数；已迁移的 ACP 默认走 AIE，可按项目覆盖 */
   agentInteraction?: AgentInteractionServiceBackendOptions
 }
 
@@ -261,6 +269,8 @@ export interface MemberContextSessionResult {
   continuity: TeamContinuityRecord
   summaryRef: string | null
   summaryText: string | null
+  /** 打开成员会话被引擎拒绝时的结构化失败（kind/retryable/message），供投递层保留原分类 */
+  failure?: EngineFailure | null
 }
 
 export interface MemberRunInquiryResult {
@@ -447,8 +457,8 @@ function normalizeUsage(raw: Record<string, unknown>): AgentTurnUsage {
  * 会话服务：DB 会话记录 + 常驻驱动（或 resume 型适配器）+ 事件落库 + 权限审批。
  *
  * 职责边界：
- * - 进程与多轮由常驻驱动（dsh/mcode/agy 走 ACP，codex 走 app-server，见 driver-factory）
- *   或由 `ZCodeAppServerSession`（zcode app-server 常驻进程）负责，复用与空闲回收由 `DshSessionManager` 负责；
+ * - 进程与多轮由常驻驱动负责：dsh/mcode/agy/kimi 走 ACP，codex 与 zcode 走 AIE sidecar（见 driver-factory），
+ *   复用与空闲回收由 `DshSessionManager` 负责；
  * - 持久化与重放由 `AdeStore` 负责；
  * - 同一会话的发送在这里排队，thought/text 增量在这里合并后落库；
  * - IPC / UI 只订阅 `onEvent` / `onStatus` 并调用 `answerPermission`。
@@ -521,7 +531,9 @@ export class AgentSessionService {
    * 默认解锁后：未设置按打开，显式 0 关闭）；每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
    */
   private readonly workflowToolsRegistered: () => boolean
+  private readonly rejectedModels = new Map<string, { until: number; failure: EngineFailure }>()
   private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
+  private agentInteractionHostPromise: Promise<AgentInteractionRuntimeHost> | null = null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -1243,7 +1255,8 @@ export class AgentSessionService {
     const blocked = (
       reason: string,
       nextAction: string,
-      evidenceRefs: TeamContextEvidenceRef[] = []
+      evidenceRefs: TeamContextEvidenceRef[] = [],
+      failure: EngineFailure | null = null
     ): MemberContextSessionResult => {
       const ctx = getTeamContext(this.store, projectId, memberId, contextKey)
       const continuity = recordTeamContinuity(this.store, {
@@ -1257,8 +1270,10 @@ export class AgentSessionService {
         evidenceRefs,
         nextAction
       })
-      return { session: null, continuity, summaryRef: null, summaryText: null }
+      return { session: null, continuity, summaryRef: null, summaryText: null, ...(failure ? { failure } : {}) }
     }
+    const failureOf = (err: unknown): EngineFailure =>
+      readAttachedEngineFailure(err) ?? classifyEngineFailure({ runtime: runtimeId, error: err, source: 'member_session_open' })
 
     const project = this.store.getProject(projectId)
     if (!project) return blocked('PROJECT_NOT_FOUND', '确认项目存在后再打开成员会话')
@@ -1378,6 +1393,23 @@ export class AgentSessionService {
       : sessionRuntimeResolution.endpointId
     const surface = input.surface ?? 'panel'
 
+    // Only cache an actual rejection. A partial model catalog cannot veto a valid model.
+    // Run snapshots and live bindings must go through their normal ownership checks.
+    let modelKey: string | undefined
+    if (!run && !boundSessionSnapshot && resolvedModelOverride) {
+      const context = await computeModelListCacheContext(runtimeId, { dataDir: this.options.dataDir }).catch(() => null)
+      if (context) {
+        modelKey = JSON.stringify([projectId, memberId, context.cacheKey, resolvedEndpointId, resolvedModelOverride,
+          input.configurationFingerprint, input.workDir ?? project.projectDir, this.resolveSessionBackendForRuntime(runtimeId, projectId)])
+        const rejection = this.rejectedModels.get(modelKey)
+        if (!input.fresh && rejection && rejection.until > Date.now()) {
+          return blocked('MODEL_UNAVAILABLE: ' + rejection.failure.message.slice(0, 240),
+            '此配置刚被引擎拒绝，请切换模型或刷新后重试', baseEvidence, rejection.failure)
+        }
+        this.rejectedModels.delete(modelKey)
+      }
+    }
+
     let session: AgentSession
     let rebuildBeforeOverride: string | null = null
     let rebuildFailureReason: string | null = null
@@ -1406,12 +1438,16 @@ export class AgentSessionService {
         })
       } catch (error) {
         const msg = errorText(error)
+        const failure = failureOf(error)
+        if (failure.kind === 'model_unavailable') {
+          return blocked('MODEL_UNAVAILABLE: ' + msg.slice(0, 240), '请选择可用模型或由获授权成员接手', baseEvidence, failure)
+        }
         if (!errorSessionNativeStartFailed(error)) {
-          return blocked(`OPEN_FOR_RUN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理快照/占用/归属问题，不自动新开线程规避拒绝', baseEvidence)
+          return blocked(`OPEN_FOR_RUN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理快照/占用/归属问题，不自动新开线程规避拒绝', baseEvidence, failureOf(error))
         }
         const failedSession = this.store.getAgentSession(this.store.getAgentSessionRunLink(run.id)?.sessionId ?? ctxBefore?.adeSessionId ?? '')
         const targetId = failedSession?.id ?? null
-        if (!targetId) return blocked(`NATIVE_START_FAILED_NO_SESSION: ${msg.slice(0, 240)}`, '检查 Runtime 与目录配置后再试', baseEvidence)
+        if (!targetId) return blocked(`NATIVE_START_FAILED_NO_SESSION: ${msg.slice(0, 240)}`, '检查 Runtime 与目录配置后再试', baseEvidence, failureOf(error))
         try {
           session = await attemptEnsureRebuild(
             targetId,
@@ -1420,7 +1456,7 @@ export class AgentSessionService {
           )
           rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
         } catch (retryError) {
-          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
+          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence, readAttachedEngineFailure(retryError) ?? failureOf(retryError))
         }
       }
     } else {
@@ -1440,16 +1476,24 @@ export class AgentSessionService {
         })
       } catch (error) {
         const msg = errorText(error)
+        const failure = failureOf(error)
+        if (failure.kind === 'model_unavailable') {
+          if (modelKey && !failure.retryable) {
+            if (this.rejectedModels.size >= 128) this.rejectedModels.delete(this.rejectedModels.keys().next().value!)
+            this.rejectedModels.set(modelKey, { until: Date.now() + 30_000, failure })
+          }
+          return blocked('MODEL_UNAVAILABLE: ' + msg.slice(0, 240), '请选择可用模型或由获授权成员接手', baseEvidence, failure)
+        }
         if (!errorSessionNativeStartFailed(error)) {
-          return blocked(`OPEN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理，不以新会话规避拒绝', baseEvidence)
+          return blocked(`OPEN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理，不以新会话规避拒绝', baseEvidence, failureOf(error))
         }
         const failedId = getTeamContext(this.store, projectId, memberId, contextKey)?.adeSessionId
-        if (!failedId) return blocked(`NATIVE_START_FAILED: ${msg.slice(0, 240)}`, '检查 Runtime 可用性', baseEvidence)
+        if (!failedId) return blocked(`NATIVE_START_FAILED: ${msg.slice(0, 240)}`, '检查 Runtime 可用性', baseEvidence, failureOf(error))
         try {
           session = await attemptEnsureRebuild(failedId, resolvedModelOverride, resolvedEffort)
           rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
         } catch (retryError) {
-          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
+          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence, readAttachedEngineFailure(retryError) ?? failureOf(retryError))
         }
       }
     }
@@ -3105,15 +3149,13 @@ export class AgentSessionService {
     this.hostToolsAttachedSessions.clear()
     this.lastBotTurnToolStats.clear()
     this.manager.closeAll()
-    if (this.agentInteractionRuntimeHost) {
-      void this.agentInteractionRuntimeHost.stop().catch(() => undefined)
-    }
+    void this.stopAgentInteractionHost().catch(() => undefined)
   }
 
   async closeAllAndWait(timeoutMs = 3_000): Promise<void> {
     await Promise.all([
       this.manager.closeAllAndWait(timeoutMs),
-      this.agentInteractionRuntimeHost ? this.agentInteractionRuntimeHost.stop() : Promise.resolve()
+      this.stopAgentInteractionHost()
     ])
     this.adeMcp.close()
     this.hostToolsAttachedSessions.clear()
@@ -3230,6 +3272,7 @@ export class AgentSessionService {
       try {
         const built = await this.buildSessionDriver({
           runtimeId: current.runtimeId,
+          projectId: current.projectId,
           workDir,
           logPath,
           modelOverride,
@@ -3348,6 +3391,7 @@ export class AgentSessionService {
    */
   private async buildSessionDriver(input: {
     runtimeId: SessionDriverRuntime
+    projectId?: string
     workDir: string
     logPath: string
     modelOverride: string | null
@@ -3361,8 +3405,12 @@ export class AgentSessionService {
     onPermission: (
       request: DshPermissionRequest
     ) => Promise<DshPermissionDecision> | DshPermissionDecision
+    /** 声明任务必须就绪的宿主 MCP 工具；普通交互对话不传（requireHostMcpReady 默认 false 走 §8.4 信封回退） */
+    expectedTools?: string[]
+    requireHostMcpReady?: boolean
   }): Promise<{ driver: AgentSessionHandle; hostToolsAttached: boolean }> {
     const persistence: SessionPersistenceMode = input.sessionPersistence ?? 'ephemeral'
+    const rawExpectedTools: unknown = input.expectedTools
     const base = {
       workDir: input.workDir,
       modelOverride: input.modelOverride,
@@ -3371,14 +3419,18 @@ export class AgentSessionService {
       sessionPersistence: persistence,
       logPath: input.logPath,
       onEvent: input.onEvent,
-      onPermission: input.onPermission
+      onPermission: input.onPermission,
+      ...(Array.isArray(rawExpectedTools) && rawExpectedTools.every((t): t is string => typeof t === 'string')
+        ? { expectedTools: rawExpectedTools }
+        : {}),
+      ...(input.requireHostMcpReady === true ? { requireHostMcpReady: true } : {})
     }
     const create = (options: SessionDriverOptions): AgentSessionHandle => {
-      // 测试注入 createSession 优先级最高；生产未注入时才按 backend 策略选择 sidecar 或 legacy
+      // 测试注入 createSession 优先级最高；生产按 backend 策略选择 AIE sidecar 或常驻驱动
       if (this.options.createSession) {
         return this.options.createSession(options)
       }
-      if (this.resolveSessionBackendForRuntime(input.runtimeId) === 'agent-interaction-ts') {
+      if (this.resolveSessionBackendForRuntime(input.runtimeId, input.projectId) === 'agent-interaction-ts') {
         return this.buildAgentInteractionHandle(input, options as unknown as Record<string, unknown>)
       }
       return createSessionDriver(input.runtimeId, options)
@@ -3394,7 +3446,7 @@ export class AgentSessionService {
         ...base,
         runtimeId: 'cli_zcode',
         modelSelection: resolveZcodeModelSelection(
-          this.cliResumeModelSelection(),
+          this.zcodeDefaultModelSelection(),
           input.modelOverride,
           input.effort
         )
@@ -3429,11 +3481,37 @@ export class AgentSessionService {
 
   private windowsCodexLaunchFailure: Error | null = null
 
-  private getAgentInteractionHost(isCodex: boolean): AgentInteractionRuntimeHost {
+  private getAgentInteractionHost(isCodex: boolean): Promise<AgentInteractionRuntimeHost> {
     if (this.agentInteractionRuntimeHost) {
-      if (isCodex && this.windowsCodexLaunchFailure) throw this.windowsCodexLaunchFailure
-      return this.agentInteractionRuntimeHost
+      if (isCodex && this.windowsCodexLaunchFailure) return Promise.reject(this.windowsCodexLaunchFailure)
+      return Promise.resolve(this.agentInteractionRuntimeHost)
     }
+    if (!this.agentInteractionHostPromise) {
+      const creating = this.createAgentInteractionHost(isCodex)
+      this.agentInteractionHostPromise = creating
+      creating.catch(() => {
+        if (this.agentInteractionHostPromise === creating) this.agentInteractionHostPromise = null
+      })
+    }
+    return this.agentInteractionHostPromise
+  }
+
+  private async stopAgentInteractionHost(): Promise<void> {
+    const current = this.agentInteractionRuntimeHost
+    const pending = this.agentInteractionHostPromise
+    this.agentInteractionRuntimeHost = null
+    this.agentInteractionHostPromise = null
+    if (current) {
+      await current.stop()
+      return
+    }
+    if (pending) {
+      const host = await pending.catch(() => null)
+      await host?.stop().catch(() => undefined)
+    }
+  }
+
+  private async createAgentInteractionHost(isCodex: boolean): Promise<AgentInteractionRuntimeHost> {
     const explicitPmOptions = this.options.agentInteraction?.processManagerOptions ?? {}
     const extraEnv: Record<string, string> = { ...(explicitPmOptions.extraEnv ?? {}) }
     extraEnv.AGENT_INTERACTION_JOURNAL_DB ??= join(this.options.dataDir, 'agent-interaction', 'journal', 'agent-interaction.sqlite')
@@ -3471,30 +3549,14 @@ export class AgentSessionService {
       }
     }
 
-    // 对策略路由到 AIE 的 ACP runtime，若调用方未提供 launch 则按宿主 cli-detector + ACP profile 自动组装
-    const policyRuntimes = new Set<string>()
-    const policy = this.options.agentInteraction
-    if (policy) {
-      for (const rt of Object.keys(policy.runtimeBackends ?? {})) {
-        if (this.resolveSessionBackendForRuntime(rt) === 'agent-interaction-ts') policyRuntimes.add(rt)
-      }
-      if (policy.defaultBackend === 'agent-interaction-ts') {
-        for (const rt of Object.keys(ACP_LAUNCH_PROFILES)) policyRuntimes.add(rt)
-      }
-    }
-    const defaultLaunches: Record<string, unknown> = {}
-    for (const rt of policyRuntimes) {
-      if (rt === 'cli_codex' || rt === 'cli_zcode') continue
-      if (!(rt in ACP_LAUNCH_PROFILES)) continue
-      const resolved = resolveCliCommand(rt as Parameters<typeof resolveCliCommand>[0])
-      if (resolved) {
-        defaultLaunches[rt] = {
-          executable: resolved.executable,
-          args: [...resolved.prefixArgs, ...ACP_LAUNCH_PROFILES[rt as keyof typeof ACP_LAUNCH_PROFILES].extraArgs],
-          envPolicy: 'inherit'
-        }
-      }
-    }
+    // ACP runtime 的受信 launch 统一由 buildDefaultAieAcpLaunches 组装（内置 DSH 的 DSH_HOME/envPolicy、
+    // toSpawnableCommand 与 legacy 同源），调用方显式给定的 launch 仍优先。
+    const defaultLaunches: Record<string, AieAcpLaunchSpec> = await buildDefaultAieAcpLaunches({ dataDir: this.options.dataDir })
+    const zcodeLaunch = await buildAieZcodeRuntimeLaunch({
+      dataDir: this.options.dataDir,
+      selection: this.zcodeDefaultModelSelection()
+    })
+    if (zcodeLaunch) defaultLaunches.cli_zcode = zcodeLaunch
     if (Object.keys(defaultLaunches).length > 0) {
       let callerLaunches: Record<string, unknown> = {}
       if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
@@ -3503,7 +3565,7 @@ export class AgentSessionService {
       extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON = JSON.stringify({ ...defaultLaunches, ...callerLaunches })
     }
 
-    this.agentInteractionRuntimeHost = new AgentInteractionRuntimeHost({
+    const host = new AgentInteractionRuntimeHost({
       persistDurableEvent: receiptWriter(this.store.db),
       processManagerOptions: {
         ...explicitPmOptions,
@@ -3512,22 +3574,47 @@ export class AgentSessionService {
       },
       onMcpHandshake: (mcpSessionId) => this.adeMcp.readClientHandshake(mcpSessionId)
     })
-    return this.agentInteractionRuntimeHost
+    this.agentInteractionRuntimeHost = host
+    return host
+  }
+
+  private cachedAieAcpUsageSupported: boolean | null = null
+
+  private aieAcpUsageReportingSupported(): boolean {
+    if (this.cachedAieAcpUsageSupported !== null) return this.cachedAieAcpUsageSupported
+    const explicitLock = this.options.agentInteraction?.processManagerOptions?.lock
+    if (explicitLock?.coreVersion) {
+      this.cachedAieAcpUsageSupported = supportsAieAcpUsageReporting(explicitLock.coreVersion)
+      return this.cachedAieAcpUsageSupported
+    }
+    try {
+      this.cachedAieAcpUsageSupported = supportsAieAcpUsageReporting(loadAgentInteractionLock().coreVersion)
+    } catch {
+      this.cachedAieAcpUsageSupported = false
+    }
+    return this.cachedAieAcpUsageSupported
   }
 
   private buildAgentInteractionHandle(
     input: { runtimeId: SessionDriverRuntime; mcpSessionId: string; workDir: string; logPath: string },
     driverOptions: Record<string, unknown>
   ): AgentSessionHandle {
-    if (input.runtimeId === 'cli_zcode') {
-      throw new Error('cli_zcode 尚未迁入 agent-interaction-ts，不能选择 agent-interaction-ts backend')
-    }
     const isCodex = input.runtimeId === 'cli_codex'
+    const isZcode = input.runtimeId === 'cli_zcode'
     const hostMcpServer = (driverOptions.hostMcpServer as CodexSessionDriverOptions['hostMcpServer']) ?? null
-    const mcpServers = toProtocolMcpServersFromAcp(driverOptions.mcpServers)
-    const hostMcpConfigured = Boolean(isCodex ? hostMcpServer : mcpServers?.length)
+    const mcpServers = isZcode ? undefined : toProtocolMcpServersFromAcp(driverOptions.mcpServers)
+    const hostMcpConfigured = isZcode ? false : Boolean(isCodex ? hostMcpServer : mcpServers?.length)
+    const acpUsageReportingSupported = isZcode ? false : this.aieAcpUsageReportingSupported()
     const protocolSessionId = `s_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-    const hostPromise = this.getAgentInteractionHost(isCodex).createDriver({
+    const rawExpectedTools: unknown = driverOptions.expectedTools
+    const expectedTools = Array.isArray(rawExpectedTools) &&
+      rawExpectedTools.every((t): t is string => typeof t === 'string')
+      ? rawExpectedTools
+      : undefined
+    // 普通交互对话默认 requireHostMcpReady=false 走 §8.4 对话信封回退；
+    // 声明必须依赖宿主 MCP 工具的任务调用方应显式传 requireHostMcpReady: true 和 expectedTools。
+    const requireHostMcpReady = driverOptions.requireHostMcpReady === true
+    const hostPromise = this.getAgentInteractionHost(isCodex).then((host) => host.createDriver({
       hostSessionId: protocolSessionId,
       generation: `g_${randomUUID().slice(0, 8)}`,
       workDir: input.workDir,
@@ -3538,18 +3625,23 @@ export class AgentSessionService {
       resumeSessionId: (driverOptions.resumeSessionId as string | null | undefined) ?? null,
       sessionPersistence: (driverOptions.sessionPersistence as 'ephemeral' | 'persistent' | undefined) ?? 'ephemeral',
       ...(isCodex && hostMcpServer ? { hostMcpServer } : {}),
-      ...(!isCodex && mcpServers ? { mcpServers } : {}),
+      ...(!isCodex && !isZcode && mcpServers ? { mcpServers } : {}),
       mcpSessionId: input.mcpSessionId,
       hostMcpSettleTimeoutMs: 20_000,
+      ...(expectedTools ? { expectedTools } : {}),
+      requireHostMcpReady,
       structuredOutput: isCodex,
       onEvent: driverOptions.onEvent as ((event: AgentDriverEvent) => void) | undefined,
-      onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined
-    })
+      onPermission: driverOptions.onPermission as ((request: DshPermissionRequest) => Promise<DshPermissionDecision> | DshPermissionDecision) | undefined,
+      ...(input.runtimeId === 'cli_dsh' ? { resolveDshCredentials: () => resolveDshProvisionedCredentials() } : {}),
+      acpUsageReportingSupported
+    }))
     // 防止句柄在 start 前被丢弃时产生 unhandled rejection；driver.start 内仍原样抛给调用方
     hostPromise.catch(() => undefined)
     return new LazyAgentInteractionSessionHandle(input.runtimeId, hostPromise, {
       structuredOutput: isCodex,
-      hostMcpConfigured
+      hostMcpConfigured,
+      acpUsageReportingSupported
     })
   }
 
@@ -3601,18 +3693,17 @@ export class AgentSessionService {
    * 影响原生会话行为的配置摘要（是否注入 ADE MCP 及其工具面）。验证记录按它落库，
    * 任一项变化都视为未验证，需要重新握手。
    */
-  private resolveSessionBackendForRuntime(runtimeId: string): 'legacy' | 'agent-interaction-ts' {
-    // T2-c：cli_codex 唯一生产会话驱动已切为 AIE sidecar（零 legacy 回退分支）；
+  private resolveSessionBackendForRuntime(runtimeId: string, projectId?: string): 'legacy' | 'agent-interaction-ts' {
+    // T2-c：cli_codex / cli_zcode 唯一生产会话驱动已切为 AIE sidecar（零 legacy 回退分支）；
     // 测试隔离统一由 options.createSession 注入 mock 句柄承担（退场 SPEC §7）。
-    if (runtimeId === 'cli_codex') return 'agent-interaction-ts'
-    const policy = this.options.agentInteraction
-    if (!policy) return 'legacy'
-    return policy.runtimeBackends?.[runtimeId] ?? policy.defaultBackend ?? 'legacy'
+    // 其余 runtime 与 BackendSelector 共用 resolveSessionBackendChoice，默认值单一来源（规格 4.2.1）。
+    if (runtimeId === 'cli_codex' || runtimeId === 'cli_zcode') return 'agent-interaction-ts'
+    return resolveSessionBackendChoice({ runtimeId, policy: this.options.agentInteraction, projectId }) as 'legacy' | 'agent-interaction-ts'
   }
 
-  sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null {
+  sessionAdapterFingerprint(runtimeId: string, projectId?: string): SessionAdapterFingerprint | null {
     if (isSessionDriverRuntime(runtimeId)) {
-      const backend = this.resolveSessionBackendForRuntime(runtimeId)
+      const backend = this.resolveSessionBackendForRuntime(runtimeId, projectId)
       return {
         runtime: runtimeId,
         adapterVersion: sessionAdapterVersion(runtimeId, backend),
@@ -3635,7 +3726,7 @@ export class AgentSessionService {
               : null,
           ...(backend === 'agent-interaction-ts' ? { backend } : {}),
           ...(runtimeId === 'cli_zcode'
-            ? { cliResume: { kind: 'cli-resume-handshake/v1', modelSelection: this.cliResumeModelSelection() } }
+            ? { cliResume: { kind: 'cli-resume-handshake/v1', modelSelection: this.zcodeDefaultModelSelection() } }
             : {})
         })
       }
@@ -3644,8 +3735,8 @@ export class AgentSessionService {
   }
 
   /** 生效的 cli_zcode 模型选择：宿主配置优先，否则用桌面版当前模型的默认值。 */
-  private cliResumeModelSelection(): ZcodeModelSelection {
-    return this.options.cliResumeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
+  private zcodeDefaultModelSelection(): ZcodeModelSelection {
+    return this.options.zcodeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
   }
 
   /**
@@ -3682,7 +3773,7 @@ export class AgentSessionService {
    */
   async verifyAdapter(
     runtimeId: string,
-    options: { workDir?: string; timeoutMs?: number } = {}
+    options: { workDir?: string; timeoutMs?: number; projectId?: string } = {}
   ): Promise<SessionAdapterProbe> {
     const startTimeoutMs = options.timeoutMs ?? ADAPTER_VERIFY_START_TIMEOUT_MS
     // 结论默认按失败：只有四步全部通过的分支才改写成 verified
@@ -3699,7 +3790,7 @@ export class AgentSessionService {
       reason: null,
       steps: []
     }
-    const fingerprint = this.sessionAdapterFingerprint(runtimeId)
+    const fingerprint = this.sessionAdapterFingerprint(runtimeId, options.projectId)
     if (!fingerprint) {
       return { ...probe, reason: `Runtime ${runtimeId} 不是会话驱动（dsh/mcode/agy/kimi/codex/zcode），没有可握手的会话适配器` }
     }
@@ -3714,6 +3805,7 @@ export class AgentSessionService {
     try {
       const built = await this.buildSessionDriver({
         runtimeId: runtimeId as SessionDriverRuntime,
+        projectId: options.projectId,
         workDir: options.workDir ?? logDir,
         logPath: join(logDir, 'session.log'),
         modelOverride: null,

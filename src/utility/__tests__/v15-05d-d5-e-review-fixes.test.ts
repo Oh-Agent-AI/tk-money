@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { attachEngineFailure, readAttachedEngineFailure } from '../../shared/engine-failure'
 import type { AgentRun, BotMessage, Task } from '../../shared/contracts'
 import type { TeamChangedHint, TeamGroupPage, TeamIncrementalPage, TeamMemberView } from '../../shared/team-contracts'
 import { IPC_CHANNELS } from '../../shared/ipc'
@@ -1223,7 +1224,7 @@ describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原
   function buildSessions(
     store: AdeStore,
     dir: string,
-    options: { onStart?: () => void; prompt: (text: string) => Promise<{ stopReason: string; text: string }> }
+    options: { onStart?: () => void; startError?: () => unknown; prompt: (text: string) => Promise<{ stopReason: string; text: string }> }
   ): { sessions: AgentSessionService; promptCalls: string[] } {
     const promptCalls: string[] = []
     const sessions = new AgentSessionService(store, {
@@ -1236,6 +1237,7 @@ describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原
           capabilities: { streams: false, structuredOutput: false },
           start: async () => {
             options.onStart?.()
+            if (options.startError) throw options.startError()
             await new Promise((resolve) => setTimeout(resolve, 20))
             return { sessionId: 'native-r23' }
           },
@@ -1276,6 +1278,60 @@ describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原
     await engine.pump(pid)
     expect(promptCalls).toHaveLength(1)
     expect(getTeamDelivery(store, msg.deliveryIds[0]!)?.state).toBe('processed')
+  })
+
+  it('打开成员会话被引擎拒绝时，投递错误保留结构化 failure（model_unavailable）', async () => {
+    const dir = makeTempDir('r02b-failure-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: 'R02b失败透传', category: 'SaaS', projectDir: dir }).id
+    initializeTeamProject(store, pid)
+    const member = createAgentMember(store, pid, '模型失败成员', 'research', 'cli_agy')
+    const startError = vi.fn(() =>
+        attachEngineFailure(new Error('model gpt-nonexistent-tk-s9-test-999 is not listed by session/new'), {
+          runtime: 'cli_agy',
+          kind: 'model_unavailable',
+          code: 'model_unavailable',
+          retryable: false,
+          message: 'model gpt-nonexistent-tk-s9-test-999 is not listed by session/new',
+          source: 'agent_interaction_sidecar'
+        }))
+    const { sessions } = buildSessions(store, dir, {
+      startError,
+      prompt: async () => ({ stopReason: 'end_turn', text: '不应发出' })
+    })
+    const driver = createSessionTeamDeliveryDriver(sessions)
+    let thrown: unknown = null
+    try {
+      await driver.dispatch({
+        deliveryId: 'delivery-failure-1',
+        projectId: pid,
+        memberId: member.id,
+        contextKey: 'member-work:test-failure',
+        messageId: 'msg-failure-1',
+        rootMessageId: 'msg-failure-1',
+        attempt: 1,
+        dispatchIntent: 'member-work:test-failure',
+        prompt: '请写文案',
+        taskId: null,
+        runId: null,
+        adeSessionId: null,
+        nativeSessionId: null
+      })
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeTruthy()
+    expect(String((thrown as Error).message)).toContain('MODEL_UNAVAILABLE')
+    expect(startError).toHaveBeenCalledTimes(1)
+    expect(readAttachedEngineFailure(thrown)?.retryable).toBe(false)
+    const request = { projectId: pid, memberId: member.id, runtimeId: 'cli_agy' as const, modelOverride: 'bad-model' }
+    await sessions.openMemberContext(request)
+    expect((await sessions.openMemberContext(request)).failure?.kind).toBe('model_unavailable')
+    expect(startError).toHaveBeenCalledTimes(2)
+    await sessions.openMemberContext({ ...request, fresh: true })
+    await sessions.openMemberContext({ ...request, modelOverride: 'different-model' })
+    expect(startError).toHaveBeenCalledTimes(4)
+    expect(readAttachedEngineFailure(thrown)?.kind).toBe('model_unavailable')
   })
 
   it('R03：cancelled 回合不登记成功消费、不发布回复、不推进游标；error 进入 uncertain', async () => {

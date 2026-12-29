@@ -757,42 +757,56 @@ process.stdin.on('end', () => {
       expect((error as Error).message).toContain('zcode login bigmodel')
     })
 
-    it('uses the ZCode app-server protocol for structured calls by default', async () => {
-      const workDir = join(tempRoot, 'e2e-zcode-app-server')
-      const mockScript = join(tempRoot, 'mock-zcode-app-server.cjs')
+    it('routes ZCode structured calls through AIE and cleans up ephemeral provider configuration', async () => {
+      const workDir = join(tempRoot, 'e2e-zcode-aie')
+      const logPath = join(workDir, 'run.log')
+      const builtinPath = join(tempRoot, 'fake-zcode-builtin.json')
+      const envOut = join(tempRoot, 'zcode-aie-env.json')
+      writeFileSync(builtinPath, '{"schemaVersion":1}', 'utf-8')
+      const mockScript = join(tempRoot, 'mock-zcode-aie.cjs')
       writeFileSync(
         mockScript,
         `
+const fs = require('node:fs');
 let buffer = '';
 function send(message) { process.stdout.write(JSON.stringify(message) + '\\n'); }
 function handle(message) {
+  if ('jsonrpc' in message) {
+    send({ id: 'invalid-message', error: { code: -32600, message: 'Invalid ZCode Protocol message' } });
+    return;
+  }
   if (message.method === 'session/create') {
-    send({ id: 'server-pref', method: 'session/requestRuntimePreferences', params: { sessionId: 'sess-app' } });
     send({ id: message.id, result: {
-      session: { sessionId: 'sess-app' },
-      settings: { model: { available: [{ modelId: 'GLM-5.4' }] } }
+      session: { sessionId: 'sess-aie-once' },
+      settings: { model: { available: [{
+        ref: { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.4' },
+        label: 'GLM-5.4', default: true
+      }] } }
     } });
     return;
   }
-  if (message.method === 'session/send') {
-    send({ id: message.id, result: { accepted: true, sessionId: message.params.sessionId } });
-    send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'turn-app' } });
-    return;
-  }
-  if (message.method === 'session/setModel' || message.method === 'session/setThoughtLevel') {
+  if (message.method === 'session/subscribe' || message.method === 'session/setModel' || message.method === 'session/setThoughtLevel') {
+    if (message.method === 'session/subscribe') {
+      fs.writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({
+        builtin: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? null,
+        presentDuringSession: fs.existsSync(process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE),
+        personal: process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? null
+      }), 'utf8');
+    }
     send({ id: message.id, result: {} });
     return;
   }
-  if (message.method === 'session/messages') {
-    send({ id: message.id, result: { messages: [{ role: 'assistant', content: [{
-      type: 'text', text: '{"hook":"app-server hook","score":93,"echoPromptSnippet":"ok"}'
-    }] }] } });
+  if (message.method === 'session/send') {
+    send({ id: message.id, result: { accepted: true, sessionId: 'sess-aie-once', stateRevision: 1 } });
+    send({ method: 'session/event', params: { sessionId: 'sess-aie-once', turnId: 'turn-aie', type: 'model.streaming', payload: { kind: 'text_delta', delta: '{"hook":"aie zcode hook","score":93,"echoPromptSnippet":"ok"}' } } });
+    send({ method: 'v4/telemetry/event', params: { sessionId: 'sess-aie-once', turnId: 'turn-aie', kind: 'turn.terminal', status: 'success' } });
     return;
   }
   if (message.method === 'session/close') {
     send({ id: message.id, result: { closed: true } });
-    process.exit(0);
+    return;
   }
+  if (message.id !== undefined) send({ id: message.id, result: {} });
 }
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
@@ -808,7 +822,9 @@ process.stdin.on('data', (chunk) => {
         'utf-8'
       )
       const previousTransport = process.env.ADE_ZCODE_TRANSPORT
+      const previousBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
       delete process.env.ADE_ZCODE_TRANSPORT
+      process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtinPath
       try {
         const res = await runStructuredCli({
           runtimeId: 'cli_zcode',
@@ -816,7 +832,7 @@ process.stdin.on('data', (chunk) => {
           jsonSchema: OutputJsonSchema,
           zodSchema: OutputSchema,
           workDir,
-          logPath: join(workDir, 'run.log'),
+          logPath,
           commandOverride: {
             executable: process.execPath,
             prefixArgs: [mockScript],
@@ -824,53 +840,27 @@ process.stdin.on('data', (chunk) => {
           }
         })
         expect(res.data).toEqual({
-          hook: 'app-server hook',
+          hook: 'aie zcode hook',
           score: 93,
           echoPromptSnippet: 'ok'
         })
         expect(res.modelUsed).toBe('GLM-5.4')
+        const spawnedEnv = JSON.parse(readFileSync(envOut, 'utf-8')) as { builtin: string | null; personal: string | null; presentDuringSession: boolean }
+        expect(spawnedEnv.builtin).toBe(builtinPath)
+        expect(spawnedEnv.personal).toContain(join('agent-interaction', 'zcode'))
+        expect(spawnedEnv.presentDuringSession).toBe(true)
+        expect(existsSync(spawnedEnv.personal!)).toBe(false)
+        expect(readRunLogTail(logPath)).toContain('runtime=cli_zcode transport=acp')
       } finally {
         if (previousTransport === undefined) delete process.env.ADE_ZCODE_TRANSPORT
         else process.env.ADE_ZCODE_TRANSPORT = previousTransport
+        if (previousBuiltin === undefined) delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+        else process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = previousBuiltin
       }
-    })
+    }, 20_000)
 
-    it('parses real agy stream-json events (agy 1.5.29), claude structured_output, and fenced gemini response', async () => {
-      // 1. cli_agy 真实事件协议（agy 1.5.29 实测）：stdin 是 NDJSON 用户事件
-      //    （{"event":"user","message":{"content":…}}），stdout 事件流以 event 字段区分
-      //    （init / step_update / result），结构化结果在 result.structured_output；
-      //    response 是多轮拼接文本（如 "{"ok": true}\n{"ok":true}"），不能直接当 payload。
-      const agyScript = join(tempRoot, 'mock-agy.cjs')
-      writeFileSync(
-        agyScript,
-        `
-let raw = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (c) => (raw += c));
-process.stdin.on('end', () => {
-  const userEvent = JSON.parse(raw.trim().split(/\\r?\\n/)[0]);
-  const content = userEvent.message.content;
-  console.log(JSON.stringify({ event: 'init', conversation_id: 'c1', init: { cwd: '.', tools: [], permission_mode: 'request-review', model: 'gemini-3-pro' } }));
-  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 0, state: 'DONE', step_type: 'user_input' } }));
-  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '{"ok": true}' } }));
-  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '{"ok": true}\\n{"ok":true}', structured_output: { hook: 'agy native mp4 hook', score: 97, echoPromptSnippet: content.slice(0, 80) } } }));
-});
-`,
-        'utf-8'
-      )
-      const agyRes = await runStructuredCli({
-        runtimeId: 'cli_agy',
-        prompt: 'Watch video',
-        jsonSchema: OutputJsonSchema,
-        zodSchema: OutputSchema,
-        workDir: join(tempRoot, 'e2e-agy'),
-        logPath: join(tempRoot, 'e2e-agy', 'run.log'),
-        commandOverride: { executable: process.execPath, prefixArgs: [agyScript], resolvedPath: agyScript }
-      })
-      expect(agyRes.data.hook).toBe('agy native mp4 hook')
-      expect(agyRes.modelUsed).toBe('gemini-3-pro')
-
-      // 2. cli_claude structured_output
+    it('parses claude structured_output and fenced gemini response', async () => {
+      // 1. cli_claude structured_output
       const claudeScript = join(tempRoot, 'mock-claude.cjs')
       writeFileSync(
         claudeScript,
@@ -904,7 +894,7 @@ process.stdin.on('end', () => {
       expect(claudeRes.data.hook).toBe('claude hook')
       expect(claudeRes.modelUsed).toBe('claude-sonnet-4-6')
 
-      // 3. cli_gemini fenced JSON inside { response }
+      // 2. cli_gemini fenced JSON inside { response }
       const geminiScript = join(tempRoot, 'mock-gemini.cjs')
       writeFileSync(
         geminiScript,
@@ -1201,39 +1191,6 @@ process.stdin.on('end', () => {
       expect(probe.tools).toEqual([])
     }, 45_000)
 
-    it('throws with the event error message when real agy result status is ERROR despite exit code 0', async () => {
-      // 实测：agy 的 stream-json 输入解码失败/推理失败时进程仍以 exit 0 结束，
-      // 失败信息在 result 事件 status:"ERROR" + error 字段里，解析层必须判失败。
-      const agyErrScript = join(tempRoot, 'mock-agy-error.cjs')
-      writeFileSync(
-        agyErrScript,
-        `
-process.stdin.resume();
-process.stdin.on('end', () => {
-  console.log(JSON.stringify({ event: 'init', conversation_id: 'c2', init: {} }));
-  console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '', error: 'failed to decode stream input: invalid character' } }));
-});
-`,
-        'utf-8'
-      )
-
-      await expect(
-        runStructuredCli({
-          runtimeId: 'cli_agy',
-          prompt: 'bad input',
-          jsonSchema: OutputJsonSchema,
-          zodSchema: OutputSchema,
-          workDir: join(tempRoot, 'e2e-agy-error'),
-          logPath: join(tempRoot, 'e2e-agy-error', 'run.log'),
-          commandOverride: {
-            executable: process.execPath,
-            prefixArgs: [agyErrScript],
-            resolvedPath: agyErrScript
-          }
-        })
-      ).rejects.toThrow('failed to decode stream input')
-    })
-
     it('aborts a long-running child process cleanly with AbortError when cancelled via AbortController', async () => {
       const workDir = join(tempRoot, 'e2e-cancel')
       const logPath = join(workDir, 'run.log')
@@ -1256,7 +1213,7 @@ process.on('exit', () => clearInterval(timer));
       const startedAt = Date.now()
 
       const promise = runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'Long task',
         jsonSchema: OutputJsonSchema,
         zodSchema: OutputSchema,
@@ -1381,9 +1338,9 @@ process.stdin.on('end', () => {
         'utf-8'
       )
 
-      expect(getRuntimeRealRuns().get('cli_agy')).toBeUndefined()
+      expect(getRuntimeRealRuns().get('cli_claude')).toBeUndefined()
       await runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'p',
         jsonSchema: MapOutputJsonSchema,
         zodSchema: MapOutputSchema,
@@ -1392,7 +1349,7 @@ process.stdin.on('end', () => {
         commandOverride: { executable: process.execPath, prefixArgs: [okScript], resolvedPath: okScript }
       })
 
-      const record = getRuntimeRealRuns().get('cli_agy')
+      const record = getRuntimeRealRuns().get('cli_claude')
       expect(record?.ok).toBe(true)
       expect(record?.error).toBeNull()
       expect(record?.at).toBeTruthy()
@@ -1480,7 +1437,7 @@ process.stdin.on('end', () => {
         'utf-8'
       )
       await runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'p',
         jsonSchema: MapOutputJsonSchema,
         zodSchema: MapOutputSchema,

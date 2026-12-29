@@ -10,6 +10,7 @@ import {
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import {
   classifyEngineFailure,
+  detectEngineFailureInReply,
   readAttachedEngineFailure,
   toEngineFailureSummary,
   type EngineFailureSummary
@@ -26,6 +27,7 @@ import { findManagerActionRecord } from './manager-state'
 import { getCostAuthorization } from './cost-authorization'
 import { authorizeTeamDeliveryCall, recordTeamDeliveryCallResult, type ManagerCallSpend } from '../bot/manager-cost-gate'
 import { inquiryRuntimeAllowed } from '../members/inquiry-runtime'
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import { TeamDeliveryDispatchError } from './team-delivery-error'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
@@ -377,6 +379,7 @@ function enqueueTurnFinished(
     stateVersion: 0
   }
   const failure = memberTurnFailureSummary(store, turn, failureOverride)
+  const memberRuntime = resolveMemberRuntimeForMember(store, { projectId: turn.projectId, memberId: turn.memberId })
   enqueueManagerEvent(store, turn.projectId, event, {
     turnId: turn.id,
     memberId: turn.memberId,
@@ -388,6 +391,8 @@ function enqueueTurnFinished(
     artifactRefs: JSON.parse(turn.artifactRefsJson || '[]'),
     blockerText: turn.blockerText,
     requiresHumanReview: turn.kind === 'task',
+    runtimeId: memberRuntime.runtimeId,
+    memberModelOverride: memberRuntime.modelOverride,
     failure,
     failureKind: failure?.kind ?? null,
     // V1.5 §5.7：失败再入时把原请求与预期结果带到事件里（来自回合列，可能为 null）
@@ -878,12 +883,26 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
           selfReportNotApplicable: true
         })
       } else {
-        finishMemberWorkTurn(store, turn.id, {
-          status: 'succeeded',
-          resultSummary: receipt.replyText ?? '问询已回复',
-          sessionId: receipt.adeSessionId ?? null,
-          selfReportNotApplicable: true
-        })
+        const replyRuntime = receipt.adeSessionId ? store.getAgentSession(receipt.adeSessionId)?.runtimeId ?? null : null
+        const warningFailure = detectEngineFailureInReply(replyRuntime, receipt.replyText)
+        if (warningFailure) {
+          const warningText = receipt.replyText?.trim() ?? '引擎返回错误提示'
+          finishMemberWorkTurn(store, turn.id, {
+            status: 'failed',
+            resultSummary: warningText,
+            blockerText: `${warningFailure.kind}：${warningText}`.slice(0, 600),
+            sessionId: receipt.adeSessionId ?? null,
+            selfReportNotApplicable: true,
+            failure: toEngineFailureSummary(warningFailure)
+          })
+        } else {
+          finishMemberWorkTurn(store, turn.id, {
+            status: 'succeeded',
+            resultSummary: receipt.replyText ?? '问询已回复',
+            sessionId: receipt.adeSessionId ?? null,
+            selfReportNotApplicable: true
+          })
+        }
       }
     } catch (err) {
       const notSent = err instanceof TeamDeliveryDispatchError && err.phase === 'before_send'
@@ -914,7 +933,8 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
             ? `${failure.kind}：${err instanceof Error ? err.message : String(err)}`
             : null,
         resultSummary: err instanceof Error ? err.message : String(err),
-        selfReportNotApplicable: true
+        selfReportNotApplicable: true,
+        ...(failedTurn ? { failure: toEngineFailureSummary(failure) } : {})
       })
     }
   }

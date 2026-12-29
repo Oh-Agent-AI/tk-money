@@ -105,7 +105,7 @@ function repairBodySections(issues: RepairIssue[], previousOutput?: string): str
   const sections = [
     '【格式修复】你上一次的回复程序读不了：',
     listed,
-    '。只返回修正后的 JSON，不要输出任何其他内容。'
+    '。只返回一个合法的 JSON 对象，不要 Markdown 代码块、不要 JSON 之外的任何说明文字。'
   ]
   if (previousOutput) {
     const bounded =

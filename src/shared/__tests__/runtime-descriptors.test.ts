@@ -66,6 +66,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
       'cli_kimi',
       'cli_zcode'
     ])
+    expect(AGENT_SESSION_RUNTIMES).toEqual(SESSION_DRIVER_RUNTIMES)
   })
 
   it('keeps topology predicates structural and fail closed for unknown ids', () => {

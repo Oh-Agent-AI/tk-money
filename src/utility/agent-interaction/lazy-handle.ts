@@ -16,9 +16,10 @@ import {
 import type { AgentInteractionProcessManagerOptions } from './process-manager'
 
 export interface AgentInteractionServiceBackendOptions {
-  /** `cli_codex` 已固定走 sidecar（不受此项控制）；其余待迁 runtime 默认 'legacy'，显式 policy 可指定 sidecar */
+  /** `cli_codex` 已固定走 sidecar（不受此项控制）；四种 ACP 默认 AIE，可显式指定 legacy */
   defaultBackend?: 'legacy' | 'agent-interaction-ts'
   runtimeBackends?: Record<string, 'legacy' | 'agent-interaction-ts'>
+  projectBackends?: Record<string, 'legacy' | 'agent-interaction-ts'>
   /** sidecar 进程参数（entryPath / codexExecutable / extraEnv 等） */
   processManagerOptions?: AgentInteractionProcessManagerOptions
 }
@@ -26,7 +27,7 @@ export interface AgentInteractionServiceBackendOptions {
 /**
  * 从环境变量解析显式 AIE runtime 路由（用于隔离验收与灰度配置）：
  * TK_MONEY_AGENT_INTERACTION_RUNTIMES="cli_codex,cli_kimi" → 这些 runtime 走 AIE，其余仍为 legacy。
- * 未设置或空串返回 undefined（`cli_codex` 默认仍为 AIE sidecar，其它 runtime 默认 legacy）。
+ * 未设置或空串返回 undefined（`cli_codex` 默认仍为 AIE sidecar，四种 ACP 默认 AIE，ZCode 默认 legacy）。
  */
 export function agentInteractionPolicyFromEnv(
   env: NodeJS.ProcessEnv = process.env
@@ -37,7 +38,7 @@ export function agentInteractionPolicyFromEnv(
   if (ids.length === 0) return undefined
   const runtimeBackends: Record<string, 'legacy' | 'agent-interaction-ts'> = {}
   for (const id of ids) runtimeBackends[id] = 'agent-interaction-ts'
-  return { runtimeBackends }
+  return { defaultBackend: 'legacy', runtimeBackends }
 }
 
 /**
@@ -58,7 +59,7 @@ export class LazyAgentInteractionSessionHandle implements AgentSessionHandle {
   constructor(
     runtimeId: string,
     private readonly innerPromise: Promise<AgentInteractionSessionDriver>,
-    init: { structuredOutput: boolean; hostMcpConfigured: boolean }
+    init: { structuredOutput: boolean; hostMcpConfigured: boolean; acpUsageReportingSupported?: boolean }
   ) {
     this.hostMcpConfigured = init.hostMcpConfigured
     this.capabilities = { streams: true, structuredOutput: init.structuredOutput }
@@ -67,7 +68,8 @@ export class LazyAgentInteractionSessionHandle implements AgentSessionHandle {
       adapterVersion: AIE_SESSION_DRIVER_ADAPTER_VERSION,
       structuredOutput: init.structuredOutput,
       supportsTurnCancel: true,
-      hostMcpConfigured: init.hostMcpConfigured
+      hostMcpConfigured: init.hostMcpConfigured,
+      acpUsageReportingSupported: init.acpUsageReportingSupported
     })
     innerPromise.then((driver) => {
       this.inner = driver

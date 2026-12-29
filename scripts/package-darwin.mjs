@@ -4,7 +4,7 @@
  *
  * 产出（dist/TK-Money-ADE-<version>-darwin-x64/）：
  *   - TK-Money-ADE.app：由本仓 node_modules/electron/dist 的官方 Electron.app 组装
- *     （Contents/Resources/app/：构建产物 out/ + 生产依赖闭包 + skills + package.json；
+ *     （Contents/Resources/app/：构建产物 out/ + 生产依赖闭包 + skills + knowledge + package.json；
  *      Contents/Resources/node/bin/node：全应用唯一一份官方 Node 24.22.3（darwin-x64，固定 SHA256 校验）；
  *      Contents/Resources/dsh-runtime/：经 stage-dsh-runtime-darwin.mjs 固定的内置 DSH（默认仅 JS 依赖，nodeSource=shared，
  *      可由 prune-dsh-runtime.mjs 瘦身后通过 --dsh-runtime 指定副本））
@@ -266,6 +266,11 @@ function preflight(options) {
   const skillsDir = join(REPO_ROOT, 'skills')
   if (!existsSync(skillsDir)) problems.push(`缺少 skills 目录：${skillsDir}`)
   facts.skillsDir = skillsDir
+  const knowledgeDir = join(REPO_ROOT, 'knowledge')
+  if (!existsSync(join(knowledgeDir, 'domain-knowledge.json'))) {
+    problems.push(`缺少领域知识文件：${join(knowledgeDir, 'domain-knowledge.json')}`)
+  }
+  facts.knowledgeDir = knowledgeDir
 
   return { problems, facts }
 }
@@ -335,7 +340,7 @@ function assemble(options, facts) {
   setPlistKey(plistPath, 'CFBundleVersion', facts.version)
   setPlistKey(plistPath, 'CFBundleShortVersionString', facts.version)
 
-  info('3/6 写入 Resources/app（构建产物 + 生产依赖 + skills）')
+  info('3/6 写入 Resources/app（构建产物 + 生产依赖 + skills + knowledge）')
   const defaultAppAsar = join(resourcesDir, 'default_app.asar')
   if (existsSync(defaultAppAsar)) rmSync(defaultAppAsar, { force: true })
   const agentInteraction = loadAgentInteractionLock()
@@ -364,6 +369,7 @@ function assemble(options, facts) {
     copyDir(dep.sourceDir, target)
   }
   copyTreeSkippingLinks(facts.skillsDir, join(appDir, 'skills'))
+  copyTreeSkippingLinks(facts.knowledgeDir, join(appDir, 'knowledge'))
 
   info('4/6 复制共享 Node 与 Resources/dsh-runtime 并核对')
   const sharedNodeTarget = join(resourcesDir, 'node', 'bin', 'node')
@@ -442,7 +448,8 @@ function assemble(options, facts) {
         bytes: statSync(join(REPO_ROOT, rel)).size,
         sha256: sha256File(join(REPO_ROOT, rel))
       })),
-      skillsDir: true
+      skillsDir: true,
+      knowledgeDir: true
     },
     productionDependencies: closure.map((dep) => ({ name: dep.name, version: dep.version })),
     sharedNode: nodeBuildInfo.sharedNode,
@@ -466,6 +473,7 @@ function assemble(options, facts) {
     join(resourcesDir, 'app', 'out', 'main', 'index.js'),
     join(resourcesDir, 'app', 'out', 'main', 'utility.js'),
     join(resourcesDir, 'app', 'skills'),
+    join(resourcesDir, 'app', 'knowledge', 'domain-knowledge.json'),
     join(runtimeTarget, 'manifest.json'),
     join(outDir, 'BUILD-INFO.json'),
     ...(copiedRuntime.nodeSource === 'shared' ? [sharedNodeTarget] : [])

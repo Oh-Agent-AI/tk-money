@@ -32,6 +32,7 @@ import { getTaskUnresolvedStopBlockReason } from './stop-block-guard'
 import { getWorkerScopeStopBlockReason, listWorkerScopes } from './worker-collaboration'
 import { getWorkOrderTaskLink } from './work-orders'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { attachEngineFailure, detectEngineFailureInReply } from '../../shared/engine-failure'
 import { parseMessageAudience } from '../../shared/orchestrator-audience'
 import {
   createMemberWorkTurn,
@@ -1678,6 +1679,18 @@ export class TeamDeliveryEngine {
       }
       return this.markDeliveryUncertain(before, dispatchInput.dispatchIntent, `回合未正常结束（stopReason=${stopReason}）`, 'Agent 回合结果未确认，进入 uncertain 待对账，不自动重发')
     }
+    const warningFailure = detectEngineFailureInReply(null, receipt.replyText)
+    if (warningFailure) {
+      if (spendHandle !== null) {
+        try { this.options.settleSpend?.(spendHandle, 'unknown', `${warningFailure.kind}：${receipt.replyText ?? ''}`.slice(0, 200)) } catch { /* ignore */ }
+      }
+      return this.markDeliveryUncertain(
+        before,
+        dispatchInput.dispatchIntent,
+        `${warningFailure.kind}：${(receipt.replyText ?? '').trim()}`.slice(0, 600),
+        '引擎返回错误告警而非有效交付，进入 uncertain 待对账，不自动重发'
+      )
+    }
     if (spendHandle !== null) {
       try { this.options.settleSpend?.(spendHandle, 'returned') } catch { /* ignore */ }
     }
@@ -1949,11 +1962,12 @@ export function createSessionTeamDeliveryDriver(
         ...(input.runId ? { runId: input.runId } : {})
       })
       if (!opened.session) {
-        throw new TeamDeliveryDispatchError(
+        const dispatchError = new TeamDeliveryDispatchError(
           'before_send',
           `成员会话打开被阻断：${opened.continuity.reason}`,
           opened.continuity.reason === 'PROJECT_PAUSED' ? 'PROJECT_PAUSED' : 'DELIVERY_SESSION_BLOCKED'
         )
+        throw opened.failure ? attachEngineFailure(dispatchError, opened.failure) : dispatchError
       }
       if (input.temporaryRuntimeId && opened.session.runtimeId !== input.temporaryRuntimeId) {
         throw new TeamDeliveryDispatchError('before_send', '实际会话与临时授权引擎不符', 'SESSION_RUNTIME_MISMATCH')

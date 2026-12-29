@@ -1,6 +1,6 @@
 # TK-Money Agent Session 生命周期语义：Cancel / Close / Resume
 
-- 日期：2026-12-17
+- 日期：2026-12-17（2026-12-28 更新 ZCode 段落为常驻 `ZCodeAppServerSession`；`CliResumeSession` 已按 AIE-02 退役）
 - 对应：`SPEC V0.1` EQ-08、EQ-09、G-06；`AgentSessionService`
 - 范围：交互式 Agent Session（`panel` / `bot`）的当前实现，不包含 Run↔Session 归属、Grant 撤销或预算恢复
 
@@ -23,7 +23,7 @@
 - 各驱动真实能力：
   - **DSH / MiniMax Code（ACP）**：signal → `session/cancel`。DSH 0.3.0-rc.3 实测只停根 turn，不停止后代；`session/close` 才释放后代（见 [DSH-02 验收](./TK_MONEY_EMBEDDED_DSH_DSH_02_ACP_SUBAGENT_ACCEPTANCE.md)）。本实现不宣称 `cancel.descendants`，也不把 `session/close` 当 turn cancel。
   - **Codex（app-server）**：signal → `turn/interrupt`，本回合以 AbortError 收尾。
-  - **zcode / `CliResumeSession`**：每条消息一个进程，`prompt` 不接收 signal，没有取消能力；`cancelTurn` 明确返回 `false`，不 abort、不假报成功。`supportsTurnCancel` 为 false/缺省。
+  - **ZCode（`ZCodeAppServerSession`，`zcode app-server` 常驻）**：`supportsTurnCancel` 为 true，signal → `session/stop` 并等待确认；`session/stop` 确认成功时业务归一为 `cancelled`，`session/stop` 明确失败时保留 `outcome=failed / confirmed=false` 诊断不虚报取消；回合超时也发送 `session/stop`，但保留 `TimeoutError` 与超时/未确认诊断（不伪装成取消）。旧单轮 `CliResumeSession` 已按 AIE-02 退役。
 - 驱动因取消 reject 的 `AbortError` 在服务层归一为正常返回的 `{ stopReason: 'cancelled', text: 已累计的部分正文, usage, modelUsed }`，并补记一条 `turn-end { stopReason: 'cancelled' }`。UI 把它显示成信息行，而不是错误横幅。超时（驱动的 timeout 错误）与普通失败保持原错误语义，不会被当作取消。
 - 取消当前运行中的回合时，该会话尚未答复的权限请求一并按拒绝（`optionId: null`）收尾并记 `permission-answer`，避免 resolver 悬着占住空闲回收。
 
@@ -44,7 +44,7 @@
   - 取消活动回合、归一 cancelled、保留部分正文、会话与驱动未关闭、取消后可继续发；
   - 无活动回合/未知会话/正常结束返回 false；不同会话互不影响；排队中的下一回合不被取消；
   - 取消与关闭都会拒绝挂起权限；close 的在途失败不冒充 cancelled；close 后 resume / send 按原 native id 续接；
-  - 真实 `CliResumeSession`（zcode）取消返回 false；真实 `DshAcpSession` 端到端发出 `session/cancel` 并允许下一回合；
+  - 不支持根取消能力的句柄（`cancel.turn` 为 `unsupported`）取消返回 false 且不 abort signal、回合正常完成；Stop Run 回收真实子进程与孙进程树并确认退出；真实 `ZCodeAppServerSession` 取消发送 `session/stop` 并收敛为 cancelled；真实 `DshAcpSession` 端到端发出 `session/cancel` 并允许下一回合；
   - `AGENT_SESSION_CANCEL_TURN` 经 utility IPC handler 路由。
 - 上述测试不等于 DSH 0.3.0-rc.3 真机验收；DSH-02 对子树取消与全树用量的 blocker 仍然成立。
 

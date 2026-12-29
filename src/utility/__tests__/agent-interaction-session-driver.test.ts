@@ -1,3 +1,4 @@
+import { AgentInteractionRpcError } from '../agent-interaction/client'
 import { readAttachedEngineFailure } from '../../shared/engine-failure'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentInteractionSessionDriver, AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
@@ -413,4 +414,80 @@ it('does not report exit to an existing waiter on a requested-only close receipt
   const exit = driver.waitForExitConfirmed()
   expect((await driver.closeSession()).confirmed).toBe(false)
   expect(await exit).toBe(false)
+})
+
+describe('AIE driver H5 / SPEC 4.3 resource-hold and exit handling', () => {
+  it('maps process_exited receipt to confirmed=false and keeps resources held (root exit only)', async () => {
+    const { mustHoldResourcesForRunStop, classifyAgentRunStop } = await import('../agent-session/stop-result')
+    const fake = createFakeClient()
+    fake.client.processStop = async () => ({
+      state: 'process_exited', openToolCalls: [], lastConfirmedTurnId: null, lastConfirmedTurnStatus: null
+    }) as never
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_dsh' }))
+    await driver.start()
+    const res = await driver.stopOwnedProcess()
+    expect(res.confirmed).toBe(false)
+    expect(res.processExited).toBe(true)
+    expect(res.descendants).toBe('not_verified')
+    expect(classifyAgentRunStop(res)).toBe('unconfirmed')
+    expect(mustHoldResourcesForRunStop(res)).toBe(true)
+    expect(await driver.waitForExitConfirmed(500)).toBe(true)
+  })
+
+  it('handles non-durable engine.exited arriving through handleLiveEvent', async () => {
+    const fake = createFakeClient()
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_kimi' }))
+    await driver.start()
+    driver.handleLiveEvent({
+      kind: 'engine.exited',
+      payload: { failureKind: 'result_unknown' },
+      sessionId: 'ps1',
+      generation: 'g1'
+    } as never)
+    expect(driver.isClosed).toBe(true)
+    expect(await driver.waitForExitConfirmed(500)).toBe(true)
+  })
+
+  it('explicit ephemeral sessionPersistence never calls session/recover for ACP even with resumeSessionId', async () => {
+    const fake = createFakeClient()
+    const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, {
+      runtimeId: 'cli_dsh',
+      resumeSessionId: 'native-ephemeral-stale',
+      sessionPersistence: 'ephemeral'
+    }))
+    await driver.start()
+    expect(fake.recoverSession).not.toHaveBeenCalled()
+    expect(fake.openSession).toHaveBeenCalledTimes(1)
+    driver.close()
+  })
+})
+
+describe('AIE ACP usage passport follows locked engine version', () => {
+  it('supportsAieAcpUsageReporting matches only >= 0.6.6 and valid semver', async () => {
+    const { supportsAieAcpUsageReporting: check } = await import('../agent-interaction/session-driver')
+    expect(check('0.6.5')).toBe(false)
+    expect(check('0.6.6')).toBe(true)
+    expect(check('0.6.10')).toBe(true)
+    expect(check('0.7.0')).toBe(true)
+    expect(check('1.0.0')).toBe(true)
+    expect(check('not-a-version')).toBe(false)
+    expect(check(undefined)).toBe(false)
+  })
+
+  it('marks ACP usage.turn unsupported by default and unverified when engine >= 0.6.6', async () => {
+    const { aieSessionDriverCapabilitySnapshot: snap } = await import('../agent-interaction/session-driver')
+    expect(resolveAgentCapability(snap({ runtimeId: 'cli_dsh', structuredOutput: false }), 'usage.turn').state).toBe('unsupported')
+    expect(resolveAgentCapability(snap({ runtimeId: 'cli_dsh', structuredOutput: false, acpUsageReportingSupported: true }), 'usage.turn').state).toBe('unverified')
+  })
+})
+
+it('preserves the sidecar rejection on open before any prompt is dispatched', async () => {
+  const fake = createFakeClient()
+  fake.openSession.mockRejectedValueOnce(new AgentInteractionRpcError({
+    rpcCode: -32000, message: 'rejected', data: { failureKind: 'model_unavailable', retryable: false }
+  }))
+  const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_agy' }))
+  const failure = await driver.start().catch(readAttachedEngineFailure)
+  expect(failure).toMatchObject({ kind: 'model_unavailable', retryable: false })
+  expect(fake.sendSession).not.toHaveBeenCalled()
 })

@@ -140,6 +140,8 @@ export interface ManagerRuntimeOptions {
 
 /** 单次模型调用超时；导出供「回合墙钟上限 + 单次调用超时 < 事件租约」的围栏用例核对（规格 §2.4）。 */
 export const MANAGER_TIMEOUT_MS = 60_000
+/** 常驻会话车道（ACP 等）单次模型调用超时；慢引擎首回合/恢复回合可超过 60 秒，仍须小于事件租约。 */
+export const MANAGER_SESSION_TIMEOUT_MS = 120_000
 
 /** 一次管理回合的输出结构（spec 5.2：与 ManagerTurnWireSchema 同源，同源校验测试见 structured-repair.test.ts）；
  * reply 可缺省（spec 5.1），动作在宿主侧逐个解析，信封层只约束数组与只读工具的取值 */
@@ -247,7 +249,7 @@ const ACTION_PAYLOAD_GUIDE = [
   '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "update_dependencies", taskKey, dependsOnKeys } | { type: "update_bindings", taskKey, artifactBindings } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }；update_dependencies 只替换全部显式依赖，空数组表示清空，from=task 绑定边独立保留，禁止借 inputRefs 传绑定；update_bindings 需人工确认并按最新已签收输出刷新快照',
   '- dispatch_task: { taskId } 校验指定任务并唤醒调度器，启动顺序由调度器决定。不要用它给成员发一句自由聊天。',
   '- assign_member_work: { memberId, title, instruction, kind: "task"|"inquiry", taskId? } 向指定成员注入本任务或本问询提示词。kind=task 时必须绑定已确认任务，执行仍由调度器放行，并受 autoDispatchApprovedTasks 约束。kind=inquiry 只能问询，不能改执行、发布或花费。targetRef 在绑定任务时用 taskId，问询时用 memberId。',
-  '- delegate_member_work: { memberId, sourceMessageId?, taskId?, instruction, expectedResult, retryOfTurnId?, temporaryRuntimeId?, replyToConversation? } 接手失败问询时必须带原 turnId 作为 retryOfTurnId 并沿用 sourceMessageId，可换成员和改写要求。 在项目群聊里以管家身份 @ 指定成员并建立真实工作请求。给了 taskId 是任务型（绑定已确认的 todo 任务并把任务执行人设为该成员，执行由调度器放行，并受 autoDispatchApprovedTasks 约束）；不给 taskId 是问询型（只能回答，不能改执行、发布或花费）。宿主会校验成员与引擎（正式交付需有效实测。问询可用 temporaryRuntimeId 单次选择 CEO 已授权的免费或订阅引擎，已验证原生会话且未做交付实测时也可问询，不改变成员配置），并由宿主模板渲染 @ 成员群消息（正文只由 instruction 与 expectedResult 生成，不要自己写群聊文本）；sourceMessageId 缺省取本回合 CEO 请求消息，replyToConversation 缺省 true（成员回合结束后由宿主把成员回复写回群聊）。派工优先用它。targetRef 绑定任务时用 taskId，问询时用 memberId；expectedVersion 任务用该任务 stateVersion，问询用该成员 version。',
+  '- delegate_member_work: { memberId, sourceMessageId?, taskId?, instruction, expectedResult, retryOfTurnId?, independentInquiry?, temporaryRuntimeId?, replyToConversation? } 接手失败问询时必须带原 turnId 作为 retryOfTurnId 并沿用 sourceMessageId，可换成员和改写要求。只有同一请求另开无关问询时才设置 independentInquiry=true，不能用它代替接手。 在项目群聊里以管家身份 @ 指定成员并建立真实工作请求。给了 taskId 是任务型（绑定已确认的 todo 任务并把任务执行人设为该成员，执行由调度器放行，并受 autoDispatchApprovedTasks 约束）；不给 taskId 是问询型（只能回答，不能改执行、发布或花费）。宿主会校验成员与引擎（正式交付需有效实测。问询可用 temporaryRuntimeId 单次选择 CEO 已授权的免费或订阅引擎，已验证原生会话且未做交付实测时也可问询，不改变成员配置），并由宿主模板渲染 @ 成员群消息（正文只由 instruction 与 expectedResult 生成，不要自己写群聊文本）；sourceMessageId 缺省取本回合 CEO 请求消息，replyToConversation 缺省 true（成员回合结束后由宿主把成员回复写回群聊）。派工优先用它。targetRef 绑定任务时用 taskId，问询时用 memberId；expectedVersion 任务用该任务 stateVersion，问询用该成员 version。',
   '- pause_member_work: { memberId, taskId?, turnId? } 暂停指定成员当前正在运行的任务、问询或会话。宿主会走既有停止路径，并在停止确认后才算暂停。不能暂停整个项目。targetRef 用 memberId，expectedVersion 用该成员 version。',
   '- start_member_work: { memberId, taskId?, turnId? } 启动该成员已安排、且现有调度门禁已经允许的待办工作。任务启动仍受 autoDispatchApprovedTasks 和确认计划/依赖约束。不要用它发布或花费。targetRef 用 memberId。',
   '- continue_member_work: { memberId, taskId?, turnId? } 仅在 Manager 暂停且停止已确认后，继续该成员被暂停的工作。项目级暂停只能由 CEO 恢复。targetRef 用 memberId。',
@@ -270,7 +272,8 @@ const ACTION_PAYLOAD_GUIDE = [
   '- record_metrics: { csvText } 或 { rows } 或 { observation } 三选一。不要传 source。空字段保持未知。写入后必须再 query_metrics，用库里的数字回复，不要复述刚提交的草稿。',
   '【失败分类与恢复指引（结构化 failure.kind / failureKind）】',
   '- 成员/任务失败先看事件 payload.failure.kind（工具里看 failureKind）与原文，不靠猜；宿主已给出结构化分类和恢复方向。',
-  '- quota_exhausted / engine_unavailable / engine_not_installed / model_unavailable：先查 get_team（targetRuntime、failureKind）与 get_runtime_capabilities（failureKind、recoveryHint），在授权范围内选可用成员，或用 team_member_invite（可指定可用 runtimeId 或按能力选引擎，遵守 reuseExisting 去重、不滥用 separateIdentity）建替代成员，再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
+  '- model_unavailable：核对 get_team 的 modelOverride、实际失败回执和 get_runtime_capabilities。尊重 CEO 点名，不能仅凭覆盖配置推断不可用。确需接续时按自主运营技能选择可用方案；建立同引擎替补并接续原失败问询时，delegate_member_work 必须沿用原 sourceMessageId 并带 retryOfTurnId=失败回合 turnId，否则原请求义务不会关闭。',
+  '- quota_exhausted / engine_unavailable / engine_not_installed：先查 get_team（targetRuntime、failureKind）与 get_runtime_capabilities（failureKind、recoveryHint），在授权范围内选可用成员，或用 team_member_invite（可指定可用 runtimeId 或按能力选引擎，遵守 reuseExisting 去重、不滥用 separateIdentity）建替代成员，再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
   '- auth_required：引导 CEO 亲手重新登录（如 codex login）或配置 API Key，认证只能由人完成，暂停该引擎重试；rate_limited / timeout：按 retryAfterMs 或 1/5/15 分钟有界退避/有界重试，不无限重发。',
   '- result_unknown：先核对回执/外部动作对账，未确认未执行前不盲目重跑；schema_incompatible：由宿主切兼容输出方式或做一次结构化修复，不删契约；cancelled：走停止链，停止未确认保持 unknown。',
   '- 边界：不静默更换任务契约钉死的 execution.runtimeId（改角色/团队绑定用 request_decision 带 role_binding proposal 或 request_approval 请 CEO 在决策卡决定）；不绕过预算与工具权限；发布/扣费/改预算/改目标四类受保护操作不自动授权；未完成交付不虚报完成（creation-claim 由宿主核对）。'
@@ -734,7 +737,6 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
-  const timeoutMs = options.timeoutMs ?? MANAGER_TIMEOUT_MS
   const effectiveDataDir = options.dataDir ?? options.store.dataDir ?? join(tmpdir(), 'tk-money-manager')
 
   return {
@@ -751,6 +753,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         options.sessions && !options.cliRunnerOverride && isSessionDriverRuntime(runtimeId)
           ? options.sessions
           : null
+      const timeoutMs = options.timeoutMs ?? (sessionPort ? MANAGER_SESSION_TIMEOUT_MS : MANAGER_TIMEOUT_MS)
       let modelReached = false
       const settings = getManagerSettings(options.store, input.projectId)
       const skills = options.getSkills?.()
@@ -964,10 +967,19 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           const previousOutput = errorRawOutput(err) ?? ''
           const repairDir = join(workDir, 'repair')
           if (sessionPort) mkdirSync(repairDir, { recursive: true })
-          const repairText = buildSessionRepairPrompt(
+          const repairBaseText = buildSessionRepairPrompt(
             issues,
             previousOutput.length > 0 ? previousOutput : undefined
           )
+          const topLevelKeys = Object.keys(
+            ((MANAGER_TURN_JSON_SCHEMA as { properties?: Record<string, unknown> }).properties ?? {})
+          )
+          const repairSchemaHint = topLevelKeys.length > 0
+            ? `必须输出单个 JSON 对象，顶层字段只能使用：${topLevelKeys.join('、')}；不要输出 Markdown 代码块或 JSON 之外的说明文字。`
+            : '必须输出单个 JSON 对象；不要输出 Markdown 代码块或 JSON 之外的说明文字。'
+          const repairText = sessionPort
+            ? [repairBaseText, repairSchemaHint].join('\n')
+            : repairBaseText
           const sessionRepair = sessionPort
             ? (info: BotTurnSegmentsInfo) => sessionRepairSegments(info, repairText)
             : null

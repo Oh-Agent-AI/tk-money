@@ -19,7 +19,6 @@ export type RuntimeDriverKind =
   | 'acp'
   | 'codex_app_server'
   | 'zcode_app_server'
-  | 'resume_cli'
   | 'structured_cli'
   | 'builtin'
 
@@ -128,7 +127,9 @@ export const SESSION_DRIVER_RUNTIMES: readonly SessionDriverRuntime[] = Object.f
 )
 
 /** All Runtimes the Agent session service can open. */
-export const AGENT_SESSION_RUNTIMES: readonly RuntimeProviderId[] = SESSION_DRIVER_RUNTIMES
+export const AGENT_SESSION_RUNTIMES: readonly RuntimeProviderId[] = Object.freeze([
+  ...SESSION_DRIVER_RUNTIMES
+])
 
 /**
  * Structural session-capable Runtimes (host-only runtimeMode=native_session).

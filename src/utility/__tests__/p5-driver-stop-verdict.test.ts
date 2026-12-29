@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentInteractionSessionDriver } from '../agent-interaction/session-driver'
 import type { AgentInteractionClient } from '../agent-interaction/client'
-import { ZCodeAppServerSession } from '../agent-session/zcode-app-server-session'
+import { mustHoldResourcesForRunStop } from '../agent-session/stop-result'
 import { DshAcpSession } from '../runtime/dsh-acp-client'
 import type { ProcessSupervisorVerdict } from '../runtime/process-supervisor'
 
@@ -16,12 +16,17 @@ describe('P5 resident driver stop verdict integration', () => {
     const result = await driver.stopOwnedProcess()
     expect(processStop).toHaveBeenCalledOnce()
     expect(result.descendants === 'released').toBe(state === 'tree_cleared')
-    expect(result.confirmed).toBe(state === 'process_exited' || state === 'tree_cleared')
+    // H5 / SPEC 4.3：只有 tree_cleared 确认整树停止并允许释放资源；process_exited 仅证明根退出
+    expect(result.confirmed).toBe(state === 'tree_cleared')
+    expect(mustHoldResourcesForRunStop(result)).toBe(state !== 'tree_cleared')
+    if (state === 'process_exited') {
+      expect(result.processExited).toBe(true)
+      expect(result.descendants).toBe('not_verified')
+    }
   })
 
   it.each([
-    ['ACP', (dir: string) => new DshAcpSession({ runtimeId: 'cli_dsh', workDir: dir, logPath: join(dir, 'acp.log') })],
-    ['ZCode', (dir: string) => new ZCodeAppServerSession({ runtimeId: 'cli_zcode', workDir: dir, logPath: join(dir, 'zcode.log') })]
+    ['ACP', (dir: string) => new DshAcpSession({ runtimeId: 'cli_dsh', workDir: dir, logPath: join(dir, 'acp.log') })]
   ])('%s does not confirm isolation while descendants survive or remain unknown', async (_label, create) => {
     for (const treeCleared of [false, null] as const) {
       const dir = mkdtempSync(join(tmpdir(), 'tk-driver-stop-verdict-'))

@@ -184,6 +184,8 @@ rl.on('line', (line) => {
     const makeAcpService = (store: AdeStore) =>
       new AgentSessionService(store, {
         dataDir,
+        // This fixture injects the legacy DSH driver, so its verification fingerprint must match.
+        agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' } },
         createSession: (driverOptions) =>
           new DshAcpSession({
             ...driverOptions,

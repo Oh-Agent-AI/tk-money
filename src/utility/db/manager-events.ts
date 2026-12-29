@@ -266,6 +266,17 @@ export function listPendingManagerEvents(
   return rows.map(rowToManagerEvent)
 }
 
+/** 仍在退避中的 pending 事件最早到期时间（ISO）；没有则返回 null。 */
+export function getEarliestPendingManagerEventRetryAt(store: AdeStore, projectId: string): string | null {
+  const row = store.db
+    .prepare(
+      `SELECT MIN(next_attempt_at) AS at FROM manager_events
+        WHERE project_id = ? AND status = 'pending' AND next_attempt_at IS NOT NULL`
+    )
+    .get(projectId) as SqlRow | undefined
+  return row?.at == null ? null : String(row.at)
+}
+
 /** 全部 pending 事件数，含还在退避中的。 */
 export function countPendingManagerEvents(store: AdeStore, projectId: string): number {
   const row = store.db

@@ -16,6 +16,7 @@ import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
   readUserZcodePersonalProviderConfig,
   resolveZcodeBuiltinProviderConfigPath,
+  resolveZcodeModelSelectionFromEnv,
   writeZcodePersonalProviderConfigFile,
   ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,
   ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
@@ -69,6 +70,8 @@ describe('resolveZcodeBuiltinProviderConfigPath', () => {
     const t = new Date(Date.now() + 60_000)
     utimesSync(newer, t, t)
 
+    expect(resolveZcodeBuiltinProviderConfigPath({}, home)).toBe(newer)
+    utimesSync(join(olderDir, 'zcode-builtin.json'), t, t)
     expect(resolveZcodeBuiltinProviderConfigPath({}, home)).toBe(newer)
   })
 
@@ -178,5 +181,28 @@ describe('writeZcodePersonalProviderConfigFile', () => {
     expect(readFileSync(target, 'utf-8')).toBe('{"schemaVersion":1}\n')
     const siblings = readdirSync(join(dir, 'nested'))
     expect(siblings.filter((name) => name.endsWith('.tmp'))).toEqual([])
+  })
+})
+
+describe('resolveZcodeModelSelectionFromEnv', () => {
+  it('parses JSON, provider/model string with optional reasoning suffix, and paired env vars', () => {
+    expect(resolveZcodeModelSelectionFromEnv({})).toBeNull()
+    expect(resolveZcodeModelSelectionFromEnv({
+      TK_MONEY_ZCODE_MODEL_SELECTION: JSON.stringify({ providerId: 'deepseek', modelId: 'deepseek-flash', reasoningLevel: 'max' })
+    })).toEqual({ providerId: 'deepseek', modelId: 'deepseek-flash', reasoningLevel: 'max' })
+    expect(resolveZcodeModelSelectionFromEnv({
+      TK_MONEY_ZCODE_MODEL_SELECTION: 'account:bigmodel/GLM-5.4#high'
+    })).toEqual({ providerId: 'account:bigmodel', modelId: 'GLM-5.4', reasoningLevel: 'high' })
+    expect(resolveZcodeModelSelectionFromEnv({
+      TK_MONEY_ZCODE_MODEL_SELECTION: 'not-a-provider-model'
+    })).toBeNull()
+    expect(resolveZcodeModelSelectionFromEnv({
+      TK_MONEY_ZCODE_PROVIDER_ID: 'deepseek',
+      TK_MONEY_ZCODE_MODEL_ID: 'deepseek-v4-pro',
+      TK_MONEY_ZCODE_REASONING_LEVEL: 'low'
+    })).toEqual({ providerId: 'deepseek', modelId: 'deepseek-v4-pro', reasoningLevel: 'low' })
+    expect(resolveZcodeModelSelectionFromEnv({
+      TK_MONEY_ZCODE_PROVIDER_ID: 'deepseek'
+    })).toBeNull()
   })
 })

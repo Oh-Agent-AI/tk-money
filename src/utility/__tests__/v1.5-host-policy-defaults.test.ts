@@ -27,7 +27,7 @@ import {
   managerBudgetToCheckpointBudget
 } from '../bot/manager-longrun'
 import { DEFAULT_MANAGER_EVENT_LEASE_MS, DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS } from '../db/manager-events'
-import { MANAGER_TIMEOUT_MS } from '../bot/manager-runtime'
+import { MANAGER_SESSION_TIMEOUT_MS, MANAGER_TIMEOUT_MS } from '../bot/manager-runtime'
 import {
   ensureSessionAdapterVerified,
   freshSessionAdapterVerification,
@@ -360,7 +360,7 @@ function sessionRows(store: AdeStore, runtimeId = 'cli_dsh') {
 
 /** 不含四个 Workflow 工具、但含 G15 团队工具的指纹摘要。 */
 function legacyDigest(): string {
-  return sessionAdapterConfigDigest({
+  return sessionAdapterConfigDigest({ backend: 'agent-interaction-ts',
     mcpToolNames: [
       ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
       ...ADE_BOT_TOOL_NAMES,
@@ -374,7 +374,7 @@ describe('B · 指纹与自动重新握手', () => {
     delete process.env.ADE_WORKFLOW_KIT_TOOLS
     const on = sessionFixture({}, { mcpEnabled: true })
     const onFingerprint = fingerprintOf(on.service)
-    expect(onFingerprint.configDigest).toBe(sessionAdapterConfigDigest({
+    expect(onFingerprint.configDigest).toBe(sessionAdapterConfigDigest({ backend: 'agent-interaction-ts',
       mcpToolNames: [
         ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
         ...ADE_BOT_TOOL_NAMES,
@@ -1059,6 +1059,9 @@ describe('D · 回合额度与事件租约', () => {
     expect(DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs + MANAGER_TIMEOUT_MS).toBeLessThan(DEFAULT_MANAGER_EVENT_LEASE_MS)
     expect(DEFAULT_MANAGER_EVENT_LEASE_MS - (DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs + MANAGER_TIMEOUT_MS))
       .toBeGreaterThanOrEqual(5 * 60_000)
+    // 常驻会话车道的单次调用超时放宽后仍须小于事件租约
+    expect(MANAGER_SESSION_TIMEOUT_MS).toBeGreaterThan(MANAGER_TIMEOUT_MS)
+    expect(DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs + MANAGER_SESSION_TIMEOUT_MS).toBeLessThan(DEFAULT_MANAGER_EVENT_LEASE_MS)
   })
 
   it('D3 旧检查点在额度变化后仍可续跑，按新总额计算剩余', () => {

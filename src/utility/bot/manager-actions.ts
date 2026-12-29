@@ -432,6 +432,7 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
           taskId: z.string().min(1).optional(),
           instruction: z.string().min(1).max(4000),
           temporaryRuntimeId: RuntimeProviderIdSchema.optional(),
+          independentInquiry: z.boolean().optional(),
           retryOfTurnId: z.string().trim().min(1).max(200).optional(),
           expectedResult: z.string().min(1).max(4000),
           replyToConversation: z.boolean().optional()

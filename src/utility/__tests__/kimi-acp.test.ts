@@ -7,6 +7,7 @@ import {
   dshAcpSessionCapabilitySnapshot
 } from '../runtime/dsh-acp-client'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
+import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 
 describe('Kimi Code ACP runtime wiring', () => {
   it('declares Kimi Code as a persistent ACP runtime with the kimi binary', () => {
@@ -43,6 +44,7 @@ describe('Kimi Code ACP runtime wiring', () => {
     const snapshot = dshAcpSessionCapabilitySnapshot('cli_kimi')
     expect(snapshot.runtimeId).toBe('cli_kimi')
     expect(snapshot.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
-    expect(sessionAdapterVersion('cli_kimi')).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+    expect(sessionAdapterVersion('cli_kimi')).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+    expect(sessionAdapterVersion('cli_kimi', 'legacy')).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
   })
 })

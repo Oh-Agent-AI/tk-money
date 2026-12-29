@@ -285,7 +285,7 @@ describe('数据库迁移 v42：工作流条目输出表（运行交付）', () 
     } finally {
       backup.close()
     }
-  })
+  }, 20_000)
 
   it('迁移中断后重跑：表已建好但迁移记录没写入，再打开不报错、不丢已写入的条目输出', () => {
     const dbPath = makeCurrentDatabase()

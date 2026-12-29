@@ -520,13 +520,18 @@ const inquirySuccessor = `
     AND r.kind = 'inquiry' AND a.action_kind = 'delegate_member_work'
     AND json_extract(a.envelope_json, '$.action.payload.retryOfTurnId') = w.id`
 
-export function canRetryInquiry(store: AdeStore, projectId: string, sourceId: string, turnId: string): boolean {
-  return Boolean(store.db.prepare(
-    `SELECT 1 FROM member_work_turns w
-      WHERE w.project_id = ? AND w.source_message_id = ? AND w.id = ?
+export function unresolvedInquiryIds(store: AdeStore, projectId: string, sourceId: string): string[] {
+  const rows = store.db.prepare(
+    `SELECT w.id FROM member_work_turns w
+      WHERE w.project_id = ? AND w.source_message_id = ?
         AND w.obligation_id IS NOT NULL AND w.kind = 'inquiry' AND w.status = 'failed'
-        AND NOT EXISTS (${inquirySuccessor})`
-  ).get(projectId, sourceId, turnId))
+        AND NOT EXISTS (${inquirySuccessor}) ORDER BY w.id`
+  ).all(projectId, sourceId) as { id: string }[]
+  return rows.map(row => row.id)
+}
+
+export function canRetryInquiry(store: AdeStore, projectId: string, sourceId: string, turnId: string): boolean {
+  return unresolvedInquiryIds(store, projectId, sourceId).includes(turnId)
 }
 
 function settleObligation(store: AdeStore, current: ManagerRequestObligation, at: string) {

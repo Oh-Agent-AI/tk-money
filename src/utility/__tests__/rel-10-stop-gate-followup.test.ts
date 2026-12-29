@@ -330,7 +330,7 @@ describe('REL-10 补漏二：进程树退出确认与付费媒体请求在途', 
     const startedAt = Date.now()
     const caught = await captureError(() =>
       runStructuredCli({
-        runtimeId: 'cli_agy',
+        runtimeId: 'cli_claude',
         prompt: 'wait until timeout',
         jsonSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
         zodSchema: schema,

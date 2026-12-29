@@ -511,8 +511,11 @@ const api: AdeRendererApi = {
         replyToId?: string | null
       }
     ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_ENQUEUE_INPUT, { sessionId, text, ...options }),
-    listRuntimeModels: (runtimeId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS, { runtimeId }),
+    listRuntimeModels: (runtimeId: string, options?: { force?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS, {
+        runtimeId,
+        ...(options?.force === true ? { force: true } : {})
+      }),
     listAssociations: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_LIST, { projectId }),
     createAssociation: (input: import('../shared/session-associations').CreateSessionAssociationInput) =>

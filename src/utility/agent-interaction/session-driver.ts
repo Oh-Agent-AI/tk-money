@@ -1,7 +1,9 @@
+import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { randomUUID } from 'node:crypto'
 import { codexQuotaExceededError } from '../runtime/codex-errors'
 import type { AgentSessionHandle, AgentPromptOptions, AgentPromptResult, AgentSessionCapabilities, HostMcpAttachState } from '../agent-session/session-handle'
-import type { AgentDriverEvent, DshPermissionDecision, DshPermissionRequest } from '../agent-session/driver-events'
+import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from '../agent-session/driver-events'
+import { driverPermissionBindingFromAcpToolCall } from '../agent-session/permission-binding'
 import { stopResult, createStopTimeoutError, type AgentStopResult } from '../agent-session/stop-result'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { attachEngineFailure, classifyEngineFailure, type EngineFailureKind, ENGINE_FAILURE_KINDS } from '../../shared/engine-failure'
@@ -42,6 +44,10 @@ export interface AgentInteractionSessionDriverOptions {
   mcpSessionId?: string
   hostMcpSettleTimeoutMs?: number
   expectedTools?: string[]
+  /** 锁定引擎 >= 0.6.6 时 ACP turn.completed 携带 usage（由宿主按 lock 版本传入） */
+  acpUsageReportingSupported?: boolean
+  /** cli_dsh 专用：每次启动/恢复前向宿主安全配置读取白名单 DSH 凭据，经协议 dshCredentials 下发（不进全局 env） */
+  resolveDshCredentials?: () => Promise<{ DEEPSEEK_API_KEY?: string; DEEPSEEK_BASE_URL?: string }>
   requireHostMcpReady?: boolean
   structuredOutput?: boolean
   sandboxMode?: 'read-only' | 'workspace-write'
@@ -90,27 +96,43 @@ function toHostMcpServers(server: AcpMcpHttpServer | null | undefined): Array<{ 
 
 const defaultHubByClient = new WeakMap<AgentInteractionClient, AgentInteractionSessionHub>()
 
+/** AIE >= 0.6.6 在 turn.completed.payload.usage 上报 ACP 回合用量；0.6.5 不上报（按锁定版本如实区分）。 */
+export function supportsAieAcpUsageReporting(version: string | null | undefined): boolean {
+  if (!version) return false
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim())
+  if (!m) return false
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3])
+  if (major !== 0) return true
+  return minor > 6 || (minor === 6 && patch >= 6)
+}
+
 export function aieSessionDriverCapabilitySnapshot(input: {
   runtimeId: string
   adapterVersion?: string
   structuredOutput: boolean
   supportsTurnCancel?: boolean
   hostMcpConfigured?: boolean
+  acpUsageReportingSupported?: boolean
 }): AgentCapabilitySnapshot {
   const isCodex = input.runtimeId === 'cli_codex'
+  const isZcode = input.runtimeId === 'cli_zcode'
   const supportsTurnCancel = input.supportsTurnCancel !== false
   const claims: AgentDriverCapabilityClaim[] = [
     { key: 'structured_output', state: input.structuredOutput ? 'unverified' : 'unsupported' },
     { key: 'native_session', state: 'unverified' },
     { key: 'session.resume', state: 'unverified' },
     { key: 'events.stream', state: 'unverified' },
-    { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: 'turn' },
+    { key: 'cancel.turn', state: supportsTurnCancel ? 'unverified' : 'unsupported', scope: isCodex ? 'turn' : 'root_turn' },
     { key: 'cancel.descendants', state: isCodex ? 'unverified' : 'unsupported' },
-    { key: 'usage.turn', state: 'unverified' },
+    // AIE < 0.6.6 不上报 ACP 回合 usage 事件，标 unsupported（费用保持未知）；>= 0.6.6 上报后标 unverified 由宿主验证晋升
+    { key: 'usage.turn', state: !isZcode && (isCodex || input.acpUsageReportingSupported) ? 'unverified' : 'unsupported' },
     { key: 'usage.tree', state: 'unsupported' },
     { key: 'usage.cost', state: 'unsupported' },
     { key: 'mcp.stdio', state: 'unsupported' },
-    { key: 'mcp.http', state: input.hostMcpConfigured ? 'unverified' : 'unsupported' },
+    // mcp.http 是 ACP session 通道协议能力；未配置仅表示本次会话未挂，运行态由 hostMcpStatus=null 表达
+    { key: 'mcp.http', state: isZcode ? 'unsupported' : (!isCodex || input.hostMcpConfigured ? 'unverified' : 'unsupported') },
     { key: 'tools.workspace', state: 'unverified' },
     { key: 'attachments.image', state: 'unsupported' }
   ]
@@ -126,7 +148,8 @@ function mapReceiptToStopResult(receipt: AgentInteractionStopReceipt, scope: 'se
     return stopResult({ outcome: 'stopped', scope, confirmed: true, mechanism: 'process_tree', descendants: 'released', processExited: true, detail: 'tree_cleared verified by sidecar' })
   }
   if (receipt.state === 'process_exited') {
-    return stopResult({ outcome: 'stopped', scope, confirmed: true, mechanism: 'process_tree', descendants: 'not_verified', processExited: true, detail: 'process_exited reported; descendants not verified' })
+    // SPEC 4.3 / H5：process_exited 只证明根进程退出，后代未核实；不得据此确认整树停止或释放资源
+    return stopResult({ outcome: 'stopped', scope, confirmed: false, mechanism: 'process_tree', descendants: 'not_verified', processExited: true, detail: 'process_exited reported; descendants not verified (resource hold)' })
   }
   if (receipt.state === 'turn_ended') {
     return stopResult({ outcome: 'cancelled', scope: 'root_turn', confirmed: false, mechanism: 'turn_cancel', descendants: 'not_verified', processExited: false, detail: 'turn_ended only; process tree not verified' })
@@ -258,34 +281,66 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       adapterVersion: opts.adapterVersion,
       structuredOutput: this.capabilities.structuredOutput,
       supportsTurnCancel: this.supportsTurnCancel,
-      hostMcpConfigured: Boolean(mcpServers && mcpServers.length > 0)
+      hostMcpConfigured: Boolean(mcpServers && mcpServers.length > 0),
+      acpUsageReportingSupported: this.opts.acpUsageReportingSupported
     })
     this.approvalBridge = new AgentInteractionApprovalBridge({
       decide: async (req) => {
         if (!this.opts.onPermission) return 'reject'
+        const options: DshPermissionOption[] = Array.isArray(req.options) && req.options.length > 0
+          ? req.options.map((o) => ({
+              optionId: o.optionId,
+              name: o.name,
+              ...(o.kind ? { kind: o.kind } : {})
+            }))
+          : [
+              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject' }
+            ]
+        // ACP 优先用脱敏 toolCall 的结构化 kind/rawInput 生成 binding（缺资源事实时不伪造路径）；
+        // toolCall 缺省时回退到 Codex 结构化 toolName 映射。不解析 reasonSummary 文本；
+        // 只读沙箱下 shell/file.write 仍因 tools.workspace 未验证而不能自动放行。
+        let binding: DshPermissionRequest['binding']
+        if (req.toolCall || req.toolKind !== undefined) {
+          binding = driverPermissionBindingFromAcpToolCall({
+            kind: req.toolCall?.kind ?? req.toolKind,
+            title: req.toolCall?.title,
+            rawInput: req.toolCall?.rawInput
+          })
+        } else if (req.toolName === 'shell') {
+          binding = { action: 'shell.command' }
+        } else if (req.toolName === 'apply_patch') {
+          binding = { action: 'file.write' }
+        } else if (req.toolName === 'permissions') {
+          binding = { action: 'permission.request' }
+        } else if (req.toolName === 'mcp_elicitation') {
+          binding = { action: 'mcp.elicitation' }
+        }
         const permissionRequest: DshPermissionRequest = {
           requestId: req.requestId,
           sessionId: req.sessionId,
           title: req.reasonSummary ? redact(req.reasonSummary) : req.toolName,
-          options: [
-            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-            { optionId: 'reject', name: 'Reject', kind: 'reject' }
-          ],
-          // H2：不能缺 binding（缺了宿主统一判为 action='unknown'）。只按 sidecar 结构化 toolName 映射动作类型，
-          // 不解析 reasonSummary 文本；只读沙箱下 shell/file.write 仍因 tools.workspace 未验证而不能自动放行。
-          ...(req.toolName === 'shell'
-            ? { binding: { action: 'shell.command' } }
-            : req.toolName === 'apply_patch'
-              ? { binding: { action: 'file.write' } }
-              : req.toolName === 'permissions'
-                ? { binding: { action: 'permission.request' } }
-                : req.toolName === 'mcp_elicitation'
-                  ? { binding: { action: 'mcp.elicitation' } }
-                  : {})
+          options,
+          ...(binding ? { binding } : {})
         }
         const decision = await this.opts.onPermission(permissionRequest)
         if (decision?.decision === 'allow') {
-          return decision.optionId === 'allow_once' || decision.optionId ? 'allow_once' : 'reject'
+          if (typeof decision.optionId === 'string' && decision.optionId.trim()) {
+            const matched = permissionRequest.options.find((o) => o.optionId === decision.optionId)
+            const isSessionScope = matched?.kind === 'allow_always' || matched?.kind === 'allow_session'
+            if (isSessionScope) {
+              // 会话/长期授权由宿主记住有效期；原生只执行 allow_once（AIE >=0.6.7 只选原生 allow_once，
+              // 传原生 allow_once 选项 ID 在 0.6.6 与 0.6.7+ 均成立且不扩大单次原生授权）。
+              const nativeOnce = permissionRequest.options.find((o) => o.kind === 'allow_once')
+              return {
+                decision: 'allow_session',
+                ...(nativeOnce ? { optionId: nativeOnce.optionId } : { optionId: decision.optionId })
+              }
+            }
+            // 原生 allow_once 或未列入选项：原样透传 optionId 由 sidecar 按真实原生 options 复核（未知项 fail-closed）
+            return { decision: 'allow_once', optionId: decision.optionId }
+          }
+          return { decision: 'allow_once' }
         }
         return 'reject'
       }
@@ -329,7 +384,11 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     if (this.startedFlag) return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
 
     const mcpServers = this.resolveHostMcpServers()
-    const effortParams = this.opts.effort ? { effort: this.opts.effort } : {}
+    const runtimeId = this.opts.runtimeId ?? 'cli_codex'
+    const acp = runtimeId !== 'cli_codex'
+    // ACP startup can consume the bundled DSH cold-start budget plus the MCP readiness window.
+    const openTimeoutMs = acp ? 145_000 : undefined
+    const engineParams = this.opts.effort ? { effort: this.opts.effort } : {}
     this.approvalBridge.setSessionContext({
       sessionId: this.protocolSessionId,
       generation: this.generation,
@@ -338,22 +397,30 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     this.hub.register(this)
 
     try {
-      if (this.opts.resumeSessionId) {
+      const dshCredentials = runtimeId === 'cli_dsh'
+        ? await (this.opts.resolveDshCredentials ?? resolveDshProvisionedCredentials)()
+        : undefined
+      if (this.isClosed) throw new Error('agent-interaction closed during startup')
+      const credentialParams = dshCredentials ? { dshCredentials } : {}
+      // 显式 ephemeral 会话不续接旧原生线程（与 legacy DshAcpSession 一致；Codex 维持原行为）
+      const allowNativeResume = this.opts.resumeSessionId && (this.opts.runtimeId === 'cli_codex' || this.opts.sessionPersistence !== 'ephemeral')
+      if (allowNativeResume) {
         const recover = await this.opts.client.recoverSession({
+          ...credentialParams,
           sessionId: this.protocolSessionId,
           generation: this.generation,
           runtimeId: this.opts.runtimeId ?? 'cli_codex',
           attemptId: `open_${randomUUID().slice(0, 8)}`,
           nativeSessionId: this.opts.resumeSessionId,
           resumeToken: this.opts.resumeSessionId,
-          ...effortParams,
+          ...engineParams,
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           cwd: this.opts.workDir,
           model: this.opts.modelOverride ?? null,
           allowRecreate: true,
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {})
-        })
+        }, openTimeoutMs)
         if (recover.outcome === 'unrecoverable' || !recover.nativeSessionId) {
           throw new Error(`session recover unrecoverable for ${this.protocolSessionId}`)
         }
@@ -361,6 +428,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         this.resumedNativeSession = recover.outcome === 'resumed' && recover.resumeProof.method !== 'none'
         // recover 响应不含 hostMcp 详情；用同 generation 幂等 open 读取真实挂载状态
         const openInfo = await this.opts.client.openSession({
+          ...credentialParams,
           sessionId: this.protocolSessionId,
           runtimeId: this.opts.runtimeId ?? 'cli_codex',
           generation: this.generation,
@@ -369,12 +437,13 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           model: this.opts.modelOverride ?? null,
           ephemeral: this.opts.sessionPersistence !== 'persistent',
-          ...effortParams
-        })
+          ...engineParams
+        }, openTimeoutMs)
         this.modelUsedValue = openInfo.modelUsed ?? this.opts.modelOverride ?? null
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
         const open = await this.opts.client.openSession({
+          ...credentialParams,
           sessionId: this.protocolSessionId,
           runtimeId: this.opts.runtimeId ?? 'cli_codex',
           generation: this.generation,
@@ -385,8 +454,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {}),
-          ...effortParams
-        })
+          ...engineParams
+        }, openTimeoutMs)
         this.nativeSessionIdValue = open.nativeSessionId ?? ''
         if (!this.nativeSessionIdValue) throw new Error('agent-interaction session/open returned no nativeSessionId')
         this.resumedNativeSession = false
@@ -399,6 +468,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     } catch (err) {
       this.approvalBridge.clearSessionContext(this.protocolSessionId)
       this.hub.unregister(this)
+      if (err instanceof AgentInteractionRpcError && err.failureKind) throw toPromptRpcError(runtimeId, err)
       throw err
     }
   }
@@ -539,6 +609,11 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
   }
 
   handleLiveEvent(event: AgentInteractionEvent): void {
+    // AIE 0.6.5 对空闲崩溃发送 durable=false 的 engine.exited，live 分支同样必须结算退出事实
+    if (event.kind === 'engine.exited') {
+      this.handleEngineExited(event)
+      return
+    }
     if (event.kind === 'mcp.status') {
       const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {}
       const st = payload.status
@@ -604,21 +679,25 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     }
   }
 
+  private handleEngineExited(event: AgentInteractionEvent): void {
+    this.engineExited = true
+    this.closedFlag = true
+    this.approvalBridge.clearSessionContext(this.protocolSessionId)
+    this.hub.unregister(this)
+    this.notifyExitWaiters()
+    const active = this.currentPrompt()
+    if (active && !active.settled) {
+      active.settled = true
+      this.activePrompt = null
+      const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+      const kind = asFailureKind(payload.failureKind) ?? 'result_unknown'
+      active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'engine exited with unconfirmed turn outcome', kind, false))
+    }
+  }
+
   handleDurableEvent(event: AgentInteractionEvent): void {
     if (event.kind === 'engine.exited') {
-      this.engineExited = true
-      this.closedFlag = true
-      this.approvalBridge.clearSessionContext(this.protocolSessionId)
-      this.hub.unregister(this)
-      this.notifyExitWaiters()
-      const active = this.currentPrompt()
-      if (active && !active.settled) {
-        active.settled = true
-        this.activePrompt = null
-        const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
-        const kind = asFailureKind(payload.failureKind) ?? 'result_unknown'
-        active.reject(failureError(this.opts.runtimeId ?? 'cli_codex', 'engine exited with unconfirmed turn outcome', kind, false))
-      }
+      this.handleEngineExited(event)
       return
     }
 

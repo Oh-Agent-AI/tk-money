@@ -1,3 +1,6 @@
+import { probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
+import { AGENT_INTERACTION_PROTOCOL_SOURCE } from '../../shared/agent-interaction-contracts'
+import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -99,13 +102,73 @@ rl.on('line', (line) => {
   return script
 }
 
-describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP opt-in verified)', () => {
-  it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env legacy', () => {
+/** Fake ZCode app-server that speaks raw envelopes (no jsonrpc) and logs method calls. */
+function writeFakeZcodeAppServer(dir: string): { script: string; logFile: string } {
+  const script = join(dir, 'fake-zcode-app-server.cjs')
+  const logFile = join(dir, 'zcode-wire-log.jsonl')
+  writeFileSync(script, `
+const readline = require('node:readline');
+const { appendFileSync } = require('node:fs');
+const rl = readline.createInterface({ input: process.stdin });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
+const logFile = ${JSON.stringify(logFile)};
+const sessionId = 'sess_fake_zcode_1';
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if ('jsonrpc' in msg) {
+    send({ id: 'invalid-message', error: { code: -32600, message: 'Invalid ZCode Protocol message' } });
+    return;
+  }
+  if (msg.method) appendFileSync(logFile, JSON.stringify({ method: msg.method, params: msg.params || {} }) + '\\n');
+  if (msg.method === 'session/requestRuntimePreferences' || msg.method === 'interaction/requestPermission') return;
+  if (msg.method === 'session/create') {
+    send({ id: msg.id, result: {
+      protocol: { name: 'ZCode Protocol', version: 1 },
+      session: { sessionId },
+      settings: { model: { available: [
+        { ref: { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.4' }, label: 'GLM-5.4', default: true }
+      ] } }
+    } });
+    return;
+  }
+  if (msg.method === 'session/setModel' || msg.method === 'session/setThoughtLevel' || msg.method === 'session/subscribe') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/send') {
+    send({ id: msg.id, result: { accepted: true, sessionId, stateRevision: 1 } });
+    send({ method: 'session/event', params: { sessionId, turnId: 'z_turn_1', type: 'model.streaming', payload: { kind: 'text_delta', delta: 'ZCODE_AIE_OK' } } });
+    send({ method: 'v4/telemetry/event', params: { sessionId, turnId: 'z_turn_1', kind: 'turn.terminal', status: 'success' } });
+    return;
+  }
+  if (msg.method === 'session/stop') {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/close') {
+    send({ id: msg.id, result: { closed: true } });
+    return;
+  }
+  if (msg.method === 'session/resume') {
+    send({ id: msg.id, error: { code: -32004, message: 'Session not found' } });
+    return;
+  }
+  if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`, 'utf-8')
+  return { script, logFile }
+}
+
+describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE with zero legacy fallback, ACP default routing verified)', () => {
+  it('agentInteractionPolicyFromEnv only enables explicitly listed runtimes and leaves unset env to the default policy', () => {
     expect(agentInteractionPolicyFromEnv({})).toBeUndefined()
     expect(agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: '  ' })).toBeUndefined()
     expect(
       agentInteractionPolicyFromEnv({ TK_MONEY_AGENT_INTERACTION_RUNTIMES: 'cli_codex, cli_kimi,cli_codex' })
     ).toEqual({
+      defaultBackend: 'legacy',
       runtimeBackends: { cli_codex: 'agent-interaction-ts', cli_kimi: 'agent-interaction-ts' }
     })
   })
@@ -144,8 +207,12 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       expect(defaultFp.adapterVersion).toBe(sessionAdapterVersion('cli_codex'))
       // cli_codex 已切唯一生产驱动，指纹不受 legacy 策略字段影响（零运行时回退开关）
       expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_codex')).toEqual(defaultFp)
-      // 未切 runtime（如 cli_kimi）仍保持 legacy 指纹与版本
-      expect(defaultService.sessionAdapterFingerprint('cli_kimi')!.adapterVersion).toBe(sessionAdapterVersion('cli_kimi', 'legacy'))
+      for (const runtimeId of ['cli_dsh', 'cli_kimi', 'cli_agy', 'cli_mcode'] as const) {
+        expect(defaultService.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+        expect(forcedLegacyPolicy.sessionAdapterFingerprint(runtimeId)!.adapterVersion).toBe(sessionAdapterVersion(runtimeId, 'legacy'))
+      }
+      expect(defaultService.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
+      expect(forcedLegacyPolicy.sessionAdapterFingerprint('cli_zcode')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       expect(service.sessionAdapterFingerprint('cli_codex')!.adapterVersion).toBe(AIE_SESSION_DRIVER_ADAPTER_VERSION)
       defaultService.closeAll()
       forcedLegacyPolicy.closeAll()
@@ -160,6 +227,53 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       service.closeAll()
       store.close()
     }
+  }, 20_000)
+
+  it.runIf(Boolean(SIDECAR_ENTRY) && AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion !== '0.6.9')(
+    'reads ACP model options through the pinned sidecar without dispatching a prompt',
+    async () => {
+      const dir = makeTempDir('aie-acp-model-discovery-')
+      const script = join(dir, 'models.mjs')
+      writeFileSync(script, `
+import readline from 'node:readline'
+const io = readline.createInterface({ input: process.stdin })
+io.on('line', (line) => {
+  const request = JSON.parse(line)
+  const responses = {
+    initialize: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+    'session/new': { sessionId: 'models', models: {
+      currentModelId: 'actual-kimi', availableModels: [{ modelId: 'actual-kimi', name: 'Actual Kimi' }]
+    } },
+    'session/close': {}
+  }
+  if (request.method === 'session/prompt' || request.method === 'session/set_model') process.exit(1)
+  if (request.id !== undefined) process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0', id: request.id, result: responses[request.method] ?? {}
+  }) + '\\n')
+})
+`)
+      const result = await probeAieAcpModels('cli_kimi', {
+        workDir: dir,
+        commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
+      })
+      expect(result).toMatchObject({
+        runtimeId: 'cli_kimi', models: [{ id: 'actual-kimi', label: 'Actual Kimi', isDefault: true }], effortOptions: []
+      })
+    }
+  )
+
+  it.runIf(Boolean(SIDECAR_ENTRY))('runs one-shot ACP through the pinned sidecar', async () => {
+    const dir = makeTempDir('aie-acp-once-')
+    const script = writeMcpConnectedFakeAcp(dir)
+    const result = await runAieAcpOnce({
+      runtimeId: 'cli_kimi',
+      workDir: dir,
+      logPath: join(dir, 'once.log'),
+      commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script },
+      prompt: 'one-shot structured route',
+      timeoutMs: 5_000
+    })
+    expect(result.text).toContain('NO_MCP_SERVER')
   }, 20_000)
 
   it.runIf(Boolean(SIDECAR_ENTRY))(
@@ -246,10 +360,10 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
     60_000
   )
 
-  it.runIf(Boolean(SIDECAR_ENTRY))(
-    'ACP cli_agy sidecar sessions pass real host MCP HTTP handshake via host/mcp/handshake bridge and invoke a real host MCP tool',
-    async (ctx) => {
-      if (!SIDECAR_ENTRY) return ctx.skip()
+  it.runIf(Boolean(SIDECAR_ENTRY)).each(['cli_dsh', 'cli_kimi', 'cli_agy', 'cli_mcode'] as const)(
+    '%s default sidecar route completes MCP handshake and calls a host MCP tool',
+    async (runtimeId) => {
+      if (!SIDECAR_ENTRY) throw new Error('missing sidecar')
       const dir = makeTempDir('t2a-ag-c-')
       const workDir = join(dir, 'work')
       mkdirSync(workDir, { recursive: true })
@@ -262,14 +376,13 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         dataDir: dir,
         mcpEnabled: true,
         agentInteraction: {
-          runtimeBackends: { cli_agy: 'agent-interaction-ts' },
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
             allowEnvOverride: false,
             extraEnv: {
               AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({
-                cli_agy: {
+                [runtimeId]: {
                   executable: process.execPath,
                   args: [fakeAcpScript, 'acp'],
                   env: { TEST_MCP_WIRE_LOG: mcpLog },
@@ -282,11 +395,11 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
       })
 
       try {
-        const probe = await service.verifyAdapter('cli_agy', { timeoutMs: 25_000 })
+        const probe = await service.verifyAdapter(runtimeId, { timeoutMs: 25_000 })
         expect(probe).toMatchObject({
           ok: true,
           outcome: 'verified',
-          runtimeId: 'cli_agy',
+          runtimeId,
           mcpAttached: true,
           hostMcpStatus: 'ready',
           closed: true,
@@ -294,7 +407,7 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         })
 
         const project = store.createProject({ name: 'AIE ACP 真 MCP 会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
-        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_agy', surface: 'panel' })
+        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId, surface: 'panel' })
         expect(session.status).toBe('active')
         expect(service.hostToolsAttached(session.id)).toBe(true)
 
@@ -306,6 +419,67 @@ describe('AgentSessionService × AIE sidecar integration (cli_codex default AIE 
         const toolCalls = toolLogText.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { kind: string; hasResult?: boolean })
         expect(toolCalls.some((e) => e.kind === 'tool_call' && e.hasResult === true)).toBe(true)
 
+        await service.closeSession(session.id, { timeoutMs: 8_000 })
+      } finally {
+        await service.closeAllAndWait(8_000)
+        store.close()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(Boolean(SIDECAR_ENTRY))(
+    'cli_zcode default sidecar route opens, streams, closes, and persists durable turn receipt',
+    async () => {
+      if (!SIDECAR_ENTRY) throw new Error('missing sidecar')
+      const dir = makeTempDir('t2a-zcode-')
+      const workDir = join(dir, 'work')
+      mkdirSync(workDir, { recursive: true })
+      const { script, logFile } = writeFakeZcodeAppServer(dir)
+      const store = new AdeStore(':memory:')
+      store.updateAppSettings({ agentAutoName: false })
+      const service = new AgentSessionService(store, {
+        dataDir: dir,
+        mcpEnabled: true,
+        agentInteraction: {
+          processManagerOptions: {
+            entryPath: SIDECAR_ENTRY,
+            enforceHashForEntryPath: true,
+            allowEnvOverride: false,
+            extraEnv: {
+              AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({
+                cli_zcode: {
+                  executable: process.execPath,
+                  args: [script, 'app-server'],
+                  env: {
+                    AGENT_INTERACTION_ZCODE_STATE_DIR: join(dir, 'zcode-state'),
+                    AGENT_INTERACTION_ZCODE_DEFAULT_PROVIDER_ID: 'account:bigmodel-individual-coding-plan',
+                    AGENT_INTERACTION_ZCODE_DEFAULT_MODEL_ID: 'GLM-5.4',
+                    AGENT_INTERACTION_ZCODE_DEFAULT_REASONING_LEVEL: 'max'
+                  },
+                  envPolicy: 'isolated'
+                }
+              })
+            }
+          }
+        }
+      })
+      try {
+        const project = store.createProject({ name: 'AIE ZCode 会话', category: 'SaaS', projectDir: workDir } as Parameters<AdeStore['createProject']>[0])
+        const session = await service.open({ projectId: project.id, agentRole: 'research', runtimeId: 'cli_zcode', surface: 'panel' })
+        expect(session.status).toBe('active')
+        expect(service.hostToolsAttached(session.id)).toBe(false)
+        const sent = await service.send(session.id, 'hello zcode')
+        expect(sent.text).toContain('ZCODE_AIE_OK')
+        const methods = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { method: string }).method)
+        expect(methods).toContain('session/subscribe')
+        expect(methods).toContain('session/send')
+        const setModel = readFileSync(logFile, 'utf8').split('\n').filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; params?: { persistAsWorkspaceLastUsed?: boolean } })
+          .find((entry) => entry.method === 'session/setModel')
+        expect(setModel?.params?.persistAsWorkspaceLastUsed).toBe(false)
+        const terminalReceipts = store.db.prepare("SELECT COUNT(*) AS n FROM agent_interaction_receipts WHERE kind = 'turn.completed' AND runtime_id = 'cli_zcode'").get() as { n: number }
+        expect(terminalReceipts.n).toBeGreaterThan(0)
         await service.closeSession(session.id, { timeoutMs: 8_000 })
       } finally {
         await service.closeAllAndWait(8_000)

@@ -881,6 +881,7 @@ describe('授权规则与验证指纹', () => {
     const fingerprint = fx.service.sessionAdapterFingerprint('cli_dsh')!
     expect(fingerprint).not.toBeNull()
     const before = sessionAdapterConfigDigest({
+      backend: 'agent-interaction-ts',
       mcpToolNames: [
         'ade_work_order_read',
         'ade_artifact_read',
@@ -893,6 +894,7 @@ describe('授权规则与验证指纹', () => {
     expect(fingerprint.configDigest).not.toBe(before)
     // V1.5 宿主策略默认解锁：默认工具面含四个 Workflow 管家工具；显式 0 的指纹口径见 05D D4 用例
     const after = sessionAdapterConfigDigest({
+      backend: 'agent-interaction-ts',
       mcpToolNames: [
         'ade_work_order_read',
         'ade_artifact_read',

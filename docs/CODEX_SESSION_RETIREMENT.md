@@ -6,7 +6,7 @@
 
 - 删除宿主的 Codex App Server 会话类、JSON-RPC 类型和旧审批映射。测试和类型导入也受 `pnpm run check:legacy-boundary` 检查。历史护照版本字符串仍用于验证旧证据不会被新驱动借用。
 - 宿主保留会话和项目映射、业务审批与工具授权、停止判决和 SQLite 回执。引擎管理原生线程、事件和进程树。关闭期间收不到终态时，在途请求以 `result_unknown` 结束，禁止盲目重发。只有 `tree_cleared` 支持显示安全停止。
-- 不删除一次性 CLI、工作区沙箱、ACP 模型探测和常驻驱动、ZCode App Server。旧 ZCode 单轮适配器还承载共享选项和进程树测试，需独立迁移。未修改用户数据库和历史会话。
+- 不删除一次性 CLI、工作区沙箱、ACP 模型探测和常驻驱动、ZCode App Server。旧 ZCode 单轮 `CliResumeSession` 适配器已按 AIE-02 退役，迁移与测试对应表见 [AIE-02 退役记录](AIE02_CLI_RESUME_SESSION_RETIREMENT.md)。未修改用户数据库和历史会话。
 
 ## 旧断言去向
 

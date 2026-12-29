@@ -219,6 +219,10 @@ describe('ConversationMessageReader 展示分层集成 (CP-1/CP-2)', () => {
     const page = reader.read(groupRef(projectId), { limit: 50 })
     expect(page.budgetAttention?.state).toBe('informational')
 
+    expect(page.items.find(item => item.id === delView.id)?.delegatedWork).toMatchObject({
+      id: 'mwt_sub_ok_1', memberId: subId, status: 'succeeded', hasResult: true
+    })
+
     const memberReplies = page.items.filter((item) =>
       item.source.kind === 'team_message' &&
       item.author.kind === 'agent' &&

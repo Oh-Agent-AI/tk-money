@@ -1,3 +1,4 @@
+import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
@@ -181,7 +182,7 @@ import {
 } from './db/work-order-evidence'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
-import engineLock from '../../packaging/agent-interaction-lock.json'
+import { productionSidecarOptions } from './agent-interaction/process-manager'
 import { agentInteractionPolicyFromEnv } from './agent-interaction/lazy-handle'
 import { predictBotTurnMode } from './bot/turn-mode'
 import { createBotRuntime } from './bot/runtime'
@@ -360,19 +361,14 @@ export function createUtilityRuntime(options?: {
   // REL-04: 宿主生成并注入 ADE MCP 配置；ADE_DISABLE_ADE_MCP=1 为显式回退开关
   // （移除条件：真实 DSH 根/子代理与第二 Runtime 验收通过且无回归；责任人：发布负责人）。
   const agentInteractionPolicy = agentInteractionPolicyFromEnv()
+  const zcodeModelSelection = resolveZcodeModelSelectionFromEnv(process.env)
   const agentSessions = options?.createAgentSessions?.(store, dataDir) ?? new AgentSessionService(store, {
     dataDir,
     mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1',
+    ...(zcodeModelSelection ? { zcodeModelSelection } : {}),
     agentInteraction: {
       ...agentInteractionPolicy,
-      processManagerOptions: {
-        lock: engineLock,
-        enforceHashForEntryPath: true,
-        ...(process.env.ADE_PACKAGED_RESOURCES ? {
-          resourcesRoot: process.env.ADE_PACKAGED_RESOURCES,
-          allowEnvOverride: false
-        } : {})
-      }
+      processManagerOptions: productionSidecarOptions()
     }
   })
   if (options?.onAgentSessionEvent) {
@@ -2211,7 +2207,8 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS:
         return listRuntimeModels(
-          String(asRecord(params).runtimeId ?? '') as import('../shared/contracts').RuntimeProviderId
+          String(asRecord(params).runtimeId ?? '') as import('../shared/contracts').RuntimeProviderId,
+          asRecord(params).force === true ? { force: true } : undefined
         )
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)

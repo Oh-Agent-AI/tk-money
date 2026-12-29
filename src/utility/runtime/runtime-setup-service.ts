@@ -283,7 +283,6 @@ function setupConnection(driverKind: string, kind: 'agent' | 'media'): string {
   if (driverKind === 'acp') return 'ACP over stdio'
   if (driverKind === 'codex_app_server') return 'Codex app-server'
   if (driverKind === 'zcode_app_server') return 'ZCode app-server'
-  if (driverKind === 'resume_cli') return 'Resume CLI'
   if (driverKind === 'structured_cli') return 'Structured CLI'
   return driverKind
 }

@@ -8,6 +8,7 @@ import {
   engineRecoveryPolicy,
   readAttachedEngineFailure,
   readManagerFailureFacts,
+  detectEngineFailureInReply,
   recoveryPolicyForFailure,
   toEngineFailureSummary,
   type EngineFailure,
@@ -229,30 +230,40 @@ const SAMPLES: Sample[] = [
   },
 
   // model_unavailable
-  { name: 'agy Unknown model ID', input: { runtime: 'cli_agy', message: 'Unknown model ID: gpt-nonexistent-tk-s9-test-999' }, kind: 'model_unavailable', retryable: true },
+  { name: 'agy Unknown model ID', input: { runtime: 'cli_agy', message: 'Unknown model ID: gpt-nonexistent-tk-s9-test-999' }, kind: 'model_unavailable', retryable: false },
+  {
+    name: 'AIE ACP 模型发现拒绝：model 未列入 session/new',
+    kind: 'model_unavailable',
+    retryable: false,
+    input: {
+      runtime: 'cli_agy',
+      message:
+        'DELIVERY_SESSION_BLOCKED：成员会话打开被阻断：NATIVE_REBUILD_FAILED: model gpt-nonexistent-tk-s9-test-999 is not listed by session/new'
+    }
+  },
   { name: '通用引擎不可用短语', input: { message: '引擎不可用' }, kind: 'engine_unavailable', retryable: false },
   {
     name: 'ZCode LLM not set',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_zcode', message: 'Error: LLM not set, choose a model first' }
   },
   {
     name: 'ZCode Provider Registry 模型不存在',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_zcode', message: 'Provider Registry: model "foo/bar" does not exist in provider registry' }
   },
   {
     name: 'model_not_found HTTP 404',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_codex', message: 'HTTP 404 Not Found: model_not_found for gpt-9-nonexistent' }
   },
   {
     name: 'Kimi 裸模型名报 LLM not set / is not a valid model',
     kind: 'model_unavailable',
-    retryable: true,
+    retryable: false,
     input: { runtime: 'cli_kimi', message: 'selected model is not a valid model for provider' }
   },
 
@@ -506,5 +517,14 @@ describe('engineRecoveryPolicy 策略映射（V0.2 §5 表）', () => {
     expect(JSON.parse(JSON.stringify(summary))).toEqual(summary)
     expect(summary).toMatchObject({ runtime: 'cli_codex', kind: 'quota_exhausted', retryable: false })
     expect(Object.keys(summary).sort()).toEqual(['code', 'kind', 'message', 'retryable', 'runtime'].sort())
+  })
+
+  it('detectEngineFailureInReply 识别 agy 错误告警文本且不误伤正常回复', () => {
+    expect(detectEngineFailureInReply(
+      'cli_agy',
+      '\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n'
+    )).toMatchObject({ kind: 'model_unavailable', runtime: 'cli_agy' })
+    expect(detectEngineFailureInReply('cli_agy', '这款解压玩具手感很好，适合通勤解压。')).toBeNull()
+    expect(detectEngineFailureInReply('cli_agy', 'Error: something happened')).toBeNull()
   })
 })

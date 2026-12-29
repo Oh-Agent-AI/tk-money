@@ -118,7 +118,7 @@ import {
 import { ensureDefaultTeam, listTeamMembers, recordManagerDelegationMessage, recordTeamSystemEvent } from '../db/team-collaboration'
 import {
   addObligationLink,
-  canRetryInquiry,
+  unresolvedInquiryIds,
   ensureObligationForSourceMessage,
   findObligationForCeoEvent,
   markObligationInProgress
@@ -1384,7 +1384,15 @@ function performDelegateMemberWork(
     return blocked(source.code, source.reason, { memberId: member.id })
   }
 
-  if (payload.retryOfTurnId && (taskId || !canRetryInquiry(store, projectId, source.sourceMessageId, payload.retryOfTurnId))) {
+  if (payload.independentInquiry && (taskId || payload.retryOfTurnId)) {
+    return blocked('INVALID_INQUIRY_RETRY', '独立问询不能同时接手失败回合或委派任务')
+  }
+  const retryCandidates = taskId ? [] : unresolvedInquiryIds(store, projectId, source.sourceMessageId)
+  if (!payload.retryOfTurnId && !payload.independentInquiry && retryCandidates.length) {
+    return blocked('INQUIRY_RETRY_REQUIRED', '请指定接手的 retryOfTurnId。另开独立问询需显式设置 independentInquiry=true，原失败仍需跟进。',
+      { sourceMessageId: source.sourceMessageId, retryCandidates })
+  }
+  if (payload.retryOfTurnId && !retryCandidates.includes(payload.retryOfTurnId)) {
     return blocked('INVALID_INQUIRY_RETRY', '只能接手同一请求下尚未被接手的失败问询', { retryOfTurnId: payload.retryOfTurnId })
   }
   if (task && taskId) {

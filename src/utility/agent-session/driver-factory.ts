@@ -1,14 +1,10 @@
+import { defaultSessionBackendForRuntime } from '../agent-interaction/backend-selector'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION as AIE_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import {
   DshAcpSession,
   DSH_ACP_SESSION_ADAPTER_VERSION,
   type DshAcpSessionOptions
 } from '../runtime/dsh-acp-client'
-import {
-  ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
-  ZCodeAppServerSession,
-  type ZCodeAppServerSessionOptions
-} from './zcode-app-server-session'
 import type { AgentSessionHandle, CodexSessionDriverOptions } from './session-handle'
 import {
   isSessionDriverRuntime,
@@ -70,10 +66,7 @@ export function createSessionDriver(
     throw new Error('cli_codex 会话驱动已切换为 agent-interaction-ts sidecar（零 legacy 回退），请经 AgentSessionService 构造')
   }
   if (driverKind === 'zcode_app_server') {
-    return new ZCodeAppServerSession({
-      ...(options as unknown as ZCodeAppServerSessionOptions),
-      sessionPersistence: persistence
-    })
+    throw new Error('cli_zcode 会话驱动已切换为 agent-interaction-ts sidecar（零 legacy 回退），请经 AgentSessionService 构造')
   }
   // DSH、MiniMax Code、Antigravity 与 Kimi 共用 ACP 驱动；显式传运行时，启动参数与模型/强度下发按它区分
   return new DshAcpSession({
@@ -93,15 +86,13 @@ export function sessionAdapterVersion(
   runtimeId: SessionDriverRuntime,
   backend?: 'legacy' | 'agent-interaction-ts'
 ): string {
-  const useAie = backend === 'agent-interaction-ts' || (backend === undefined && runtimeId === 'cli_codex')
+  const useAie = (backend ?? defaultSessionBackendForRuntime(runtimeId)) === 'agent-interaction-ts'
   if (useAie) {
     // 独立字符串，旧 legacy verified 观测记录不会跨 backend 借用到 sidecar（迁移规格 §13）
     return AIE_ADAPTER_VERSION
   }
-  if (runtimeId === 'cli_codex') {
-    throw new Error('cli_codex 不再提供 legacy 会话适配器版本')
+  if (runtimeId === 'cli_codex' || runtimeId === 'cli_zcode') {
+    throw new Error(`${runtimeId} 不再提供 legacy 会话适配器版本`)
   }
-  const driverKind = RUNTIME_DESCRIPTORS[runtimeId].driverKind
-  if (driverKind === 'zcode_app_server') return ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION
   return DSH_ACP_SESSION_ADAPTER_VERSION
 }

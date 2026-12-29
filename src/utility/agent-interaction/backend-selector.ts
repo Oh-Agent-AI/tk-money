@@ -46,21 +46,63 @@ export function verificationRecordsReusable(sourceBackend: AgentInteractionBacke
   return sourceBackend === targetBackend
 }
 
+/** 已接入 AIE sidecar 的常驻会话 runtime（Codex、四种 ACP 与 ZCode app-server）。 */
+export const AIE_SESSION_SUPPORTED_RUNTIMES: readonly string[] = Object.freeze([
+  'cli_codex', 'cli_dsh', 'cli_kimi', 'cli_mcode', 'cli_agy', 'cli_zcode'
+])
+
+/** 未显式配置策略时的默认 backend：cli_codex 固定 AIE（T2-c），支持的 ACP 默认 AIE，其余 runtime 默认 legacy。 */
+export function defaultSessionBackendForRuntime(runtimeId: string): AgentInteractionBackend {
+  return AIE_SESSION_SUPPORTED_RUNTIMES.includes(runtimeId) ? 'agent-interaction-ts' : 'legacy'
+}
+
 /**
- * Backend 选择规则（迁移规格 §13）：
- * - 默认 `legacy`；仅显式策略/白名单可为隔离项目 + runtime 启用 `agent-interaction-ts`（且当前只开放 `cli_codex`）。
+ * 预检、能力验证、指纹与派工共用的纯路由解析（规格 4.2.1）：
+ * - 显式 requestedBackend > projectBackends > runtimeBackends > defaultBackend > defaultSessionBackendForRuntime；
+ * - agent-interaction-rs 本构建不可用，直接拒绝；
+ * - agent-interaction-ts 仅对 AIE_SESSION_SUPPORTED_RUNTIMES 开放；显式 requestedBackend 请求未迁移 runtime 时报错，
+ *   非显式策略命中未迁移 runtime 时回落 legacy（与既有隔离策略语义一致）。
+ */
+export function resolveSessionBackendChoice(input: {
+  runtimeId: string
+  policy?: BackendSelectionPolicy | null
+  projectId?: string
+  requestedBackend?: AgentInteractionBackend
+}): AgentInteractionBackend {
+  const policy = input.policy ?? {}
+  const candidate = input.requestedBackend
+    ?? (input.projectId ? policy.projectBackends?.[input.projectId] : undefined)
+    ?? policy.runtimeBackends?.[input.runtimeId]
+    ?? policy.defaultBackend
+    ?? defaultSessionBackendForRuntime(input.runtimeId)
+
+  if (candidate === 'legacy') return 'legacy'
+  if (candidate === 'agent-interaction-rs') {
+    throw new BackendSelectionError('BACKEND_UNAVAILABLE', 'agent-interaction-rs is not available in this build')
+  }
+  if (candidate === 'agent-interaction-ts') {
+    if (AIE_SESSION_SUPPORTED_RUNTIMES.includes(input.runtimeId)) {
+      return 'agent-interaction-ts'
+    }
+    if (input.requestedBackend === 'agent-interaction-ts') {
+      throw new BackendSelectionError('RUNTIME_UNSUPPORTED_BY_SIDECAR', `runtime ${input.runtimeId} is not migrated to agent-interaction-ts; use legacy`)
+    }
+    return 'legacy'
+  }
+  return 'legacy'
+}
+
+/**
+ * Backend 选择规则（迁移规格 §13 / 4.2.1）：
+ * - 默认值由 defaultSessionBackendForRuntime 给出（与 AgentSessionService 同源，不再单独硬编码 legacy）；
  * - 首次 dispatch 后禁止切换 backend；dispatch 出错绝不自动换 backend 重发。
  */
 export class BackendSelector {
   private readonly bindings = new Map<string, SessionBackendBinding>()
-  private readonly policy: Required<Pick<BackendSelectionPolicy, 'defaultBackend'>> & Omit<BackendSelectionPolicy, 'defaultBackend'>
+  private readonly policy: BackendSelectionPolicy
 
   constructor(policy: BackendSelectionPolicy = {}) {
-    this.policy = {
-      defaultBackend: policy.defaultBackend ?? 'legacy',
-      ...(policy.runtimeBackends ? { runtimeBackends: policy.runtimeBackends } : {}),
-      ...(policy.projectBackends ? { projectBackends: policy.projectBackends } : {})
-    }
+    this.policy = { ...policy }
   }
 
   selectBackend(input: {
@@ -68,25 +110,12 @@ export class BackendSelector {
     projectId?: string
     requestedBackend?: AgentInteractionBackend
   }): AgentInteractionBackend {
-    const candidate = input.requestedBackend
-      ?? (input.projectId ? this.policy.projectBackends?.[input.projectId] : undefined)
-      ?? this.policy.runtimeBackends?.[input.runtimeId]
-      ?? this.policy.defaultBackend
-
-    if (candidate === 'legacy') return 'legacy'
-    if (candidate === 'agent-interaction-rs') {
-      throw new BackendSelectionError('BACKEND_UNAVAILABLE', 'agent-interaction-rs is not available in this build')
-    }
-    if (candidate === 'agent-interaction-ts') {
-      if (input.runtimeId !== 'cli_codex') {
-        if (input.requestedBackend === 'agent-interaction-ts') {
-          throw new BackendSelectionError('RUNTIME_UNSUPPORTED_BY_SIDECAR', `runtime ${input.runtimeId} is not migrated to agent-interaction-ts; use legacy`)
-        }
-        return 'legacy'
-      }
-      return 'agent-interaction-ts'
-    }
-    return 'legacy'
+    return resolveSessionBackendChoice({
+      runtimeId: input.runtimeId,
+      policy: this.policy,
+      projectId: input.projectId,
+      requestedBackend: input.requestedBackend
+    })
   }
 
   getBinding(sessionKey: string): SessionBackendBinding | undefined {

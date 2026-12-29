@@ -35,12 +35,12 @@ import { dirname, join } from 'node:path'
 import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
-import { runDshAcp } from './dsh-acp-client'
-import { runZcodeAppServer } from '../agent-session/zcode-app-server-session'
+import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
 import {
   buildZcodeProviderSpawnEnv,
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
-  resolveZcodeModelSelection
+  resolveZcodeModelSelection,
+  resolveZcodeModelSelectionFromEnv
 } from './zcode-provider-runtime'
 import {
   captureProcessTreeAsync,
@@ -1070,8 +1070,14 @@ async function executeStructuredCli<T>(
   const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000))
 
-  // DSH / Kimi Code 没有「一次 prompt 出结构化结果」的 CLI 入口：交给 ACP 会话，答案仍按同一套 Zod 校验。
-  if (req.runtimeId === 'cli_dsh' || req.runtimeId === 'cli_kimi') {
+  // DSH / Kimi Code / Antigravity / MiniMax Code 的一次性调用统一交给 AIE ACP 临时会话，
+  // 答案仍按同一套 Zod 校验；不再依赖各 CLI 自己的 stream-json / --json-schema 参数。
+  if (
+    req.runtimeId === 'cli_dsh' ||
+    req.runtimeId === 'cli_kimi' ||
+    req.runtimeId === 'cli_agy' ||
+    req.runtimeId === 'cli_mcode'
+  ) {
     const dshPrompt = [
       req.prompt,
       '',
@@ -1080,7 +1086,7 @@ async function executeStructuredCli<T>(
       schemaJsonCompact
     ].join('\n')
     try {
-      const dsh = await runDshAcp({
+      const dsh = await runAieAcpOnce({
         prompt: dshPrompt,
         workDir: req.workDir,
         runtimeId: req.runtimeId,
@@ -1088,7 +1094,8 @@ async function executeStructuredCli<T>(
         effort: req.effort ?? null,
         timeoutMs,
         logPath: req.logPath,
-        signal: req.signal
+        signal: req.signal,
+        commandOverride: resolved
       })
       let validated: T
       try {
@@ -1112,9 +1119,10 @@ async function executeStructuredCli<T>(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      const tag = err instanceof Error && err.name === 'AbortError' ? 'cancelled' : 'failed'
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [failed] runtime=${req.runtimeId} transport=acp ${msg}\n`
+        `\n[${new Date().toISOString()}] [${tag}] runtime=${req.runtimeId} transport=acp ${msg}\n`
       )
       throw err
     }
@@ -1129,18 +1137,16 @@ async function executeStructuredCli<T>(
       schemaJsonCompact
     ].join('\n')
     try {
-      const zcode = await runZcodeAppServer({
+      const zcode = await runAieAcpOnce({
+        runtimeId: 'cli_zcode',
         prompt: zcodePrompt,
         workDir: req.workDir,
         logPath: req.logPath,
         timeoutMs,
         signal: req.signal,
         commandOverride: resolved,
-        modelSelection: resolveZcodeModelSelection(
-          DEFAULT_CLI_ZCODE_MODEL_SELECTION,
-          req.modelOverride,
-          req.effort
-        )
+        modelOverride: req.modelOverride ?? null,
+        effort: req.effort ?? null
       })
       let validated: T
       try {
@@ -1153,7 +1159,7 @@ async function executeStructuredCli<T>(
       }
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [done] runtime=cli_zcode transport=app-server durationMs=${zcode.durationMs} chars=${zcode.text.length}\n`
+        `\n[${new Date().toISOString()}] [done] runtime=cli_zcode transport=acp durationMs=${zcode.durationMs} chars=${zcode.text.length}\n`
       )
       return {
         data: validated,
@@ -1165,7 +1171,7 @@ async function executeStructuredCli<T>(
       const msg = err instanceof Error ? err.message : String(err)
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [failed] runtime=cli_zcode transport=app-server ${msg}\n`
+        `\n[${new Date().toISOString()}] [failed] runtime=cli_zcode transport=acp ${msg}\n`
       )
       if (
         msg.includes('Select a model') ||
@@ -1226,7 +1232,11 @@ async function executeStructuredCli<T>(
   const zcodeProviderEnv = req.runtimeId === 'cli_zcode'
     ? buildZcodeProviderSpawnEnv(
         dirname(req.logPath),
-        resolveZcodeModelSelection(DEFAULT_CLI_ZCODE_MODEL_SELECTION, req.modelOverride, req.effort),
+        resolveZcodeModelSelection(
+          resolveZcodeModelSelectionFromEnv() ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+          req.modelOverride,
+          req.effort
+        ),
         baseEnv
       )
     : null
@@ -1579,7 +1589,7 @@ async function executeStructuredCli<T>(
           `${baseMessage}\n请先在终端运行 zcode login bigmodel 完成一次独立 CLI 登录，或在成员资料中改用其他已配置引擎。`
         ),
         req.runtimeId,
-        { kind: 'model_unavailable', retryable: true }
+        { kind: 'model_unavailable', retryable: false }
       )
     }
     if (

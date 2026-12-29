@@ -76,4 +76,21 @@ describe('preload conversation.read / agentSession.send quotedMessageRef 桥', (
       messageId: 'tm-1'
     })
   })
+
+  it('agentSession.listRuntimeModels 仅在 options.force=true 时透传 force', async () => {
+    const api = mocks.exposed.ade!
+    await api.agentSession.listRuntimeModels('cli_dsh')
+    expect(mocks.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS, {
+      runtimeId: 'cli_dsh'
+    })
+    await api.agentSession.listRuntimeModels('cli_dsh', { force: false })
+    expect(mocks.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS, {
+      runtimeId: 'cli_dsh'
+    })
+    await api.agentSession.listRuntimeModels('cli_dsh', { force: true })
+    expect(mocks.invoke).toHaveBeenLastCalledWith(IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS, {
+      runtimeId: 'cli_dsh',
+      force: true
+    })
+  })
 })

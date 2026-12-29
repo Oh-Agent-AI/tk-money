@@ -213,6 +213,7 @@ function delegateEnvelope(
     instruction?: string
     temporaryRuntimeId?: RuntimeInfo['id']
     retryOfTurnId?: string
+    independentInquiry?: boolean
     expectedResult?: string
     replyToConversation?: boolean
   }
@@ -231,6 +232,7 @@ function delegateEnvelope(
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
         temporaryRuntimeId: input.temporaryRuntimeId,
         retryOfTurnId: input.retryOfTurnId,
+        independentInquiry: input.independentInquiry,
         instruction: input.instruction ?? '写一条 30 秒口播文案',
         expectedResult: input.expectedResult ?? '一份可直接发布的文案',
         ...(input.replyToConversation !== undefined
@@ -886,6 +888,43 @@ describe('F 失败再入', () => {
     expect((await tool.execute(delegateEnvelope(projectId, { ...request, actionId: 'original' }))).status).toBe('rejected')
   })
 
+  it('引擎错误告警文本不被记为问询成功交付，按 model_unavailable 失败收口', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案写手')
+    const sourceMessageId = createCeoMessage(store, projectId, '请给我个文案', { mentionIds: [memberId] })
+    store.db
+      .prepare('UPDATE team_member_runtime_prefs SET model_override = ? WHERE project_id = ? AND member_id = ?')
+      .run('gpt-nonexistent-tk-s9-test-999', projectId, memberId)
+    setMemberWorkDriver({
+      async dispatch(input) {
+        return {
+          turnRef: input.deliveryId,
+          replyText: '\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n'
+        }
+      }
+    })
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId) })
+    const result = await tool.execute(delegateEnvelope(projectId, { actionId: 'warn-reply', memberId, sourceMessageId }))
+    expect(result.status).toBe('applied')
+    const { turnId, obligationId } = result.data as { turnId: string; obligationId: string }
+    const turn = getMemberWorkTurn(store, turnId)!
+    expect(turn.status).toBe('failed')
+    expect(turn.blockerText ?? '').toContain('model_unavailable')
+    expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
+    expect(getManagerEvent(store, memberTurnFinishedEventId(turnId))?.payloadJson ?? '').toContain('model_unavailable')
+    const eventPayload = JSON.parse(getManagerEvent(store, memberTurnFinishedEventId(turnId))?.payloadJson ?? '{}') as {
+      memberModelOverride?: string | null
+      runtimeId?: string | null
+    }
+    expect(eventPayload.memberModelOverride).toBe('gpt-nonexistent-tk-s9-test-999')
+    expect(eventPayload.runtimeId).toBe('cli_codex')
+    const warningReplies = store.db
+      .prepare("SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND author_kind = 'agent' AND body LIKE '%failed to construct executor%'")
+      .get(projectId) as { n: number }
+    expect(Number(warningReplies.n)).toBe(0)
+  })
+
   it('管家创建替补并真实委派，同一来源的无关成功不抵消失败', async () => {
     const { store, projectId } = setupProject()
     seedReadyRuntime(store)
@@ -913,7 +952,13 @@ describe('F 失败再入', () => {
     setMemberWorkDriver({ async dispatch(input) {
       return { turnRef: input.deliveryId, replyText: '替补完成文案' }
     } })
-    await tool.execute(delegateEnvelope(projectId, { sourceMessageId, memberId: replacement, actionId: 'unrelated' }))
+    const missing = await tool.execute(delegateEnvelope(projectId, { sourceMessageId, memberId: replacement, actionId: 'missing' }))
+    expect(missing.status).toBe('rejected')
+    expect(missing.data).toMatchObject({ retryCandidates: [turnId] })
+    const independent = await tool.execute(delegateEnvelope(projectId, {
+      sourceMessageId, memberId: replacement, actionId: 'unrelated', independentInquiry: true
+    }))
+    expect(independent.status).toBe('applied')
     expect(getObligationById(store, obligationId)?.state).toBe('needs_followup')
     const result = await tool.execute(delegateEnvelope(projectId, {
       actionId: 'replacement', sourceMessageId, memberId: replacement, retryOfTurnId: turnId

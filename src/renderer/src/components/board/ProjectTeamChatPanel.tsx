@@ -46,7 +46,8 @@ import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
 import { coordinatorHasAgent, findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '../chat/agent-switcher-helpers'
-import { workStatusLabel } from '../agent-session/MemberWorkHistory'
+import { requestProgress } from '@shared/chat/request-progress'
+import { DelegationProgress } from './DelegationProgress'
 import { sessionRuntimeLabel } from '../agent-session/runtime-options'
 import {
   filterProjectGroupMessages,
@@ -311,11 +312,12 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     coordinatorBinding?.runtimeId,
     sessionRuntimeLabel
   )
-  const visibleMessages = useMemo(
-    () => filterProjectGroupMessages(messages, messageFilter),
+  const progress = useMemo(
+    () => requestProgress(filterProjectGroupMessages(messages, messageFilter)),
     [messages, messageFilter]
   )
 
+  const visibleMessages = progress.items
   const pendingToken =
     transcript.page.pendingPlanPreviewToken ??
     (botStatus && projectId && botStatus.projectId === projectId
@@ -944,19 +946,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           replyPreviewsById,
           memberReceiptsById: receiptsById,
           renderMessageFooter: (message) => {
-            const work = message.delegatedWork
-            if (!work) return null
-            const member = members.find((m) => m.projectId === projectId && m.kind === 'agent' && m.id === message.mentionIds[0])
-            if (!member) return null
-            return (
-              <button type="button" data-testid="open-delegated-work"
-                className="mt-1 cursor-pointer text-xs text-info-fg hover:underline"
-                onClick={() => useUiShellStore.getState().openMemberChat({
-                  ...buildMemberChatTargetFromMember(member), workTurnId: work.id
-                })}>
-                {member.displayName} · {workStatusLabel(work.status)} · 查看工作进度
-              </button>
-            )
+            const steps = progress.chains.get(message.id)
+            if (!steps || message.projectId !== projectId) return null
+            return <DelegationProgress steps={steps} members={members}
+              task={projectTasks.find(task => task.id === steps.at(-1)?.taskId)}
+              onTask={openTeamTaskOnBoard} />
           },
           messageMetaById,
           liveTurnSlot,

@@ -95,7 +95,7 @@ export function MemberWorkHistory({ target, focusId, onQuote }: {
                   <div key={event.type} className="text-fg-muted">{new Date(event.at).toLocaleTimeString()} · {activities[event.type]}</div>
                 ))}
                 {row.blocker && <div className="text-warning-fg">{row.blocker}</div>}
-                {row.result && <div>{row.result}</div>}
+                {row.result && <div data-testid="member-work-result" data-work-turn-id={row.id}>{row.result}</div>}
                 <div className="flex gap-3 text-info-fg">
                   {row.delegationMessageId && (
                     <button type="button" data-testid="work-reply-manager" className="cursor-pointer hover:underline"
