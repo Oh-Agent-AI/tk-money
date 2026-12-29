@@ -135,7 +135,9 @@ const api: AdeRendererApi = {
   assets: {
     list: (projectId: string, skuId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.ASSETS_LIST, { projectId, skuId }),
-    import: (input: ImportAssetInput) => ipcRenderer.invoke(IPC_CHANNELS.ASSETS_IMPORT, input)
+    import: (input: ImportAssetInput) => ipcRenderer.invoke(IPC_CHANNELS.ASSETS_IMPORT, input),
+    saveMessageDraft: (input: import('../shared/contracts').SaveMessageDraftInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.ASSETS_SAVE_MESSAGE_DRAFT, input)
   },
 
   benchmarks: {
@@ -172,6 +174,8 @@ const api: AdeRendererApi = {
     assembleContentPackage: (input: ContentPackageInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE, input),
     review: (input: ReviewTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_REVIEW, input),
+    submitCandidate: (input: import('../shared/contracts').SubmitTaskCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_SUBMIT_CANDIDATE, input),
     runExecutor: (taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_RUN_EXECUTOR, {
         taskId,
@@ -216,6 +220,12 @@ const api: AdeRendererApi = {
       latest?: boolean
       limit?: number
     }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
+    delegationOverview: (
+      input: import('../shared/team-contracts').BoardDelegationOverviewInput
+    ) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELEGATION_OVERVIEW, input),
+    promoteDelegationToTask: (
+      input: import('../shared/contracts').PromoteDelegationToTaskInput
+    ) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_PROMOTE_DELEGATION_TO_TASK, input),
     send: (input: TeamSend) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_SEND, input),
     listQueuedInputs: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_QUEUE_LIST, { projectId }),

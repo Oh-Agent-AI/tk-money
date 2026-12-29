@@ -1199,7 +1199,20 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       }
     })
 
-    if (actor === 'user') {
+    if (toStatus === 'review' && existing.status !== 'review') {
+      const candidate = updated.targetArtifactId ? store.getAsset(updated.targetArtifactId) : null
+      const versionTag = candidate ? `（v${candidate.versionNo}）` : ''
+      recordTeamSystemEvent(store, {
+        projectId: updated.projectId,
+        taskId: updated.id,
+        sourceKind: 'task_review_submitted',
+        sourceId: `${updated.id}:review:${candidate ? `${candidate.id}:v${candidate.versionNo}` : updated.updatedAt}`,
+        revision: 1,
+        body: `任务「${updated.title}」已提交候选交付${versionTag}，进入待验收`
+      })
+    }
+
+    if (actor === 'user' && toStatus !== 'review') {
       recordTeamSystemEvent(store, {
         projectId: updated.projectId,
         taskId: updated.id,
@@ -1354,6 +1367,18 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
           eventId: `review_rejected:${rejectionActivity.id}`
         })
 
+        const actorLabel = actor === 'manager' ? '项目管家' : 'CEO'
+        const versionTag = rejectedCandidate ? `（v${rejectedCandidate.versionNo}）` : ''
+        recordTeamSystemEvent(store, {
+          projectId: updated.projectId,
+          taskId: updated.id,
+          sourceKind: 'task_review_rejected',
+          sourceId: `review_rejected:${rejectionActivity.id}`,
+          revision: 1,
+          body: `${actorLabel}退回了任务「${updated.title}」${versionTag}要求返工：${feedback}`
+        })
+        syncObligationsForTask(store, updated.projectId, updated.id)
+
         // M5-E：验收退回落回 todo 后触发确定性复查（delivery_rejected 检查）。
         triggerWorkOrderRecheckForTask(store, updated.id, { now })
 
@@ -1488,6 +1513,20 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
       freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)
       emitTaskAcceptedEvent(store, updated)
+      const actorLabel = actor === 'manager' ? '项目管家' : 'CEO'
+      const approvedCandidate = current.targetArtifactId
+        ? store.getAsset(current.targetArtifactId)
+        : (acceptedAssets[0] ?? null)
+      const versionTag = approvedCandidate ? `（v${approvedCandidate.versionNo}）` : ''
+      const feedbackSuffix = feedback ? `：${feedback}` : ''
+      recordTeamSystemEvent(store, {
+        projectId: updated.projectId,
+        taskId: updated.id,
+        sourceKind: 'task_review_approved',
+        sourceId: `review_approved:${updated.id}:${approvedCandidate ? `${approvedCandidate.id}:v${approvedCandidate.versionNo}` : (updated.completedAt ?? now)}`,
+        revision: 1,
+        body: `${actorLabel}已签收任务「${updated.title}」${versionTag}${feedbackSuffix}`
+      })
       syncObligationsForTask(store, updated.projectId, updated.id)
 
       return updated

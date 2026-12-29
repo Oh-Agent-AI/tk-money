@@ -46,6 +46,8 @@ const LINK_KINDS: readonly ManagerObligationLinkKind[] = [
 /** 终态不可被委派或失败收口覆盖（satisfied 只由宿主按事实写入，见规格 §5.6）。 */
 const TERMINAL_STATES: ReadonlySet<ManagerRequestObligationState> = new Set(['satisfied', 'closed'])
 
+export type ManagerObligationKind = 'request' | 'delivery_followup'
+
 export interface ManagerRequestObligation {
   id: string
   projectId: string
@@ -53,6 +55,8 @@ export interface ManagerRequestObligation {
   sourceEventId: string | null
   designatedMemberId: string | null
   state: ManagerRequestObligationState
+  obligationKind: ManagerObligationKind
+  parentObligationId: string | null
   repliedAt: string | null
   satisfiedAt: string | null
   closedAt: string | null
@@ -83,6 +87,8 @@ function rowToObligation(row: SqlRow): ManagerRequestObligation {
     sourceEventId: row.source_event_id == null ? null : String(row.source_event_id),
     designatedMemberId: row.designated_member_id == null ? null : String(row.designated_member_id),
     state: String(row.state) as ManagerRequestObligationState,
+    obligationKind: (row.obligation_kind ? String(row.obligation_kind) : 'request') as ManagerObligationKind,
+    parentObligationId: row.parent_obligation_id == null ? null : String(row.parent_obligation_id),
     repliedAt: row.replied_at == null ? null : String(row.replied_at),
     satisfiedAt: row.satisfied_at == null ? null : String(row.satisfied_at),
     closedAt: row.closed_at == null ? null : String(row.closed_at),
@@ -116,7 +122,9 @@ export function getObligationBySourceMessage(
   sourceMessageId: string
 ): ManagerRequestObligation | null {
   const row = store.db
-    .prepare('SELECT * FROM manager_request_obligations WHERE project_id = ? AND source_message_id = ?')
+    .prepare(
+      "SELECT * FROM manager_request_obligations WHERE project_id = ? AND source_message_id = ? AND obligation_kind = 'request'"
+    )
     .get(projectId, sourceMessageId) as SqlRow | undefined
   return row ? rowToObligation(row) : null
 }
@@ -188,8 +196,9 @@ export function ensureObligationForSourceMessage(
     .prepare(
       `INSERT INTO manager_request_obligations (
          id, project_id, source_message_id, source_event_id, designated_member_id,
-         state, replied_at, satisfied_at, closed_at, resolution_note, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`
+         state, obligation_kind, parent_obligation_id,
+         replied_at, satisfied_at, closed_at, resolution_note, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'request', NULL, NULL, NULL, NULL, NULL, ?, ?)`
     )
     .run(
       id,
@@ -202,6 +211,78 @@ export function ensureObligationForSourceMessage(
       now
     )
   return getObligationById(store, id)!
+}
+
+/**
+ * PEU V0.2 P0-2：为正式交付升级获取或新建义务。
+ * - 若原 request 义务未处于终态（satisfied / closed），直接沿用并在 open/answered 时推进状态。
+ * - 若原 request 义务已终态（如 S9 已 satisfied 的问询），绝不覆盖原终态；
+ *   改而在同一 source_message_id 下复用或新建 obligation_kind = 'delivery_followup' 的后续义务。
+ */
+export function ensureDeliveryFollowupObligation(
+  store: AdeStore,
+  input: {
+    projectId: string
+    sourceMessageId: string
+    designatedMemberId?: string | null
+    initialState?: 'in_progress' | 'waiting_ceo'
+  }
+): { primary: ManagerRequestObligation; target: ManagerRequestObligation; createdFollowup: boolean } {
+  const primary = ensureObligationForSourceMessage(store, {
+    projectId: input.projectId,
+    sourceMessageId: input.sourceMessageId,
+    designatedMemberId: input.designatedMemberId,
+    initialState: input.initialState ?? 'in_progress'
+  })
+  const initialState = input.initialState ?? 'in_progress'
+  if (!TERMINAL_STATES.has(primary.state)) {
+    const now = nowIso()
+    if (primary.state === 'open' || primary.state === 'answered') {
+      store.db
+        .prepare('UPDATE manager_request_obligations SET state = ?, updated_at = ? WHERE id = ?')
+        .run(initialState, now, primary.id)
+      return { primary: getObligationById(store, primary.id)!, target: getObligationById(store, primary.id)!, createdFollowup: false }
+    }
+    return { primary, target: primary, createdFollowup: false }
+  }
+
+  const existingRow = store.db
+    .prepare(
+      `SELECT * FROM manager_request_obligations
+        WHERE project_id = ?
+          AND parent_obligation_id = ?
+          AND obligation_kind = 'delivery_followup'
+          AND state NOT IN ('satisfied', 'closed')
+        ORDER BY updated_at DESC, rowid DESC
+        LIMIT 1`
+    )
+    .get(input.projectId, primary.id) as SqlRow | undefined
+  if (existingRow) {
+    const existing = rowToObligation(existingRow)
+    if (initialState === 'waiting_ceo' && existing.state !== 'waiting_ceo') {
+      store.db
+        .prepare('UPDATE manager_request_obligations SET state = ?, updated_at = ? WHERE id = ?')
+        .run(initialState, nowIso(), existing.id)
+      return { primary, target: getObligationById(store, existing.id)!, createdFollowup: false }
+    }
+    return { primary, target: existing, createdFollowup: false }
+  }
+
+  const now = nowIso()
+  const id = `mro_${randomUUID()}`
+  const designatedMemberId =
+    input.designatedMemberId !== undefined ? input.designatedMemberId : primary.designatedMemberId
+  store.db
+    .prepare(
+      `INSERT INTO manager_request_obligations (
+         id, project_id, source_message_id, source_event_id, designated_member_id,
+         state, obligation_kind, parent_obligation_id,
+         replied_at, satisfied_at, closed_at, resolution_note, created_at, updated_at
+       ) VALUES (?, ?, ?, NULL, ?, ?, 'delivery_followup', ?, NULL, NULL, NULL, NULL, ?, ?)`
+    )
+    .run(id, input.projectId, input.sourceMessageId, designatedMemberId, initialState, primary.id, now, now)
+  const followup = getObligationById(store, id)!
+  return { primary, target: followup, createdFollowup: true }
 }
 
 export interface AddObligationLinkInput {
@@ -302,6 +383,26 @@ export function markObligationSatisfied(
         WHERE id = ?`
     )
     .run(at, at, obligationId)
+  return getObligationById(store, obligationId)
+}
+
+/** 宿主关闭义务（例如 CEO 在确认卡取消轻量任务）；终态不覆盖。 */
+export function markObligationClosed(
+  store: AdeStore,
+  obligationId: string,
+  at: string = nowIso(),
+  note: string | null = null
+): ManagerRequestObligation | null {
+  const current = getObligationById(store, obligationId)
+  if (!current) return null
+  if (TERMINAL_STATES.has(current.state)) return current
+  store.db
+    .prepare(
+      `UPDATE manager_request_obligations
+          SET state = 'closed', closed_at = ?, resolution_note = COALESCE(?, resolution_note), updated_at = ?
+        WHERE id = ?`
+    )
+    .run(at, note, at, obligationId)
   return getObligationById(store, obligationId)
 }
 

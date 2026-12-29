@@ -137,6 +137,45 @@ export function getTaskTimeline(
     })
   }
 
+  // PEU-05：同一 task_id 上的成员工作回合进入任务工作记录，覆盖失败、替补接手与返工尝试。
+  for (const row of store.db
+    .prepare(
+      `SELECT t.id, t.member_id, t.kind, t.status, t.blocker_text, t.result_summary,
+              t.finished_at, t.created_at, m.display_name AS member_display_name
+        FROM member_work_turns t
+        LEFT JOIN team_members m ON m.id = t.member_id
+        WHERE t.task_id = ? AND t.project_id = ?
+        ORDER BY t.created_at ASC, t.rowid ASC`
+    )
+    .all(id, project) as SqlRow[]) {
+    if (!matchesTaskTimelineFilter('system', filter)) continue
+    const memberName = row.member_display_name == null ? '成员' : String(row.member_display_name)
+    const kindLabel = String(row.kind) === 'inquiry' ? '问询' : '任务'
+    const status = String(row.status)
+    const statusLabel =
+      status === 'failed' ? '失败' : status === 'succeeded' ? '已执行' : status === 'cancelled' ? '已取消' : status
+    const blocker = row.blocker_text == null ? '' : String(row.blocker_text).trim()
+    const summary = row.result_summary == null ? '' : String(row.result_summary).trim()
+    const detail = blocker || summary
+    items.push({
+      sourceKey: `attempt:${String(row.id)}`,
+      kind: 'system',
+      timestamp: String(row.finished_at ?? row.created_at),
+      authorLabel: memberName,
+      authorMemberId: String(row.member_id),
+      body: detail
+        ? `${memberName} · ${kindLabel}尝试 · ${statusLabel}：${detail}`
+        : `${memberName} · ${kindLabel}尝试 · ${statusLabel}`,
+      taskId: id,
+      messageId: null,
+      replyToId: null,
+      originSurface: 'activity',
+      sourceKind: 'member_work_attempt',
+      sourceId: String(row.id),
+      artifactRefs: []
+    })
+  }
+
   items.sort(compareTimeline)
   const filtered = cursor
     ? items.filter((item) => compareTimeline(item, cursor) > 0)

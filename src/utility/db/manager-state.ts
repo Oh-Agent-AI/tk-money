@@ -32,12 +32,20 @@ export interface ManagerActionAppliedRecord {
   createdAt: string
 }
 
-function addedTaskCount(envelope: ManagerActionEnvelope): number {
+function addedTaskCount(envelope: ManagerActionEnvelope, receipt: ManagerActionReceipt): number {
+  if (envelope.action.kind === 'delegate_member_work') {
+    const data = receipt.data as { pendingConfirmation?: boolean; recoveredFailedTask?: boolean } | undefined
+    return envelope.action.payload.taskDraft && data?.pendingConfirmation === false ? 1 : 0
+  }
   if (envelope.action.kind !== 'propose_plan_patch') return 0
   return envelope.action.payload.changes.filter((change) => change.type === 'add_task').length
 }
 
-function recoveryAttemptCount(envelope: ManagerActionEnvelope): number {
+function recoveryAttemptCount(envelope: ManagerActionEnvelope, receipt: ManagerActionReceipt): number {
+  if (envelope.action.kind === 'delegate_member_work') {
+    const data = receipt.data as { pendingConfirmation?: boolean; recoveredFailedTask?: boolean } | undefined
+    return data?.recoveredFailedTask === true ? 1 : 0
+  }
   return envelope.action.kind === 'resolve_blocker' && envelope.action.payload.strategy === 'retry' ? 1 : 0
 }
 
@@ -156,8 +164,8 @@ export function recordManagerActionApplied(
       envelope.targetRef,
       JSON.stringify(envelope),
       JSON.stringify(receipt),
-      recoveryAttemptCount(envelope),
-      addedTaskCount(envelope),
+      recoveryAttemptCount(envelope, receipt),
+      addedTaskCount(envelope, receipt),
       at,
       turnId
     )

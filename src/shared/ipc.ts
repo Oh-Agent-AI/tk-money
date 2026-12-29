@@ -218,6 +218,7 @@ export const IPC_CHANNELS = {
   SKUS_CREATE: 'ade:skus:create',
   ASSETS_LIST: 'ade:assets:list',
   ASSETS_IMPORT: 'ade:assets:import',
+  ASSETS_SAVE_MESSAGE_DRAFT: 'ade:assets:saveMessageDraft',
   BENCHMARKS_LIST: 'ade:benchmarks:list',
   BENCHMARKS_ANALYZE: 'ade:benchmarks:analyze',
   BENCHMARKS_UPDATE_BLUEPRINT: 'ade:benchmarks:updateBlueprint',
@@ -232,6 +233,7 @@ export const IPC_CHANNELS = {
   TASKS_UPDATE_STATUS: 'ade:tasks:updateStatus',
   TASKS_TRANSITION: 'ade:tasks:transition',
   TASKS_REVIEW: 'ade:tasks:review',
+  TASKS_SUBMIT_CANDIDATE: 'ade:tasks:submitCandidate',
   TASKS_ASSEMBLE_CONTENT_PACKAGE: 'ade:tasks:assembleContentPackage',
   TASKS_READ_CONTENT_PACKAGE: 'ade:tasks:readContentPackage',
   TASKS_RUN_EXECUTOR: 'ade:tasks:runExecutor',
@@ -252,6 +254,8 @@ export const IPC_CHANNELS = {
   // D5-D DE-Base / D5-E E1：统一项目群与任务评论入口
   TEAM_MEMBERS: 'ade:team:members',
   TEAM_LIST: 'ade:team:list',
+  TEAM_DELEGATION_OVERVIEW: 'ade:team:delegationOverview',
+  TEAM_PROMOTE_DELEGATION_TO_TASK: 'ade:team:promoteDelegationToTask',
   TEAM_SEND: 'ade:team:send',
   TEAM_QUEUE_LIST: 'ade:team:queue:list',
   TEAM_QUEUE_CANCEL: 'ade:team:queue:cancel',
@@ -532,6 +536,9 @@ export interface AdeRendererApi {
   assets: {
     list(projectId: string, skuId?: string): Promise<Asset[]>
     import(input: ImportAssetInput): Promise<Asset>
+    saveMessageDraft(
+      input: import('./contracts').SaveMessageDraftInput
+    ): Promise<import('./contracts').SaveMessageDraftResult>
   }
   benchmarks: {
     list(projectId: string): Promise<Benchmark[]>
@@ -554,6 +561,7 @@ export interface AdeRendererApi {
     updateStatus(taskId: string, status: TaskStatus, summary?: string): Promise<Task>
     transition(input: TransitionTaskInput): Promise<Task>
     review(input: ReviewTaskInput): Promise<ReviewTaskResult>
+    submitCandidate(input: import('./contracts').SubmitTaskCandidateInput): Promise<import('./contracts').SubmitTaskCandidateResult>
     assembleContentPackage(input: ContentPackageInput): Promise<Asset>
     readContentPackage(assetId: string): Promise<ContentPackageManifest>
     /** 普通任务返回 {task, run}；工作流任务走启动路径，登记后立即返回（05D D2）。 */
@@ -606,6 +614,12 @@ export interface AdeRendererApi {
       latest?: boolean
       limit?: number
     }): Promise<TeamPage>
+    delegationOverview(
+      input: import('./team-contracts').BoardDelegationOverviewInput
+    ): Promise<import('./team-contracts').BoardDelegationOverviewResult>
+    promoteDelegationToTask(
+      input: import('./contracts').PromoteDelegationToTaskInput
+    ): Promise<import('./contracts').PromoteDelegationToTaskResult>
     send(input: TeamSend): Promise<import('./team-contracts').TeamSendResponse>
     /** 项目群用户输入队列（宿主权威，不持久化） */
     listQueuedInputs(projectId: string): Promise<import('./chat/input-queue').InputQueueView>

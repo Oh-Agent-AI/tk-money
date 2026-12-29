@@ -73,6 +73,7 @@ export interface DailySpendScope {
 }
 
 export interface CreateAssetRecordInput {
+  id?: string
   projectId: string
   skuId?: string | null
   taskId?: string | null

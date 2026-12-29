@@ -93,6 +93,10 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
       override?.autoWriteMemory === undefined
         ? defaults.autoWriteMemory
         : override.autoWriteMemory === true,
+    autoCreateLightweightTasks:
+      override?.autoCreateLightweightTasks === undefined
+        ? defaults.autoCreateLightweightTasks
+        : override.autoCreateLightweightTasks === true,
     // 蜂群调度包 B：输出形状与持久化读取一致；override 的取值按同一夹取规则清洗
     maxConcurrentTaskRuns:
       override?.maxConcurrentTaskRuns === undefined

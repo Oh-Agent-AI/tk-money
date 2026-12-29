@@ -18,6 +18,7 @@ export function taskAuditKind(action: string): TaskTimelineItemView['kind'] {
   if (/(?:^|[._])plan_patch(?:[._]|$)/.test(code)) return 'change'
   if (/(?:^|[._])dependencies(?:[._]|$)/.test(code)) return 'change'
   if (/(?:^|[._])handoff(?:[._]|$)/.test(code)) return 'handoff'
+  if (code === 'manager.task_reassigned' || code === 'team_member.task_assigned') return 'handoff'
   return 'system'
 }
 

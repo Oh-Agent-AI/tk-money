@@ -122,7 +122,8 @@ function minimalPolicy(): ManagerPolicy {
     autoConfirmPlan: false,
     autoReassignTasks: false,
     autoCancelTasks: false,
-    autoWriteMemory: false
+    autoWriteMemory: false,
+    autoCreateLightweightTasks: false
     // maxConcurrentTaskRuns 随基底为 1（蜂群调度包 B）
   }
 }

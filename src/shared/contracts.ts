@@ -537,6 +537,59 @@ export interface CreateAccountTrackInput {
   landingUrlOverride?: string | null
 }
 
+export type TaskOriginKind =
+  | 'plan'
+  | 'lightweight_delegation'
+  | 'manual'
+  | 'chat_promotion'
+
+export interface SaveMessageDraftInput {
+  projectId: string
+  messageId: string
+  taskId?: string | null
+  title: string
+  format?: 'md' | 'txt'
+}
+
+export interface SaveMessageDraftResult {
+  asset: Asset
+  deduplicated: boolean
+}
+
+export interface PromoteDelegationToTaskInput {
+  projectId: string
+  sourceMessageId: string
+  title: string
+  deliverable: string
+  acceptanceCriteria: string[]
+  assigneeMemberId?: string | null
+  requestId?: string | null
+  /** 若提供，则在建单后调用解耦的 saveMessageDraft 登记草稿（不改变任务状态或 targetArtifactId）。 */
+  saveReplyMessageId?: string | null
+  draftFormat?: 'md' | 'txt'
+}
+
+export interface SubmitTaskCandidateInput {
+  projectId: string
+  taskId: string
+  assetId: string
+  actor?: string
+  summary?: string
+}
+
+export interface SubmitTaskCandidateResult {
+  task: Task
+  asset: Asset
+}
+
+export interface PromoteDelegationToTaskResult {
+  task: Task
+  asset: Asset | null
+  obligationId: string
+  followupCreated: boolean
+  deduplicated: boolean
+}
+
 export interface Task {
   id: string
   projectId: string
@@ -581,6 +634,9 @@ export interface Task {
   outputSummary: string | null
   errorMessage: string | null
   isDemo: boolean
+  originKind?: TaskOriginKind
+  sourceMessageId?: string | null
+  obligationId?: string | null
   startedAt: string | null
   completedAt: string | null
   createdAt: string
@@ -617,6 +673,9 @@ export interface CreateTaskInput {
   inputRefs?: string[] | null
   estimatedCostUsd?: number
   isDemo?: boolean
+  originKind?: TaskOriginKind
+  sourceMessageId?: string | null
+  obligationId?: string | null
 }
 
 export interface UpdateTaskInput {

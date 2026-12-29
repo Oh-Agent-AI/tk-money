@@ -496,7 +496,7 @@ describe('E 不变量', () => {
   })
 
   it('E2 SCHEMA_VERSION 仍是 59，没有新迁移（实测记录存 app_settings）', () => {
-    expect(SCHEMA_VERSION).toBe(62)
+    expect(SCHEMA_VERSION).toBe(63)
     const store = newStore()
     const tables = store.db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%live_test%'")

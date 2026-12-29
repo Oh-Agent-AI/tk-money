@@ -52,6 +52,7 @@ describe('workspace view labels', () => {
   it('names the project board tabs, including the R4 work-order view (settings lives here, not in the sidebar)', () => {
     expect(PROJECT_BOARD_TABS.map((tab) => tab.id)).toEqual([
       'board',
+      'delegations',
       'okr',
       'work-orders',
       'inbox',
@@ -59,6 +60,7 @@ describe('workspace view labels', () => {
     ])
     expect(PROJECT_BOARD_TABS.map((tab) => tab.label)).toEqual([
       '任务看板',
+      '群聊委派',
       '目标与考核',
       '工单',
       '收件箱',
@@ -70,6 +72,7 @@ describe('workspace view labels', () => {
     expect(resolveGroupNavLabel('东南亚项目 · 工作群', '东南亚项目')).toBe(DEFAULT_GROUP_NAME)
     expect(resolveGroupNavLabel('东南亚增长作战群', '东南亚项目')).toBe('东南亚增长作战群')
     expect(getProjectBoardTabLabel('board')).toBe('任务看板')
+    expect(getProjectBoardTabLabel('delegations')).toBe('群聊委派')
     expect(getProjectBoardTabLabel('okr')).toBe('目标与考核')
     expect(getProjectBoardTabLabel('work-orders')).toBe('工单')
     expect(getProjectBoardTabLabel('inbox')).toBe('收件箱')

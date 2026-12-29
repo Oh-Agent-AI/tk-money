@@ -49,9 +49,20 @@ export function DelegationProgress({ steps, members, task, onTask }: {
           {t({ id: 'chat.progress.elapsed', values: { seconds: Math.round(elapsed) } })}
         </span>}
       </div>
-      {task && <button type="button" className="mt-1 text-info-fg cursor-pointer hover:underline" onClick={() => onTask(task.id)}>
-        {t(task.status === 'review' ? 'chat.progress.review' : task.status === 'done' ? 'chat.progress.done' : 'chat.progress.task')} · {task.title}
-      </button>}
+      {task ? (
+        <button type="button" className="mt-1 text-info-fg cursor-pointer hover:underline" onClick={() => onTask(task.id)}>
+          {t(task.status === 'review' ? 'chat.progress.review' : task.status === 'done' ? 'chat.progress.done' : 'chat.progress.task')} · {task.title}
+        </button>
+      ) : (
+        <button
+          type="button"
+          data-testid="open-delegation-board"
+          className="mt-1 text-info-fg cursor-pointer hover:underline"
+          onClick={() => useUiShellStore.getState().openProjectBoard('delegations')}
+        >
+          在看板查看委派
+        </button>
+      )}
       {steps.length > 1 && <details className="mt-1.5 border-t border-border pt-1.5 text-fg-muted">
         <summary className="cursor-pointer">{t(delivered ? 'chat.progress.recovered' : 'chat.progress.history')}</summary>
         <div className="mt-1 space-y-1">{steps.slice(0, -1).map(showAttempt)}</div>

@@ -1,4 +1,5 @@
 import type { BotAction, BotMessageKind, BotPreFlightIssue, PlanPreview } from './contracts'
+import type { MessageAudience } from './orchestrator-audience'
 import type { WorkerMessageArtifactRef } from './worker-collaboration-contracts'
 import type { WorkBrief } from './work-brief'
 
@@ -402,3 +403,81 @@ export interface ProjectGroup {
 export type GroupEdit =
   | { kind: 'group'; projectId: string; title: string; description: string }
   | { kind: 'agent'; projectId: string; memberId: string; displayName: string; responsibility: string; systemPrompt: string }
+
+/** PEU-01：项目看板「群聊委派」只读投影契约。 */
+export type BoardDelegationObligationState =
+  | 'open'
+  | 'answered'
+  | 'in_progress'
+  | 'needs_followup'
+  | 'waiting_ceo'
+  | 'satisfied'
+  | 'closed'
+
+export type BoardDelegationAttemptStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'uncertain'
+
+export interface BoardDelegationAttemptView {
+  turnId: string
+  memberId: string
+  memberName: string
+  kind: 'inquiry' | 'task'
+  status: BoardDelegationAttemptStatus
+  taskId: string | null
+  retryOfTurnId: string | null
+  independentInquiry: boolean
+  delegationMessageId: string | null
+  replyMessageId: string | null
+  replyPreview: string | null
+  blockerText: string | null
+  hasResult: boolean
+  createdAt: string
+  finishedAt: string | null
+}
+
+export interface BoardDelegationLinkedTaskView {
+  taskId: string
+  title: string
+  status: string
+  assignee: string
+  assigneeMemberId?: string | null
+  targetArtifactId?: string | null
+  targetArtifactVersionNo?: number | null
+  targetArtifactLabel?: string | null
+  reviewFeedback?: string | null
+}
+
+export interface BoardDelegationGroupView {
+  obligationId: string
+  sourceMessageId: string
+  sourceExcerpt: string
+  audience: MessageAudience
+  state: BoardDelegationObligationState
+  linkedTasks: BoardDelegationLinkedTaskView[]
+  attemptChains: BoardDelegationAttemptView[][]
+  hasUnlinkedInquiry: boolean
+  followupObligationId?: string | null
+  followupState?: BoardDelegationObligationState | null
+  progressionLabel?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface BoardDelegationOverviewInput {
+  projectId: string
+  includeClosed?: boolean
+  limit?: number
+  maxAudience?: MessageAudience
+}
+
+export interface BoardDelegationOverviewResult {
+  projectId: string
+  groups: BoardDelegationGroupView[]
+  totalGroups: number
+  unlinkedInquiryGroups: number
+}

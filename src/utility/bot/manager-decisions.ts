@@ -8,6 +8,7 @@
  * - 响应 = 第一次选中的 optionKey + 可选备注；宿主在同一事务里执行该选项的结构化 proposal、
  *   把 response 写回 payload_json、写审计，并投递 decision_resolved 事件把结果交还管家。
  */
+import { isProjectMessageReadable } from '../db/team-collaboration'
 import { createHash } from 'node:crypto'
 import type { Approval, AgentRole, BotMessage } from '../../shared/contracts'
 import { AGENT_ROLES } from '../../shared/contracts'
@@ -29,7 +30,27 @@ import {
   mergeApprovalPayload,
   resolveApproval
 } from '../db/approvals'
-import { getObligationById, hasPendingDecision, markObligationNeedsFollowup } from '../db/manager-obligations'
+import {
+  addObligationLink,
+  getObligationById,
+  hasPendingDecision,
+  markObligationClosed,
+  markObligationInProgress,
+  markObligationNeedsFollowup
+} from '../db/manager-obligations'
+import { getCostAuthorization } from '../db/cost-authorization'
+import {
+  authorizePendingTaskExecution,
+  taskProposalDigest,
+  getTaskExecutionAuthorization,
+  revokeTaskExecutionAuthorization
+} from '../db/task-execution-authorizations'
+import { createMemberWorkTurn, setMemberWorkTurnDelegationMessage } from '../db/member-work-turns'
+import { ensureDefaultTeam, recordManagerDelegationMessage } from '../db/team-collaboration'
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { buildRuntimeCapabilityProfile } from '../runtime/runtime-capability-profile'
+import { automaticRunAllowed } from './task-selection'
+import { managerTaskStateVersion } from './manager-versions'
 import { enqueueManagerEvent } from '../db/manager-events'
 import { getManagerSettings } from '../db/manager-policy'
 import type { AdeStore } from '../db/store'
@@ -51,6 +72,7 @@ export interface CreateManagerDecisionCardInput {
   reason: string
   options: readonly ManagerDecisionOption[]
   managerActionId: string
+  obligationId?: string | null
 }
 
 export interface CreateManagerDecisionCardResult {
@@ -69,19 +91,46 @@ function normalizeSubject(subject: string): string {
 
 function validateProposal(proposal: ManagerApprovalProposal | undefined): void {
   if (!proposal) return
-  if ((proposal as { kind?: unknown }).kind !== 'role_binding') {
-    throw new Error('不支持的决策提案类型')
+  if (proposal.kind === 'role_binding') {
+    if (!(AGENT_ROLES as readonly string[]).includes(proposal.agentRole)) {
+      throw new Error(`未知的角色：${String(proposal.agentRole)}`)
+    }
+    if (!(RUNTIME_PROVIDER_IDS as readonly string[]).includes(proposal.runtimeId)) {
+      throw new Error(`未知的执行引擎：${String(proposal.runtimeId)}`)
+    }
+    return
   }
-  if (!(AGENT_ROLES as readonly string[]).includes(proposal.agentRole)) {
-    throw new Error(`未知的角色：${String(proposal.agentRole)}`)
+  if (proposal.kind === 'confirm_lightweight_task') {
+    if (!proposal.taskId.trim() || !proposal.authorizationId.trim() || !proposal.proposalHash.trim()) {
+      throw new Error('confirm_lightweight_task 提案缺少必要字段')
+    }
+    return
   }
-  if (!(RUNTIME_PROVIDER_IDS as readonly string[]).includes(proposal.runtimeId)) {
-    throw new Error(`未知的执行引擎：${String(proposal.runtimeId)}`)
+  if (proposal.kind === 'reject_lightweight_task') {
+    if (!proposal.taskId.trim() || !proposal.authorizationId.trim()) {
+      throw new Error('reject_lightweight_task 提案缺少必要字段')
+    }
+    return
   }
+  throw new Error('不支持的决策提案类型')
+}
+
+export function isLightweightRuntimeCostAllowed(
+  store: AdeStore,
+  projectId: string,
+  runtimeId: string
+): boolean {
+  const auth = getCostAuthorization(store, projectId)
+  if (auth.status !== 'active') return false
+  if (!auth.allowedRuntimeIds.includes(runtimeId)) return false
+  if (auth.billingMode === 'pay_as_you_go') {
+    return auth.extraSpendCapUsd > 0 && auth.perCallCap != null
+  }
+  return true
 }
 
 /** 角色绑定提案的宿主中文说明（不依赖模型自己写引擎/角色内部 id）。 */
-export function describeRoleBindingProposal(proposal: ManagerApprovalProposal): string {
+export function describeRoleBindingProposal(proposal: Extract<ManagerApprovalProposal, { kind: 'role_binding' }>): string {
   return `将「${agentRoleLabel(proposal.agentRole)}」角色的执行引擎切换为「${runtimeProviderLabel(proposal.runtimeId)}」；只影响执行引擎绑定，不改目标、预算或对外发布。`
 }
 
@@ -110,11 +159,12 @@ export function normalizeDecisionOptions(
       : undefined
     validateProposal(raw.proposal)
     // 两个界面共用此投影。带副作用的按钮和说明都由宿主生成。
-    const resolvedDetail = raw.proposal ? describeRoleBindingProposal(raw.proposal) : detail
+    const roleBindingProposal = raw.proposal?.kind === 'role_binding' ? raw.proposal : null
+    const resolvedDetail = roleBindingProposal ? describeRoleBindingProposal(roleBindingProposal) : detail
     normalized.push({
       key,
-      label: raw.proposal
-        ? `切换「${agentRoleLabel(raw.proposal.agentRole)}」到「${runtimeProviderLabel(raw.proposal.runtimeId)}」`
+      label: roleBindingProposal
+        ? `切换「${agentRoleLabel(roleBindingProposal.agentRole)}」到「${runtimeProviderLabel(roleBindingProposal.runtimeId)}」`
         : label,
       ...(resolvedDetail ? { detail: resolvedDetail } : {}),
       ...(raw.recommended === true ? { recommended: true } : {}),
@@ -142,7 +192,7 @@ export function createManagerDecisionCard(
   return withTransaction(store, () => {
     const bindingVersions: ManagerDecisionApprovalPayload['bindingVersions'] = {}
     for (const option of options) {
-      if (!option.proposal) continue
+      if (!option.proposal || option.proposal.kind !== 'role_binding') continue
       const { agentRole, runtimeId } = option.proposal
       const before = store.getRuntimeBinding(agentRole, projectId)
       bindingVersions[agentRole] = bindingVersion(before)
@@ -153,6 +203,7 @@ export function createManagerDecisionCard(
       bindingVersions,
       v: 1,
       decisionKind,
+      ...(input.obligationId ? { obligationId: input.obligationId } : {}),
       managerActionId,
       reason: reviewerReason,
       subject,
@@ -198,32 +249,206 @@ export interface RespondManagerDecisionResult {
 function applyDecisionProposal(
   store: AdeStore,
   projectId: string,
-  proposal: ManagerApprovalProposal
+  proposal: ManagerApprovalProposal,
+  approvalId: string,
+  actor: string
 ): ManagerDecisionEffect {
   validateProposal(proposal)
-  if (proposal.kind !== 'role_binding') {
-    throw new Error('不支持的决策提案类型')
+  if (proposal.kind === 'role_binding') {
+    const before = store.getRuntimeBinding(proposal.agentRole, projectId)
+    const updated = store.setRuntimeBinding({
+      projectId,
+      agentRole: proposal.agentRole,
+      runtimeId: proposal.runtimeId,
+      modelOverride: before.runtimeId === proposal.runtimeId ? before.modelOverride : null,
+      effort: before.runtimeId === proposal.runtimeId ? before.effort : null
+    })
+    return {
+      kind: 'role_binding',
+      agentRole: proposal.agentRole,
+      runtimeId: proposal.runtimeId,
+      from: before.runtimeId,
+      to: updated.runtimeId
+    }
   }
-  const before = store.getRuntimeBinding(proposal.agentRole, projectId)
-  const updated = store.setRuntimeBinding({
-    projectId,
-    agentRole: proposal.agentRole,
-    runtimeId: proposal.runtimeId,
-    modelOverride: before.runtimeId === proposal.runtimeId ? before.modelOverride : null,
-    effort: before.runtimeId === proposal.runtimeId ? before.effort : null
+
+  if (proposal.kind === 'reject_lightweight_task') {
+    const auth = getTaskExecutionAuthorization(store, proposal.authorizationId)
+    if (!auth || auth.projectId !== projectId || auth.taskId !== proposal.taskId) {
+      throw new Error('轻量任务执行授权记录不存在或不属于当前项目')
+    }
+    revokeTaskExecutionAuthorization(store, {
+      authorizationId: auth.id,
+      reason: proposal.mode === 'reply_only' ? 'CEO 选择仅在群聊回复' : 'CEO 取消轻量任务提案'
+    })
+    const task = store.getTask(proposal.taskId)
+    if (task && task.projectId === projectId && task.status !== 'cancelled' && task.status !== 'done') {
+      store.transitionTask({
+        taskId: task.id,
+        toStatus: 'cancelled',
+        actor,
+        reason: proposal.mode === 'reply_only' ? 'CEO 选择仅回复不建任务' : 'CEO 取消任务提案'
+      })
+    }
+    if (task?.obligationId) {
+      if (proposal.mode === 'cancel') {
+        markObligationClosed(store, task.obligationId, undefined, 'CEO 取消任务提案')
+      } else {
+        markObligationNeedsFollowup(store, task.obligationId)
+      }
+    }
+    return {
+      kind: 'reject_lightweight_task',
+      taskId: proposal.taskId,
+      authorizationId: auth.id,
+      mode: proposal.mode
+    }
+  }
+
+  // confirm_lightweight_task：在确认提交事务内完整复验版本、摘要、成员、引擎、能力、预算与项目暂停态。
+  const task = store.getTask(proposal.taskId)
+  if (!task || task.projectId !== projectId) {
+    throw new Error('待确认任务不存在或不属于当前项目')
+  }
+  if (task.status !== 'todo') {
+    throw new Error(`待确认任务状态已变化（当前为 ${task.status}），无法确认`)
+  }
+  if (task.taskType === 'publish') {
+    throw new Error('发布类任务不能通过轻量任务确认卡授权自动执行')
+  }
+  if (managerTaskStateVersion(task) !== proposal.expectedVersion) {
+    throw new Error('任务内容或版本已变化，请让管家重新发起确认')
+  }
+  if (store.getBotState(projectId)?.paused) {
+    throw new Error('项目已暂停，暂不能确认启动任务')
+  }
+  const auth = getTaskExecutionAuthorization(store, proposal.authorizationId)
+  if (!auth || auth.projectId !== projectId || auth.taskId !== task.id) {
+    throw new Error('任务执行授权记录不存在或不属于当前项目')
+  }
+  if (auth.status !== 'pending_confirmation' || auth.proposalHash !== proposal.proposalHash) {
+    throw new Error('任务确认已失效或提案摘要不匹配，请让管家重新发起')
+  }
+  let meta: {
+    memberId?: string | null
+    sourceMessageId?: string | null
+    instruction?: string
+    expectedResult?: string
+    obligationId?: string | null
+    managerActionId?: string
+    replyToConversation?: boolean
+  } = {}
+  try {
+    meta = JSON.parse(auth.payloadJson || '{}') as typeof meta
+  } catch {
+    throw new Error('任务执行授权元数据损坏，无法确认')
+  }
+  const memberId = meta.memberId ?? task.assigneeMemberId
+  if (!memberId) throw new Error('待确认任务缺少执行成员')
+  if (memberId !== task.assigneeMemberId || !isProjectMessageReadable(store, projectId, task.sourceMessageId ?? '')) {
+    throw new Error('任务成员已变更或来源消息不再对项目可见，请重新发起确认')
+  }
+  const recomputedHash = taskProposalDigest(task, !proposal.proposalHash.startsWith('v2:'))
+  if (recomputedHash !== proposal.proposalHash) {
+    throw new Error('任务提案内容已被修改（摘要不一致），请让管家重新发起确认')
+  }
+
+  const member = store.db
+    .prepare("SELECT id, display_name, status, kind FROM team_members WHERE id = ? AND project_id = ?")
+    .get(memberId, projectId) as { id?: string; display_name?: string; status?: string; kind?: string } | undefined
+  if (!member?.id || String(member.status) !== 'active' || String(member.kind) !== 'agent') {
+    throw new Error('原定执行成员已停用或不存在，请让管家更换成员后重新发起')
+  }
+
+  const resolvedRuntime = resolveMemberRuntimeForMember(store, { projectId, memberId })
+  const runtimeId = task.execution?.runtimeId ?? resolvedRuntime.runtimeId
+  if (!runtimeId) {
+    throw new Error('执行成员当前没有可用的推理引擎，请先配置或更换引擎')
+  }
+  const profile = buildRuntimeCapabilityProfile(store, runtimeId)
+  if (profile.verdict.member === 'unavailable' || profile.liveTest.status !== 'passed') {
+    throw new Error(
+      `引擎 ${runtimeId} 当前不可用或未通过有效交付实测（verdict=${profile.verdict.member}, liveTest=${profile.liveTest.status}）`
+    )
+  }
+  if (!isLightweightRuntimeCostAllowed(store, projectId, runtimeId)) {
+    throw new Error(`引擎 ${runtimeId} 当前不在项目费用授权范围内或预算不足，无法确认执行`)
+  }
+  const unblockedTask = { ...task, blockedReason: null }
+  if (!automaticRunAllowed(store, unblockedTask)) {
+    throw new Error(`任务「${task.title}」当前不满足自动执行条件，请检查引擎能力或执行契约`)
+  }
+
+  // 复验全部通过：清除待确认阻塞、写 authorized、建回合与群聊委派消息、更新义务状态。
+  store.updateTask({ taskId: task.id, blockedReason: null, actor })
+  authorizePendingTaskExecution(store, {
+    authorizationId: auth.id,
+    expectedProposalHash: proposal.proposalHash,
+    grantedBy: 'ceo',
+    requestId: approvalId,
+    reason: 'CEO 确认轻量任务提案（已完成复验）'
   })
+
+  const instruction = meta.instruction?.trim() || task.deliverable || task.title
+  const expectedResult = meta.expectedResult?.trim() || task.deliverable || task.title
+  const sourceMessageId = meta.sourceMessageId ?? task.sourceMessageId ?? null
+  const obligationId = meta.obligationId ?? task.obligationId ?? null
+  const managerActionId = meta.managerActionId ? `${meta.managerActionId}:confirmed` : `decision:${approvalId}`
+  const replyToConversation = meta.replyToConversation !== false
+
+  const team = ensureDefaultTeam(store, projectId)
+  const turn = createMemberWorkTurn(store, {
+    projectId,
+    memberId,
+    managerActionId,
+    kind: 'task',
+    taskId: task.id,
+    title: task.title,
+    instructionText: instruction,
+    sourceMessageId,
+    expectedResult,
+    replyToConversation,
+    obligationId,
+    delegationMessageId: null
+  })
+  const delegationMsg = recordManagerDelegationMessage(store, {
+    projectId,
+    managerMemberId: team.manager.id,
+    targetMemberId: memberId,
+    sourceId: `member_work_turn:${turn.id}`,
+    instruction,
+    expectedResult,
+    replyToId: sourceMessageId,
+    taskId: task.id
+  })
+  setMemberWorkTurnDelegationMessage(store, turn.id, delegationMsg.id)
+  if (obligationId) {
+    addObligationLink(store, { projectId, obligationId, linkKind: 'delegation_message', linkRef: delegationMsg.id })
+    addObligationLink(store, { projectId, obligationId, linkKind: 'member_turn', linkRef: turn.id })
+    addObligationLink(store, { projectId, obligationId, linkKind: 'task', linkRef: task.id })
+    markObligationInProgress(store, obligationId)
+  }
+
   return {
-    kind: 'role_binding',
-    agentRole: proposal.agentRole,
-    runtimeId: proposal.runtimeId,
-    from: before.runtimeId,
-    to: updated.runtimeId
+    kind: 'confirm_lightweight_task',
+    taskId: task.id,
+    authorizationId: auth.id,
+    turnId: turn.id,
+    delegationMessageId: delegationMsg.id,
+    obligationId: obligationId ?? ''
   }
 }
 
 export function formatDecisionEffectText(effect: ManagerDecisionEffect | null): string {
   if (!effect) return ''
-  if (effect.kind !== 'role_binding') return ''
+  if (effect.kind === 'confirm_lightweight_task') {
+    return `已授权并派发正式任务（${effect.taskId}）`
+  }
+  if (effect.kind === 'reject_lightweight_task') {
+    return effect.mode === 'reply_only'
+      ? `已取消正式任务提案（${effect.taskId}），改为仅在群聊回复`
+      : `已取消正式任务提案（${effect.taskId}）`
+  }
   if (effect.from === effect.to) {
     return `「${agentRoleLabel(effect.agentRole)}」角色执行引擎保持「${runtimeProviderLabel(effect.to)}」`
   }
@@ -287,7 +512,7 @@ function resolveDecisionInTransaction(
     throw new Error('该决策已裁决，不能重复裁决')
   }
 
-  if (option.proposal) {
+  if (option.proposal && option.proposal.kind === 'role_binding') {
     validateProposal(option.proposal)
     const role = option.proposal.agentRole
     if (payload.bindingVersions?.[role] !== bindingVersion(store.getRuntimeBinding(role, approval.projectId))) {
@@ -299,7 +524,7 @@ function resolveDecisionInTransaction(
   const decidedAt = new Date().toISOString()
 
   const effect = option.proposal
-    ? applyDecisionProposal(store, approval.projectId, option.proposal)
+    ? applyDecisionProposal(store, approval.projectId, option.proposal, approval.id, actor)
     : null
   const response: ManagerDecisionResponse = {
     optionKey: option.key,
@@ -340,7 +565,11 @@ function resolveDecisionInTransaction(
   if (payload.obligationId) {
     const obligation = getObligationById(store, payload.obligationId)
     if (obligation?.projectId === approval.projectId && obligation.state === 'waiting_ceo') {
-      if (!hasPendingDecision(store, obligation)) markObligationNeedsFollowup(store, obligation.id)
+      if (effect?.kind === 'confirm_lightweight_task') {
+        markObligationInProgress(store, obligation.id)
+      } else if (!hasPendingDecision(store, obligation)) {
+        markObligationNeedsFollowup(store, obligation.id)
+      }
     }
   }
   let eventEnqueued = false

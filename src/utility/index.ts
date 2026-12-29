@@ -1,5 +1,10 @@
 import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
+import { listBoardDelegationOverview } from './db/board-delegations'
+import { saveMessageDraft } from './db/message-drafts'
+import { promoteDelegationToTask } from './db/lightweight-tasks'
+import { submitTaskCandidateForReview } from './db/task-review-submission'
+import { isMessageAudience } from '../shared/orchestrator-audience'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
 import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver, setMemberTurnFinishedWake } from './db/member-work-turns'
@@ -915,6 +920,11 @@ export function createUtilityRuntime(options?: {
         return await importAssetWithOptionalCopy(store, input)
       }
 
+      case IPC_CHANNELS.ASSETS_SAVE_MESSAGE_DRAFT: {
+        const input = unwrapSingle<import('../shared/contracts').SaveMessageDraftInput>(params)
+        return saveMessageDraft(store, dataDir, input)
+      }
+
       case IPC_CHANNELS.BENCHMARKS_LIST:
         return store.listBenchmarks(resolveProjectIdParam(params))
 
@@ -1057,6 +1067,9 @@ export function createUtilityRuntime(options?: {
         if (issue) throw new Error(issue)
         return readContentPackage(asset)
       }
+
+      case IPC_CHANNELS.TASKS_SUBMIT_CANDIDATE:
+        return submitTaskCandidateForReview(store, unwrapSingle<import('../shared/contracts').SubmitTaskCandidateInput>(params))
 
       case IPC_CHANNELS.TASKS_REVIEW:
         return await applyReviewDecision(
@@ -1234,6 +1247,25 @@ export function createUtilityRuntime(options?: {
           ...(includeWelcome ? { items: [welcome, ...page.items] } : {}),
           welcome
         }
+      }
+
+      case IPC_CHANNELS.TEAM_DELEGATION_OVERVIEW: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const includeClosed = rec.includeClosed === true
+        const limit = typeof rec.limit === 'number' ? rec.limit : undefined
+        const maxAudience = isMessageAudience(rec.maxAudience) ? rec.maxAudience : undefined
+        return listBoardDelegationOverview(store, {
+          projectId,
+          includeClosed,
+          limit,
+          maxAudience
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_PROMOTE_DELEGATION_TO_TASK: {
+        const input = unwrapSingle<import('../shared/contracts').PromoteDelegationToTaskInput>(params)
+        return promoteDelegationToTask(store, dataDir, input)
       }
 
       case IPC_CHANNELS.TEAM_SEND: {
@@ -2060,6 +2092,14 @@ export function createUtilityRuntime(options?: {
           }
         )
         if (resolved.kind === 'manager_decision') {
+          try {
+            const parsed = JSON.parse(resolved.payloadJson) as { response?: { effect?: { kind?: string } } }
+            if (parsed?.response?.effect?.kind === 'confirm_lightweight_task') {
+              bot.requestWorkflowScheduling(resolved.projectId)
+            }
+          } catch {
+            // ignore malformed payload
+          }
           void bot.processManagerEvents(resolved.projectId, { force: true }).catch((err: unknown) => {
             console.error('[manager] 决策裁决后的唤醒失败', err)
           })
@@ -2238,6 +2278,18 @@ export function createUtilityRuntime(options?: {
         )
         // 决策卡选完后把结果交还管家：立即唤醒（与 CEO 消息同一人工触发口径），不阻塞本次返回。
         if (targetAction?.type === 'choose_decision') {
+          const approvalId = targetAction.approvalId?.trim()
+          const resolvedApproval = approvalId ? store.getApproval(approvalId) : null
+          if (resolvedApproval) {
+            try {
+              const parsed = JSON.parse(resolvedApproval.payloadJson) as { response?: { effect?: { kind?: string } } }
+              if (parsed?.response?.effect?.kind === 'confirm_lightweight_task') {
+                bot.requestWorkflowScheduling(projectId)
+              }
+            } catch {
+              // ignore malformed payload
+            }
+          }
           void bot.processManagerEvents(projectId, { force: true }).catch((err: unknown) => {
             console.error('[manager] 决策裁决后的唤醒失败', err)
           })

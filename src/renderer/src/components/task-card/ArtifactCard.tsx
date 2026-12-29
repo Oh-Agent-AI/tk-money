@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Clapperboard, FileWarning, FolderOpen, RefreshCw } from 'lucide-react'
+import { Clapperboard, FileWarning, FolderArchive, FolderOpen, RefreshCw } from 'lucide-react'
 import type { Asset, ContentPackageManifest, Task } from '@shared/contracts'
 import { toMediaUrl } from '@renderer/components/ReplicationStudio'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { formatDateTime, getArtifactOutputBadge, getFileBasename, type InlineFeedback } from './meta'
 
 function ContentPackagePreview({ assetId }: { assetId: string }) {
@@ -57,6 +58,13 @@ export function ArtifactCard({
     broken
   const isTarget = task.targetArtifactId === asset.id
   const shortHash = (asset.inputHash || asset.sha256 || '').slice(0, 10)
+  const canSubmitCandidate =
+    !isMissingOrUnreadable &&
+    (asset.kind === 'document' || asset.kind === 'text') &&
+    task.taskType !== 'publish' &&
+    task.execution?.executorId !== 'workflow_kit' &&
+    ['todo', 'needs_you', 'failed', 'review'].includes(task.status) &&
+    !(isTarget && task.status === 'review')
 
   return (
     <div
@@ -161,6 +169,49 @@ export function ArtifactCard({
         >
           <FolderOpen className="w-3.5 h-3.5 text-warning-fg" />
           在文件夹中显示
+        </button>
+        {canSubmitCandidate && (
+          <button
+            type="button"
+            data-testid={`artifact-submit-review-${asset.id}`}
+            onClick={() => {
+              void window.ade.tasks
+                .submitCandidate({
+                  projectId: task.projectId,
+                  taskId: task.id,
+                  assetId: asset.id,
+                  actor: 'user'
+                })
+                .then(async (result) => {
+                  await useAdeStore.getState().loadProjectData(task.projectId)
+                  onFeedback({
+                    tone: 'success',
+                    text: `已将 v${result.asset.versionNo} 提交至待验收`
+                  })
+                })
+                .catch((err: unknown) => {
+                  onFeedback({
+                    tone: 'error',
+                    text: err instanceof Error ? err.message : String(err)
+                  })
+                })
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 text-xs font-medium cursor-pointer"
+          >
+            提交验收
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid={`artifact-open-library-${asset.id}`}
+          onClick={() => {
+            useAdeStore.getState().selectTask(null)
+            useUiShellStore.getState().openAssetInLibrary(task.projectId, asset.id)
+          }}
+          className="px-2.5 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-fg-subtle hover:text-foreground text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+        >
+          <FolderArchive className="w-3.5 h-3.5 text-info-fg" />
+          在素材库查看
         </button>
       </div>
     </div>

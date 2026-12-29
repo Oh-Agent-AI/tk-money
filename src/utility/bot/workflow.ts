@@ -33,6 +33,7 @@ import {
 import { buildWorkflowReport } from './report'
 import { managerTaskStateVersion } from './manager-versions'
 import { isTaskExecutionPaused } from '../db/member-execution-pause-query'
+import { isTaskAllowedByExecutionAuthorization } from '../db/task-execution-authorizations'
 import {
   bindUpstreamArtifact,
   dependencySatisfied,
@@ -177,6 +178,7 @@ function pickNextReadyTask(
       if (excluded.has(task.id)) return false
       if (!automaticRunAllowed(store, task)) return false
       if (isTaskExecutionPaused(store, task)) return false
+      if (!isTaskAllowedByExecutionAuthorization(store, task)) return false
       const key = taskMutexKey(task)
       return key === null || !runningMutexKeys.has(key)
     })
