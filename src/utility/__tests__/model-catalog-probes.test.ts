@@ -693,7 +693,7 @@ process.exit(7)
 })
 
 describe('listRuntimeModels 10 runtime 分派、缓存 TTL、force 与 in-flight 去重', () => {
-  it('cli_gemini / cli_zcode / cli_mmx / local_builtin 返回 catalog 且不拉起任何探测子进程', async () => {
+  it('cli_gemini / cli_mmx / local_builtin 返回 catalog 且不拉起任何探测子进程', async () => {
     const dir = makeTempDir('no-spawn-')
     const marker = join(dir, 'spawned.marker')
     const spawnProbeScript = makeAgentScript(`
@@ -713,7 +713,7 @@ process.exit(1)
       'gemini-3.5-flash-lite'
     ])
 
-    for (const runtimeId of ['cli_zcode', 'cli_mmx', 'local_builtin'] as const) {
+    for (const runtimeId of ['cli_mmx', 'local_builtin'] as const) {
       const view = await listRuntimeModels(runtimeId, {
         commandOverride: commandFor(spawnProbeScript)
       })
@@ -737,7 +737,7 @@ process.exit(1)
       'local_builtin'
     ]
     expect(allTen).toHaveLength(10)
-    // 为 6 个可探测 runtime 提供快失败脚本（不触真机，不联网），验证各自独立缓存键与回退
+    // 为 7 个可探测 runtime 提供快失败脚本（不触真机，不联网），验证各自独立缓存键与回退
     const failScript = makeAgentScript(`process.exit(1)`)
     for (const runtimeId of allTen) {
       const view = await listRuntimeModels(runtimeId, {

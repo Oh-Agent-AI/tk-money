@@ -1,3 +1,4 @@
+import { modelReadiness } from '../runtime/model-readiness'
 import type {
   AccountCapabilities,
   AccountStage,
@@ -419,6 +420,7 @@ export interface ManagementMemberSummary {
   runtimeId: string | null
   /** 按成员规则解析出的模型覆盖值；null 表示使用 runtime 默认模型 */
   modelOverride: string | null
+  modelReadiness?: import('../../shared/model-readiness').ModelReadiness
   /** 未到终态（todo / running / needs_you / review）且归属这个成员的任务数 */
   openTasks: number
   /** queued 与 running 的回合数 */
@@ -892,6 +894,9 @@ function summarizeRosterMember(
     status: entry.status,
     runtimeId: entry.runtimeId || null,
     modelOverride: resolvedRuntime?.modelOverride ?? null,
+    ...(resolvedRuntime?.runtimeId ? { modelReadiness: modelReadiness(store, {
+      runtimeId: resolvedRuntime.runtimeId, modelOverride: resolvedRuntime.modelOverride, endpointId: resolvedRuntime.endpointId
+    }) } : {}),
     openTasks: openTasks.length,
     openTurns,
     latestBrief
@@ -1652,6 +1657,7 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
           member.role ? `角色 ${member.role}` : '',
           `状态 ${member.status}`,
           member.runtimeId ? `引擎 ${member.runtimeId}` : '',
+          member.modelReadiness ? `当前模型实测 ${member.modelReadiness.status} ${member.modelReadiness.failureKind ?? ''}` : '',
           member.kind === 'agent' && member.runtimeId ? `模型覆盖 ${member.modelOverride ?? '默认'}` : '',
           `在办任务 ${member.openTasks}`,
           `进行中回合 ${member.openTurns}`,

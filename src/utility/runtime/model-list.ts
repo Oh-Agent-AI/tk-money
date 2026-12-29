@@ -536,6 +536,7 @@ export function classifyRuntimeModelListError(error: unknown): RuntimeModelListE
 const PROBEABLE_RUNTIMES: ReadonlySet<RuntimeProviderId> = new Set([
   'cli_dsh',
   'cli_codex',
+  'cli_zcode',
   'cli_claude',
   'cli_kimi',
   'cli_mcode',
@@ -545,6 +546,7 @@ const PROBEABLE_RUNTIMES: ReadonlySet<RuntimeProviderId> = new Set([
 const PROBE_ERROR_LABELS: Record<string, string> = {
   cli_dsh: 'DSH',
   cli_codex: 'Codex',
+  cli_zcode: 'ZCode',
   cli_claude: 'Claude',
   cli_kimi: 'Kimi',
   cli_mcode: 'MiniMax Code',
@@ -601,8 +603,15 @@ async function runRuntimeModelProbe(
   switch (runtimeId) {
     case 'cli_dsh':
       return probeAcpWithAieFallback('cli_dsh', options, () => probeDshModelList(options))
-    case 'cli_codex':
-      return probeCodexModelList(options)
+    case 'cli_zcode':
+    case 'cli_codex': {
+      if (!options.probeRunner && !options.commandOverride) {
+        const discovery = await probeAieAcpModels(runtimeId, options)
+        if (discovery) return discovery.models
+      }
+      if (runtimeId === 'cli_codex') return probeCodexModelList(options)
+      throw new Error('ZCode 模型发现需要 AIE 0.7.7 及以上')
+    }
     case 'cli_claude': {
       const models = await probeClaudeModelList(options)
       return models.map((model) => ({
@@ -625,12 +634,12 @@ async function runRuntimeModelProbe(
 
 /**
  * 某个运行时当前可选的模型（覆盖全部 10 个 runtime）：
- * - cli_codex：独立 codex app-server `model/list` 分页探测，逐模型带 effort；
+ * - cli_codex：优先 AIE，旧版本兼容 codex app-server `model/list` 分页探测，逐模型带 effort；
  * - cli_claude：control_request `list_models` 探测（本机未装，实现+夹具口径）；
  * - cli_kimi / cli_mcode：通用 ACP `session/new` 宣告探测；
  * - cli_agy：ACP 宣告与 `agy models` CLI 并行，任一先成功即可；
  * - cli_dsh：现有 DshAcpSession ACP 探测；
- * - cli_gemini / cli_zcode / cli_mmx / local_builtin：不探测，直接返回静态目录（catalog, error: null）。
+ * - cli_gemini / cli_mmx / local_builtin：不探测，直接返回静态目录（catalog, error: null）。
  * 探测失败不静默兜底：返回 source='catalog' 并在 error 里说明原因（缓存 30 秒，成功缓存 10 分钟）。
  * 缓存与 lastGood 均按 configFingerprint 隔离（AC18），同指纹失败才附 lastGood，缓存命中不代表在线验证。
  */

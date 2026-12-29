@@ -689,7 +689,7 @@ export interface AdeRendererApi {
     /** 删除某项目的覆盖，回到沿用全局默认，返回删除后生效的绑定 */
     clearProjectBinding(projectId: string, agentRole: AgentRole): Promise<RuntimeBinding>
     setupList(options?: { refresh?: boolean }): Promise<RuntimeSetupView[]>
-    getSetup(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
+    getSetup(runtimeId: RuntimeProviderId, modelOverride?: string): Promise<RuntimeSetupView>
     refreshSetup(input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }): Promise<RuntimeSetupView[]>
     setBinaryPath(input: { runtimeId: RuntimeProviderId; binaryPath: string | null }): Promise<RuntimeSetupView>
     prepareInstall(runtimeId: RuntimeProviderId): Promise<RuntimeInstallPlan>
@@ -698,7 +698,7 @@ export interface AdeRendererApi {
     getInstallState(operationId: string): Promise<RuntimeInstallState>
     getInstallLogs(operationId: string): Promise<RuntimeInstallLogs>
     verify(runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol'): Promise<RuntimeSetupView>
-    runRealProbe(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
+    runRealProbe(runtimeId: RuntimeProviderId, modelOverride?: string): Promise<RuntimeSetupView>
     authPrepare(runtimeId: RuntimeProviderId): Promise<RuntimeAuthState>
     authRespond(input: { operationId: string; response: string }): Promise<RuntimeAuthState>
     authVerify(runtimeId: RuntimeProviderId): Promise<RuntimeAuthState>

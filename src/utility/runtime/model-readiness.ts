@@ -1,0 +1,64 @@
+import { createHash } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { EngineFailureKind } from '../../shared/engine-failure'
+import type { ModelReadiness } from '../../shared/model-readiness'
+import type { AdeStore } from '../db/store'
+import { currentEngineIdentityForRuntime } from './runtime-engine-identity'
+import { dshCredentialRevision } from './dsh-credentials'
+
+export interface ModelTarget {
+  runtimeId: string
+  modelOverride?: string | null
+  endpointId?: string | null
+}
+type Sample = { at: number; until: number; kind: EngineFailureKind | null; delivery: boolean }
+// Deliberately ephemeral: a restart cannot inherit evidence from a previous login.
+const observations = new WeakMap<AdeStore, Map<string, Sample>>()
+const unknown: ModelReadiness = { status: 'unknown', evidence: null, checkedAt: null, expiresAt: null, failureKind: null }
+
+function fileVersion(path: string) {
+  try {
+    const stat = statSync(path)
+    return [stat.ino, stat.mtimeMs, stat.size]
+  } catch { return null }
+}
+
+export function modelScope(target: ModelTarget) {
+  const id = target.runtimeId
+  const binary = currentEngineIdentityForRuntime(id)
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const provider = id === 'cli_codex'
+    ? [home, fileVersion(join(home, 'auth.json')), fileVersion(join(home, 'config.toml')),
+        process.env.OPENAI_API_KEY, process.env.OPENAI_BASE_URL, process.env.OPENAI_API_BASE]
+    : id === 'cli_dsh'
+      ? [dshCredentialRevision(), process.env.DSH_HOME, process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_BASE_URL]
+      : []
+  return createHash('sha256').update(JSON.stringify([id, target.modelOverride?.trim() || null,
+    target.endpointId || null, binary.identityKey, provider])).digest('hex')
+}
+
+export function observeModel(store: AdeStore, target: ModelTarget, kind: EngineFailureKind | null,
+  delivery = false, startedScope = modelScope(target), now = Date.now()): void {
+  if (startedScope !== modelScope(target) || kind === 'cancelled') return
+  const samples = observations.get(store) ?? new Map<string, Sample>()
+  observations.set(store, samples)
+  const key = startedScope
+  samples.delete(key)
+  if (samples.size >= 256) samples.delete(samples.keys().next().value!)
+  samples.set(key, { at: now, until: now + (kind ? 60_000 : 600_000), kind, delivery })
+}
+
+export function modelReadiness(store: AdeStore, target: ModelTarget, now = Date.now()): ModelReadiness {
+  const item = observations.get(store)?.get(modelScope(target))
+  if (!item || item.until <= now || item.at > now) return unknown
+  const blocked = item.kind && ['auth_required', 'model_unavailable', 'quota_exhausted'].includes(item.kind)
+  return {
+    status: blocked ? 'unavailable' : item.kind ? 'unknown' : 'available',
+    evidence: item.kind ? 'failure' : item.delivery ? 'delivery' : 'turn',
+    checkedAt: new Date(item.at).toISOString(),
+    expiresAt: new Date(item.until).toISOString(),
+    failureKind: item.kind
+  }
+}

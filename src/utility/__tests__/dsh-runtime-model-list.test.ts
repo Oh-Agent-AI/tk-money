@@ -206,8 +206,8 @@ process.on('SIGTERM', () => process.exit(0))
     expect(result.models.length).toBeGreaterThan(0)
   }, 20_000)
 
-  it('不探测的运行时（zcode/gemini）保持静态目录行为', async () => {
-    for (const runtimeId of ['cli_zcode', 'cli_gemini'] as const) {
+  it('不探测的运行时（gemini）保持静态目录行为', async () => {
+    for (const runtimeId of ['cli_gemini'] as const) {
       const result = await listRuntimeModels(runtimeId)
       expect(result.source).toBe('catalog')
       expect(result.error).toBeNull()

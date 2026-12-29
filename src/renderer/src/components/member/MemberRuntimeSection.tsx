@@ -1,5 +1,7 @@
+import { ModelObservation } from '../settings/ModelObservation'
+import type { ModelReadiness } from '@shared/model-readiness'
 import { useProbedModels } from '../agent-session/useProbedModels'
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Cpu, RotateCcw } from 'lucide-react'
 import { getAgentEffortChoices } from '@shared/agent-model-catalog'
 import type { MemberRuntimePreference, ProjectMemberKind } from '@shared/member-contracts'
@@ -43,6 +45,21 @@ export function MemberRuntimeSection({
   const modelDraft = runtimeDraft.modelOverride ?? ''
   const effortDraft = runtimeDraft.effort ?? ''
   const locked = disabled || saving
+  const [testing, setTesting] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  const [sample, setSample] = useState<{key: string; value?: ModelReadiness; failed?: boolean}>()
+  const selected = modelDraft.trim()
+  const key = JSON.stringify([currentRuntimeId, selected, runtimeDraft.endpointId])
+  useEffect(() => {
+    if (!currentRuntimeId || runtimeDraft.endpointId || !window.ade?.runtimes?.getSetup) return
+    let alive = true
+    const timer = setTimeout(() => {
+      void window.ade.runtimes.getSetup(currentRuntimeId, selected || undefined).then(view => {
+        if (alive) setSample({ key, value: view.modelReadiness })
+      }, () => { if (alive) setSample({key, failed: true}) })
+    }, 300)
+    return () => { alive = false; clearTimeout(timer) }
+  }, [key, currentRuntimeId, selected, runtimeDraft.endpointId, refresh])
 
   useEffect(() => {
     if (detectAttemptedRef.current) return
@@ -160,6 +177,25 @@ export function MemberRuntimeSection({
             onModelCommit={handleModelCommit}
             onPickSeedModel={handlePickSeedModel}
           />
+
+          {!runtimeDraft.endpointId && (
+            <div className="flex flex-wrap gap-2 items-center text-[11px]" aria-live="polite">
+              <ModelObservation sample={sample?.key === key ? sample.value : undefined} />
+              <button type="button" disabled={testing || locked} className="underline disabled:opacity-50"
+                onClick={async () => {
+                  if (!window.confirm(`将使用 ${currentRuntimeId} / ${selected || '默认模型'} 执行一次真实交付测试，可能消耗额度或产生费用。继续吗？`)) return
+                  setTesting(true)
+                  try {
+                    const view = await window.ade.runtimes.runRealProbe(currentRuntimeId, selected || undefined)
+                    setSample({ key, value: view.modelReadiness })
+                  } catch {
+                    setSample({ key, failed: true })
+                  } finally { setTesting(false) }
+                }}>{testing ? '实测中…' : '实测此模型'}</button>
+              <button type="button" disabled={testing} onClick={() => setRefresh(n => n + 1)}>刷新状态</button>
+              {sample?.key === key && sample.failed && <span className="text-warning-fg">未能确认模型可用，请检查登录和配置</span>}
+            </div>
+          )}
 
           <RuntimeEffortButtons
             choices={effortChoices}

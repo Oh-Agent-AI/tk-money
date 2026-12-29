@@ -1,3 +1,4 @@
+import { modelScope, observeModel } from '../runtime/model-readiness'
 import { computeModelListCacheContext } from '../runtime/model-list'
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { memberPauseBlockReason } from '../db/member-execution-pause-query'
@@ -1477,6 +1478,9 @@ export class AgentSessionService {
       } catch (error) {
         const msg = errorText(error)
         const failure = failureOf(error)
+        if (failure.kind === 'model_unavailable' || failure.kind === 'auth_required' || failure.kind === 'quota_exhausted') {
+          observeModel(this.store, { runtimeId, modelOverride: resolvedModelOverride, endpointId: resolvedEndpointId }, failure.kind)
+        }
         if (failure.kind === 'model_unavailable') {
           if (modelKey && !failure.retryable) {
             if (this.rejectedModels.size >= 128) this.rejectedModels.delete(this.rejectedModels.keys().next().value!)
@@ -2039,7 +2043,21 @@ export class AgentSessionService {
     const previous = this.sendQueues.get(sessionId) ?? Promise.resolve()
     const result = previous
       .catch(() => undefined) // 前一回合失败不能卡住后面的排队
-      .then(() => this.runTurn(record, session, text, options, turn, turnHooks))
+      .then(async () => {
+        const scope = modelScope(record)
+        try {
+          const response = await this.runTurn(record, session, text, options, turn, turnHooks)
+          if (response.stopReason === 'end_turn' && response.text.trim() &&
+            (!record.modelOverride || !response.modelUsed || response.modelUsed === record.modelOverride)) {
+            observeModel(this.store, record, null, false, scope)
+          }
+          return response
+        } catch (error) {
+          const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
+          observeModel(this.store, record, failure.kind, false, scope)
+          throw error
+        }
+      })
       .catch((error: unknown) => {
         const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
         // 会话启动失败与回合失败统一在此收口写一次失败审计（用户主动取消不算引擎故障，不记审计）

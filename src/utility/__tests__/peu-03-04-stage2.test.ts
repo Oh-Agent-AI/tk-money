@@ -1,3 +1,4 @@
+import { observeModel } from '../runtime/model-readiness'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -162,6 +163,25 @@ function makeActionTool(store: AdeStore, projectId: string) {
 }
 
 describe('PEU Stage 2 (PEU-03 confirmation path + PEU-04 decoupled drafts)', () => {
+  it('prevents delegating to a known failed configuration even when the CLI passed its runtime test', async () => {
+    const { store, projectId } = setupProject()
+    seedVerifiedCodex(store, projectId)
+    const writer = makeWriter(store, projectId)
+    const msg = sendTeamMessage(store, {send: {
+      projectId, operationKind: 'message', clientRequestId: 'unavailable', text: 'write', audience: 'team'
+    }})
+    observeModel(store, {runtimeId: 'cli_codex'}, 'auth_required')
+    const receipt = await makeActionTool(store, projectId).execute({
+      projectId, actionId: 'cannot-send', targetRef: writer.memberId, expectedVersion: writer.version,
+      reason: 'test', action: {kind:'delegate_member_work', payload: {
+        memberId: writer.memberId, sourceMessageId: msg.messageId, instruction:'write', expectedResult:'copy'
+      }}
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain('auth_required')
+    expect(store.db.prepare('SELECT COUNT(*) n FROM member_work_turns').get()).toMatchObject({n:0})
+  })
+
   it('defaults autoCreateLightweightTasks to false and blocks pending task across all dispatch/claim gates until confirmed', async () => {
     const { store, projectId } = setupProject()
     seedVerifiedCodex(store, projectId)

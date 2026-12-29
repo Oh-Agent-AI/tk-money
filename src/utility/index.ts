@@ -1,3 +1,4 @@
+import { modelReadiness } from './runtime/model-readiness'
 import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
 import { listBoardDelegationOverview } from './db/board-delegations'
@@ -1643,8 +1644,13 @@ export function createUtilityRuntime(options?: {
         return await runtimeSetup.listStates({ refresh: input.refresh !== false })
       }
 
-      case IPC_CHANNELS.RUNTIMES_SETUP_GET:
-        return await runtimeSetup.getState(resolveRuntimeIdParam(params))
+      case IPC_CHANNELS.RUNTIMES_SETUP_GET: {
+        const runtimeId = resolveRuntimeIdParam(params)
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        const view = await runtimeSetup.getState(runtimeId)
+        if (typeof input.modelOverride !== 'string' || !input.modelOverride.trim()) return view
+        return { ...view, modelReadiness: modelReadiness(store, { runtimeId, modelOverride: input.modelOverride }) }
+      }
 
       case IPC_CHANNELS.RUNTIMES_SETUP_REFRESH: {
         const input = asRecord(Array.isArray(params) ? params[0] : params)
@@ -1701,7 +1707,8 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE: {
         const input = asRecord(Array.isArray(params) ? params[0] : params)
         if (input.approved !== true) throw new Error('真实调用需要用户明确确认。')
-        return await runtimeSetup.runRealProbe(resolveRuntimeIdParam(input), true)
+        if (input.modelOverride !== undefined && typeof input.modelOverride !== 'string') throw new Error('模型 ID 无效')
+        return await runtimeSetup.runRealProbe(resolveRuntimeIdParam(input), true, input.modelOverride)
       }
 
       case IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE:
@@ -2245,11 +2252,15 @@ export function createUtilityRuntime(options?: {
         })
       }
 
-      case IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS:
-        return listRuntimeModels(
+      case IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS: {
+        const view = await listRuntimeModels(
           String(asRecord(params).runtimeId ?? '') as import('../shared/contracts').RuntimeProviderId,
           asRecord(params).force === true ? { force: true } : undefined
         )
+        return { ...view, models: view.models.map(model => ({
+          ...model, readiness: modelReadiness(store, { runtimeId: view.runtimeId, modelOverride: model.id })
+        })) }
+      }
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)
         if (rec.quotedMessageRef != null) {

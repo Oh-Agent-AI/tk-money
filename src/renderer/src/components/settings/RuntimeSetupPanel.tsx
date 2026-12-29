@@ -1,3 +1,4 @@
+import { ModelObservation } from './ModelObservation'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -199,13 +200,22 @@ function RuntimeCard({
                   : 'text-fg-muted'
             }`}
           >
-            真实实测：
+            引擎交付实测：
             {view.liveTest.status === 'passed'
               ? `通过（${view.liveTest.at}）`
               : view.liveTest.status === 'failed'
                 ? `失败：${view.liveTest.detail ?? '未知原因'}`
                 : '未执行'}
           </span>
+          {view.accountObservation !== undefined && (
+            <span className="block text-fg-muted">
+              {view.accountObservation?.authStatus === 'expired' ? '登录失效，请重新登录'
+                : view.accountObservation?.authStatus === 'missing' ? '未登录'
+                : view.accountObservation?.accountPresent ? '检测到账户，实际访问待验证' : '无法确认账户状态'}
+              {view.accountObservation?.quotaStatus === 'exhausted' ? ' · 额度已用尽' : ' · 额度未知'}
+            </span>
+          )}
+          <span className="block">默认模型 · <ModelObservation sample={view.modelReadiness} /></span>
         </div>
       </div>
 
@@ -402,6 +412,10 @@ function RuntimeCard({
             ) : null}
           </>
         ) : null}
+        {view.runtimeId === 'cli_codex' && (
+          <button type="button" className={button} disabled={busy !== null}
+            onClick={() => void run('verify', () => verify(view.runtimeId, 'auth'))}>检查账户</button>
+        )}
         {view.protocol.status === 'unverified' || view.protocol.status === 'failed' ? (
           <button
             type="button"

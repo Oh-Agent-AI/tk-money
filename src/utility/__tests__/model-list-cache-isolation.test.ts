@@ -369,9 +369,15 @@ describe('listRuntimeModels 缓存隔离、单飞与代次围栏（AC18）', () 
     expect(view.errorKind).toBe('empty')
   })
 
+  it('ZCode returns the runtime model list instead of pretending a static catalog is live', async () => {
+    const view = await listRuntimeModels('cli_zcode', { force:true, probeRunner: async () => modelsFor('zcode-live') })
+    expect(view.source).toBe('probed')
+    expect(view.models).toEqual(modelsFor('zcode-live'))
+  })
+
   it('非 PROBEABLE_RUNTIMES 仍直接返回静态目录，不调用 probeRunner', async () => {
     const probeRunner = vi.fn(async () => modelsFor('should-not-run'))
-    for (const runtimeId of ['cli_gemini', 'cli_zcode', 'cli_mmx', 'local_builtin'] as const) {
+    for (const runtimeId of ['cli_gemini', 'cli_mmx', 'local_builtin'] as const) {
       const view = await listRuntimeModels(runtimeId, { probeRunner })
       expect(view.source).toBe('catalog')
       expect(view.error).toBeNull()

@@ -8,6 +8,7 @@
  * - 发布/扣费/预算/目标变更等受保护操作由 buildManagerAuthorizationContext 标注，
  *   即使策略开关全开也会被 authorizeManagerAction 拒绝。
  */
+import { modelReadiness } from '../runtime/model-readiness'
 import { createHash } from 'node:crypto'
 import type { RuntimeProviderId, RuntimeTestResult, SkillMeta, Task, TaskStatus } from '../../shared/contracts'
 import {
@@ -1277,6 +1278,18 @@ function delegateRuntimeGate(
       reason:
         `成员「${member.displayName}」还没有可用的推理引擎。修复建议：验证引擎、换引擎、换成员或新建可用成员后再委派`,
       data: { runtimeId: null, verdict: 'unavailable', liveTestStatus: 'not_run', repairSuggestions }
+    }
+  }
+  const readiness = modelReadiness(store, {
+    runtimeId,
+    modelOverride: runtimeId === resolved.runtimeId ? resolved.modelOverride : null,
+    endpointId: runtimeId === resolved.runtimeId ? resolved.endpointId : null
+  })
+  if (readiness.status === 'unavailable') {
+    return {
+      ok: false, code: 'MEMBER_RUNTIME_UNAVAILABLE',
+      reason: `当前模型配置最近调用失败（${readiness.failureKind}），请重新验证或选择其他已授权配置`,
+      data: { runtimeId, failureKind: readiness.failureKind, modelReadiness: readiness, repairSuggestions }
     }
   }
   const profile = buildRuntimeCapabilityProfile(store, runtimeId)

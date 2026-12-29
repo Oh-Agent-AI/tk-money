@@ -296,8 +296,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING, { projectId, agentRole }),
     setupList: (options?: { refresh?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_LIST, options),
-    getSetup: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId }),
+    getSetup: (runtimeId: RuntimeProviderId, modelOverride?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId, ...(modelOverride ? { modelOverride } : {}) }),
     refreshSetup: (input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REFRESH, input),
     setBinaryPath: (input: { runtimeId: RuntimeProviderId; binaryPath: string | null }) =>
@@ -314,8 +314,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_LOGS, { operationId }),
     verify: (runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol') =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_VERIFY, { runtimeId, level }),
-    runRealProbe: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE, { runtimeId, approved: true }),
+    runRealProbe: (runtimeId: RuntimeProviderId, modelOverride?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE, { runtimeId, approved: true, ...(modelOverride !== undefined ? { modelOverride } : {}) }),
     authPrepare: (runtimeId: RuntimeProviderId) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE, { runtimeId }),
     authRespond: (input: { operationId: string; response: string }) =>

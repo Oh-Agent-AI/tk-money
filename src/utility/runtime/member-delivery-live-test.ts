@@ -5,6 +5,8 @@
  * 结果写进 runtime_live_test_observations_v1，带引擎身份与 MEMBER_DELIVERY_CONTRACT_VERSION。
  * 真实调用会花钱；调用方（runRealProbe / 管家发起邀请）负责用户确认与费用授权。
  */
+import { modelScope, observeModel } from './model-readiness'
+import { classifyEngineFailure, readAttachedEngineFailure } from '../../shared/engine-failure'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -59,6 +61,7 @@ export interface MemberDeliveryLiveTestIdentityInput {
 }
 
 export interface MemberDeliveryLiveTestOptions {
+  modelOverride?: string
   /** 测试注入：替身结构化调用（与 executor 的 cliRunnerOverride 同型），不会写真实调用登记 */
   cliRunnerOverride?: typeof runStructuredCli
   /** 测试注入：替身命令解析 */
@@ -144,8 +147,12 @@ export async function runMemberDeliveryLiveTest(
     }
     identity = currentEngineIdentityForRuntime(runtimeId)
   }
+  const target = { runtimeId, modelOverride: options.modelOverride }
+  const scope = modelScope(target)
   const writeResult = (ok: boolean, detail: string | null, output: string): RuntimeTestResult => {
-    recordMemberDeliveryLiveTestResult(store, runtimeId, {
+    if (ok) observeModel(store, target, null, true, scope)
+    // A named-model probe must not grant or revoke the runtime-wide default delivery gate.
+    if (!options.modelOverride) recordMemberDeliveryLiveTestResult(store, runtimeId, {
       status: ok ? 'passed' : 'failed',
       detail,
       identity,
@@ -183,6 +190,7 @@ export async function runMemberDeliveryLiveTest(
   const timeoutMs = liveTestTimeoutMsFor(runtimeId)
   const runOnce = () => runner({
     runtimeId: brainId,
+    ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
     prompt: MEMBER_DELIVERY_LIVE_TEST_PROMPT,
     jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA,
     // 解析交给与真实成员交付同一套 GenericDeliverySchema / 路径安全规则，失败原因可按字段定位
@@ -196,10 +204,13 @@ export async function runMemberDeliveryLiveTest(
     try {
       result = await runOnce()
     } catch (error) {
-      if (!isLiveTestTimeoutError(error)) throw error
+      if (options.modelOverride || !isLiveTestTimeoutError(error)) throw error
       result = await runOnce()
     }
     const parsed = parseMemberDeliveryLiveTestPayload(result.data, workDir)
+    if (options.modelOverride && result.modelUsed && options.modelOverride !== result.modelUsed) {
+      throw new Error('实测响应模型与请求不一致，未确认可用')
+    }
     const modelPart = result.modelUsed ? `，模型 ${result.modelUsed}` : ''
     return writeResult(
       true,
@@ -207,6 +218,8 @@ export async function runMemberDeliveryLiveTest(
       `实测通过：成员式交付解析通过（summary ${parsed.summary.length} 字，body ${parsed.body.length} 字，${result.durationMs} ms${modelPart}）`
     )
   } catch (error) {
+    const failure = readAttachedEngineFailure(error) ?? classifyEngineFailure({ runtime: runtimeId, error, source: 'model_probe' })
+    observeModel(store, target, failure.kind, false, scope)
     const reason = error instanceof Error ? error.message : String(error)
     return writeResult(false, reason, `实测失败：${reason}`)
   } finally {

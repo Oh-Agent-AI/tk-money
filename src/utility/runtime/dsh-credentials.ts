@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   DSH_CREDENTIAL_RPC_METHOD,
   DSH_PROVISIONED_CREDENTIAL_KEYS,
@@ -16,6 +17,9 @@ let transportOverride: DshCredentialTransport | null = null
 export function setDshCredentialTransportForTest(transport: DshCredentialTransport | null): void {
   transportOverride = transport
 }
+
+let revision = ''
+export const dshCredentialRevision = () => revision
 
 function pickProvisionedCredentials(raw: unknown): DshProvisionedCredentials {
   const out: DshProvisionedCredentials = {}
@@ -39,8 +43,11 @@ export async function resolveDshProvisionedCredentials(): Promise<DshProvisioned
       : isMainRpcAvailable()
         ? await callMainRpc(DSH_CREDENTIAL_RPC_METHOD, undefined, 15_000)
         : {}
-    return pickProvisionedCredentials(raw)
+    const credentials = pickProvisionedCredentials(raw)
+    revision = createHash('sha256').update(JSON.stringify(credentials)).digest('hex')
+    return credentials
   } catch {
+    revision = ''
     return {}
   }
 }
