@@ -6,7 +6,8 @@ import { createAbortError } from '../runtime/run-controller'
 import type { DshAcpRunOptions, DshAcpRunResult } from '../runtime/dsh-acp-client'
 import { isAieAcpRuntime, resolveAcpSidecarLaunch, buildAieZcodeRuntimeLaunch } from './acp-launch'
 import { AgentInteractionRuntimeHost } from './runtime-host'
-import { dirname } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
+import { access } from 'node:fs/promises'
 import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
   resolveZcodeModelSelection,
@@ -41,6 +42,10 @@ export async function runAieAcpOnce(
       })
     : await resolveAcpSidecarLaunch(runtimeId, undefined, options.commandOverride)
   if (!launch) throw new Error(`${runtimeId} 启动命令不可用`)
+  if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
+  // Preserve native ENOENT on a stale resolved path before the RPC boundary.
+  // Bare executable names must still be resolved using the child launch PATH.
+  if (isAbsolute(launch.executable)) await access(launch.executable)
   if (signal?.aborted) throw createAbortError('ACP cancelled before startup')
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
