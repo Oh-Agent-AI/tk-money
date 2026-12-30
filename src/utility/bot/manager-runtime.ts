@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { BotMessage, RuntimeBinding, SkillMeta } from '../../shared/contracts'
+import type { BotMessage, RuntimeBinding, SkillMeta, Task } from '../../shared/contracts'
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
   type ManagerActionReceipt,
@@ -93,7 +93,7 @@ import {
   type ManagerTurnResult,
   type ManagerTurnStep
 } from './manager-turn'
-import { appendBotMessage } from './messages'
+import { appendBotMessage, openTaskAction } from './messages'
 import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
 import { auditStaleManagerTurnLease, managerTurnLeaseHeld } from './manager-events'
 import { runBotTurn, type BotPromptSegment, type BotTurnSegmentsInfo, type BotTurnSessionPort } from './turn'
@@ -724,6 +724,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     trigger?: 'event'
     /** 本回合 ID，用于把已生效的动作与事件领取对应起来（INT-15） */
     turnId?: string
+    /** 触发本回合的事件所关联的任务 ID，用于在回复下方挂载可点击任务跳转卡片 */
+    relatedTaskIds?: readonly string[]
     /** 项目已暂停（INT-11A）：CEO 对话仍可用，但非 ceo_confirm 的自动动作不执行 */
     paused?: boolean
     /** AA-05：长程续跑时本次尝试可用的额度（单回合上限与剩余原授权的较小值） */
@@ -1094,6 +1096,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           buildManagerAuthorizationContext(options.store, input.projectId, envelope)
       })
 
+      const linkedTasks = collectLinkedTasksForTurn(
+        options.store,
+        input.projectId,
+        result,
+        input.relatedTaskIds
+      )
       const message = appendBotMessage(options.store, {
         projectId: input.projectId,
         kind: 'text',
@@ -1104,10 +1112,62 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           renderTurnMessage(result),
           input.turnId ?? null
         ),
+        ...(linkedTasks.length === 1 ? { taskId: linkedTasks[0]!.id } : {}),
+        ...(linkedTasks.length > 0
+          ? { actions: linkedTasks.map((task) => openTaskAction(task.id, task.title)) }
+          : {}),
         generatedBy: runtimeDisplayName(input.binding.runtimeId, input.binding.modelOverride)
       })
 
       return { result, message }
     }
   }
+}
+
+function collectLinkedTasksForTurn(
+  store: AdeStore,
+  projectId: string,
+  result: ManagerTurnResult,
+  relatedTaskIds?: readonly string[]
+): Task[] {
+  const MAX_LINKED_TASKS = 8
+  const seen = new Set<string>()
+  const tasks: Task[] = []
+  const addCandidate = (candidate: unknown): void => {
+    if (tasks.length >= MAX_LINKED_TASKS) return
+    if (typeof candidate !== 'string' || !candidate.trim()) return
+    const id = candidate.trim()
+    if (seen.has(id)) return
+    const task = store.getTask(id)
+    if (!task || task.projectId !== projectId) return
+    seen.add(id)
+    tasks.push(task)
+  }
+
+  for (const id of relatedTaskIds ?? []) addCandidate(id)
+
+  for (const step of result.steps) {
+    const appliedIds = new Set(
+      step.receipts.filter((receipt) => receipt.status === 'applied').map((receipt) => receipt.actionId)
+    )
+    for (const proposal of step.turn.actions ?? []) {
+      if (!appliedIds.has(proposal.actionId)) continue
+      const payload = proposal.action.payload as Record<string, unknown>
+      if (typeof payload.taskId === 'string') addCandidate(payload.taskId)
+      if (proposal.targetRef && proposal.targetRef !== projectId) addCandidate(proposal.targetRef)
+    }
+    for (const receipt of step.receipts) {
+      if (receipt.status !== 'applied' || !receipt.data || typeof receipt.data !== 'object') continue
+      const data = receipt.data as Record<string, unknown>
+      if (typeof data.taskId === 'string') addCandidate(data.taskId)
+      if (Array.isArray(data.createdTaskIds)) {
+        for (const id of data.createdTaskIds) addCandidate(id)
+      }
+      if (Array.isArray(data.changedTaskIds)) {
+        for (const id of data.changedTaskIds) addCandidate(id)
+      }
+    }
+  }
+
+  return tasks
 }

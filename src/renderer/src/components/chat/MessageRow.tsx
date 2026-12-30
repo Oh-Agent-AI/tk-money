@@ -12,11 +12,13 @@ import { formatMessageTime } from '@shared/chat/grouping'
 import { Kanban, CornerDownLeft, Copy, MessagesSquare } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { TASK_STATUS_META } from '@renderer/components/task-card/meta'
 import type { ChatCopy } from '@shared/chat/contracts'
 import { useI18n } from '../../i18n/I18nProvider'
 import { AuthorAvatar, MessageAuthorRow } from './MessageAuthorRow'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { MemberRouteReceiptList } from './MemberRouteReceiptList'
+import { extractLinkedTasksForMessage } from './chat-task-links'
 import type {
   AnswerPermissionHandler,
   OpenTaskHandler,
@@ -122,6 +124,14 @@ export function MessageRow(props: MessageRowProps) {
       ? props.linkedBotMessages?.[message.source.id] ?? null
       : null
   const planRetryAction = sourceBot?.actions.find((action) => action.type === 'regenerate_plan') ?? null
+  const linkedTasks = extractLinkedTasksForMessage({
+    message,
+    sourceBot,
+    tasks: props.tasks,
+    currentTaskId: props.currentTaskId,
+    structuredOnly,
+    plainText
+  })
 
   const handleCopy = (): void => {
     if (!plainText) return
@@ -191,6 +201,42 @@ export function MessageRow(props: MessageRowProps) {
               />
             ))}
           </div>
+
+          {linkedTasks.length > 0 && (
+            <div
+              data-testid="message-task-links"
+              className="mt-1.5 flex flex-wrap items-center gap-1.5"
+            >
+              {linkedTasks.map((item) => {
+                const statusMeta = item.status ? TASK_STATUS_META[item.status] : null
+                return (
+                  <button
+                    key={item.taskId}
+                    type="button"
+                    data-testid={`message-task-chip-${item.taskId}`}
+                    onClick={() => {
+                      if (props.onOpenTask) props.onOpenTask(item.taskId)
+                      else useAdeStore.getState().selectTask(item.taskId)
+                    }}
+                    title={`查看任务：${item.title}`}
+                    className="inline-flex items-center gap-1.5 max-w-full rounded-lg border border-border/80 bg-surface/70 hover:bg-hover hover:border-info-fg/40 px-2.5 py-1 text-[11px] transition-colors cursor-pointer"
+                  >
+                    <Kanban className="w-3 h-3 shrink-0 text-info-fg" aria-hidden="true" />
+                    <span className="truncate max-w-[260px] font-medium text-foreground">
+                      {item.title}
+                    </span>
+                    {statusMeta && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded border shrink-0 ${statusMeta.badgeClass}`}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
           {planFailed && sourceBot && planRetryAction && (
             <div className="mt-1.5">

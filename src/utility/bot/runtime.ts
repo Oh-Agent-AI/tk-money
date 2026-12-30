@@ -562,6 +562,33 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       })
       rememberDelegatedTurn(targetProjectId, turnId)
       const eventQuoteId = resolveManagerReplyQuoteId(store, targetProjectId, { events })
+      const relatedTaskIds: string[] = []
+      const seenTaskIds = new Set<string>()
+      for (const ev of events) {
+        let candidateTaskId: string | null = null
+        if (
+          ev.type === 'task_review_ready' ||
+          ev.type === 'task_accepted' ||
+          ev.type === 'task_failed' ||
+          ev.type === 'task_blocked' ||
+          ev.type === 'task_comment_added'
+        ) {
+          candidateTaskId = ev.ref
+        } else if (ev.type === 'member_turn_finished' && ev.payloadJson) {
+          try {
+            const parsed = JSON.parse(ev.payloadJson) as { taskId?: unknown }
+            if (typeof parsed.taskId === 'string' && parsed.taskId.trim()) {
+              candidateTaskId = parsed.taskId.trim()
+            }
+          } catch {
+            // ignore malformed payload
+          }
+        }
+        if (candidateTaskId && !seenTaskIds.has(candidateTaskId)) {
+          seenTaskIds.add(candidateTaskId)
+          relatedTaskIds.push(candidateTaskId)
+        }
+      }
       return runWithTurnId(targetProjectId, turnId, () =>
         runWithTurnReplyTo(targetProjectId, eventQuoteId, () => runner.run({
         projectId: targetProjectId,
@@ -569,6 +596,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         binding,
         trigger: 'event',
         turnId,
+        ...(relatedTaskIds.length > 0 ? { relatedTaskIds } : {}),
         paused: Boolean(store.getBotState(targetProjectId)?.paused),
         ...(longRun
           ? { budgetOverride: longRun.budget, onCheckpoint: longRun.onCheckpoint }

@@ -523,7 +523,7 @@ export function renderManagerEventBatch(
 ): string {
   const lines: string[] = [
     '【经营事件唤醒】',
-    '以下事件在同一批 Manager 回合中合并处理。必须保留每一条事件（eventId 均在其中），并逐条给出处理结论，不得丢弃：'
+    '以下事件在同一批 Manager 回合中合并处理。请逐条核对并处理每一条事件，不得遗漏；面向 CEO 的中文回复请直接用任务标题/工单标题说明结论，不要把 eventId、task_xxx、wo_xxx、ast_xxx 等内部系统标识直接写进给用户看的正文里（关联任务卡片会由宿主自动附在消息下方）：'
   ]
   const validKinds = new Set<string>(ENGINE_FAILURE_KINDS)
   for (const [index, event] of events.entries()) {
