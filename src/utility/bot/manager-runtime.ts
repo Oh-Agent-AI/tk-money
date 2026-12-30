@@ -1056,8 +1056,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           const repairSchemaHint = topLevelKeys.length > 0
             ? `必须输出单个 JSON 对象，顶层字段只能使用：${topLevelKeys.join('、')}；不要输出 Markdown 代码块或 JSON 之外的说明文字。`
             : '必须输出单个 JSON 对象；不要输出 Markdown 代码块或 JSON 之外的说明文字。'
+          const managerActionRepairHint =
+            '若返回 propose_plan，注意 actions 数组的元素是动作信封（内嵌 action 对象及 payload 对象）。' +
+            'items 数组结束后，必须依次关闭 payload、action、动作信封，再关闭 actions 数组和顶层对象。' +
+            '只有这一项顶层 actions 时其正确尾部为 ]}}}]}。不要改变动作内容、IDs 或依赖关系。'
           const repairText = sessionPort
-            ? [repairBaseText, repairSchemaHint].join('\n')
+            ? [repairBaseText, repairSchemaHint, managerActionRepairHint].join('\n')
             : repairBaseText
           const sessionRepair = sessionPort
             ? (info: BotTurnSegmentsInfo) => sessionRepairSegments(info, repairText)

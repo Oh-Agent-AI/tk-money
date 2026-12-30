@@ -229,6 +229,16 @@ describe('buildSessionRepairPrompt（会话上下文注入规格 §5.4）', () =
   })
 })
 
+describe('invalid JSON repair diagnostics', () => {
+  it('pinpoints malformed nested action JSON without changing the proposal', () => {
+    const raw = '{"reply":"待宿主确认","actions":[{"actionId":"a","action":{"kind":"propose_plan","payload":{"items":[]}}]}'
+    const prompt = buildSessionRepairPrompt([{ path: '', code: 'invalid_json', message: 'JSON invalid' }], raw)
+    expect(prompt).toContain('本机 JSON.parse 语法诊断')
+    expect(prompt).toContain('原回复最后 80 字符')
+    expect(prompt).toContain('不要增加、删减或重新规划动作')
+    expect(prompt).toContain(raw)
+  })
+})
 describe('失败文案与修复标记（spec 5.4）', () => {
   it('没修复过说出第一处不合格的字段；取不出 JSON 说不是 JSON', () => {
     expect(formatFailureText([{ path: 'goalText', message: 'Required' }], false)).toBe(
