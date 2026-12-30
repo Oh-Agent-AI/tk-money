@@ -946,6 +946,8 @@ export interface AgentRun {
   /** 停止结果未核实/停止请求处理中：持久化在 Run 上，不随 Task 状态或 blockedReason 被改写而消失。 */
   stopBlockedReason?: string | null
   stopBlockedAt?: string | null
+  launchRequested?: import('./aie-host-observation').LaunchSide | null
+  launchEffective?: import('./aie-host-observation').LaunchSide | null
 }
 
 // ==================== Agent Sessions（常驻会话） ====================
@@ -1154,6 +1156,8 @@ export interface AgentSessionSendResult {
   /** 驱动能给到时的本回合用量 */
   usage?: AgentTurnUsage | null
   modelUsed?: string | null
+  /** Present only when the engine reported a rateLimit observation. Missing stays unknown. */
+  rateLimit?: import('./aie-host-observation').RateLimitObservation | null
 }
 
 /** Agent 会话列表里的一行：会话记录，加上给人看的标题 */

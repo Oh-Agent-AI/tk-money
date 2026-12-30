@@ -17,6 +17,8 @@ export function ModelObservation({ sample }: { sample?: ModelReadiness }) {
     : sample.failureKind === 'auth_required' ? '认证失败，请检查登录或 API Key'
     : sample.failureKind === 'model_unavailable' ? '模型不可用'
     : sample.failureKind === 'quota_exhausted' ? '额度耗尽'
+    : sample.availabilityKind === 'temporary_rate_limit'
+      ? `临时限流${sample.rateLimit?.retryAfterSec != null ? `，约 ${sample.rateLimit.retryAfterSec} 秒后可再试` : sample.rateLimit?.resetsAt ? `，重置时间 ${sample.rateLimit.resetsAt}` : ''}`
     : sample.failureKind === 'timeout' ? '请求超时，可用性未知' : '可用性未知'
   return <span className={sample.status === 'available' ? 'text-success-fg' : 'text-warning-fg'}>
     {sample.status === 'available' ? (sample.evidence === 'delivery' ? '交付实测通过' : '会话已响应') : reason}

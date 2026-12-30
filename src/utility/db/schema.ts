@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 64
+export const SCHEMA_VERSION = 65
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3217,6 +3217,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateSchedulerPrecheckGraceV64(db)
     }
+  },
+  {
+    version: 65,
+    name: 'member_collab_aie_match_v65',
+    up: (db) => {
+      migrateMemberCollabAieMatchV65(db)
+    }
   }
 ]
 
@@ -3605,6 +3612,55 @@ function migrateSchedulerPrecheckGraceV64(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_scheduler_checks_lease
       ON scheduler_checks(status, lease_expires_at);
   `)
+}
+
+/** v65：成员提问/进度/指示、完工三分、事件优先级、启动回执。幂等，保留旧数据。 */
+function migrateMemberCollabAieMatchV65(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS member_questions (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      member_id TEXT NOT NULL,
+      turn_id TEXT,
+      task_id TEXT,
+      question TEXT NOT NULL,
+      blocking INTEGER NOT NULL DEFAULT 0,
+      options_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open', 'answered', 'escalated', 'cancelled')),
+      answer TEXT,
+      answered_by TEXT,
+      decision_id TEXT,
+      checkpoint_json TEXT,
+      created_at TEXT NOT NULL,
+      answered_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_member_questions_project
+      ON member_questions(project_id, status, created_at);
+    CREATE TABLE IF NOT EXISTS member_notes (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      member_id TEXT NOT NULL,
+      turn_id TEXT,
+      text TEXT NOT NULL,
+      requested_delivery TEXT NOT NULL CHECK (requested_delivery IN ('steer', 'next_turn')),
+      receipt_status TEXT NOT NULL CHECK (receipt_status IN ('steered', 'queued_next_turn')),
+      created_at TEXT NOT NULL,
+      consumed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_member_notes_pending
+      ON member_notes(project_id, member_id, consumed_at, created_at);
+  `)
+  addColumnIfMissing(db, 'member_work_turns', 'progress_note', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'progress_stage', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'progress_updated_at', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'completion_outcome', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'pending_json', 'TEXT')
+  addColumnIfMissing(db, 'member_work_turns', 'files_modified_json', "TEXT NOT NULL DEFAULT '[]'")
+  addColumnIfMissing(db, 'member_work_turns', 'question_checkpoint_json', 'TEXT')
+  addColumnIfMissing(db, 'manager_events', 'priority', "TEXT NOT NULL DEFAULT 'normal'")
+  addColumnIfMissing(db, 'agent_runs', 'launch_requested_json', 'TEXT')
+  addColumnIfMissing(db, 'agent_runs', 'launch_effective_json', 'TEXT')
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -4048,7 +4104,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 61, suffix: 'manager-obligations-v61' },
       { exists: hasSchema, version: 62, suffix: 'agent-interaction-receipts-v62' },
       { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' },
-      { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' }
+      { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' },
+      { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

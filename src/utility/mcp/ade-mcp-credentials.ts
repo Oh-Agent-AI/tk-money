@@ -95,9 +95,26 @@ export const ADE_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
         evidence: {
           type: 'object',
           description: 'Optional work-order evidence registration routed through the existing host evidence validation.'
-        }
+        },
+        outcome: {
+          type: 'string',
+          enum: ['failed', 'succeeded', 'waiting_external'],
+          description: 'Completion outcome. waiting_external requires pending.waitingOn and does not count as executor failure.'
+        },
+        pending: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['waitingOn'],
+          properties: {
+            waitingOn: { type: 'string' },
+            checkAfter: { type: 'string' },
+            resumeTrigger: { type: 'string' }
+          }
+        },
+        filesModified: { type: 'array', items: { type: 'string' } },
+        defects: { type: 'string' }
       },
-      required: ['taskId', 'filePath'],
+      required: ['taskId'],
       additionalProperties: false
     }
   },

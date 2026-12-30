@@ -106,6 +106,22 @@ export function createAgentRun(store: AdeStore, input: CreateAgentRunInput): Age
   })
 }
 
+export function persistLaunchReceipt(
+  store: AdeStore,
+  runId: string,
+  receipt: { requested: unknown; effective: unknown } | null
+): void {
+  if (!receipt) {
+    store.db
+      .prepare('UPDATE agent_runs SET launch_requested_json = NULL, launch_effective_json = NULL WHERE id = ?')
+      .run(runId)
+    return
+  }
+  store.db
+    .prepare('UPDATE agent_runs SET launch_requested_json = ?, launch_effective_json = ? WHERE id = ?')
+    .run(JSON.stringify(receipt.requested), JSON.stringify(receipt.effective), runId)
+}
+
 export function updateAgentRun(store: AdeStore, runId: string, patch: UpdateAgentRunInput): AgentRun {
   const existing = getAgentRun(store, runId)
   if (!existing) {

@@ -25,6 +25,13 @@ import {
 import { AgentInteractionClient, AgentInteractionRpcError } from './client'
 import { AgentInteractionEventBridge, type EventBridgeOptions } from './event-bridge'
 import { AgentInteractionApprovalBridge } from './approval-bridge'
+import {
+  parseLaunchReceipt,
+  parseRateLimitObservation,
+  runtimeSteerSupportedFromInitialize,
+  type LaunchReceipt,
+  type RateLimitObservation
+} from '../../shared/aie-host-observation'
 
 export const AIE_SESSION_DRIVER_ADAPTER_VERSION = 'aie-ts-session/' + AGENT_INTERACTION_PROTOCOL_SOURCE.adapterVersion
 
@@ -267,6 +274,8 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
   private closedFlag = false
   private nativeSessionIdValue = ''
   private modelUsedValue: string | null = null
+  private launchReceiptValue: LaunchReceipt | null = null
+  lastRateLimit: RateLimitObservation | null = null
   private hostMcpStatusValue: HostMcpAttachState | null = null
   private lastStopDiagnosticValue: AgentStopResult | null = null
   lastStopReceiptState: AgentInteractionStopState | null = null
@@ -386,9 +395,11 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     return this.opts.client
   }
 
-  async start(): Promise<{ sessionId: string; modelUsed?: string | null }> {
+  async start(): Promise<{ sessionId: string; modelUsed?: string | null; launch?: LaunchReceipt | null }> {
     if (this.isClosed) throw new Error('agent-interaction session driver closed')
-    if (this.startedFlag) return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
+    if (this.startedFlag) {
+      return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue, launch: this.launchReceiptValue }
+    }
 
     const mcpServers = this.resolveHostMcpServers()
     const runtimeId = this.opts.runtimeId ?? 'cli_codex'
@@ -447,6 +458,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ...engineParams
         }, openTimeoutMs)
         this.modelUsedValue = openInfo.modelUsed ?? this.opts.modelOverride ?? null
+        this.launchReceiptValue = parseLaunchReceipt(openInfo.launch)
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
         const open = await this.opts.client.openSession({
@@ -467,11 +479,12 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         if (!this.nativeSessionIdValue) throw new Error('agent-interaction session/open returned no nativeSessionId')
         this.resumedNativeSession = false
         this.modelUsedValue = open.modelUsed ?? this.opts.modelOverride ?? null
+        this.launchReceiptValue = parseLaunchReceipt(open.launch)
         this.hostMcpStatusValue = toHostMcpAttachState(open.hostMcp.status)
       }
       if (this.isClosed) throw new Error('agent-interaction closed during open')
       this.startedFlag = true
-      return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue }
+      return { sessionId: this.nativeSessionIdValue, modelUsed: this.modelUsedValue, launch: this.launchReceiptValue }
     } catch (err) {
       this.approvalBridge.clearSessionContext(this.protocolSessionId)
       this.hub.unregister(this)
@@ -743,6 +756,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
 
     if (event.kind !== 'turn.completed') return
     const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+    this.lastRateLimit = parseRateLimitObservation(payload.rateLimit)
     const status = typeof payload.status === 'string' ? payload.status : ''
     const failureKind = asFailureKind(payload.failureKind)
     const turnId = event.turnId ?? null
@@ -780,7 +794,12 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       const ev: AgentDriverEvent = { type: 'turn-end', stopReason: 'end_turn', attemptId: active.attemptId }
       this.opts.onEvent?.(ev)
       active.onEvent?.(ev)
-      active.resolve({ stopReason: 'end_turn', text, ...(usage ? { usage } : {}) })
+      active.resolve({
+        stopReason: 'end_turn',
+        text,
+        ...(usage ? { usage } : {}),
+        ...(this.lastRateLimit ? { rateLimit: this.lastRateLimit } : {})
+      })
       return
     }
 
@@ -791,6 +810,31 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
 
   async handleApprovalRequest(params: unknown) {
     return this.approvalBridge.handleApproval(params)
+  }
+
+  async steer(text: string): Promise<{ delivered: boolean; reason?: string }> {
+    const runtimeId = this.opts.runtimeId ?? 'cli_codex'
+    if (!runtimeSteerSupportedFromInitialize(this.opts.client.lastInitialize, runtimeId)) {
+      return { delivered: false, reason: 'capability_unsupported' }
+    }
+    if (!this.startedFlag || this.isClosed) {
+      return { delivered: false, reason: 'session_not_live' }
+    }
+    try {
+      await this.opts.client.steerSession({
+        sessionId: this.protocolSessionId,
+        generation: this.generation,
+        text,
+        turnId: this.activePrompt?.nativeTurnId ?? null,
+        attemptId: this.activePrompt?.attemptId
+      })
+      return { delivered: true }
+    } catch (error) {
+      const reason = error instanceof AgentInteractionRpcError && error.protocolError
+        ? String(error.protocolError)
+        : 'steer_failed'
+      return { delivered: false, reason }
+    }
   }
 
   getStopDiagnostic(): AgentStopResult | null {

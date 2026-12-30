@@ -156,7 +156,8 @@ describe('数据库迁移 v27：事件租约、有界重试与备份', () => {
       expect(migrationRows(upgraded)).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'manager_events')).toEqual([
         ...V26_EVENT_COLUMNS,
-        'attempt_count', 'lease_version', 'lease_expires_at', 'next_attempt_at', 'last_error'
+        'attempt_count', 'lease_version', 'lease_expires_at', 'next_attempt_at', 'last_error',
+        'priority'
       ])
       expect(tableColumns(upgraded, 'manager_action_ledger')).toContain('turn_id')
       // 每次领取一行的处理记录表：旧库没有历史，从升级后开始记
@@ -182,8 +183,8 @@ describe('数据库迁移 v27：事件租约、有界重试与备份', () => {
         ['legacy-stuck', 'processing', 'turn-crashed', null, '{}']
       ])
       for (const row of rows) {
-        expect([row.attempt_count, row.lease_version, row.lease_expires_at, row.next_attempt_at, row.last_error])
-          .toEqual([0, 0, null, null, null])
+        expect([row.attempt_count, row.lease_version, row.lease_expires_at, row.next_attempt_at, row.last_error, row.priority])
+          .toEqual([0, 0, null, null, null, 'normal'])
       }
       // 新状态合法，未知状态仍被拒绝
       expect(() => upgraded.exec("UPDATE manager_events SET status = 'needs_manual' WHERE event_id = 'legacy-pending'"))

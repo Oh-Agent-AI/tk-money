@@ -49,6 +49,8 @@ export interface RequestDecisionPayload {
   subject: string
   detail: string
   options: ManagerDecisionOption[]
+  /** 成员提问升级时关联原 questionId */
+  questionId?: string
 }
 
 export interface RequestApprovalPayload {

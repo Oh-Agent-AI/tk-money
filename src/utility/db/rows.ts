@@ -499,7 +499,25 @@ export function rowToAgentRun(row: SqlRow): AgentRun {
     startedAt: String(row.started_at),
     finishedAt: row.finished_at == null ? null : String(row.finished_at),
     stopBlockedReason: row.stop_blocked_reason == null ? null : String(row.stop_blocked_reason),
-    stopBlockedAt: row.stop_blocked_at == null ? null : String(row.stop_blocked_at)
+    stopBlockedAt: row.stop_blocked_at == null ? null : String(row.stop_blocked_at),
+    launchRequested: parseLaunchSideJson(row.launch_requested_json),
+    launchEffective: parseLaunchSideJson(row.launch_effective_json)
+  }
+}
+
+function parseLaunchSideJson(raw: unknown): AgentRun['launchRequested'] {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    const parsed = JSON.parse(raw) as { model?: unknown; effort?: unknown; argNames?: unknown }
+    return {
+      model: typeof parsed.model === 'string' ? parsed.model : null,
+      effort: typeof parsed.effort === 'string' ? parsed.effort : null,
+      argNames: Array.isArray(parsed.argNames)
+        ? parsed.argNames.filter((item): item is string => typeof item === 'string')
+        : []
+    }
+  } catch {
+    return null
   }
 }
 

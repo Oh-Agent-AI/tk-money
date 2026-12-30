@@ -46,6 +46,7 @@ import {
   loadManagementSkills,
   resolveManagementSkillsDir
 } from '../skills/management-skill-registry'
+import { getMemberProgress } from '../db/member-collab'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -63,6 +64,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'get_task_discussion',
   'get_runtime_capabilities',
   'read_management_skill',
+  'get_member_progress',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -1512,6 +1514,29 @@ const REVIEW_DELIVERY_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_MEMBER_PROGRESS_SCHEMA = z
+  .object({
+    memberId: z.string().trim().min(1).optional(),
+    turnId: z.string().trim().min(1).optional(),
+    taskId: z.string().trim().min(1).optional()
+  })
+  .strict()
+
+const GET_MEMBER_PROGRESS_TOOL: ManagementToolDefinition = {
+  id: 'get_member_progress',
+  description:
+    '只读查看成员被动进度。进度上报不会唤醒管家。可按 memberId / turnId / taskId 过滤。',
+  risk: 'read',
+  inputSchema: GET_MEMBER_PROGRESS_SCHEMA,
+  execute: (input: z.infer<typeof GET_MEMBER_PROGRESS_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    return ok({
+      items: getMemberProgress(ctx.store, ctx.projectId, input)
+    })
+  }
+}
+
 const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_PROJECT_STATE_TOOL,
   QUERY_METRICS_TOOL,
@@ -1522,6 +1547,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_TASK_DISCUSSION_TOOL,
   GET_RUNTIME_CAPABILITIES_TOOL,
   READ_MANAGEMENT_SKILL_TOOL,
+  GET_MEMBER_PROGRESS_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

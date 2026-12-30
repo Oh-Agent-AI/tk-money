@@ -218,7 +218,8 @@ export const sessionOpenResultSchema = z.object({
     status: z.enum(['not_configured', 'ready', 'pending', 'failed']),
     toolCount: z.number().int().nonnegative().nullable()
   }),
-  modelUsed: z.string().nullable().optional()
+  modelUsed: z.string().nullable().optional(),
+  launch: z.unknown().optional()
 })
 export type AgentInteractionSessionOpenResult = z.infer<typeof sessionOpenResultSchema>
 
