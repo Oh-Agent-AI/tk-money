@@ -51,6 +51,7 @@ import {
 import { readTeamMemoryAppJson, writeTeamMemoryAppJson } from './team-memory-settings'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { isLearningDigestCurrentForRecall } from '../memory/organization-learning'
 import { syncContextIndexForDigestById, syncContextIndexForDigestRow } from '../search/context-index'
 
 export class TeamMemoryError extends Error {
@@ -130,6 +131,7 @@ export function computeTeamDigestLogicalKey(input: {
 export function computeTeamDigestInputHash(input: {
   sourceRefs: readonly TeamSourceRef[]
   policyVersion: string
+  governancePolicyVersion?: string
   extractionTemplateVersion?: string | null
   planVersion?: number | null
 }): string {
@@ -141,6 +143,7 @@ export function computeTeamDigestInputHash(input: {
   return sha256Hex(canonicalJson({
     sourceRefs: refs,
     policyVersion: input.policyVersion,
+    ...(input.governancePolicyVersion !== undefined ? { governancePolicyVersion: input.governancePolicyVersion } : {}),
     extractionTemplateVersion: input.extractionTemplateVersion || TEAM_DIGEST_DEFAULT_EXTRACTION_TEMPLATE,
     planVersion: input.planVersion ?? null
   }))
@@ -174,7 +177,7 @@ function parsePayload(value: unknown): TeamDigestPayload {
   }
 }
 
-function recordFromRow(row: SqlRow): TeamDigestRecord {
+export function teamDigestRecordFromRow(row: SqlRow): TeamDigestRecord {
   const subject = String(row.subject_member_id)
   const planVersion = row.plan_version == null ? null : Number(row.plan_version)
   const coveredFrom = row.covered_seq_from == null ? null : Number(row.covered_seq_from)
@@ -721,7 +724,7 @@ export function splitTeamDigestByPermissionScope(
 export function saveTeamDigest(
   store: AdeStore,
   input: SaveTeamDigestInput,
-  options: { now?: string } = {}
+  options: { now?: string; governancePolicyVersion?: string } = {}
 ): SaveTeamDigestResult {
   return withTransaction(store, () => {
     const normalized = normalizeSaveInput(store, input)
@@ -741,6 +744,7 @@ export function saveTeamDigest(
     const inputHash = computeTeamDigestInputHash({
       sourceRefs: normalized.sourceRefs,
       policyVersion: normalized.policyVersion,
+      governancePolicyVersion: options.governancePolicyVersion,
       extractionTemplateVersion: normalized.extractionTemplateVersion,
       planVersion: normalized.planVersion
     })
@@ -759,7 +763,7 @@ export function saveTeamDigest(
     const tombstone = readTeamMemoryTombstones(store, normalized.projectId)[logicalKey]
     const hasTombstone = Boolean(forgotten || tombstone)
     if (latest && String(latest.input_hash) === inputHash) {
-      const latestRecord = recordFromRow(latest)
+      const latestRecord = teamDigestRecordFromRow(latest)
       if (latestRecord.digest.state === 'forgotten') {
         if (!normalized.allowExplicitResave) {
           if (normalized.origin === 'user') {
@@ -786,15 +790,15 @@ export function saveTeamDigest(
       if (currentRow) {
         const currentPlan = currentRow.plan_version == null ? null : Number(currentRow.plan_version)
         if (currentPlan !== null && normalized.planVersion !== null && normalized.planVersion < currentPlan) {
-          return { record: recordFromRow(currentRow), replayed: false, ignoredStale: true, staleReason: 'plan_version_older' }
+          return { record: teamDigestRecordFromRow(currentRow), replayed: false, ignoredStale: true, staleReason: 'plan_version_older' }
         }
         const currentThrough = currentRow.covered_seq_through == null ? null : Number(currentRow.covered_seq_through)
         if (currentThrough !== null && normalized.coveredSeq !== null &&
             normalized.coveredSeq.through < currentThrough && currentPlan === normalized.planVersion) {
-          return { record: recordFromRow(currentRow), replayed: false, ignoredStale: true, staleReason: 'covered_seq_older' }
+          return { record: teamDigestRecordFromRow(currentRow), replayed: false, ignoredStale: true, staleReason: 'covered_seq_older' }
         }
         const currentVersions = new Map<string, number>()
-        for (const ref of recordFromRow(currentRow).digest.sourceRefs) {
+        for (const ref of teamDigestRecordFromRow(currentRow).digest.sourceRefs) {
           currentVersions.set(`${ref.kind}:${ref.id}`, ref.version)
         }
         const hasOlderSource = normalized.sourceRefs.some((ref) => {
@@ -803,7 +807,7 @@ export function saveTeamDigest(
           return prior !== undefined && ref.version < prior
         })
         if (hasOlderSource) {
-          return { record: recordFromRow(currentRow), replayed: false, ignoredStale: true, staleReason: 'source_version_older' }
+          return { record: teamDigestRecordFromRow(currentRow), replayed: false, ignoredStale: true, staleReason: 'source_version_older' }
         }
       }
     }
@@ -875,7 +879,7 @@ export function saveTeamDigest(
     }
     syncContextIndexForDigestRow(store, row)
     clearTeamMemoryCache(store, normalized.projectId)
-    return { record: recordFromRow(row), replayed: false }
+    return { record: teamDigestRecordFromRow(row), replayed: false }
   })
 }
 
@@ -901,7 +905,7 @@ export function transitionTeamDigestState(
     if (input.state === 'forgotten') {
       applyForgetToLogicalKeys(store, input.projectId, [String(row.logical_key)], now)
       const next = store.db.prepare('SELECT * FROM team_memory_digests WHERE id = ?').get(input.id) as SqlRow
-      return recordFromRow(next)
+      return teamDigestRecordFromRow(next)
     }
     const supersededRows =
       input.state === 'current'
@@ -924,7 +928,7 @@ export function transitionTeamDigestState(
     }
     syncContextIndexForDigestRow(store, next)
     clearTeamMemoryCache(store, input.projectId)
-    return recordFromRow(next)
+    return teamDigestRecordFromRow(next)
   })
   if (input.state === 'forgotten') {
     try { rewriteRegisteredExportsAfterForget(store, input.projectId, input.now ?? nowIso()) } catch { /* 文件导出失败不阻断库内忘记 */ }
@@ -939,7 +943,7 @@ type VisibilityResult =
 function evaluateRowVisibility(store: AdeStore, row: SqlRow, viewer: TeamDigestViewer): VisibilityResult {
   if (String(row.state) === 'forgotten') return { ok: false, reason: 'source_missing' }
   const audienceRef = String(row.audience_ref)
-  const record = recordFromRow(row)
+  const record = teamDigestRecordFromRow(row)
   if (audienceRef !== TEAM_DIGEST_AUDIENCE_PROJECT &&
       !record.audienceMemberIds.includes(viewer.principalId)) {
     return { ok: false, reason: 'audience_forbidden' }
@@ -1123,7 +1127,10 @@ export function getTeamBrief(store: AdeStore, query: TeamBriefQuery): TeamBriefR
     ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
     ...(query.now !== undefined ? { now: query.now } : {})
   })
-  const sourceVersions = page.items
+  const items = page.items.filter((record) =>
+    record.digest.kind !== 'memory_candidate' || isLearningDigestCurrentForRecall(store, page.projectId, record)
+  )
+  const sourceVersions = items
     .flatMap((item) => item.digest.sourceRefs.map((ref) => `${ref.kind}:${ref.id}:${ref.version}`))
     .sort()
   const cacheKey = sha256Hex(canonicalJson({
@@ -1132,7 +1139,9 @@ export function getTeamBrief(store: AdeStore, query: TeamBriefQuery): TeamBriefR
     authorizationVersion: viewer.authorizationVersion,
     planVersion: query.planVersion ?? null,
     contextKey: query.contextKey ?? null,
-    sourceVersions
+    sourceVersions,
+    learningCandidates: items.filter((item) => item.digest.kind === 'memory_candidate')
+      .map(({ digest }) => [digest.id, digest.revision, digest.inputHash])
   }))
   const reasons = new Set<TeamDigestWithholdReason>()
   if (page.deniedReason) reasons.add(page.deniedReason)
@@ -1144,7 +1153,7 @@ export function getTeamBrief(store: AdeStore, query: TeamBriefQuery): TeamBriefR
     projectId: page.projectId,
     principalId: viewer.principalId,
     authorizationVersion: viewer.authorizationVersion,
-    items: page.items,
+    items,
     missingReasons: [...reasons],
     ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
     hasMore: page.hasMore,
@@ -1839,7 +1848,7 @@ export function markTeamDigestsStale(
     const planStale = input.planVersion !== undefined && rowPlan !== null && rowPlan < input.planVersion
     let sourceStale = false
     if (!planStale) {
-      const record = recordFromRow(row)
+      const record = teamDigestRecordFromRow(row)
       const tokens = parseJsonArray(row.source_tokens_json)
       for (let i = 0; i < record.digest.sourceRefs.length; i += 1) {
         const inspected = inspectSource(store, input.projectId, record.digest.sourceRefs[i]!)

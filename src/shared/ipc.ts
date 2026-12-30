@@ -145,6 +145,16 @@ import type {
 } from './member-contracts'
 import type { TeamMemorySettings } from './team-memory-contracts'
 import type {
+  ApproveLearningCandidateInput,
+  CollectLearningCandidatesInput,
+  CollectLearningCandidatesResult,
+  LearningCandidateOverview,
+  LearningCandidateView,
+  RejectLearningCandidateInput,
+  RevokeLearningCandidateInput,
+  SetLearningPolicyVersionInput
+} from './organization-learning-contracts'
+import type {
   ConversationPageResult,
   ConversationReadOptions,
   ConversationRef,
@@ -384,6 +394,12 @@ export const IPC_CHANNELS = {
   MEMORY_UPDATE: 'ade:memory:update',
   MEMORY_REMOVE: 'ade:memory:remove',
   MEMORY_RECONFIRM: 'ade:memory:reconfirm',
+  MEMORY_LEARNING_LIST: 'ade:memory:learning:list',
+  MEMORY_LEARNING_COLLECT: 'ade:memory:learning:collect',
+  MEMORY_LEARNING_APPROVE: 'ade:memory:learning:approve',
+  MEMORY_LEARNING_REJECT: 'ade:memory:learning:reject',
+  MEMORY_LEARNING_REVOKE: 'ade:memory:learning:revoke',
+  MEMORY_LEARNING_POLICY_SET: 'ade:memory:learning:policy:set',
   SETTINGS_GET: 'ade:settings:get',
   SETTINGS_UPDATE: 'ade:settings:update',
   OKR_OVERVIEW: 'ade:okr:overview',
@@ -545,6 +561,19 @@ export interface AdeRendererApi {
     update(input: ProjectMemoryUpdateInput): Promise<ProjectMemoryOverview>
     remove(id: string): Promise<ProjectMemoryOverview>
     reconfirm(input: ProjectMemoryReconfirmInput): Promise<ProjectMemoryOverview>
+    listLearningCandidates(input: {
+      projectId: string
+      includeDecided?: boolean
+    }): Promise<LearningCandidateOverview>
+    collectLearningCandidates(
+      input: CollectLearningCandidatesInput
+    ): Promise<CollectLearningCandidatesResult>
+    approveLearningCandidate(input: ApproveLearningCandidateInput): Promise<LearningCandidateView>
+    rejectLearningCandidate(input: RejectLearningCandidateInput): Promise<LearningCandidateView>
+    revokeLearningCandidate(input: RevokeLearningCandidateInput): Promise<LearningCandidateView>
+    setLearningPolicyVersion(
+      input: SetLearningPolicyVersionInput
+    ): Promise<{ policyVersion: string; expiredCandidateIds: string[] }>
   }
   settings: {
     get(): Promise<AppSettings>

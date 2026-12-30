@@ -224,6 +224,25 @@ import { applyReviewDecision } from './review/apply-review'
 import { importAssetWithOptionalCopy } from './assets/import-copy'
 import { regenerateMemoryFiles, writeMemoryFile } from './memory/memory-file'
 import { memoryOverview } from './memory/memory-overview'
+import {
+  OrganizationLearningError,
+  approveLearningCandidate,
+  authorizeHostHumanLearningAction,
+  collectLearningCandidates,
+  getProjectLearningPolicyVersion,
+  desktopLearningAuthorizationVersion,
+  learningApproveIpcSchema,
+  learningCollectIpcSchema,
+  learningListIpcSchema,
+  learningPolicySetIpcSchema,
+  learningRejectIpcSchema,
+  learningRevokeIpcSchema,
+  listLearningCandidates,
+  rejectLearningCandidate,
+  resolveProjectHumanMemberId,
+  revokeLearningCandidate,
+  setProjectLearningPolicyVersion
+} from './memory/organization-learning'
 import { analyzeCompetitorVideo } from './replication/fast-clone-analyzer'
 import { runFastCloneReplication } from './replication/four-a-bridge'
 import {
@@ -1955,6 +1974,142 @@ export function createUtilityRuntime(options?: {
         const note = String(input?.note ?? '')
         const updated = store.reconfirmProjectMemoryContent(id, { note, actor: 'user' })
         return memoryOverview(store, updated.projectId)
+      }
+
+      case IPC_CHANNELS.MEMORY_LEARNING_LIST: {
+        const input = learningListIpcSchema.parse(unwrapSingle<unknown>(params))
+        if (!store.getProject(input.projectId)) {
+          throw new OrganizationLearningError('PROJECT_NOT_FOUND', `项目不存在：${input.projectId}`)
+        }
+        const policyVersion = getProjectLearningPolicyVersion(store, input.projectId)
+        const principalId = resolveProjectHumanMemberId(store, input.projectId)
+        if (!principalId) {
+          return {
+            projectId: input.projectId,
+            policyVersion,
+            asOf: new Date().toISOString(),
+            items: [],
+            deniedReason: 'principal_not_active',
+            withheldCount: 0,
+            counts: { proposed: 0, approved: 0, stale: 0, rejected: 0, revoked: 0 },
+            approvedKnowledgeCount: 0,
+            governanceTaskCount: 0
+          }
+        }
+        return listLearningCandidates(store, {
+          projectId: input.projectId,
+          viewer: {
+            principalId,
+            authorizationVersion: desktopLearningAuthorizationVersion(principalId, policyVersion)
+          },
+          includeDecided: input.includeDecided === true
+        })
+      }
+
+      case IPC_CHANNELS.MEMORY_LEARNING_COLLECT: {
+        const input = learningCollectIpcSchema.parse(unwrapSingle<unknown>(params))
+        const hostAction = authorizeHostHumanLearningAction(store, {
+          projectId: input.projectId,
+          trustSource: 'trusted_desktop_ipc',
+          action: 'collect_learning_candidates'
+        })
+        return collectLearningCandidates(
+          store,
+          {
+            projectId: input.projectId,
+            ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+            ...(input.reviewInstanceId !== undefined ? { reviewInstanceId: input.reviewInstanceId } : {}),
+            ...(input.turnId !== undefined ? { turnId: input.turnId } : {})
+          },
+          {
+            triggerSource: 'manual',
+            authorizationVersion: hostAction.authorizationVersion,
+            now: hostAction.issuedAt
+          }
+        )
+      }
+
+      case IPC_CHANNELS.MEMORY_LEARNING_APPROVE: {
+        const input = learningApproveIpcSchema.parse(unwrapSingle<unknown>(params))
+        const hostAction = authorizeHostHumanLearningAction(store, {
+          projectId: input.projectId,
+          trustSource: 'trusted_desktop_ipc',
+          action: 'approve_learning_candidate',
+          candidateId: input.candidateId
+        })
+        return approveLearningCandidate(
+          store,
+          {
+            projectId: input.projectId,
+            candidateId: input.candidateId,
+            expectedRevision: input.expectedRevision,
+            expectedInputHash: input.expectedInputHash,
+            note: input.note,
+            ...(input.editedLesson !== undefined ? { editedLesson: input.editedLesson } : {})
+          },
+          { hostAction }
+        )
+      }
+
+      case IPC_CHANNELS.MEMORY_LEARNING_REJECT: {
+        const input = learningRejectIpcSchema.parse(unwrapSingle<unknown>(params))
+        const hostAction = authorizeHostHumanLearningAction(store, {
+          projectId: input.projectId,
+          trustSource: 'trusted_desktop_ipc',
+          action: 'reject_learning_candidate',
+          candidateId: input.candidateId
+        })
+        return rejectLearningCandidate(
+          store,
+          {
+            projectId: input.projectId,
+            candidateId: input.candidateId,
+            expectedRevision: input.expectedRevision,
+            expectedInputHash: input.expectedInputHash,
+            reason: input.reason
+          },
+          { hostAction }
+        )
+      }
+
+      case IPC_CHANNELS.MEMORY_LEARNING_REVOKE: {
+        const input = learningRevokeIpcSchema.parse(unwrapSingle<unknown>(params))
+        const hostAction = authorizeHostHumanLearningAction(store, {
+          projectId: input.projectId,
+          trustSource: 'trusted_desktop_ipc',
+          action: 'revoke_learning_candidate',
+          candidateId: input.candidateId
+        })
+        return revokeLearningCandidate(
+          store,
+          {
+            projectId: input.projectId,
+            candidateId: input.candidateId,
+            expectedRevision: input.expectedRevision,
+            expectedInputHash: input.expectedInputHash,
+            reason: input.reason
+          },
+          { hostAction }
+        )
+      }
+
+      case IPC_CHANNELS.MEMORY_LEARNING_POLICY_SET: {
+        const input = learningPolicySetIpcSchema.parse(unwrapSingle<unknown>(params))
+        const hostAction = authorizeHostHumanLearningAction(store, {
+          projectId: input.projectId,
+          trustSource: 'trusted_desktop_ipc',
+          action: 'set_learning_policy_version'
+        })
+        return setProjectLearningPolicyVersion(
+          store,
+          {
+            projectId: input.projectId,
+            policyVersion: input.policyVersion,
+            expectedPolicyVersion: input.expectedPolicyVersion,
+            reason: input.reason
+          },
+          { hostAction }
+        )
       }
 
       case IPC_CHANNELS.SETTINGS_GET:

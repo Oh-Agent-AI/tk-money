@@ -11,6 +11,7 @@ import {
   memorySummaryLine,
   sortMemoryEntries
 } from '../bot/bot-memory-helpers'
+import { OrganizationLearningCandidatesPanel } from './OrganizationLearningCandidatesPanel'
 
 /** 给人看的错误文案：去掉 Electron 给 IPC 错误外面套的那层（同 Agent 会话面板） */
 function errorMessage(err: unknown): string {
@@ -418,6 +419,16 @@ export function ProjectMemorySettingsSection({ projectId }: { projectId: string 
               <span className="min-w-0 break-words">{actionError}</span>
             </div>
           )}
+
+          <OrganizationLearningCandidatesPanel
+            projectId={projectId}
+            onMemoryChanged={() => {
+              void window.ade.memory
+                .list(projectId)
+                .then((next) => setOverview(next))
+                .catch(() => undefined)
+            }}
+          />
         </>
       )}
     </section>

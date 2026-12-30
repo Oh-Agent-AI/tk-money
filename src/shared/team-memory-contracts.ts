@@ -372,6 +372,8 @@ export interface TeamMemoryJobIntent {
   planVersion: number | null
   authorizationVersion: string
   policyVersion: string
+  /** Project learning governance captured for model candidates. */
+  governancePolicyVersion?: string
   extractionTemplateVersion: string
   runtimeId: string
   status: TeamMemoryJobStatus

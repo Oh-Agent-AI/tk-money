@@ -10,6 +10,8 @@ import { parseMessageAudience, projectConversationKey, readableAudiences } from 
 import type { SqlRow } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { getProjectMemory, rowToProjectMemoryEntry } from '../db/okr'
+import { teamDigestRecordFromRow } from '../db/team-memory'
+import { isLearningDigestCurrentForRecall, isLearningPromotionCurrent } from '../memory/organization-learning'
 import { isApprovedRetroMemory } from '../memory/prompt-memory'
 import {
   renderDigestIndexText,
@@ -306,6 +308,7 @@ function readContextSource(
     case 'memory': {
       const entry = getProjectMemory(store, refId)
       if (!entry || entry.projectId !== projectId) return null
+      if (entry.source === 'retro' && !isLearningPromotionCurrent(store, projectId, entry)) return null
       const approved = isApprovedRetroMemory(store, projectId, entry)
       return {
         text: entry.content,
@@ -386,6 +389,8 @@ function readContextSource(
       if (String(row.state) !== 'current') return null
       const projectAudience = String(row.audience_ref ?? 'project') === 'project'
       if (!audienceOk(projectAudience ? 'team' : 'private', 'team')) return null
+      if (String(row.kind) === 'memory_candidate' &&
+          !isLearningDigestCurrentForRecall(store, projectId, teamDigestRecordFromRow(row))) return null
       return {
         text: renderDigestIndexText(String(row.topic ?? ''), row.payload_json == null ? null : String(row.payload_json)),
         author: `来源 ${String(row.origin ?? 'host')}`,

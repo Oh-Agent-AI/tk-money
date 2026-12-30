@@ -63,6 +63,13 @@ import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
 import type { TeamChangedHint, TeamDeliveryState, TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
+import type {
+  ApproveLearningCandidateInput,
+  CollectLearningCandidatesInput,
+  RejectLearningCandidateInput,
+  RevokeLearningCandidateInput,
+  SetLearningPolicyVersionInput
+} from '@shared/organization-learning-contracts'
 
 const api: AdeRendererApi = {
   onUtilityStatus: (listener) => {
@@ -131,7 +138,51 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPDATE, input),
     remove: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_REMOVE, { id }),
     reconfirm: (input: ProjectMemoryReconfirmInput) =>
-      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_RECONFIRM, input)
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_RECONFIRM, input),
+    listLearningCandidates: (input: { projectId: string; includeDecided?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_LIST, {
+        projectId: input.projectId,
+        ...(input.includeDecided !== undefined ? { includeDecided: input.includeDecided } : {})
+      }),
+    collectLearningCandidates: (input: CollectLearningCandidatesInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_COLLECT, {
+        projectId: input.projectId,
+        ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        ...(input.reviewInstanceId !== undefined ? { reviewInstanceId: input.reviewInstanceId } : {}),
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {})
+      }),
+    approveLearningCandidate: (input: ApproveLearningCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_APPROVE, {
+        projectId: input.projectId,
+        candidateId: input.candidateId,
+        expectedRevision: input.expectedRevision,
+        expectedInputHash: input.expectedInputHash,
+        note: input.note,
+        ...(input.editedLesson !== undefined ? { editedLesson: input.editedLesson } : {})
+      }),
+    rejectLearningCandidate: (input: RejectLearningCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_REJECT, {
+        projectId: input.projectId,
+        candidateId: input.candidateId,
+        expectedRevision: input.expectedRevision,
+        expectedInputHash: input.expectedInputHash,
+        reason: input.reason
+      }),
+    revokeLearningCandidate: (input: RevokeLearningCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_REVOKE, {
+        projectId: input.projectId,
+        candidateId: input.candidateId,
+        expectedRevision: input.expectedRevision,
+        expectedInputHash: input.expectedInputHash,
+        reason: input.reason
+      }),
+    setLearningPolicyVersion: (input: SetLearningPolicyVersionInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_POLICY_SET, {
+        projectId: input.projectId,
+        policyVersion: input.policyVersion,
+        expectedPolicyVersion: input.expectedPolicyVersion,
+        reason: input.reason
+      })
   },
 
   settings: {

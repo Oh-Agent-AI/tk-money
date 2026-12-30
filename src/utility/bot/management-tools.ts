@@ -49,6 +49,10 @@ import {
 import { getMemberProgress } from '../db/member-collab'
 import { queryProjectFeatureMap } from '../verification/feature-map'
 import { FEATURE_MAP_HASH_REGEX, FEATURE_MAP_ID_REGEX, isSafeFeatureMapSourcePath } from '../../shared/feature-map'
+import {
+  listLearningCandidates,
+  resolveProjectManagerMemberId
+} from '../memory/organization-learning'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -68,6 +72,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'read_management_skill',
   'get_member_progress',
   'get_feature_map',
+  'get_learning_candidates',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -1588,6 +1593,49 @@ const GET_FEATURE_MAP_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_LEARNING_CANDIDATES_SCHEMA = z
+  .object({
+    states: z.array(z.enum(['proposed', 'current', 'stale', 'superseded'])).optional(),
+    targetTypes: z.array(z.enum(['knowledge', 'skill_change', 'regression_check'])).optional(),
+    includeDecided: z.boolean().optional(),
+    limit: z.number().int().min(1).max(50).optional()
+  })
+  .strict()
+
+const GET_LEARNING_CANDIDATES_TOOL: ManagementToolDefinition = {
+  id: 'get_learning_candidates',
+  description:
+    '只读查看当前项目的组织学习改进候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围、目标类型与审批状态）。只读不修改状态；候选未经有权人批准不构成规则。',
+  risk: 'read',
+  inputSchema: GET_LEARNING_CANDIDATES_SCHEMA,
+  execute: (input: z.infer<typeof GET_LEARNING_CANDIDATES_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const principalId = resolveProjectManagerMemberId(ctx.store, ctx.projectId)
+    if (!principalId) {
+      return ok({
+        projectId: ctx.projectId,
+        items: [],
+        deniedReason: 'principal_not_active',
+        withheldCount: 0,
+        counts: { proposed: 0, approved: 0, stale: 0, rejected: 0, revoked: 0 },
+        approvedKnowledgeCount: 0,
+        governanceTaskCount: 0
+      })
+    }
+    return ok(
+      listLearningCandidates(ctx.store, {
+        projectId: ctx.projectId,
+        viewer: { principalId, authorizationVersion: 'manager-read-only' },
+        ...(input.states ? { states: input.states } : {}),
+        ...(input.targetTypes ? { targetTypes: input.targetTypes } : {}),
+        ...(input.includeDecided !== undefined ? { includeDecided: input.includeDecided } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {})
+      })
+    )
+  }
+}
+
 const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_PROJECT_STATE_TOOL,
   QUERY_METRICS_TOOL,
@@ -1600,6 +1648,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   READ_MANAGEMENT_SKILL_TOOL,
   GET_MEMBER_PROGRESS_TOOL,
   GET_FEATURE_MAP_TOOL,
+  GET_LEARNING_CANDIDATES_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

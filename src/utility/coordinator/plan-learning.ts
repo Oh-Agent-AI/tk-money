@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { PlanLearning, ProjectMemoryEntry } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { isApprovedRetroMemory } from '../memory/prompt-memory'
+import { isLearningPromotionCurrent } from '../memory/organization-learning'
 
 export { isApprovedRetroMemory }
 
@@ -24,6 +25,7 @@ export class LearningProposalError extends Error {
 export function confirmedLessons(store: AdeStore, projectId: string, entries: ProjectMemoryEntry[]): ConfirmedLesson[] {
   return entries.flatMap((memory) => {
     if (!isApprovedRetroMemory(store, projectId, memory)) return []
+    if (!isLearningPromotionCurrent(store, projectId, memory)) return []
     return [{ memory, retrospectiveId: memory.sourceRetrospectiveId, contentHash: memory.approvedContentHash }]
   })
 }

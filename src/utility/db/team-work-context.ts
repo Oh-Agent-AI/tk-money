@@ -34,6 +34,7 @@ import { listTeamChanges, getTeamMessageById, isRowAllowedForMemberAudience } fr
 import { getMemberWorkDigest, getTeamBrief, getTeamDigest, listMemoryIndex, saveTeamDigest } from './team-memory'
 import { getTeamMemorySettings } from './team-memory-settings'
 import { isApprovedRetroMemory, selectMemoryForPrompt } from '../memory/prompt-memory'
+import { isLearningDigestCurrentForRecall, isLearningPromotionCurrent } from '../memory/organization-learning'
 import { listRunCheckpoints, type RunCheckpoint } from './run-checkpoints'
 import type { RunCheckpointPendingAction } from './run-checkpoints'
 import {
@@ -1000,7 +1001,7 @@ export function buildUnifiedTeamMemory(
         sourceRefs: [{ kind: 'memory', id: entry.id, version: 1 }],
         text: `正式交代：${entry.content}`
       })
-    } else if (isApprovedRetroMemory(store, pid, entry)) {
+    } else if (isApprovedRetroMemory(store, pid, entry) && isLearningPromotionCurrent(store, pid, entry)) {
       if (useLearnedMemory) {
         sections.push({
           key: `project-memory:${entry.id}`,
@@ -1092,6 +1093,7 @@ export function buildUnifiedTeamMemory(
     }
   }
   for (const record of brief.items) {
+    if (record.digest.kind === 'memory_candidate') continue
     if (memberWorkPage.items.some((m) => m.digest.id === record.digest.id)) continue
     const isFormalDecision = record.topic === 'formal-decisions' || record.digest.sourceRefs.some((r) => r.kind === 'decision')
     if (isFormalDecision) {
@@ -1114,6 +1116,7 @@ export function buildUnifiedTeamMemory(
     })
   }
   for (const record of learnedPage.items) {
+    if (!isLearningDigestCurrentForRecall(store, pid, record)) continue
     candidates.push({ record, category: 'learned', label: '学习记忆（非正式约束）', priority: 5 })
   }
   candidates.sort((a, b) => a.priority - b.priority)

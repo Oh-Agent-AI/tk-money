@@ -16,6 +16,7 @@ import { isPathReadable, newId, nowIso, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 import { resolvePinnedFeatureMap } from '../verification/feature-map'
 import { verifyFeatureMapReviewReport } from '../verification/evidence-manifest'
+import { collectLearningCandidates } from '../memory/organization-learning'
 
 export interface ReviewCandidateArtifact {
   artifactId: string
@@ -742,7 +743,24 @@ export function registerTaskReviewReport(
     nowIso(),
     instance.id
   )
-  return getTaskReviewInstance(store, instance.id)!
+  const updated = getTaskReviewInstance(store, instance.id)!
+  if (validated.payload.verdict === 'changes_required') {
+    try {
+      collectLearningCandidates(
+        store,
+        {
+          projectId: updated.projectId,
+          reviewInstanceId: updated.id
+        },
+        {
+          triggerSource: 'quality_review_changes_required'
+        }
+      )
+    } catch {
+      // 组织学习候选采集失败不阻断独立质检报告登记
+    }
+  }
+  return updated
 }
 
 export function qualityReworkLimitReason(store: AdeStore, targetTaskId: string, maxRecoveryAttempts: number): string | null {

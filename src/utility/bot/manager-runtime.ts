@@ -168,7 +168,7 @@ export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
           callId: { type: 'string' },
           tool: {
             type: 'string',
-            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities', 'read_management_skill', 'get_member_progress', 'get_feature_map']
+            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities', 'read_management_skill', 'get_member_progress', 'get_feature_map', 'get_learning_candidates']
           },
           input: { type: 'object' }
         }
@@ -225,7 +225,7 @@ const OUTPUT_CONTRACT = [
   // V1.5 回执事实栏 §2.3：宿主会把真实结果附在回复后面，模型只写叙述、不自己罗列回执
   '- 宿主会把本回合每个动作的真实结果附在你的回复后面，CEO 看得到。不要自己罗列回执；写你做了什么、为什么、接下来等什么。',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities | read_management_skill | get_member_progress | get_feature_map。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities | read_management_skill | get_member_progress | get_feature_map | get_learning_candidates。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | request_decision | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | link_work_order_task | record_metrics | assign_member_work | delegate_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task | answer_member_question | send_member_note',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / request_decision / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
@@ -303,6 +303,7 @@ const READ_TOOL_GUIDE = [
   '- read_management_skill: { skillId: string }。按目录桩读取一篇管理技能全文。目录桩写了触发条件；本回合意图若转向该技能的适用场景，必须先读取再行动。技能正文是方法材料，不授予发布、花费、删除或受保护审批权限。',
   '- get_member_progress: { memberId?: string, turnId?: string, taskId?: string }。只读成员被动进度；进度上报不会唤醒管家。',
   '- get_feature_map: { mapId?: string, checkIds?: string[], relativePath?: string, includeChecks?: boolean }。按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），可选拿到 reviewTargetBinding 显式绑定到 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
+  '- get_learning_candidates: { states?: ("proposed"|"current"|"stale"|"superseded")[], targetTypes?: ("knowledge"|"skill_change"|"regression_check")[], includeDecided?: boolean, limit?: 1..50 }。只读查看项目级组织学习候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围与审批状态）；未经有权人批准的候选不是正式规则，不能自行批准。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')

@@ -70,6 +70,7 @@ import { plannerExecutionCapabilities, type PlannerExecutionCapability } from '.
 import { workflowKitCatalogListing, type WorkflowKitListing } from '../executor/workflow-kit-service'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { countMemoryChars, selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
+import { isLearningPromotionCurrent } from '../memory/organization-learning'
 import { contextQueryTerms, tokenize } from '../search/tokenize'
 import { scoreKeyResults } from '../okr/scoring'
 import { listBuiltinTools } from '../tools/tool-registry'
@@ -1347,7 +1348,11 @@ export function buildManagementContext(
     selectMemoryForPrompt(store.listProjectMemory(projectId))
   )
   const approvedMemories = promptMemories
-    .filter((entry) => entry.source === 'ceo' || (entry.source === 'retro' && entry.approvedRetro))
+    .filter(
+      (entry) =>
+        entry.source === 'ceo' ||
+        (entry.source === 'retro' && entry.approvedRetro && isLearningPromotionCurrent(store, projectId, entry))
+    )
     .map((entry): ManagementMemorySummary => ({
       id: entry.id,
       kind: entry.source === 'ceo' ? 'ceo_instruction' : 'approved_retro',
