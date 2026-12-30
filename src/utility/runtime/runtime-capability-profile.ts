@@ -37,6 +37,8 @@ import {
   runtimeEngineIdentityChanged
 } from './runtime-protocol-state'
 import { MEMBER_DELIVERY_CONTRACT_VERSION } from '../../shared/execution-contract'
+import { runtimeQuota } from './runtime-quota'
+import type { RuntimeQuotaSnapshot } from '../../shared/aie-host-observation'
 
 export type RuntimeCapabilityVerdict = 'ready' | 'stale' | 'degraded' | 'unavailable'
 
@@ -56,6 +58,8 @@ export interface RuntimeCapabilityProfile {
   memberModes: { oneShot: boolean; nativeSession: boolean; workspace: boolean }
   toolChannel: RuntimeToolChannel
   recent: { lastSuccessAt: string | null; consecutiveFailures: number; lastError: string | null }
+  /** Read-only quota snapshot. Missing evidence stays unknown; never inferred as available. */
+  quota: RuntimeQuotaSnapshot
   verdict: {
     manager: RuntimeCapabilityVerdict
     member: RuntimeCapabilityVerdict
@@ -348,6 +352,7 @@ function readProfile(store: AdeStore, runtimeId: string, observations?: {
     memberModes,
     toolChannel: runtimeToolChannel(runtimeId),
     recent,
+    quota: runtimeQuota(store, runtimeId),
     verdict
   }
 }

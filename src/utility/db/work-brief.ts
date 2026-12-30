@@ -143,6 +143,15 @@ export function buildWorkBriefFacts(
   }
 
   const usage = usageTotals(store, runIds)
+  let launchMismatch: string | null = null
+  if (runIds[0]) {
+    const run = store.getAgentRun(runIds[0])
+    const requested = run?.launchRequested?.model ?? null
+    const effective = run?.launchEffective?.model ?? null
+    if (requested && effective && requested !== effective) {
+      launchMismatch = `启动模型不一致：请求 ${requested}，实际生效 ${effective}`
+    }
+  }
   return {
     startedAt,
     finishedAt,
@@ -154,7 +163,8 @@ export function buildWorkBriefFacts(
     costUsd: usage.costUsd,
     modelCalls: usage.modelCalls,
     toolActions: usage.toolActions,
-    hostNote
+    hostNote: launchMismatch ? [hostNote, launchMismatch].filter(Boolean).join('；') : hostNote,
+    launchMismatch
   }
 }
 

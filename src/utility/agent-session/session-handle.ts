@@ -58,6 +58,8 @@ export interface AgentPromptResult {
   text: string
   /** 驱动能给到时的本回合用量 */
   usage?: AgentTurnUsage | null
+  /** Present only when the engine reported a rateLimit observation. Missing stays unknown. */
+  rateLimit?: import('../../shared/aie-host-observation').RateLimitObservation | null
 }
 
 /**
@@ -97,7 +99,11 @@ export interface AgentSessionHandle {
   /** Driver evidence from the actual resume RPC. Older drivers report only the native ID. */
   readonly resumedNativeSession?: boolean
   /** 常驻驱动在此 spawn 并建立/续接原生会话 */
-  start(): Promise<{ sessionId: string; modelUsed?: string | null }>
+  start(): Promise<{
+    sessionId: string
+    modelUsed?: string | null
+    launch?: import('../../shared/aie-host-observation').LaunchReceipt | null
+  }>
   prompt(text: string, options?: AgentPromptOptions): Promise<AgentPromptResult>
   close(): void
   waitForExit(timeoutMs?: number): Promise<void>
@@ -118,6 +124,8 @@ export interface AgentSessionHandle {
    * 不会假装成功。只表示根回合可取消，不代表能停止已派生的后代。
    */
   readonly supportsTurnCancel?: boolean
+  /** Mid-turn steer. Missing means unsupported; callers must queue next-turn delivery. */
+  steer?(text: string): Promise<{ delivered: boolean; reason?: string }>
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
   /**

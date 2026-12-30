@@ -1,4 +1,10 @@
 import { beginModelScope, modelFailureHint, modelScope, observeModel } from '../runtime/model-readiness'
+import { persistLaunchReceipt } from '../db/agent-runs'
+import { observePassiveRateLimit } from '../runtime/runtime-quota'
+import { maybeApplyApprovedRuntimeFallback } from '../runtime/runtime-fallback'
+import { registerLiveSteerHandle, unregisterLiveSteerHandle } from '../agent-interaction/live-steer'
+import { runtimeSteerSupportedFromInitialize } from '../../shared/aie-host-observation'
+import type { AgentInteractionSessionDriver } from '../agent-interaction/session-driver'
 import { computeModelListCacheContext } from '../runtime/model-list'
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { memberPauseBlockReason } from '../db/member-execution-pause-query'
@@ -2044,14 +2050,32 @@ export class AgentSessionService {
         const scope = modelScope(record)
         try {
           const response = await this.runTurn(record, session, text, options, turn, turnHooks)
+          if (response.rateLimit) {
+            observePassiveRateLimit(this.store, record.runtimeId, response.rateLimit)
+          }
           if (response.stopReason === 'end_turn' && response.text.trim() &&
             (!record.modelOverride || !response.modelUsed || response.modelUsed === record.modelOverride)) {
-            observeModel(this.store, record, null, false, scope)
+            observeModel(this.store, record, null, false, scope, Date.now(), undefined, response.rateLimit)
           }
           return response
         } catch (error) {
           const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
           observeModel(this.store, record, failure.kind, false, scope, Date.now(), modelFailureHint(failure.kind, failure.message, 'turn'))
+          observePassiveRateLimit(this.store, record.runtimeId, null, failure.kind)
+          if (failure.kind === 'quota_exhausted' || failure.kind === 'auth_required') {
+            const runId = turn.runId ?? null
+            const run = runId ? this.store.getAgentRun(runId) : null
+            const task = run ? this.store.getTask(run.taskId) : null
+            maybeApplyApprovedRuntimeFallback({
+              store: this.store,
+              projectId: record.projectId,
+              fromRuntimeId: record.runtimeId,
+              failureKind: failure.kind,
+              costUsd: run?.costUsd,
+              pinnedRuntimeId: task?.execution?.runtimeId ?? null,
+              memberId: record.memberId ?? null
+            })
+          }
           throw error
         }
       })
@@ -2553,7 +2577,8 @@ export class AgentSessionService {
         stopReason: result.stopReason,
         text: result.text,
         usage: usage ?? null,
-        modelUsed: this.models.get(sessionId) ?? null
+        modelUsed: this.models.get(sessionId) ?? null,
+        ...(result.rateLimit ? { rateLimit: result.rateLimit } : {})
       }
     } catch (error) {
       // D-11：停止等待超时（DSH 先 cancel 再 abort、Codex timeout）不得被归一成 cancelled
@@ -2902,6 +2927,7 @@ export class AgentSessionService {
     this.sessionWorkspaces.delete(sessionId)
     this.adeMcp.revokeSession(sessionId)
     this.hostToolsAttachedSessions.delete(sessionId)
+    unregisterLiveSteerHandle(sessionId)
     this.lastBotTurnToolStats.delete(sessionId)
     this.sessionsById.delete(sessionId)
     this.pendingGuide.delete(sessionId)
@@ -3337,6 +3363,29 @@ export class AgentSessionService {
         previousNativeIdForInfo = previousNativeId
         // 驱动启动时报告的模型记下来，作为 send 返回值里 modelUsed 的来源
         this.models.set(current.id, started.modelUsed ?? null)
+        const runLink = this.store.db
+          .prepare('SELECT run_id FROM agent_session_run_links WHERE session_id = ?')
+          .get(current.id) as { run_id?: string } | undefined
+        const linkedRunId = runLink?.run_id ?? null
+        if (linkedRunId) {
+          persistLaunchReceipt(this.store, String(linkedRunId), started.launch ?? null)
+        }
+        const memberBinding = getAgentSessionMemberBinding(this.store, current.id)
+        if (typeof session.steer === 'function') {
+          const driver = session as AgentInteractionSessionDriver
+          registerLiveSteerHandle({
+            sessionId: current.id,
+            memberId: memberBinding?.memberId ?? null,
+            projectId: current.projectId,
+            capabilities: {
+              steer: runtimeSteerSupportedFromInitialize(
+                driver.client?.lastInitialize ?? null,
+                current.runtimeId
+              )
+            },
+            steer: (text) => session.steer!(text)
+          })
+        }
         // 挂载结果以启动之后的真实状态为准（Codex 驱动核实过宿主 MCP 才算 ready）；
         // 挂不上不换通道，这条会话留在常驻驱动上退信封模式（spec §8.4）
         if (this.hostToolsAttachedNow(session, builtHostToolsAttached)) {

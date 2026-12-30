@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { EngineFailureKind } from '../../shared/engine-failure'
 import type { ModelReadiness } from '../../shared/model-readiness'
+import { parseRateLimitObservation, type RateLimitObservation } from '../../shared/aie-host-observation'
 import type { AdeStore } from '../db/store'
 import { currentEngineIdentityForRuntime } from './runtime-engine-identity'
 import { dshCredentialRevision, resolveDshProvisionedCredentials } from './dsh-credentials'
@@ -13,7 +14,14 @@ export interface ModelTarget {
   modelOverride?: string | null
   endpointId?: string | null
 }
-type Sample = { at: number; until: number; kind: EngineFailureKind | null; delivery: boolean; failureHint?: ModelReadiness['failureHint'] }
+type Sample = {
+  at: number
+  until: number
+  kind: EngineFailureKind | null
+  delivery: boolean
+  failureHint?: ModelReadiness['failureHint']
+  rateLimit?: RateLimitObservation | null
+}
 // Deliberately ephemeral: a restart cannot inherit evidence from a previous login.
 const observations = new WeakMap<AdeStore, Map<string, Sample>>()
 const unknown: ModelReadiness = { status: 'unknown', evidence: null, checkedAt: null, expiresAt: null, failureKind: null }
@@ -47,27 +55,41 @@ export async function beginModelScope(target: ModelTarget): Promise<string> {
 
 export function observeModel(store: AdeStore, target: ModelTarget, kind: EngineFailureKind | null,
   delivery = false, startedScope = modelScope(target), now = Date.now(),
-  failureHint?: ModelReadiness['failureHint']): void {
+  failureHint?: ModelReadiness['failureHint'],
+  rateLimit?: unknown): void {
   if (startedScope !== modelScope(target) || kind === 'cancelled') return
   const samples = observations.get(store) ?? new Map<string, Sample>()
   observations.set(store, samples)
   const key = startedScope
   samples.delete(key)
   if (samples.size >= 256) samples.delete(samples.keys().next().value!)
-  samples.set(key, { at: now, until: now + (kind ? 60_000 : 600_000), kind, delivery, failureHint })
+  const parsedLimit = parseRateLimitObservation(rateLimit)
+  samples.set(key, {
+    at: now,
+    until: now + (kind ? 60_000 : 600_000),
+    kind,
+    delivery,
+    failureHint,
+    rateLimit: parsedLimit
+  })
 }
 
 export function modelReadiness(store: AdeStore, target: ModelTarget, now = Date.now()): ModelReadiness {
   const item = observations.get(store)?.get(modelScope(target))
   if (!item || item.until <= now || item.at > now) return unknown
   const blocked = item.kind && ['auth_required', 'model_unavailable', 'quota_exhausted'].includes(item.kind)
+  const temporaryRateLimit = Boolean(
+    item.rateLimit && (item.rateLimit.retryAfterSec != null || item.rateLimit.resetsAt)
+  ) || item.kind === 'rate_limited'
   return {
-    status: blocked ? 'unavailable' : item.kind ? 'unknown' : 'available',
+    status: blocked ? 'unavailable' : temporaryRateLimit ? 'unknown' : item.kind ? 'unknown' : 'available',
     evidence: item.kind ? 'failure' : item.delivery ? 'delivery' : 'turn',
     checkedAt: new Date(item.at).toISOString(),
     expiresAt: new Date(item.until).toISOString(),
     failureKind: item.kind,
-    ...(item.failureHint ? { failureHint: item.failureHint } : {})
+    ...(item.failureHint ? { failureHint: item.failureHint } : {}),
+    rateLimit: item.rateLimit ?? null,
+    availabilityKind: blocked ? 'hard_unavailable' : temporaryRateLimit ? 'temporary_rate_limit' : null
   }
 }
 

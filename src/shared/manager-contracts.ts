@@ -139,6 +139,8 @@ export type ManagerAction =
   | { kind: 'continue_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'reassign_task'; payload: ReassignTaskPayload }
   | { kind: 'cancel_task'; payload: CancelTaskPayload }
+  | { kind: 'answer_member_question'; payload: { questionId: string; answer: string } }
+  | { kind: 'send_member_note'; payload: { memberId: string; text: string; deliver: 'steer' | 'next_turn'; turnId?: string } }
 
 export interface ProposeWorkOrderPayload {
   content?: Record<string, unknown>
@@ -445,7 +447,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'get_team',
   'get_task_discussion',
   'get_runtime_capabilities',
-  'read_management_skill'
+  'read_management_skill',
+  'get_member_progress'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
@@ -568,7 +571,9 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   start_member_work: 'pre_authorized',
   continue_member_work: 'pre_authorized',
   reassign_task: 'pre_authorized',
-  cancel_task: 'pre_authorized'
+  cancel_task: 'pre_authorized',
+  answer_member_question: 'auto',
+  send_member_note: 'auto'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================
@@ -736,6 +741,8 @@ export type ManagerEventType =
   | 'decision_resolved'
   /** V1.5 蜂群调度 §4.4：上游被取消，下游留在待办等着管家改依赖、补任务或明确取消（ref 是下游任务） */
   | 'task_blocked'
+  | 'member_question'
+  | 'waiting_external_due'
 
 export interface ManagerEvent {
   eventId: string

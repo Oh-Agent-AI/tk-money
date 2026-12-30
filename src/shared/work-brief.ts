@@ -9,7 +9,7 @@
  * 类型放 shared 是因为任务卡与看板的渲染层要读；简报没有修改或删除的入口，是事实记录。
  */
 
-export type WorkBriefOutcome = 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
+export type WorkBriefOutcome = 'succeeded' | 'failed' | 'cancelled' | 'uncertain' | 'waiting_external'
 
 export type WorkBriefIssueType =
   | 'blocked'
@@ -48,6 +48,7 @@ export interface WorkBriefFacts {
   toolActions: number | null
   /** 宿主对这一轮的说明，例如「成员被停用，未收尾」 */
   hostNote: string | null
+  launchMismatch?: string | null
 }
 
 /** 自述段：成员填，宿主清洗 */
@@ -114,7 +115,8 @@ export const WORK_BRIEF_OUTCOME_LABELS: Record<WorkBriefOutcome, string> = {
   succeeded: '完成',
   failed: '失败',
   cancelled: '已取消',
-  uncertain: '结果不确定'
+  uncertain: '结果不确定',
+  waiting_external: '等待外部条件'
 }
 
 /**

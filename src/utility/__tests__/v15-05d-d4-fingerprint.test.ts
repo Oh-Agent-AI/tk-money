@@ -163,7 +163,7 @@ describe('G15 · Team 工具名单进入会话适配器指纹', () => {
     try {
       const fp = fx.service.sessionAdapterFingerprint('cli_agy')!
       const teamNames = TEAM_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
-      expect(teamNames).toHaveLength(5)
+      expect(teamNames).toHaveLength(7)
       const withTeam = sessionAdapterConfigDigest({
         backend: 'agent-interaction-ts',
         mcpToolNames: [

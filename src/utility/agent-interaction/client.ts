@@ -138,6 +138,7 @@ export interface AgentInteractionClientOptions {
 }
 
 export class AgentInteractionClient {
+  lastInitialize: AgentInteractionInitializeResult | null = null
   private readonly pending = new Map<string, PendingEntry>()
   private readonly maxFrameBytes: number
   private readonly defaultTimeoutMs: number
@@ -447,12 +448,14 @@ export class AgentInteractionClient {
     this.terminate(new AgentInteractionTransportError('CLIENT_CLOSED', 'client closed by host', false), false)
   }
 
-  initialize(clientName = 'tk-money-host', timeoutMs = 15_000): Promise<AgentInteractionInitializeResult> {
-    return this.request('initialize', {
+  async initialize(clientName = 'tk-money-host', timeoutMs = 15_000): Promise<AgentInteractionInitializeResult> {
+    const result = await this.request('initialize', {
       protocolVersion: AGENT_INTERACTION_PROTOCOL_VERSION,
       clientName,
       deadlineMs: timeoutMs
     }, { timeoutMs, schema: initializeResultSchema })
+    this.lastInitialize = result
+    return result
   }
 
   openSession(params: {
@@ -547,6 +550,21 @@ export class AgentInteractionClient {
 
   runtimeCapabilities(runtimeId?: string): Promise<unknown> {
     return this.request('runtime/capabilities', runtimeId ? { runtimeId } : {})
+  }
+
+  steerSession(params: {
+    sessionId: string
+    generation: string
+    text: string
+    turnId?: string | null
+    attemptId?: string
+    deadlineMs?: number
+  }, timeoutMs = 15_000): Promise<unknown> {
+    return this.request('session/steer', params, { timeoutMs })
+  }
+
+  readRuntimeQuota(params: { runtimeId: string; cwd?: string }, timeoutMs = 5_000): Promise<unknown> {
+    return this.request('runtime/quota', params, { timeoutMs })
   }
 
   shutdown(timeoutMs = 5_000): Promise<{ ok: boolean }> {
