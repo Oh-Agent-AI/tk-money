@@ -11,17 +11,22 @@ import type {
   ScheduleDefinition,
   ScheduleMissedPolicy,
   ScheduleOccurrenceRecord,
+  ScheduleOccurrenceSkipStatus,
+  SchedulePrecheck,
   ScheduleReceipt,
   ScheduleTrigger,
+  ScheduleWriteActor,
   SchedulerCheckRecord,
   SchedulerCheckSource,
   SchedulerCheckStatus,
   SchedulerExternalReceiptRecord
 } from '../../shared/scheduler-contracts'
 import {
+  DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS,
   DEFAULT_SCHEDULE_REQUIRED_SCOPES,
   SCHEDULE_EXECUTORS,
   SCHEDULE_MISSED_POLICIES,
+  SCHEDULE_PRECHECK_WRITE_ACTORS,
   SCHEDULER_ALLOWED_SCOPES
 } from '../../shared/scheduler-contracts'
 import { previewNextRun, validateScheduleTrigger, isValidTimezone } from '../scheduler/preview-next-run'
@@ -93,6 +98,27 @@ function parseReceipt(raw: unknown): ScheduleReceipt | null {
   }
 }
 
+function parsePrecheck(row: SqlRow): SchedulePrecheck | null {
+  const command = row.precheck_command == null ? '' : String(row.precheck_command).trim()
+  if (!command) return null
+  const timeoutRaw = row.precheck_timeout_ms
+  const timeoutMs =
+    timeoutRaw == null || timeoutRaw === ''
+      ? DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS
+      : Number(timeoutRaw)
+  return {
+    command,
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS
+  }
+}
+
+function parseGraceMinutes(raw: unknown): number | null {
+  if (raw == null || raw === '') return null
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0) return null
+  return Math.floor(value)
+}
+
 function rowToSchedule(row: SqlRow): ScheduleDefinition {
   return {
     id: String(row.id),
@@ -108,6 +134,8 @@ function rowToSchedule(row: SqlRow): ScheduleDefinition {
     costLimitUsd: Number(row.cost_limit_usd ?? 0),
     enabled: Number(row.enabled) === 1,
     missedPolicy: String(row.missed_policy) as ScheduleMissedPolicy,
+    precheck: parsePrecheck(row),
+    missedRunGraceMinutes: parseGraceMinutes(row.missed_run_grace_minutes),
     nextRunAt: row.next_run_at == null ? null : String(row.next_run_at),
     lastScheduledSlot: row.last_scheduled_slot == null ? null : String(row.last_scheduled_slot),
     lastReceipt: parseReceipt(row.last_receipt_json),
@@ -146,6 +174,43 @@ function assertCostLimit(value: number): number {
   return value
 }
 
+export function canWriteSchedulePrecheck(actor: ScheduleWriteActor | undefined): boolean {
+  return actor !== undefined && (SCHEDULE_PRECHECK_WRITE_ACTORS as readonly string[]).includes(actor)
+}
+
+function assertPrecheckWrite(actor: ScheduleWriteActor | undefined, changing: boolean): void {
+  if (!changing) return
+  if (!canWriteSchedulePrecheck(actor)) {
+    throw new Error('precheck.command 仅允许 CEO 或受审项目配置写入/修改，禁止普通成员回合或非受控输入改写')
+  }
+}
+
+function normalizePrecheck(precheck: SchedulePrecheck | null | undefined): SchedulePrecheck | null {
+  if (precheck == null) return null
+  const command = String(precheck.command ?? '').trim()
+  if (!command) throw new Error('调度 precheck.command 不能为空')
+  if (command.length > 2000) throw new Error('调度 precheck.command 过长')
+  const timeoutMs = precheck.timeoutMs ?? DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10 * 60_000) {
+    throw new Error('调度 precheck.timeoutMs 必须是 1 到 600000 的整数毫秒')
+  }
+  return { command, timeoutMs }
+}
+
+function normalizeGraceMinutes(value: number | null | undefined): number | null {
+  if (value == null) return null
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error('调度 missedRunGraceMinutes 必须是非负整数或 null')
+  }
+  return value
+}
+
+function precheckEquals(a: SchedulePrecheck | null, b: SchedulePrecheck | null): boolean {
+  if (a === null && b === null) return true
+  if (a === null || b === null) return false
+  return a.command === b.command && (a.timeoutMs ?? DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS) === (b.timeoutMs ?? DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS)
+}
+
 export interface CreateScheduleInput {
   projectId: string
   orderId?: string | null
@@ -159,6 +224,10 @@ export interface CreateScheduleInput {
   missedPolicy?: ScheduleMissedPolicy
   enabled?: boolean
   dependsOnScheduleIds?: string[]
+  precheck?: SchedulePrecheck | null
+  missedRunGraceMinutes?: number | null
+  /** 写入来源。设置或修改 precheck 时必须是 ceo 或 reviewed_project_config。 */
+  actor?: ScheduleWriteActor
   /** 保存时刻（决定 nextRunAt）；缺省 nowIso()。 */
   now?: string
 }
@@ -214,6 +283,11 @@ export function createSchedule(store: AdeStore, input: CreateScheduleInput): Sch
     if (!dependency) throw new Error('依赖的调度不存在: ' + dependencyId)
     if (dependency.projectId !== input.projectId) throw new Error('依赖的调度不属于同一项目')
   }
+  const precheck = normalizePrecheck(input.precheck ?? null)
+  assertPrecheckWrite(input.actor, precheck !== null)
+  const missedRunGraceMinutes = normalizeGraceMinutes(
+    input.missedRunGraceMinutes === undefined ? null : input.missedRunGraceMinutes
+  )
   const now = input.now ?? nowIso()
   const nowMs = Date.parse(now)
   if (!Number.isFinite(nowMs)) throw new Error('无效的 now')
@@ -226,8 +300,9 @@ export function createSchedule(store: AdeStore, input: CreateScheduleInput): Sch
          id, project_id, order_id, name, purpose, trigger_json, timezone, rule_version,
          executor, required_scopes_json, cost_limit_usd, enabled, missed_policy, next_run_at,
          last_scheduled_slot, last_receipt_json, depends_on_schedule_ids_json,
+         precheck_command, precheck_timeout_ms, missed_run_grace_minutes,
          created_at, updated_at, disabled_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -244,6 +319,9 @@ export function createSchedule(store: AdeStore, input: CreateScheduleInput): Sch
       missedPolicy,
       next ? next.at : null,
       JSON.stringify(dependsOnScheduleIds),
+      precheck?.command ?? null,
+      precheck?.timeoutMs ?? null,
+      missedRunGraceMinutes,
       now,
       now,
       input.enabled === false ? now : null
@@ -263,6 +341,8 @@ export interface UpdateScheduleInput {
   enabled?: boolean
   dependsOnScheduleIds?: string[]
   orderId?: string | null
+  precheck?: SchedulePrecheck | null
+  missedRunGraceMinutes?: number | null
 }
 
 /**
@@ -273,7 +353,7 @@ export function updateSchedule(
   store: AdeStore,
   scheduleId: string,
   patch: UpdateScheduleInput,
-  options: { now?: string } = {}
+  options: { now?: string; actor?: ScheduleWriteActor } = {}
 ): ScheduleDefinition {
   const current = getSchedule(store, scheduleId)
   if (!current) throw new Error('调度不存在: ' + scheduleId)
@@ -291,6 +371,12 @@ export function updateSchedule(
   const nextDepends = patch.dependsOnScheduleIds !== undefined ? [...new Set(patch.dependsOnScheduleIds)] : current.dependsOnScheduleIds
   const nextOrderId = patch.orderId !== undefined ? patch.orderId : current.orderId
   const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : current.enabled
+  const nextPrecheck = patch.precheck !== undefined ? normalizePrecheck(patch.precheck) : current.precheck
+  const nextGrace =
+    patch.missedRunGraceMinutes !== undefined
+      ? normalizeGraceMinutes(patch.missedRunGraceMinutes)
+      : current.missedRunGraceMinutes
+  assertPrecheckWrite(options.actor, patch.precheck !== undefined && !precheckEquals(nextPrecheck, current.precheck))
   if (!nextName) throw new Error('调度需要 name')
   if (!nextPurpose) throw new Error('调度需要检查目的 purpose')
   const triggerError = validateScheduleTrigger(nextTrigger)
@@ -318,7 +404,9 @@ export function updateSchedule(
     nextMissedPolicy !== current.missedPolicy ||
     JSON.stringify([...nextDepends].sort()) !== JSON.stringify([...current.dependsOnScheduleIds].sort()) ||
     nextOrderId !== current.orderId ||
-    nextPurpose !== current.purpose
+    nextPurpose !== current.purpose ||
+    !precheckEquals(nextPrecheck, current.precheck) ||
+    nextGrace !== current.missedRunGraceMinutes
   const timingChanged =
     JSON.stringify(nextTrigger) !== JSON.stringify(current.trigger) ||
     nextTimezone !== current.timezone ||
@@ -335,7 +423,8 @@ export function updateSchedule(
          name = ?, purpose = ?, trigger_json = ?, timezone = ?, rule_version = ?,
          executor = ?, required_scopes_json = ?, cost_limit_usd = ?, enabled = ?,
          missed_policy = ?, next_run_at = ?, depends_on_schedule_ids_json = ?,
-         order_id = ?, updated_at = ?, disabled_at = ?
+         order_id = ?, precheck_command = ?, precheck_timeout_ms = ?, missed_run_grace_minutes = ?,
+         updated_at = ?, disabled_at = ?
        WHERE id = ?`
     )
     .run(
@@ -352,6 +441,9 @@ export function updateSchedule(
       nextRunAt,
       JSON.stringify(nextDepends),
       nextOrderId,
+      nextPrecheck?.command ?? null,
+      nextPrecheck?.timeoutMs ?? null,
+      nextGrace,
       now,
       nextEnabled ? null : current.disabledAt ?? now,
       scheduleId
@@ -583,13 +675,22 @@ function rowToOccurrence(row: SqlRow): ScheduleOccurrenceRecord {
     scheduledFor: String(row.scheduled_for),
     checkKey: String(row.check_key),
     missed: Number(row.missed) === 1,
+    skipStatus: (row.skip_status == null ? 'materialized' : String(row.skip_status)) as ScheduleOccurrenceSkipStatus,
     createdAt: String(row.created_at)
   }
 }
 
 export function insertSchedulerOccurrence(
   store: AdeStore,
-  input: { scheduleId: string; slotKey: string; scheduledFor: string; checkKey: string; missed: boolean; createdAt?: string }
+  input: {
+    scheduleId: string
+    slotKey: string
+    scheduledFor: string
+    checkKey: string
+    missed: boolean
+    skipStatus?: ScheduleOccurrenceSkipStatus
+    createdAt?: string
+  }
 ): ScheduleOccurrenceRecord {
   const existing = store.db
     .prepare('SELECT * FROM scheduler_occurrences WHERE schedule_id = ? AND slot_key = ?')
@@ -598,8 +699,8 @@ export function insertSchedulerOccurrence(
   const id = newId('schocc')
   store.db
     .prepare(
-      `INSERT INTO scheduler_occurrences (id, schedule_id, slot_key, scheduled_for, check_key, missed, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO scheduler_occurrences (id, schedule_id, slot_key, scheduled_for, check_key, missed, skip_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -608,6 +709,7 @@ export function insertSchedulerOccurrence(
       input.scheduledFor,
       input.checkKey,
       input.missed ? 1 : 0,
+      input.skipStatus ?? 'materialized',
       input.createdAt ?? nowIso()
     )
   return rowToOccurrence(
@@ -835,6 +937,73 @@ export function markSchedulerCheckConsumed(store: AdeStore, checkKey: string, at
     )
     .run(at, at, checkKey).changes
   return Number(changes) === 1
+}
+
+export function markSchedulerCheckSkipped(
+  store: AdeStore,
+  claim: SchedulerCheckClaim,
+  status: 'skipped_precheck' | 'skipped_missed_grace',
+  code: string,
+  reason: string,
+  at: string = nowIso()
+): boolean {
+  const changes = store.db
+    .prepare(
+      `UPDATE scheduler_checks SET status = ?, last_gate_code = ?, last_gate_reason = ?,
+              lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+        WHERE check_key = ? AND lease_version = ? AND lease_owner = ? AND status = 'candidate'`
+    )
+    .run(status, code, reason, at, claim.checkKey, claim.leaseVersion, claim.owner).changes
+  if (Number(changes) === 1) {
+    store.db
+      .prepare(`UPDATE scheduler_occurrences SET skip_status = ? WHERE check_key = ?`)
+      .run(status, claim.checkKey)
+  }
+  return Number(changes) === 1
+}
+
+export function insertTerminalSchedulerCheck(
+  store: AdeStore,
+  input: RequestSchedulerCheckInput & {
+    status: 'skipped_missed_grace'
+    code: string
+    reason: string
+  }
+): SchedulerCheckRecord {
+  const existing = getSchedulerCheck(store, schedulerCheckKey(input))
+  if (existing) return existing
+  const at = input.at ?? nowIso()
+  const requiredScopes = assertScopes(input.requiredScopes ?? [...DEFAULT_SCHEDULE_REQUIRED_SCOPES])
+  const checkKey = schedulerCheckKey(input)
+  store.db
+    .prepare(
+      `INSERT INTO scheduler_checks (
+         check_key, project_id, order_id, order_version, purpose, window_start, window_end,
+         rule_version, schedule_id, required_scopes_json, status, missed_count, sources_json,
+         queued_event_id, last_gate_code, last_gate_reason, lease_owner, lease_version,
+         lease_expires_at, created_at, updated_at, consumed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, NULL, ?, ?, NULL)`
+    )
+    .run(
+      checkKey,
+      input.projectId,
+      input.orderId,
+      input.orderVersion,
+      input.purpose,
+      input.windowStart,
+      input.windowEnd,
+      input.ruleVersion,
+      input.scheduleId ?? null,
+      JSON.stringify(requiredScopes),
+      input.status,
+      input.missedCount ?? 0,
+      JSON.stringify(input.sources),
+      input.code,
+      input.reason,
+      at,
+      at
+    )
+  return getSchedulerCheck(store, checkKey)!
 }
 
 export function markSchedulerCheckBlockedByKey(

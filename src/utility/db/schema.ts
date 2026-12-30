@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 63
+export const SCHEMA_VERSION = 64
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3204,6 +3204,19 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateProjectExecutionUnificationV63(db)
     }
+  },
+  {
+    version: 64,
+    name: 'scheduler_precheck_grace_v64',
+    disableForeignKeys: true,
+    foreignKeyCheckTables: [
+      'scheduler_schedules',
+      'scheduler_checks',
+      'scheduler_occurrences'
+    ],
+    up: (db) => {
+      migrateSchedulerPrecheckGraceV64(db)
+    }
   }
 ]
 
@@ -3524,6 +3537,73 @@ function migrateProjectExecutionUnificationV63(db: DatabaseSync): void {
         sha256
       )
       WHERE json_extract(metadata_json, '$.source') = 'team_message_draft';
+  `)
+}
+
+/** v64：调度前置检查、错过宽限，以及 skipped_precheck / skipped_missed_grace 状态。幂等。 */
+function migrateSchedulerPrecheckGraceV64(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'scheduler_schedules', 'precheck_command', 'TEXT')
+  addColumnIfMissing(db, 'scheduler_schedules', 'precheck_timeout_ms', 'INTEGER')
+  addColumnIfMissing(db, 'scheduler_schedules', 'missed_run_grace_minutes', 'INTEGER')
+  addColumnIfMissing(
+    db,
+    'scheduler_occurrences',
+    'skip_status',
+    "TEXT NOT NULL DEFAULT 'materialized' CHECK (skip_status IN ('materialized', 'skipped_missed_grace', 'skipped_precheck'))"
+  )
+
+  const checkSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_checks'")
+    .get() as { sql?: string } | undefined
+  const alreadyExpanded = typeof checkSql?.sql === 'string' && checkSql.sql.includes('skipped_precheck')
+  if (alreadyExpanded) return
+
+  db.exec(`
+    CREATE TABLE scheduler_checks_v64 (
+      check_key TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      order_id TEXT REFERENCES work_orders(id) ON DELETE SET NULL,
+      order_version INTEGER NOT NULL DEFAULT 0 CHECK (order_version >= 0),
+      purpose TEXT NOT NULL,
+      window_start TEXT NOT NULL,
+      window_end TEXT NOT NULL,
+      rule_version INTEGER NOT NULL DEFAULT 0 CHECK (rule_version >= 0),
+      schedule_id TEXT REFERENCES scheduler_schedules(id) ON DELETE SET NULL,
+      required_scopes_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'candidate'
+        CHECK (status IN ('candidate', 'queued', 'consumed', 'blocked', 'cancelled', 'skipped_precheck', 'skipped_missed_grace')),
+      missed_count INTEGER NOT NULL DEFAULT 0 CHECK (missed_count >= 0),
+      sources_json TEXT NOT NULL DEFAULT '[]',
+      queued_event_id TEXT,
+      last_gate_code TEXT,
+      last_gate_reason TEXT,
+      lease_owner TEXT,
+      lease_version INTEGER NOT NULL DEFAULT 0 CHECK (lease_version >= 0),
+      lease_expires_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      consumed_at TEXT
+    );
+    INSERT INTO scheduler_checks_v64 (
+      check_key, project_id, order_id, order_version, purpose, window_start, window_end,
+      rule_version, schedule_id, required_scopes_json, status, missed_count, sources_json,
+      queued_event_id, last_gate_code, last_gate_reason, lease_owner, lease_version,
+      lease_expires_at, created_at, updated_at, consumed_at
+    )
+    SELECT
+      check_key, project_id, order_id, order_version, purpose, window_start, window_end,
+      rule_version, schedule_id, required_scopes_json, status, missed_count, sources_json,
+      queued_event_id, last_gate_code, last_gate_reason, lease_owner, lease_version,
+      lease_expires_at, created_at, updated_at, consumed_at
+    FROM scheduler_checks;
+    DROP TABLE scheduler_checks;
+    ALTER TABLE scheduler_checks_v64 RENAME TO scheduler_checks;
+    CREATE INDEX IF NOT EXISTS idx_scheduler_checks_project
+      ON scheduler_checks(project_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_scheduler_checks_event
+      ON scheduler_checks(queued_event_id);
+    CREATE INDEX IF NOT EXISTS idx_scheduler_checks_lease
+      ON scheduler_checks(status, lease_expires_at);
   `)
 }
 
@@ -3967,7 +4047,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 60, suffix: 'context-search-index-v60' },
       { exists: hasSchema, version: 61, suffix: 'manager-obligations-v61' },
       { exists: hasSchema, version: 62, suffix: 'agent-interaction-receipts-v62' },
-      { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' }
+      { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' },
+      { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

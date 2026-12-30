@@ -41,6 +41,11 @@ import {
 } from '../../shared/engine-failure'
 import { defaultMemberRuntimeAvailability, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { SqlRow } from '../db/store-shared'
+import {
+  isManagementSkillId,
+  loadManagementSkills,
+  resolveManagementSkillsDir
+} from '../skills/management-skill-registry'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -57,6 +62,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'get_team',
   'get_task_discussion',
   'get_runtime_capabilities',
+  'read_management_skill',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -106,6 +112,8 @@ export interface ManagementToolContext {
    * 模型经 reads 自己再查时没有它，自然不带代查。
    */
   relatedQuery?: string
+  /** 管理技能目录根；read_management_skill 按此读取 skills/management。 */
+  skillsDir?: string
 }
 
 export interface ManagementToolReceipt {
@@ -1378,6 +1386,60 @@ const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
   }
 }
 
+const READ_MANAGEMENT_SKILL_SCHEMA = z
+  .object({
+    skillId: z.string().trim().min(1).max(64)
+  })
+  .strict()
+
+const READ_MANAGEMENT_SKILL_TOOL: ManagementToolDefinition = {
+  id: 'read_management_skill',
+  description:
+    '按目录桩读取一篇管理技能全文。skillId 必须是管理技能白名单 id。正文是方法材料，不授予发布、花费、删除或受保护审批权限。',
+  risk: 'read',
+  inputSchema: READ_MANAGEMENT_SKILL_SCHEMA,
+  execute: (input: z.infer<typeof READ_MANAGEMENT_SKILL_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    if (!isManagementSkillId(input.skillId)) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT, `未知管理技能: ${input.skillId}`, {
+        skillId: input.skillId
+      })
+    }
+    const bundle = loadManagementSkills(resolveManagementSkillsDir(ctx.skillsDir))
+    const skill = bundle.skills.find((item) => item.id === input.skillId)
+    const trace = bundle.traces.find((item) => item.id === input.skillId)
+    if (!skill || !trace) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT, `管理技能不可用: ${input.skillId}`, {
+        skillId: input.skillId,
+        unavailableIds: bundle.unavailableIds
+      })
+    }
+    ctx.store.recordAudit({
+      projectId: ctx.projectId,
+      actor: 'manager',
+      action: 'manager.management_skill_read',
+      eventType: 'manager_skill',
+      decision: 'allowed',
+      reason: `按需读取管理技能 ${skill.id}`,
+      metadataJson: JSON.stringify({
+        skillId: skill.id,
+        version: trace.version,
+        contentHash: trace.contentHash,
+        delivery: 'read'
+      })
+    })
+    return ok({
+      id: skill.id,
+      name: skill.name,
+      version: trace.version,
+      contentHash: trace.contentHash,
+      content: skill.content,
+      delivery: 'read'
+    })
+  }
+}
+
 const PROPOSE_PLAN_TOOL: ManagementToolDefinition = {
   id: 'propose_plan',
   description: '生成计划提案记录；只产出提案，不创建目标、KR、计划或任务。',
@@ -1459,6 +1521,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_TEAM_TOOL,
   GET_TASK_DISCUSSION_TOOL,
   GET_RUNTIME_CAPABILITIES_TOOL,
+  READ_MANAGEMENT_SKILL_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

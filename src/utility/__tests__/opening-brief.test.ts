@@ -721,7 +721,7 @@ describe('开场简报与相关记录的受众（§6.5/§6.7 → L8）', () => {
     expect(teamRelated).toContain('【相关记录（检索所得，不是全部）】')
     expect(teamRelated).toContain('RELATED-TEAM-MARKER')
     // 每条带种类、时间、记录 id
-    expect(teamRelated).toMatch(/- 群消息 [a-z0-9_]+（2026-12-2/)
+    expect(teamRelated).toMatch(/- 群消息 [a-z0-9_]+（\d{4}-\d{2}-\d{2}T/)
 
     // 相关记录的受众闸（M31 针这里）：team 回合查不到 private 消息，private 回合查得到
     const teamPrivateHit = collectRelatedContext(store, {

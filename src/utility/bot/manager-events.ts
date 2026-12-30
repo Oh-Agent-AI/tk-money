@@ -538,6 +538,16 @@ export function renderManagerEventBatch(
         ...(payload !== null ? { payload } : {})
       })}`
     )
+    if (event.type === 'scheduled_check' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>
+      const scheduledFor = typeof record.scheduledFor === 'string' ? record.scheduledFor : null
+      const timezone = typeof record.timezone === 'string' ? record.timezone : null
+      if (scheduledFor || timezone) {
+        lines.push(
+          `   ↳ 原排期：scheduledFor=${scheduledFor ?? 'unknown'}，timezone=${timezone ?? 'unknown'}。失败重跑沿用该原始排期时间与时区，不要改写成当前时刻。`
+        )
+      }
+    }
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       const failure = (payload as Record<string, unknown>).failure
       if (failure && typeof failure === 'object' && !Array.isArray(failure)) {

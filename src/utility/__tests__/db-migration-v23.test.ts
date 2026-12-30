@@ -171,7 +171,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 60, name: 'context_search_index_v60' },
         { version: 61, name: 'manager_autonomous_operations_v61' },
         { version: 62, name: 'agent_interaction_receipts_v62' },
-        { version: 63, name: 'project_execution_unification_v63' }
+        { version: 63, name: 'project_execution_unification_v63' },
+        { version: 64, name: 'scheduler_precheck_grace_v64' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

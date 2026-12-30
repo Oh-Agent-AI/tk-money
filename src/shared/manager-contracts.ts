@@ -444,7 +444,8 @@ export const MANAGER_READ_TOOL_IDS = [
   // V1.5 管家团队名册：按需查询团队名册与成员在办任务（只进信封，不进 MCP 工具面）
   'get_team',
   'get_task_discussion',
-  'get_runtime_capabilities'
+  'get_runtime_capabilities',
+  'read_management_skill'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]

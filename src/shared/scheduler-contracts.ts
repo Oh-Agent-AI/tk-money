@@ -39,6 +39,21 @@ export type ScheduleTrigger = ScheduleOnceTrigger | ScheduleDailyTrigger | Sched
 export const SCHEDULE_MISSED_POLICIES = ['coalesce', 'run_each'] as const
 export type ScheduleMissedPolicy = (typeof SCHEDULE_MISSED_POLICIES)[number]
 
+/** 调度前置检查：exit 0 放行；非 0 或超时记 skipped_precheck，不唤醒 Manager。 */
+export interface SchedulePrecheck {
+  command: string
+  /** 超时毫秒；缺省 60_000。 */
+  timeoutMs?: number
+}
+
+export const DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_MS = 60_000
+
+/** 能写入或改写 precheck.command 的来源。普通成员回合与非受控输入一律拒绝。 */
+export const SCHEDULE_PRECHECK_WRITE_ACTORS = ['ceo', 'reviewed_project_config'] as const
+export type SchedulePrecheckWriteActor = (typeof SCHEDULE_PRECHECK_WRITE_ACTORS)[number]
+
+export type ScheduleWriteActor = SchedulePrecheckWriteActor | 'member' | 'untrusted' | 'system'
+
 /** 本切片只有 Manager 一种执行人。 */
 export const SCHEDULE_EXECUTORS = ['manager'] as const
 export type ScheduleExecutor = (typeof SCHEDULE_EXECUTORS)[number]
@@ -55,7 +70,7 @@ export const DEFAULT_SCHEDULE_REQUIRED_SCOPES: readonly string[] = ['manager.eve
 /** 最近一次回执：只描述最近一次造成的状态变化，不代替逐笔外部回执。 */
 export interface ScheduleReceipt {
   at: string
-  status: 'enqueued' | 'consumed' | 'blocked' | 'waiting' | 'cancelled'
+  status: 'enqueued' | 'consumed' | 'blocked' | 'waiting' | 'cancelled' | 'skipped_precheck' | 'skipped_missed_grace'
   checkKey: string | null
   eventId: string | null
   code: string | null
@@ -84,6 +99,13 @@ export interface ScheduleDefinition {
   costLimitUsd: number
   enabled: boolean
   missedPolicy: ScheduleMissedPolicy
+  /** 可选前置检查命令；null 表示不检查。 */
+  precheck: SchedulePrecheck | null
+  /**
+   * 错过槽位的宽限分钟数。null 保持现有补跑行为；超出宽限的未跑槽位截断为
+   * skipped_missed_grace，不再唤醒 Manager。
+   */
+  missedRunGraceMinutes: number | null
   /** 下一次 UTC 时刻（ISO）；一次性规则用完后为 null。 */
   nextRunAt: string | null
   /** 最近一次被物化（materialize）的本地计划槽位键 YYYY-MM-DDTHH:mm。 */
@@ -110,7 +132,24 @@ export interface ScheduleOccurrence {
 
 // ==================== 候选检查（检查去重） ====================
 
-export type SchedulerCheckStatus = 'candidate' | 'queued' | 'consumed' | 'blocked' | 'cancelled'
+export type SchedulerCheckStatus =
+  | 'candidate'
+  | 'queued'
+  | 'consumed'
+  | 'blocked'
+  | 'cancelled'
+  | 'skipped_precheck'
+  | 'skipped_missed_grace'
+
+export const SCHEDULER_CHECK_STATUSES = [
+  'candidate',
+  'queued',
+  'consumed',
+  'blocked',
+  'cancelled',
+  'skipped_precheck',
+  'skipped_missed_grace'
+] as const
 
 export type LifecycleHookKind =
   | 'verification'
@@ -139,6 +178,12 @@ export interface SchedulerCheckSource {
   slotKey?: string
   /** 是否属于离线错过后被合并的槽位。 */
   missed?: boolean
+  /** 手动立即运行：跳过 precheck。 */
+  manual?: boolean
+  /** 计划槽位的 UTC 时刻，失败重跑时沿用。 */
+  scheduledFor?: string
+  /** 调度时区，失败重跑时沿用。 */
+  timezone?: string
   /** schedule 的规则版本（来源时的快照）。 */
   ruleVersion?: number
   /** lifecycle_hook 的 hookKind。 */
@@ -174,6 +219,8 @@ export interface SchedulerCheckRecord {
   consumedAt: string | null
 }
 
+export type ScheduleOccurrenceSkipStatus = 'materialized' | 'skipped_missed_grace' | 'skipped_precheck'
+
 export interface ScheduleOccurrenceRecord {
   id: string
   scheduleId: string
@@ -181,6 +228,7 @@ export interface ScheduleOccurrenceRecord {
   scheduledFor: string
   checkKey: string
   missed: boolean
+  skipStatus: ScheduleOccurrenceSkipStatus
   createdAt: string
 }
 
