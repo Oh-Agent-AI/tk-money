@@ -89,6 +89,8 @@ export interface KitAgentStep extends KitStepBase {
   readonly requires: readonly string[]
   /** 指定或偏好执行本步骤的 Runtime；省略时按 requires 自动选择。 */
   readonly runtime?: KitAgentRuntime
+  /** Independent reviewer, requiring the project compliance binding; no fallback. */
+  readonly reviewerRole?: 'compliance'
   /** 对应 TaskExecution.skillIds。 */
   readonly skills?: readonly string[]
   /** 本步骤的费用上限，正数；单位由宿主决定，经 ADE 执行入口原样携带。 */
@@ -222,7 +224,7 @@ const KIT_KEYS = ['id', 'version', 'description', 'inputs', 'steps', 'outputs', 
 const STEP_REQUIRED_KEYS = ['id', 'type', 'in', 'out']
 const STEP_KEYS_BY_TYPE: Record<KitStepType, readonly string[]> = {
   tool: ['id', 'type', 'in', 'out', 'when', 'use'],
-  agent: ['id', 'type', 'in', 'out', 'when', 'goal', 'requires', 'runtime', 'skills', 'budget', 'timeoutMs', 'acceptance'],
+  agent: ['id', 'type', 'in', 'out', 'when', 'goal', 'requires', 'runtime', 'reviewerRole', 'skills', 'budget', 'timeoutMs', 'acceptance'],
   workflow: ['id', 'type', 'in', 'out', 'when', 'use'],
   review: ['id', 'type', 'in', 'out', 'when', 'candidate', 'actions']
 }
@@ -360,6 +362,9 @@ function checkStepShape(raw: unknown, path: string, issues: KitIssue[]): void {
       issues.push({ path: joinPath(path, 'requires'), code: 'INVALID_FIELD', message: 'requires 必须是能力名列表' })
     }
     if (raw.runtime !== undefined) checkRuntimeSelection(raw.runtime, joinPath(path, 'runtime'), issues)
+    if (raw.reviewerRole !== undefined && (raw.reviewerRole !== 'compliance' || raw.runtime !== undefined)) {
+      issues.push({ path: joinPath(path, 'reviewerRole'), code: 'INVALID_FIELD', message: '独立审稿仅允许项目 compliance 绑定，禁止 runtime 覆盖/备用' })
+    }
     if (raw.skills !== undefined && !isTextList(raw.skills)) {
       issues.push({ path: joinPath(path, 'skills'), code: 'INVALID_FIELD', message: 'skills 必须是 Skill ID 列表' })
     }

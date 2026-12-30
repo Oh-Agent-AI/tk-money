@@ -60,6 +60,9 @@ import type {
 } from '../workflow/ade-execution-port'
 import { DelegationRefusedError } from '../workflow/ade-execution-port'
 import { digestOf } from '../workflow/canonical'
+import { builtinKitCatalog } from '../kits'
+import { articleV2Receipt } from './article-v2-review-receipt'
+import type { RuntimeBinding } from '../../shared/contracts'
 
 /** 端口在护栏预占表里的工具名（委派不是工具，但与工具共用预占与对账账本）。 */
 export const WORKFLOW_DELEGATION_TOOL_NAME = 'workflow_agent_delegation'
@@ -166,7 +169,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     if (request.signal?.aborted) {
       throw refuse('CANCELLED_BEFORE_DISPATCH', '委派在调用发出之前已被取消，没有发生任何调用')
     }
-    const { runtimeId, decision } = this.selectRuntime(request)
+    const reviewerBinding = request.reviewerRole ? this.requireReviewerBinding(request) : undefined
+    const { runtimeId, decision } = this.selectRuntime(request, reviewerBinding?.runtimeId)
     // 操作键由协调器生成并随请求传入：端口按它做费用预占与对账，与协调器的回执是同一笔逻辑操作。
     // 不在端口里再推导一遍——两处各算一次，迟早漂移
     const opKey = request.operationKey?.trim()
@@ -179,7 +183,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     const run = this.store.createAgentRun({
       taskId: task.id,
       projectId: task.projectId,
-      agentRole: task.agentRole,
+      agentRole: request.reviewerRole ?? task.agentRole,
       // 候选核对已确认这是登记表里的常驻会话驱动 Runtime，否则在选择阶段就被拒绝
       runtimeId: runtimeId as AgentRun['runtimeId'],
       triggeredBy: WORKFLOW_DELEGATION_TRIGGERED_BY,
@@ -218,7 +222,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       session = await this.sessions.openForRun({
         runId,
         inputVersion: this.inputVersionOf(request),
-        configurationFingerprint: `workflow-agent-delegation/v1:${runtimeId}`,
+        configurationFingerprint: reviewerBinding ? `workflow-review/v2:${digestOf(reviewerBinding)}` : `workflow-agent-delegation/v1:${runtimeId}`,
+        ...(reviewerBinding ? { modelOverride: reviewerBinding.modelOverride, effort: reviewerBinding.effort ?? null, endpointId: reviewerBinding.endpointId ?? null } : {}),
         workDir: this.runWorkDir(runId),
         ...(parentTurnId ? { parentTurnId } : {})
       })
@@ -233,7 +238,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     // 会话已打开、提示词还没发出：派发前该成立的事在这里再核一遍（复审修正 WF-15）。等握手的那几秒里
     // 运行可能被取消，归属 Task、授权、验证记录、预占、费用决策都可能变了。任何一项不通过都是调用前拒绝，
     // 在这里统一清理：释放没用的预占、落运行终态、关会话
-    const verdict = this.validateBeforeDispatch(
+    const routeProblem = reviewerBinding && this.reviewerRouteProblem(request, reviewerBinding, session)
+    const verdict: PreDispatchVerdict = routeProblem ? {ok:false, code:'REVIEWER_ROUTE_CHANGED', reason:routeProblem} : this.validateBeforeDispatch(
       request,
       runtimeId,
       decision,
@@ -303,7 +309,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       throw new Error(message)
     }
     try {
-      return this.settleSendResult(request, task, runId, runtimeId, decision, opKey, reservationId, sendResult!)
+      return this.settleSendResult(request, task, runId, runtimeId, decision, opKey, reservationId, sendResult!, reviewerBinding)
     } finally {
       // 回合已经正常结束：会话用完即关，不让每一笔委派都留一个驻留的原生进程等空闲回收。
       // 停止结果未核实的运行除外——保留现场
@@ -550,8 +556,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
    * 直接终止；候选级拒绝（验证缺失、能力不支撑、运行时未授权）才允许尝试下一候选——
    * 交给 fallback 的只有「这个 Runtime 当前不可用」，不是任何执行路径的降级。
    */
-  private selectRuntime(request: AgentDelegationRequest): { runtimeId: string; decision: AllowedCostDecision } {
-    const candidates = this.candidateRuntimeIds(request)
+  private selectRuntime(request: AgentDelegationRequest, exactReviewerRuntime?: string): { runtimeId: string; decision: AllowedCostDecision } {
+    const candidates = exactReviewerRuntime ? [exactReviewerRuntime] : this.candidateRuntimeIds(request)
     if (candidates.length === 0) {
       throw refuse(
         'NO_QUALIFIED_RUNTIME',
@@ -580,6 +586,36 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       'NO_QUALIFIED_RUNTIME',
       `没有符合「已验证 + 已授权」的候选 Runtime（共核对 ${failures.length} 个）：${detail}`
     )
+  }
+
+  /** Never interpret a model-supplied reviewer role as free authority. Only the registered,
+   * frozen article v2 review step may route this way. Project override is compulsory. */
+  private requireReviewerBinding(request: AgentDelegationRequest): RuntimeBinding {
+    const run = this.store.getWorkflowRun(request.workflowRunId)
+    const entry = builtinKitCatalog().lookup('article-production', '2.0.0')
+    if (request.reviewerRole !== 'compliance' || request.runtime !== undefined ||
+        !run || run.projectId !== request.projectId || run.taskId !== request.taskId ||
+        run.kitId !== 'article-production' || run.kitVersion !== '2.0.0' ||
+        request.nodeId !== 'source-check' || entry.status !== 'ok' ||
+        digestOf(run.kit) !== digestOf(entry.kit)) {
+      throw refuse('REVIEWER_SCOPE_INVALID', '独立审稿仅限已登记文章 v2 的冻结审稿节点')
+    }
+    const binding = this.store.getRuntimeBinding('compliance', request.projectId)
+    if (binding.scope !== 'project') {
+      throw refuse('REVIEWER_BINDING_REQUIRED', '需要项目明确配置 compliance 审稿运行时；不使用全局默认或备用')
+    }
+    return binding
+  }
+
+  private reviewerRouteProblem(request: AgentDelegationRequest,binding:RuntimeBinding,session:AgentSession):string|null {
+    try {
+      if (digestOf(this.requireReviewerBinding(request)) !== digestOf(binding)) return '审稿角色配置已变化'
+    } catch (error) { return String(error) }
+    if (session.agentRole !== 'compliance' || session.runtimeId !== binding.runtimeId ||
+        session.modelOverride !== binding.modelOverride || (session.endpointId ?? null) !== (binding.endpointId ?? null)) {
+      return '实际审稿会话与项目指定角色/运行时/模型/端点不一致'
+    }
+    return null
   }
 
   private candidateRuntimeIds(request: AgentDelegationRequest): string[] {
@@ -831,7 +867,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     decision: AllowedCostDecision,
     opKey: string,
     reservationId: string | null,
-    sendResult: AgentSessionSendResult
+    sendResult: AgentSessionSendResult,
+    reviewerBinding?: RuntimeBinding
   ): AgentDelegationResult {
     // REL-10：这条运行带着停止结果未核实的阻断。哪怕回合随后带着正常结果回来，
     // 也不能把成功登记上去——停止是否成立、结果归谁只有人工核实与对账能回答。
@@ -845,6 +882,12 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       throw new Error(message)
     }
     const usage = this.usageOf(sendResult)
+    if (reviewerBinding?.modelOverride && reviewerBinding.modelOverride !== sendResult.modelUsed) {
+      const message = '审稿模型实际回报缺失或不符合明确配置，拒绝审稿结果'
+      this.finalizeRun(runId, 'failed', message)
+      this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, usage)
+      throw new Error(message)
+    }
     let parsed: unknown
     try {
       parsed = extractJsonValue(sendResult.text)
@@ -861,7 +904,14 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, usage)
       throw new Error(invalid)
     }
-    const summary = `${request.goal.slice(0, 80)}（workflow 委派完成）`
+    let receipt
+    try { receipt=articleV2Receipt(this.store,request,runId,parsed as Record<string,unknown>,sendResult.modelUsed??null) }
+    catch(error) {
+      this.finalizeRun(runId,'failed',String(error))
+      this.recordOutcomeReceipt(task,runId,runtimeId,decision,opKey,reservationId,usage)
+      throw error
+    }
+    const summary = receipt ? JSON.stringify(receipt) : `${request.goal.slice(0, 80)}（workflow 委派完成）`
     this.store.updateAgentRun(runId, {
       status: 'succeeded',
       summary,

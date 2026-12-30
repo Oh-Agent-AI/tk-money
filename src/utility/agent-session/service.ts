@@ -973,7 +973,8 @@ export class AgentSessionService {
     if (!task) {
       throw new Error(`Task not found for agent run: ${run.taskId}`)
     }
-    const memberId = input.memberId?.trim() || resolveTaskAgentMember(this.store, task)?.id
+    const roleDistinctReview = run.triggeredBy === 'workflow_delegation' && run.agentRole === 'compliance' && task.agentRole !== run.agentRole
+    const memberId = input.memberId?.trim() || (roleDistinctReview ? undefined : resolveTaskAgentMember(this.store, task)?.id)
     const contextKey = memberId ? normalizeTeamContextKey(input.contextKey ?? (input.memberId ? undefined : `task:${task.id}`)) : null
     if (memberId) {
       this.assertMemberActiveInProject(run.projectId, memberId)

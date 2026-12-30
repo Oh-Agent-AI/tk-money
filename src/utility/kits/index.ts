@@ -7,6 +7,7 @@
  * 每条登记都由 buildKitCatalog 校验——有问题的定义登记为不可用并带上原因，不影响其他 Kit。
  */
 import articleProductionKit from './article-production.json'
+import articleProductionV2Kit from './article-production-v2.json'
 import researchReportKit from './research-report.json'
 import { buildKitCatalog, type KitCatalog } from '../workflow/kit-catalog'
 
@@ -25,7 +26,8 @@ export const BUILTIN_KIT_ENTRIES = [
     kit: articleProductionKit as unknown,
     source: 'builtin',
     checks: { sourceReview: ['quotes.in_inputs'] }
-  }
+  },
+  { kit: articleProductionV2Kit as unknown, source: 'builtin', checks: { sourceReview: ['text.non_empty'] } }
 ] as const
 
 let cached: KitCatalog | null = null
