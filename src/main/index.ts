@@ -338,6 +338,7 @@ function registerIpcHandlers(
     IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET,
     IPC_CHANNELS.PROJECTS_CREATE,
     IPC_CHANNELS.PROJECTS_SET_DIRECTORY,
+    IPC_CHANNELS.PROJECTS_GET_FEATURE_MAP,
     IPC_CHANNELS.SKUS_LIST,
     IPC_CHANNELS.SKUS_CREATE,
     IPC_CHANNELS.ACCOUNTS_UPDATE_STAGE,
@@ -899,6 +900,7 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
         projectId: task.projectId,
         taskId: task.id,
         runId: run.id,
+        ...(task.reviewTarget?.featureMap && task.accountTrackId ? { accountTrackId: task.accountTrackId } : {}),
         allowedOrigins: contractOrigins,
         ...(request.allowedCapabilities ? { allowedCapabilities: request.allowedCapabilities } : {}),
         ...(typeof request.ttlMs === 'number' ? { ttlMs: request.ttlMs } : {}),
@@ -914,6 +916,8 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
     }
     case BROWSER_MAIN_RPC_METHODS.LIST_GRANTS:
       return harness.listGrants()
+    case BROWSER_MAIN_RPC_METHODS.REQUIRE_GRANT:
+      return harness.requireGrant(String(rec.grantId ?? ''))
     case BROWSER_MAIN_RPC_METHODS.WORKER_ENDED: {
       const workerScopeId = String(rec.workerScopeId ?? '').trim()
       let released = 0

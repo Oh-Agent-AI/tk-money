@@ -104,7 +104,9 @@ const api: AdeRendererApi = {
     setProductionBudget: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET, input),
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory })
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory }),
+    getFeatureMap: (projectId: string, query?: unknown) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_GET_FEATURE_MAP, { projectId, query })
   },
 
   browserSources: {

@@ -14,6 +14,7 @@
 import { z } from 'zod'
 import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
 import { RUNTIME_PROVIDER_IDS, type RuntimeProviderId } from '../../shared/runtime-descriptors'
+import { FEATURE_MAP_HASH_REGEX, FEATURE_MAP_ID_REGEX, isSafeFeatureMapSourcePath } from '../../shared/feature-map'
 import { proposedExecutionZod } from '../contract-zod'
 import {
   MANAGER_ACTION_TIER,
@@ -198,6 +199,12 @@ const ManagerPlanItemSchema = z
       independentReviewer: z.boolean(),
       checkDefinitionId: z.string().min(1).optional(),
       checkIds: z.array(z.string().min(1)).optional(),
+      featureMap: z.object({
+        mapId: z.string().trim().min(1).refine((v) => FEATURE_MAP_ID_REGEX.test(v), 'mapId 非法'),
+        version: z.string().trim().min(1).max(64),
+        definitionHash: z.string().trim().refine((v) => FEATURE_MAP_HASH_REGEX.test(v), 'definitionHash 必须是 64 位 SHA-256'),
+        sourcePath: z.string().trim().refine(isSafeFeatureMapSourcePath, 'sourcePath 非法').optional()
+      }).strict().optional(),
       candidateRef: z.string().min(1).optional()
     }).strict().optional(),
     artifactBindings: z.record(

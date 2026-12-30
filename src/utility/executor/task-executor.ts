@@ -25,6 +25,7 @@ import { BROWSER_MAIN_RPC_METHODS } from '../../shared/browser-harness'
 import { callMainRpc, isMainRpcAvailable } from '../browser/main-rpc'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/plan-validation'
+import type { HostFeatureVerificationDependencies } from '../verification/host-review'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
 import {
@@ -168,6 +169,8 @@ export interface RunTaskExecutorOptions {
   collaboration?: RunTaskExecutorCollaborationOptions
   /** runtimeMode=native_session 的根会话入口；不提供时该模式在创建 Run 前拒绝，不会退回一次性 CLI */
   agentSessions?: NativeAgentSessionPort
+  /** Host-only access to an existing running candidate reservation. */
+  featureVerification?: HostFeatureVerificationDependencies
   /** 同步竞争测试钩子：在最终原子领取前执行，不得返回 Promise。 */
   beforeClaim?: () => void
   /** 阶段 D：宿主声明的父子归属，二选一；模型不能自报 */
@@ -1360,6 +1363,7 @@ export async function runTaskExecutor(
         ...(collaborationGuard ? { collaborationGuard } : {}),
         ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {}),
         ...(options.agentSessions ? { agentSessions: options.agentSessions } : {}),
+        ...(options.featureVerification ? { featureVerification: options.featureVerification } : {}),
         ...(childContext ? { childContextText: childContext.promptText } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(parentTurnId ? { parentTurnId } : {})

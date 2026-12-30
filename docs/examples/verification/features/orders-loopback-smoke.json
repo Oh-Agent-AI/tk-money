@@ -1,0 +1,120 @@
+{
+  "schema": "project-feature-map/v1",
+  "mapId": "orders-loopback-smoke",
+  "version": "1.0.0",
+  "title": "Orders Workbench Loopback Verification Map",
+  "description": "Declarative end-to-end verification map for the controlled loopback synthetic Orders workbench.",
+  "appType": "web",
+  "checks": [
+    {
+      "id": "entry-and-create-persist",
+      "title": "Create order from /orders/new and verify persistence after reload",
+      "runner": "playwright_loopback",
+      "entry": {
+        "route": "/orders/new",
+        "surface": "web",
+        "method": "UI",
+        "description": "Order creation form entry"
+      },
+      "preconditions": [
+        "Controlled loopback synthetic site is listening on 127.0.0.1",
+        "Fresh ephemeral browser context with cookies cleared"
+      ],
+      "steps": [
+        { "action": "fill", "target": "#item-name", "value": "Desk Lamp", "label": "Fill item name" },
+        { "action": "fill", "target": "#quantity", "value": "2", "label": "Fill positive quantity" },
+        { "action": "fill", "target": "#note", "value": "Loopback fixture order", "label": "Fill note" },
+        { "action": "submit", "target": "#submit-btn", "label": "Submit order form" },
+        { "action": "wait", "target": "#order-status", "timeoutMs": 3000 },
+        { "action": "navigate", "target": "/orders", "label": "Navigate to orders list" }
+      ],
+      "assertions": [
+        { "kind": "url_path", "expected": "/orders", "description": "Orders page route is active" },
+        { "kind": "text_visible", "target": "#orders-list", "expected": "Desk Lamp x2", "description": "Created order is rendered in list" },
+        { "kind": "persisted_after_reload", "target": "#orders-list", "expected": "Desk Lamp x2", "description": "Created order remains persisted after reload" }
+      ],
+      "edgeBehaviors": {
+        "exception": "Invalid empty item or quantity <= 0 must reject with HTTP 400 and display #form-error without persisting.",
+        "cancellation": "Clicking #cancel-btn clears draft inputs, displays Draft cancelled, and creates no order.",
+        "persistence": "Valid submitted order persists in backend store and remains visible after full page reload."
+      },
+      "evidenceRequirements": [
+        { "kind": "evidence_manifest", "required": true, "redactSensitive": true },
+        { "kind": "screenshot", "required": true, "description": "Full-page screenshot of persisted order list" },
+        { "kind": "dom_snapshot", "required": true, "redactSensitive": true },
+        { "kind": "assertion_log", "required": true, "redactSensitive": true }
+      ]
+    },
+    {
+      "id": "validation-error-handling",
+      "title": "Reject empty item submission with visible validation alert",
+      "runner": "playwright_loopback",
+      "entry": {
+        "route": "/orders/new",
+        "surface": "web",
+        "method": "UI"
+      },
+      "preconditions": [
+        "Controlled loopback synthetic site is listening on 127.0.0.1",
+        "Order store starts clean"
+      ],
+      "steps": [
+        { "action": "fill", "target": "#item-name", "value": "" },
+        { "action": "fill", "target": "#quantity", "value": "0" },
+        { "action": "submit", "target": "#submit-btn" },
+        { "action": "wait", "target": "#form-error", "timeoutMs": 3000 }
+      ],
+      "assertions": [
+        { "kind": "element_visible", "target": "#form-error", "description": "Validation alert is visible" },
+        { "kind": "text_visible", "target": "#form-error", "expected": "Validation failed", "description": "Clear validation message is shown" },
+        { "kind": "element_hidden", "target": "#order-status", "description": "Success status remains hidden" }
+      ],
+      "edgeBehaviors": {
+        "exception": "Empty item name or zero quantity displays #form-error and returns 400.",
+        "cancellation": "User may cancel draft after seeing validation error.",
+        "persistence": "Rejected submission must not write any order record."
+      },
+      "evidenceRequirements": [
+        { "kind": "evidence_manifest", "required": true, "redactSensitive": true },
+        { "kind": "screenshot", "required": true },
+        { "kind": "assertion_log", "required": true, "redactSensitive": true }
+      ]
+    },
+    {
+      "id": "cancel-draft-no-persist",
+      "title": "Cancel order draft clears form without persisting",
+      "runner": "playwright_loopback",
+      "entry": {
+        "route": "/orders/new",
+        "surface": "web",
+        "method": "UI"
+      },
+      "preconditions": [
+        "Controlled loopback synthetic site is listening on 127.0.0.1",
+        "Order store starts clean"
+      ],
+      "steps": [
+        { "action": "fill", "target": "#item-name", "value": "Cancelled Draft Item" },
+        { "action": "fill", "target": "#quantity", "value": "3" },
+        { "action": "cancel", "target": "#cancel-btn" },
+        { "action": "wait", "target": "#order-status", "timeoutMs": 3000 },
+        { "action": "navigate", "target": "/orders" }
+      ],
+      "assertions": [
+        { "kind": "url_path", "expected": "/orders", "description": "Navigated to orders list" },
+        { "kind": "text_absent", "target": "#orders-list", "expected": "Cancelled Draft Item", "description": "Cancelled draft was never persisted" },
+        { "kind": "persisted_after_reload", "target": "#empty-orders", "expected": "No orders persisted yet.", "description": "Empty persisted state holds across reload" }
+      ],
+      "edgeBehaviors": {
+        "exception": "Cancel resets any prior #form-error state cleanly.",
+        "cancellation": "Clicking #cancel-btn clears fields and displays Draft cancelled.",
+        "persistence": "Cancelled draft does not persist in backend store across navigation or reload."
+      },
+      "evidenceRequirements": [
+        { "kind": "evidence_manifest", "required": true, "redactSensitive": true },
+        { "kind": "screenshot", "required": true },
+        { "kind": "assertion_log", "required": true, "redactSensitive": true }
+      ]
+    }
+  ]
+}

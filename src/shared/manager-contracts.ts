@@ -462,7 +462,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'get_task_discussion',
   'get_runtime_capabilities',
   'read_management_skill',
-  'get_member_progress'
+  'get_member_progress',
+  'get_feature_map'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]

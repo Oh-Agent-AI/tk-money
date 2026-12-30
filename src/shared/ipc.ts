@@ -86,6 +86,7 @@ import type {
   WorkbenchSummary
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
+import type { ProjectFeatureMapQueryInput, ProjectFeatureMapQueryResult } from './feature-map'
 import type { OpenMemberContextSessionInput } from './team-context-contracts'
 import type { MemberContextSessionView } from './chat/contracts'
 import type { AgentSessionSendResponse, BotSendResponse } from './chat/send-contract'
@@ -218,6 +219,7 @@ export const IPC_CHANNELS = {
   PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
+  PROJECTS_GET_FEATURE_MAP: 'ade:projects:featureMap:get',
   SKUS_LIST: 'ade:skus:list',
   SKUS_CREATE: 'ade:skus:create',
   ASSETS_LIST: 'ade:assets:list',
@@ -512,6 +514,7 @@ export interface AdeRendererApi {
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
+    getFeatureMap(projectId: string, query?: ProjectFeatureMapQueryInput): Promise<ProjectFeatureMapQueryResult>
   }
   browserSources: {
     /** 项目范围内全部浏览器研究来源授权（候选、有效、已拒绝、已撤销、过期都在内） */

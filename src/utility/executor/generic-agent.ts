@@ -36,6 +36,8 @@ import {
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { assertTaskReviewSessionIndependent, listTaskReviewInstances } from '../db/task-quality'
+import { formatFeatureMapPromptSection, resolvePinnedFeatureMap } from '../verification/feature-map'
+import { executeHostFeatureReview, type HostFeatureVerificationDependencies } from '../verification/host-review'
 import type { RunCheckpoint, RunCheckpointBudget, RunCheckpointLease } from '../db/run-checkpoints'
 import { RunCheckpointLeaseFenceError } from '../db/run-checkpoints'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -217,6 +219,7 @@ export interface GenericPromptContext {
   inputArtifacts?: readonly unknown[]
   omittedInputIds?: readonly string[]
   reviewCandidateRef?: string
+  featureMapPromptSection?: string
   childContextText?: string
 }
 
@@ -256,8 +259,13 @@ export function buildGenericAgentPrompt(input: GenericPromptContext): string {
       : '验收标准：正文非空，并与任务目标一致',
     task.reviewFeedback ? `上次退回意见：${task.reviewFeedback}` : '',
     task.reviewTarget
-      ? `【独立质检协议】只检查本次宿主授权的候选${input.reviewCandidateRef ? `（${input.reviewCandidateRef}）` : ''}，不得读取其他候选或把角色名称当作独立身份。检查定义：${task.reviewTarget.checkDefinitionId ?? '未命名'}；必须逐项覆盖：${(task.reviewTarget.checkIds?.length ? task.reviewTarget.checkIds : ['delivery']).join('、')}。先交付 ${REVIEW_EVIDENCE_OUTPUT_KEY} 记录真实检查观察，再交付 ${REVIEW_REPORT_OUTPUT_KEY}，其 body 是 ${REVIEW_REPORT_SCHEMA} JSON：verdict 只能是 pass/changes_required/inconclusive；checks 每项包含 id、result、evidenceRefs；evidenceRefs 使用本次实际交付的产物 key（例如 ${REVIEW_EVIDENCE_OUTPUT_KEY}），宿主登记后解析为真实 Artifact ID。pass 必须全部通过；发现问题用 changes_required；环境不足用 inconclusive，不得编造证据。`
+      ? `【独立质检协议】只检查本次宿主授权的候选${input.reviewCandidateRef ? `（${input.reviewCandidateRef}）` : ''}，不得读取其他候选或把角色名称当作独立身份。检查定义：${task.reviewTarget.checkDefinitionId ?? '未命名'}；必须逐项覆盖：${(task.reviewTarget.checkIds?.length ? task.reviewTarget.checkIds : ['delivery']).join('、')}。${
+          task.reviewTarget.featureMap
+            ? `若功能映射包含 runner=playwright_loopback 检查项，模型无权通过普通 deliver 工具自造 ${REVIEW_EVIDENCE_OUTPUT_KEY} 来申报 pass（宿主仅接受受控宿主真实 Playwright Runner 登记的审计回执）；若当前运行没有受控宿主真实 runner 回执，必须将 ${REVIEW_REPORT_OUTPUT_KEY} 的 verdict 设为 inconclusive（并说明测试待办），不得伪造 pass。非 playwright 检查项或 inconclusive/changes_required 说明先交付 ${REVIEW_EVIDENCE_OUTPUT_KEY}，再交付 ${REVIEW_REPORT_OUTPUT_KEY}（${REVIEW_REPORT_SCHEMA} JSON）。`
+            : `先交付 ${REVIEW_EVIDENCE_OUTPUT_KEY} 记录真实检查观察，再交付 ${REVIEW_REPORT_OUTPUT_KEY}，其 body 是 ${REVIEW_REPORT_SCHEMA} JSON：verdict 只能是 pass/changes_required/inconclusive；checks 每项包含 id、result、evidenceRefs；evidenceRefs 使用本次实际交付的产物 key（例如 ${REVIEW_EVIDENCE_OUTPUT_KEY}），宿主登记后解析为真实 Artifact ID。pass 必须全部通过；发现问题用 changes_required；环境不足用 inconclusive，不得编造证据。`
+        }`
       : '',
+    input.featureMapPromptSection ?? '',
     project
       ? `项目：${project.name}；领域：${project.businessProfile.domain}；目标：${project.businessProfile.goal ?? '待确认'}`
       : '',
@@ -707,6 +715,7 @@ export async function executeGenericAgentTask(ctx: {
   parentTurnId?: string
   /** 领取事务冻结的有序输入快照；存在时只允许读取快照内的精确版本。 */
   artifactInputSnapshot?: readonly ArtifactInputSnapshotItem[]
+  featureVerification?: HostFeatureVerificationDependencies
 }): Promise<{ task: Task; run: AgentRun }> {
   const { store, guardrails, task, execution, run, binding, runWorkDir, logPath, signal, cliRunner, skills } =
     ctx
@@ -749,6 +758,23 @@ export async function executeGenericAgentTask(ctx: {
 
   if (signal.aborted) {
     throw createAbortError('Generic run cancelled before the agent call')
+  }
+
+  const reviewTarget = task.reviewTarget
+  const pinnedReview = reviewTarget?.featureMap
+    ? resolvePinnedFeatureMap(store, task.projectId, reviewTarget.featureMap, reviewTarget.checkIds)
+    : null
+  if (pinnedReview && !pinnedReview.ok) throw new Error(`REVIEW_TARGET_STALE：${pinnedReview.reason}`)
+  if (pinnedReview?.matchedChecks.some((check) => check.runner === 'playwright_loopback')) {
+    return executeHostFeatureReview({
+      store, task, run, signal, runWorkDir,
+      dependencies: ctx.featureVerification,
+      worker: ctx.collaborationGuard?.browserWorker,
+      assertLease: () => {
+        if (ctx.checkpointResume) assertWorkerCheckpointLease(store, ctx.checkpointResume.lease)
+        ctx.collaborationGuard?.beforeCommit()
+      }
+    })
   }
 
   const workspace = execution.runtimeMode === 'workspace'
@@ -803,6 +829,14 @@ export async function executeGenericAgentTask(ctx: {
   const reviewCandidateRef = task.reviewTarget
     ? listTaskReviewInstances(store, { reviewTaskId: task.id, activeOnly: true })[0]?.candidateRef
     : undefined
+  let featureMapPromptSection: string | undefined
+  if (pinnedReview) {
+    featureMapPromptSection = formatFeatureMapPromptSection(
+      pinnedReview.map,
+      pinnedReview.matchedChecks,
+      reviewCandidateRef
+    )
+  }
   const assigned = assignedTaskPromptSuffix(store, task.id)
   const prompt = [
     buildGenericAgentPrompt({
@@ -815,7 +849,8 @@ export async function executeGenericAgentTask(ctx: {
       ...(ctx.childContextText ? { childContextText: ctx.childContextText } : {}),
       inputArtifacts: artifactInputs.artifacts,
       omittedInputIds: omittedInputs.map(({ id }) => id),
-      ...(reviewCandidateRef ? { reviewCandidateRef } : {})
+      ...(reviewCandidateRef ? { reviewCandidateRef } : {}),
+      ...(featureMapPromptSection ? { featureMapPromptSection } : {})
     }),
     assigned
   ].filter(Boolean).join('\n')

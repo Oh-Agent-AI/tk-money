@@ -47,6 +47,8 @@ import {
   resolveManagementSkillsDir
 } from '../skills/management-skill-registry'
 import { getMemberProgress } from '../db/member-collab'
+import { queryProjectFeatureMap } from '../verification/feature-map'
+import { FEATURE_MAP_HASH_REGEX, FEATURE_MAP_ID_REGEX, isSafeFeatureMapSourcePath } from '../../shared/feature-map'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -65,6 +67,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'get_runtime_capabilities',
   'read_management_skill',
   'get_member_progress',
+  'get_feature_map',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -740,6 +743,12 @@ const MANAGER_PLAN_ITEM_SCHEMA = z
       independentReviewer: z.boolean(),
       checkDefinitionId: z.string().trim().min(1).optional(),
       checkIds: z.array(z.string().trim().min(1)).optional(),
+      featureMap: z.object({
+        mapId: z.string().trim().min(1).refine((v) => FEATURE_MAP_ID_REGEX.test(v), 'mapId 非法'),
+        version: z.string().trim().min(1).max(64),
+        definitionHash: z.string().trim().refine((v) => FEATURE_MAP_HASH_REGEX.test(v), 'definitionHash 必须是 64 位 SHA-256'),
+        sourcePath: z.string().trim().refine(isSafeFeatureMapSourcePath, 'sourcePath 非法').optional()
+      }).strict().optional(),
       candidateRef: z.string().trim().min(1).optional()
     }).strict().optional(),
     artifactBindings: z.record(
@@ -1557,6 +1566,28 @@ const GET_MEMBER_PROGRESS_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_FEATURE_MAP_SCHEMA = z
+  .object({
+    mapId: z.string().trim().min(1).max(128).optional(),
+    checkIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+    relativePath: z.string().trim().min(1).max(256).optional(),
+    includeChecks: z.boolean().optional()
+  })
+  .strict()
+
+const GET_FEATURE_MAP_TOOL: ManagementToolDefinition = {
+  id: 'get_feature_map',
+  description:
+    '按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），用于规划或绑定 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
+  risk: 'read',
+  inputSchema: GET_FEATURE_MAP_SCHEMA,
+  execute: (input: z.infer<typeof GET_FEATURE_MAP_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    return ok(queryProjectFeatureMap(ctx.store, ctx.projectId, input))
+  }
+}
+
 const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_PROJECT_STATE_TOOL,
   QUERY_METRICS_TOOL,
@@ -1568,6 +1599,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_RUNTIME_CAPABILITIES_TOOL,
   READ_MANAGEMENT_SKILL_TOOL,
   GET_MEMBER_PROGRESS_TOOL,
+  GET_FEATURE_MAP_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

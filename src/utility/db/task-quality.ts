@@ -14,6 +14,8 @@ import { fileSha256Sync } from '../acceptance/content-acceptance'
 import { getTaskUnresolvedStopBlockReason } from './stop-block-guard'
 import { isPathReadable, newId, nowIso, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { resolvePinnedFeatureMap } from '../verification/feature-map'
+import { verifyFeatureMapReviewReport } from '../verification/evidence-manifest'
 
 export interface ReviewCandidateArtifact {
   artifactId: string
@@ -264,6 +266,10 @@ export function reviewCandidateBlockReason(
   }
   const currentRef = reviewCandidateReference(store, target.id)
   if (currentRef !== active.candidateRef) return 'REVIEW_TARGET_STALE：目标候选已换版，请按新实例检查'
+  if (review.featureMap) {
+    const pinned = resolvePinnedFeatureMap(store, reviewTask.projectId, review.featureMap, review.checkIds)
+    if (!pinned.ok) return `REVIEW_TARGET_STALE：${pinned.reason}`
+  }
   return null
 }
 
@@ -342,10 +348,20 @@ export function bindTaskReviewExecution(
   let instance = listTaskReviewInstances(store, { reviewTaskId: reviewer.id, activeOnly: true })[0]
   if (!instance) throw new Error('REVIEW_TARGET_STALE：没有可执行的当前质检实例')
   const reviewerSession = store.getAgentSessionRunLink(run.id)
+  const producerIdentity = instance.targetRunId ? trustedRunIdentity(store, instance.targetRunId) : null
+  const reviewerIdentity = trustedRunIdentity(store, run.id)
   const pendingNativeSession = reviewer.execution?.runtimeMode === 'native_session' &&
-    !trustedRunIdentity(store, run.id) && instance.targetRunId !== null &&
-    trustedRunIdentity(store, instance.targetRunId)?.kind === 'session'
-  const identityReason = pendingNativeSession ? null : independentIdentityReason(store, {
+    !reviewerIdentity && producerIdentity?.kind === 'session'
+  // The ordinary executor creates its WorkerScope after the atomic Run claim.
+  // Only the host Playwright route may defer this identity check to that point.
+  const binding = reviewer.reviewTarget.featureMap
+  const pinnedHostReview = binding && reviewer.execution?.runtimeMode === 'workspace' &&
+    !reviewerIdentity && producerIdentity?.kind === 'worker_scope'
+    ? resolvePinnedFeatureMap(store, reviewer.projectId, binding, reviewer.reviewTarget.checkIds)
+    : null
+  const pendingHostScope = pinnedHostReview?.ok &&
+    pinnedHostReview.matchedChecks.some((check) => check.runner === 'playwright_loopback')
+  const identityReason = pendingNativeSession || pendingHostScope ? null : independentIdentityReason(store, {
     ...instance,
     reviewerRunId: run.id,
     reviewerSessionId: reviewerSession?.sessionId ?? null
@@ -391,6 +407,15 @@ export function assertTaskReviewSessionIndependent(store: AdeStore, runId: strin
   if (identityReason) throw new Error(identityReason)
   const currentRef = reviewCandidateReference(store, instance.targetTaskId)
   if (currentRef !== instance.candidateRef) throw new Error('REVIEW_TARGET_STALE：候选已换版，停止本次质检派发')
+  if (reviewer.reviewTarget.featureMap) {
+    const pinned = resolvePinnedFeatureMap(
+      store,
+      reviewer.projectId,
+      reviewer.reviewTarget.featureMap,
+      reviewer.reviewTarget.checkIds
+    )
+    if (!pinned.ok) throw new Error(`REVIEW_TARGET_STALE：${pinned.reason}`)
+  }
   store.db.prepare('UPDATE task_review_instances SET reviewer_session_id = ?, updated_at = ? WHERE id = ?')
     .run(sessionId, nowIso(), instance.id)
 }
@@ -405,6 +430,40 @@ export function reviewInputAssets(store: AdeStore, reviewTaskId: string): Asset[
     if (asset) assets.push(asset)
   }
   return assets
+}
+
+/** Read-only fence for host browser verification on the already bound D5 run. */
+export function assertCurrentHostReviewCandidate(
+  store: AdeStore,
+  reviewer: Task,
+  runId: string
+): TaskReviewInstance {
+  const instance = listTaskReviewInstances(store, { reviewTaskId: reviewer.id, activeOnly: true })[0]
+  const target = instance && store.getTask(instance.targetTaskId)
+  if (!instance || instance.reviewerRunId !== runId || !target ||
+      instance.projectId !== reviewer.projectId || target.projectId !== reviewer.projectId ||
+      instance.targetTaskId !== reviewer.reviewTarget?.targetTaskId ||
+      (store.getAgentSessionRunLink(runId)?.sessionId ?? null) !== instance.reviewerSessionId ||
+      target.accountTrackId !== reviewer.accountTrackId ||
+      digest(instance.artifacts) !== instance.artifactsSha256 ||
+      reviewCandidateReference(store, target.id) !== instance.candidateRef) {
+    throw new Error('REVIEW_TARGET_STALE：宿主验证需要当前项目、账号和运行绑定的候选')
+  }
+  if (reviewer.reviewTarget?.independentReviewer !== true) {
+    throw new Error('REVIEWER_NOT_INDEPENDENT：宿主验证需要独立质检')
+  }
+  const identityReason = independentIdentityReason(store, instance, reviewer)
+  if (identityReason) throw new Error(identityReason)
+  for (const frozen of instance.artifacts) {
+    const asset = store.getAsset(frozen.artifactId)
+    if (!asset || asset.taskId !== target.id || asset.projectId !== instance.projectId ||
+        asset.versionNo !== frozen.versionNo || asset.sha256 !== frozen.sha256) {
+      throw new Error('REVIEW_TARGET_STALE：候选内容或归属已变化')
+    }
+    const reason = assetFileIntegrityReason(asset, frozen.sha256, '被检查候选')
+    if (reason) throw new Error(`REVIEW_TARGET_STALE：${reason}`)
+  }
+  return instance
 }
 
 export function assertReviewCandidateReadAllowed(store: AdeStore, reviewTaskId: string, artifactId: string): void {
@@ -531,7 +590,8 @@ function validateTaskReviewReport(
   reviewer: Task,
   runId: string,
   report: Asset,
-  frozen?: TaskReviewInstance
+  frozen?: TaskReviewInstance,
+  activeInstance?: TaskReviewInstance
 ): { payload: ReviewReportPayload; bindings: ReviewEvidenceBinding[]; reportSha256: string } {
   if (report.projectId !== reviewer.projectId || report.taskId !== reviewer.id || report.runId !== runId) {
     throw new Error('REVIEW_REPORT_INVALID：报告产物必须属于当前质检任务与 Run')
@@ -562,6 +622,7 @@ function validateTaskReviewReport(
     throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项必须完整覆盖 ${expected.join('、')}，且不能重复`)
   }
   const bindings = new Map<string, ReviewEvidenceBinding>()
+  const evidenceAssetsByRef = new Map<string, Asset>()
   for (const check of payload.checks) {
     if (!['pass', 'fail', 'inconclusive'].includes(check.result) || !Array.isArray(check.evidenceRefs) || check.evidenceRefs.length === 0) {
       throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项 ${check.id} 缺少有效结论或可打开证据`)
@@ -585,6 +646,7 @@ function validateTaskReviewReport(
         const integrity = assetFileIntegrityReason(evidence, saved.sha256, '质检证据')
         if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
         bindings.set(reference, saved)
+        evidenceAssetsByRef.set(reference, evidence)
       } else {
         const evidence = reportEvidenceAsset(store, reviewer, runId, reference)
         if (!evidence || evidence.id === report.id || evidence.projectId !== reviewer.projectId ||
@@ -601,6 +663,7 @@ function validateTaskReviewReport(
           versionNo: evidence.versionNo,
           sha256: evidence.sha256.trim().toLowerCase()
         })
+        evidenceAssetsByRef.set(reference, evidence)
       }
     }
   }
@@ -615,6 +678,34 @@ function validateTaskReviewReport(
   }
   if (payload.verdict === 'inconclusive' && !payload.checks.some((check) => check.result === 'inconclusive')) {
     throw new Error('REVIEW_REPORT_CONTRADICTORY：inconclusive 至少需要一个未判定检查项')
+  }
+  if (reviewer.reviewTarget?.featureMap) {
+    const pinned = resolvePinnedFeatureMap(
+      store,
+      reviewer.projectId,
+      reviewer.reviewTarget.featureMap,
+      reviewer.reviewTarget.checkIds
+    )
+    if (!pinned.ok) {
+      throw new Error(`REVIEW_TARGET_STALE：${pinned.reason}`)
+    }
+    const instance = frozen ?? activeInstance
+    const candidateRef = instance?.candidateRef ?? ''
+    const candidateArtifactsSha256 = instance?.artifactsSha256 ?? ''
+    const reviewerSessionId = instance?.reviewerSessionId ?? null
+    verifyFeatureMapReviewReport({
+      store,
+      projectId: reviewer.projectId,
+      reviewTaskId: reviewer.id,
+      runId,
+      reviewerSessionId,
+      payload,
+      binding: reviewer.reviewTarget.featureMap,
+      matchedChecks: pinned.matchedChecks,
+      candidateRef,
+      candidateArtifactsSha256,
+      evidenceAssetsByRef
+    })
   }
   return { payload, bindings: [...bindings.values()], reportSha256: report.sha256.trim().toLowerCase() }
 }
@@ -631,7 +722,14 @@ export function registerTaskReviewReport(
   const reviewer = store.getTask(input.reviewTaskId)!
   const report = store.getAsset(input.reportArtifactId)
   if (!report) throw new Error('REVIEW_REPORT_INVALID：报告产物不存在')
-  const validated = validateTaskReviewReport(store, reviewer, input.runId, report)
+  if (reviewer.reviewTarget?.featureMap && instance.reportArtifactId) {
+    if (instance.reportArtifactId !== report.id || !instance.reportSha256 || !instance.evidence) {
+      throw new Error('REVIEW_REPORT_ALREADY_REGISTERED：当前质检实例已登记正式报告')
+    }
+    validateTaskReviewReport(store, reviewer, input.runId, report, instance)
+    return instance
+  }
+  const validated = validateTaskReviewReport(store, reviewer, input.runId, report, undefined, instance)
   store.db.prepare(`
     UPDATE task_review_instances
        SET report_artifact_id = ?, report_sha256 = ?, evidence_json = ?, verdict = ?, updated_at = ?
@@ -696,6 +794,23 @@ export function taskQualityAcceptanceBlockers(
     if (!instance.reviewerRunId) {
       blockers.push({ reviewTaskId: reviewer.id, instanceId: instance.id, code: 'REVIEW_REQUIRED', reason: `必需质检「${reviewer.title}」尚未执行` })
       continue
+    }
+    if (reviewer.reviewTarget?.featureMap) {
+      const pinned = resolvePinnedFeatureMap(
+        store,
+        reviewer.projectId,
+        reviewer.reviewTarget.featureMap,
+        reviewer.reviewTarget.checkIds
+      )
+      if (!pinned.ok) {
+        blockers.push({
+          reviewTaskId: reviewer.id,
+          instanceId: instance.id,
+          code: 'REVIEW_TARGET_STALE',
+          reason: pinned.reason
+        })
+        continue
+      }
     }
     if (options.verifyFiles) {
       const invalidArtifact = instance.artifacts.map((frozen) => {
@@ -826,9 +941,10 @@ export function registerDeliveredTaskReviewReport(store: AdeStore, reviewTaskId:
     throw new Error('REVIEW_REPORT_INVALID：同一质检 Run 只允许一份正式 review_report 交付')
   }
   if (reports.length === 0) return null
+  const report = reports[0]!
   return registerTaskReviewReport(store, {
     reviewTaskId,
     runId: instance.reviewerRunId,
-    reportArtifactId: reports[0]!.id
+    reportArtifactId: report.id
   })
 }

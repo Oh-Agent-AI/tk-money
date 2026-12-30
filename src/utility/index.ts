@@ -5,6 +5,8 @@ import { listBoardDelegationOverview } from './db/board-delegations'
 import { saveMessageDraft } from './db/message-drafts'
 import { promoteDelegationToTask } from './db/lightweight-tasks'
 import { submitTaskCandidateForReview } from './db/task-review-submission'
+import { queryProjectFeatureMap } from './verification/feature-map'
+import type { ProjectFeatureMapQueryInput } from '../shared/feature-map'
 import { isMessageAudience } from '../shared/orchestrator-audience'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
@@ -907,6 +909,15 @@ export function createUtilityRuntime(options?: {
           project,
           memoryFileError: writeResult.error
         }
+      }
+
+      case IPC_CHANNELS.PROJECTS_GET_FEATURE_MAP: {
+        const rec = asRecord(params)
+        const projectId = Array.isArray(params)
+          ? String(params[0] ?? '')
+          : String(rec.projectId ?? '')
+        const query = (Array.isArray(params) ? params[1] : rec.query) as ProjectFeatureMapQueryInput | undefined
+        return queryProjectFeatureMap(store, projectId, query ?? {})
       }
 
       case IPC_CHANNELS.SKUS_LIST:

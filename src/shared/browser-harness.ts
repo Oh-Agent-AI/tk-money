@@ -319,6 +319,7 @@ export const BROWSER_MAIN_RPC_METHODS = {
   REVOKE_GRANT: 'browser.harness.revokeGrant',
   TOOL: 'browser.harness.tool',
   LIST_GRANTS: 'browser.harness.listGrants',
+  REQUIRE_GRANT: 'browser.harness.requireGrant',
   WORKER_ENDED: 'browser.harness.workerEnded',
   CLOSE_CONTEXT: 'browser.harness.closeContext'
 } as const
