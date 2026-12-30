@@ -1233,6 +1233,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         const runner = createManagerTurnRunner({
           store,
           dataDir,
+          // Fix 3：CEO 回复回合在发送路径同步执行、不走 dispatcher 的长程续跑，
+          // 默认预算硬顶 12 次工具动作；重度战略开局（记忆+工单+组队+计划）恰好用满
+          // 12 次后落 needs_manual 暂停卡。这里接入长程总额度（3 倍单回合额度），
+          // 让重度开局能用满额度完成规划/组队/派工，而不是被截断。
+          budget: DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET,
           skillsDir: options.skillsDir,
           cliRunnerOverride: options.cliRunnerOverride,
           ...(options.sessions ? { sessions: options.sessions } : {}),
