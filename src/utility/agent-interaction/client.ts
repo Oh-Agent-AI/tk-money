@@ -531,13 +531,24 @@ export class AgentInteractionClient {
   }
 
   readCodexAccount(cwd: string) {
+    // Protocol 0.7.8 may report quotaStatus=available plus optional timedOut/rateLimit.
+    // Setup UI still maps anything other than exhausted to unknown.
     const schema = z.object({
+      runtimeId: z.string().optional(),
       accountPresent: z.boolean().nullable(),
       authStatus: z.enum(['missing', 'unknown']),
-      quotaStatus: z.enum(['exhausted', 'unknown']),
-      checkedAt: z.string()
+      quotaStatus: z.enum(['exhausted', 'available', 'unknown']),
+      checkedAt: z.string(),
+      timedOut: z.boolean().optional(),
+      rateLimit: z.unknown().nullable().optional()
     })
     return this.request<z.infer<typeof schema>>('account/read', { runtimeId: 'cli_codex', cwd }, { timeoutMs: 20_000, schema })
+      .then((parsed) => ({
+        accountPresent: parsed.accountPresent,
+        authStatus: parsed.authStatus,
+        quotaStatus: parsed.quotaStatus === 'exhausted' ? 'exhausted' as const : 'unknown' as const,
+        checkedAt: parsed.checkedAt
+      }))
   }
 
   runtimeModels(params: {

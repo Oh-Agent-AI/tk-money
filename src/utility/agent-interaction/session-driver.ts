@@ -726,6 +726,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
       if (!active || active.settled) return
       if (event.attemptId && event.attemptId !== active.attemptId) return
       const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+      this.lastRateLimit = parseRateLimitObservation(payload.rateLimit)
       const failure = (payload.failure && typeof payload.failure === 'object' ? payload.failure : {}) as Record<string, unknown>
       const kind = asFailureKind(failure.failureKind) ?? 'agent_execution_failed'
       active.settled = true

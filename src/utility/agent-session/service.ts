@@ -2061,7 +2061,7 @@ export class AgentSessionService {
         } catch (error) {
           const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
           observeModel(this.store, record, failure.kind, false, scope, Date.now(), modelFailureHint(failure.kind, failure.message, 'turn'))
-          observePassiveRateLimit(this.store, record.runtimeId, null, failure.kind)
+          observePassiveRateLimit(this.store, record.runtimeId, session.lastRateLimit ?? null, failure.kind)
           if (failure.kind === 'quota_exhausted' || failure.kind === 'auth_required') {
             const runId = turn.runId ?? null
             const run = runId ? this.store.getAgentRun(runId) : null

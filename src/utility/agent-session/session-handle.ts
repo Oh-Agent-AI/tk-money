@@ -126,6 +126,8 @@ export interface AgentSessionHandle {
   readonly supportsTurnCancel?: boolean
   /** Mid-turn steer. Missing means unsupported; callers must queue next-turn delivery. */
   steer?(text: string): Promise<{ delivered: boolean; reason?: string }>
+  /** Last engine-reported rateLimit observation. Missing stays unknown. */
+  readonly lastRateLimit?: import('../../shared/aie-host-observation').RateLimitObservation | null
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
   /**
