@@ -43,7 +43,7 @@ import { isTaskExecutionPaused } from '../db/member-execution-pause-query'
 import { recordTaskHandoff } from '../db/task-handoffs'
 import { activeRunOfTask, stopTaskWorkAndWait, type TaskStopSettlement } from '../db/task-stop-control'
 import { listProductionReservations } from '../db/actual-costs'
-import { resolveTaskDependencies } from './dependency-gate'
+import { evaluateDependency, resolveTaskDependencies } from './dependency-gate'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { applyPlanPatch, PlanPatchError } from '../coordinator/plan-patch'
 import { PlanInputError } from '../coordinator/plan-errors'
@@ -78,7 +78,7 @@ import {
   validateManagerActionForHost,
   type ManagerActionHost
 } from './manager-actions'
-import { automaticRunAllowed, dependencySatisfied } from './task-selection'
+import { automaticRunAllowed } from './task-selection'
 import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
 import { COST_RUNTIME_WILDCARD, isRuntimeAllowedByList } from '../../shared/cost-authorization'
@@ -1165,8 +1165,9 @@ function resolveDelegateSourceMessageId(
   store: AdeStore,
   projectId: string,
   payload: Extract<ManagerActionEnvelope['action'], { kind: 'delegate_member_work' }>['payload'],
-  turnId: string | undefined
-): { ok: true; sourceMessageId: string } | { ok: false; code: string; reason: string } {
+  turnId: string | undefined,
+  task: Task | null = null
+): { ok: true; sourceMessageId: string | null } | { ok: false; code: string; reason: string } {
   const teamMessageExists = (id: string): boolean =>
     Boolean(store.db.prepare('SELECT id FROM team_messages WHERE id = ? AND project_id = ?').get(id, projectId))
   // 显式传参也可能是 ceo_request.ref（bot 消息 id）：与省略 sourceMessageId 的回退分支同口径按 source_id 映射
@@ -1191,6 +1192,49 @@ function resolveDelegateSourceMessageId(
     if (obligationRow?.id && teamMessageExists(String(obligationRow.id))) return String(obligationRow.id)
     return null
   }
+  const resolveSourceMessageIdFromCeoTurn = (candidateTurnId: string): string | null => {
+    const event = store.db
+      .prepare(
+        `SELECT ref, payload_json FROM manager_events
+          WHERE project_id = ? AND turn_id = ? AND type = 'ceo_request'
+          ORDER BY received_at ASC, rowid ASC LIMIT 1`
+      )
+      .get(projectId, candidateTurnId) as { ref?: string | null; payload_json?: string | null } | undefined
+    // V1.5 §5.6：ceo_request 入队时已建义务（payload 带 obligationId）。群聊发言的团队消息
+    // source_id 在 bot.send 返回后才回填，回合进行中只能经义务拿到团队消息 id。
+    if (event) {
+      const obligation = findObligationForCeoEvent(
+        store,
+        projectId,
+        { ref: event.ref ?? null, payloadJson: event.payload_json ?? null },
+        {}
+      )
+      if (obligation && teamMessageExists(obligation.sourceMessageId)) {
+        return obligation.sourceMessageId
+      }
+    }
+    const ref = event?.ref ? String(event.ref).trim() : ''
+    if (ref) {
+      if (teamMessageExists(ref)) return ref
+      const mapped = store.db
+        .prepare(
+          `SELECT id FROM team_messages
+            WHERE project_id = ? AND source_id = ? AND source_kind = 'message'
+            ORDER BY seq ASC LIMIT 1`
+        )
+        .get(projectId, ref) as { id?: string } | undefined
+      if (mapped?.id) return String(mapped.id)
+      const projected = store.db
+        .prepare(
+          `SELECT id FROM team_messages
+            WHERE project_id = ? AND source_id = ? AND source_kind = 'bot_message'
+            ORDER BY seq ASC LIMIT 1`
+        )
+        .get(projectId, ref) as { id?: string } | undefined
+      if (projected?.id) return String(projected.id)
+    }
+    return null
+  }
   if (payload.sourceMessageId !== undefined) {
     const given = payload.sourceMessageId.trim()
     if (!given) {
@@ -1211,45 +1255,60 @@ function resolveDelegateSourceMessageId(
     return { ok: true, sourceMessageId: resolvedId }
   }
   if (turnId) {
-    const event = store.db
-      .prepare(
-        `SELECT ref, payload_json FROM manager_events
-          WHERE project_id = ? AND turn_id = ? AND type = 'ceo_request'
-          ORDER BY received_at ASC, rowid ASC LIMIT 1`
-      )
-      .get(projectId, turnId) as { ref?: string | null; payload_json?: string | null } | undefined
-    // V1.5 §5.6：ceo_request 入队时已建义务（payload 带 obligationId）。群聊发言的团队消息
-    // source_id 在 bot.send 返回后才回填，回合进行中只能经义务拿到团队消息 id。
-    if (event) {
-      const obligation = findObligationForCeoEvent(
-        store,
-        projectId,
-        { ref: event.ref ?? null, payloadJson: event.payload_json ?? null },
-        {}
-      )
-      if (obligation && teamMessageExists(obligation.sourceMessageId)) {
-        return { ok: true, sourceMessageId: obligation.sourceMessageId }
+    const fromCurrentTurn = resolveSourceMessageIdFromCeoTurn(turnId)
+    if (fromCurrentTurn) return { ok: true, sourceMessageId: fromCurrentTurn }
+  }
+  // 已有任务在后台事件回合（如 task_failed）中接续换人：沿任务自身/义务/所属计划发起回合溯源；
+  // 仍无来源消息的非轻量计划任务允许 sourceMessageId=null 完成接续，不伪造无关 CEO 义务。
+  if (task) {
+    if (task.sourceMessageId) {
+      const fromTask = findTeamMessageIdByIdOrSource(task.sourceMessageId)
+      if (fromTask) return { ok: true, sourceMessageId: fromTask }
+    }
+    if (task.obligationId) {
+      const taskObligation = getObligationById(store, task.obligationId)
+      if (
+        taskObligation &&
+        taskObligation.projectId === projectId &&
+        teamMessageExists(taskObligation.sourceMessageId)
+      ) {
+        return { ok: true, sourceMessageId: taskObligation.sourceMessageId }
       }
     }
-    const ref = event?.ref ? String(event.ref).trim() : ''
-    if (ref) {
-      if (teamMessageExists(ref)) return { ok: true, sourceMessageId: ref }
-      const mapped = store.db
+    const linkedObligation = store.db
+      .prepare(
+        `SELECT o.source_message_id AS id
+           FROM manager_obligation_links l
+           JOIN manager_request_obligations o ON o.id = l.obligation_id
+          WHERE l.project_id = ? AND l.link_kind = 'task' AND l.link_ref = ?
+          ORDER BY l.created_at DESC LIMIT 1`
+      )
+      .get(projectId, task.id) as { id?: string | null } | undefined
+    if (linkedObligation?.id && teamMessageExists(String(linkedObligation.id))) {
+      return { ok: true, sourceMessageId: String(linkedObligation.id) }
+    }
+    const planRow = store.db
+      .prepare('SELECT plan_id FROM manager_plan_tasks WHERE task_id = ? ORDER BY created_at ASC LIMIT 1')
+      .get(task.id) as { plan_id?: string | null } | undefined
+    if (planRow?.plan_id) {
+      const ledgerRows = store.db
         .prepare(
-          `SELECT id FROM team_messages
-            WHERE project_id = ? AND source_id = ? AND source_kind = 'message'
-            ORDER BY seq ASC LIMIT 1`
+          `SELECT turn_id, receipt_json FROM manager_action_ledger
+            WHERE project_id = ? AND action_kind IN ('propose_plan', 'propose_plan_patch') AND turn_id IS NOT NULL
+            ORDER BY created_at DESC LIMIT 20`
         )
-        .get(projectId, ref) as { id?: string } | undefined
-      if (mapped?.id) return { ok: true, sourceMessageId: String(mapped.id) }
-      const projected = store.db
-        .prepare(
-          `SELECT id FROM team_messages
-            WHERE project_id = ? AND source_id = ? AND source_kind = 'bot_message'
-            ORDER BY seq ASC LIMIT 1`
-        )
-        .get(projectId, ref) as { id?: string } | undefined
-      if (projected?.id) return { ok: true, sourceMessageId: String(projected.id) }
+        .all(projectId) as Array<{ turn_id?: string | null; receipt_json?: string | null }>
+      const matchingLedger = ledgerRows.find(
+        (row) => typeof row.receipt_json === 'string' && row.receipt_json.includes(String(planRow.plan_id))
+      )
+      const originTurnId = matchingLedger?.turn_id ? String(matchingLedger.turn_id) : null
+      if (originTurnId) {
+        const fromPlanTurn = resolveSourceMessageIdFromCeoTurn(originTurnId)
+        if (fromPlanTurn) return { ok: true, sourceMessageId: fromPlanTurn }
+      }
+    }
+    if (!isLightweightOriginTask(task)) {
+      return { ok: true, sourceMessageId: null }
     }
   }
   return {
@@ -1330,6 +1389,16 @@ function delegateRuntimeGate(
   return { ok: true, runtimeId, profile }
 }
 
+function assertTaskDependencySatisfiedForDispatch(store: AdeStore, task: Task): void {
+  const decision = evaluateDependency(store, task)
+  if (decision.satisfied) return
+  const detail = decision.detail?.trim()
+  if (decision.blockedReason === '等待上游任务完成' || !detail) {
+    throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
+  }
+  throw new Error(`任务「${task.title}」前置依赖未满足，不能提前派发：${detail}`)
+}
+
 function assertDispatchableTask(store: AdeStore, projectId: string, envelope: ManagerActionEnvelope, task: Task): void {
   assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
   if (task.status !== 'todo') {
@@ -1338,9 +1407,7 @@ function assertDispatchableTask(store: AdeStore, projectId: string, envelope: Ma
   if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
     throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
   }
-  if (!dependencySatisfied(store, task)) {
-    throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
-  }
+  assertTaskDependencySatisfiedForDispatch(store, task)
   if (!automaticRunAllowed(store, task)) {
     throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
   }
@@ -1357,9 +1424,7 @@ function assertRecoveredTaskDispatchable(store: AdeStore, projectId: string, tas
   if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
     throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
   }
-  if (!dependencySatisfied(store, task)) {
-    throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
-  }
+  assertTaskDependencySatisfiedForDispatch(store, task)
   if (!automaticRunAllowed(store, task)) {
     throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
   }
@@ -1464,7 +1529,7 @@ function performDelegateMemberWork(
     })
   }
 
-  const source = resolveDelegateSourceMessageId(store, projectId, payload, options.turnId)
+  const source = resolveDelegateSourceMessageId(store, projectId, payload, options.turnId, task)
   if (!source.ok) {
     return blocked(source.code, source.reason, { memberId: member.id })
   }
@@ -1477,7 +1542,14 @@ function performDelegateMemberWork(
         'taskDraft 不能与 taskId / retryOfTurnId / independentInquiry / temporaryRuntimeId 同时使用'
       )
     }
-    if (!isProjectMessageReadable(store, projectId, source.sourceMessageId)) {
+    if (!source.sourceMessageId) {
+      return blocked(
+        'SOURCE_MESSAGE_REQUIRED',
+        '缺少来源 CEO 消息：创建轻量任务草案必须绑定来源 CEO 消息'
+      )
+    }
+    const draftSourceMessageId = source.sourceMessageId
+    if (!isProjectMessageReadable(store, projectId, draftSourceMessageId)) {
       return blocked('DELEGATION_AUDIENCE_RESTRICTED', '受限或私密消息首期禁止创建公开正式任务')
     }
     const activeExisting = store.db
@@ -1489,7 +1561,7 @@ function performDelegateMemberWork(
             AND status <> 'cancelled'
           LIMIT 1`
       )
-      .get(projectId, source.sourceMessageId) as { id?: string; title?: string; status?: string } | undefined
+      .get(projectId, draftSourceMessageId) as { id?: string; title?: string; status?: string } | undefined
     if (activeExisting?.id) {
       return blocked(
         'LIGHTWEIGHT_TASK_ALREADY_EXISTS',
@@ -1719,7 +1791,7 @@ function performDelegateMemberWork(
   if (payload.independentInquiry && (taskId || payload.retryOfTurnId)) {
     return blocked('INVALID_INQUIRY_RETRY', '独立问询不能同时接手失败回合或委派任务')
   }
-  const retryCandidates = taskId ? [] : unresolvedInquiryIds(store, projectId, source.sourceMessageId)
+  const retryCandidates = taskId || !source.sourceMessageId ? [] : unresolvedInquiryIds(store, projectId, source.sourceMessageId)
   if (!payload.retryOfTurnId && !payload.independentInquiry && retryCandidates.length) {
     return blocked('INQUIRY_RETRY_REQUIRED', '请指定接手的 retryOfTurnId。另开独立问询需显式设置 independentInquiry=true，原失败仍需跟进。',
       { sourceMessageId: source.sourceMessageId, retryCandidates })
@@ -1782,13 +1854,15 @@ function performDelegateMemberWork(
     options.resetTaskFailures?.(activeTask.id)
     assertRecoveredTaskDispatchable(store, projectId, { ...activeTask, assigneeMemberId: member.id })
   }
-  const obligation = resolveDelegateObligation(
-    store,
-    projectId,
-    source.sourceMessageId,
-    member.id,
-    activeTask
-  )
+  const obligation = source.sourceMessageId
+    ? resolveDelegateObligation(
+        store,
+        projectId,
+        source.sourceMessageId,
+        member.id,
+        activeTask
+      )
+    : null
   if (activeTask && taskId) {
     // 执行器按 tasks.assignee_member_id 解析成员（resolveTaskAgentMember）；已归属该成员时不重复写归属
     if (activeTask.assigneeMemberId && activeTask.assigneeMemberId !== member.id) {
@@ -1811,7 +1885,7 @@ function performDelegateMemberWork(
     sourceMessageId: source.sourceMessageId,
     expectedResult,
     replyToConversation,
-    obligationId: obligation.id,
+    obligationId: obligation?.id ?? null,
     delegationMessageId: null
   })
   const message = recordManagerDelegationMessage(store, {
@@ -1825,27 +1899,29 @@ function performDelegateMemberWork(
     taskId
   })
   setMemberWorkTurnDelegationMessage(store, turn.id, message.id)
-  addObligationLink(store, {
-    projectId,
-    obligationId: obligation.id,
-    linkKind: 'delegation_message',
-    linkRef: message.id
-  })
-  addObligationLink(store, {
-    projectId,
-    obligationId: obligation.id,
-    linkKind: 'member_turn',
-    linkRef: turn.id
-  })
-  if (taskId) {
+  if (obligation) {
     addObligationLink(store, {
       projectId,
       obligationId: obligation.id,
-      linkKind: 'task',
-      linkRef: taskId
+      linkKind: 'delegation_message',
+      linkRef: message.id
     })
+    addObligationLink(store, {
+      projectId,
+      obligationId: obligation.id,
+      linkKind: 'member_turn',
+      linkRef: turn.id
+    })
+    if (taskId) {
+      addObligationLink(store, {
+        projectId,
+        obligationId: obligation.id,
+        linkKind: 'task',
+        linkRef: taskId
+      })
+    }
+    markObligationInProgress(store, obligation.id)
   }
-  markObligationInProgress(store, obligation.id)
 
   const engine = {
     runtimeId: runtimeGate.runtimeId,
@@ -1866,7 +1942,7 @@ function performDelegateMemberWork(
         messageId: message.id,
         taskId,
         recoveredFailedTask: task?.status === 'failed',
-        obligationId: obligation.id,
+        obligationId: obligation?.id ?? null,
         memberId: member.id,
         engine
       }
@@ -2490,9 +2566,7 @@ function performManagerAction(
       if (!isTaskAuthorizedForManagerDispatch(store, projectId, task)) {
         throw new Error(`任务「${task.title}」不在任何已确认计划中，且没有有效执行授权，不能自动派发`)
       }
-      if (!dependencySatisfied(store, task)) {
-        throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
-      }
+      assertTaskDependencySatisfiedForDispatch(store, task)
       if (!automaticRunAllowed(store, task)) {
         const reason = nonAutomaticReason(task)
         throw new Error(`任务「${task.title}」当前不满足自动执行条件：${reason}`)

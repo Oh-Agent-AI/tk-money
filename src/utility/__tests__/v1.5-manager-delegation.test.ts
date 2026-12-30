@@ -1338,3 +1338,321 @@ describe('问询回合终态主动唤醒回调', () => {
     expect(wokenProjects).toEqual([projectId])
   })
 })
+
+describe('计划任务在后台 task_failed 回合中的换人接续溯源', () => {
+  it('propose_plan 计划任务失败后，后台 task_failed 回合省略 sourceMessageId 仍可溯源原 CEO 发起消息并换人恢复', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberA = addAgentMember(store, projectId, '初级合规员A')
+    const memberB = addAgentMember(store, projectId, '合规替补B')
+    const kickoffMsgId = createCeoMessage(store, projectId, '启动冷启动战役并拆解计划')
+    store.db.prepare('UPDATE team_messages SET source_id = ? WHERE id = ?').run('bm_kickoff_1', kickoffMsgId)
+    enqueueManagerEvent(store, projectId, {
+      eventId: 'ceo_request:bm_kickoff_1',
+      type: 'ceo_request',
+      ref: 'bm_kickoff_1',
+      occurredAt: new Date().toISOString(),
+      stateVersion: 0
+    })
+    const kickoffTurnId = 'mgr_ceo_bm_kickoff_1'
+    claimManagerEvents(store, projectId, ['ceo_request:bm_kickoff_1'], kickoffTurnId)
+
+    // 用 propose_plan 创建并自动确认计划任务
+    const planTool = createManagerActionTool({
+      store,
+      projectId,
+      policy: policyFor(store, projectId),
+      turnId: kickoffTurnId
+    })
+    const planReceipt = await planTool.execute({
+      projectId,
+      actionId: 'act-plan-kickoff',
+      targetRef: projectId,
+      expectedVersion: 0,
+      reason: '拆解计划',
+      action: {
+        kind: 'propose_plan',
+        payload: {
+          summary: '合规审查计划',
+          items: [
+            {
+              key: 't3_compliance',
+              title: '双渠道合规审查',
+              deliverable: '合规清单.md',
+              description: '核对文案红线',
+              taskType: 'compliance',
+              agentRole: 'compliance',
+              assigneeMemberId: memberA,
+              accountTrackId: null,
+              accountName: null,
+              accountStage: null,
+              skuId: null,
+              skuCode: null,
+              skills: [],
+              estimatedCostUsd: 0,
+              requiresHumanConfirm: false,
+              humanConfirmNote: null,
+              dependsOnKey: null,
+              executorSupported: true,
+              execution: genericDocumentExecution([], ['核查红线'])
+            }
+          ]
+        }
+      }
+    })
+    expect(planReceipt.status).toBe('applied')
+    const planTask = store.listTasks(projectId)[0]!
+    expect(planTask.sourceMessageId ?? null).toBeNull()
+    expect(planTask.assigneeMemberId).toBe(memberA)
+
+    // 模拟 T3 运行中失败，后台 task_failed 事件唤醒独立回合（无 ceo_request）
+    store.transitionTask({ taskId: planTask.id, toStatus: 'failed', actor: 'bot', reason: 'model_unavailable' })
+    const failedTask = store.getTask(planTask.id)!
+    enqueueManagerEvent(store, projectId, {
+      eventId: `task_failed:${failedTask.id}:run_1`,
+      type: 'task_failed',
+      ref: failedTask.id,
+      occurredAt: new Date().toISOString(),
+      stateVersion: managerTaskStateVersion(failedTask)
+    })
+    const eventTurnId = 'mgr_event_task_failed_1'
+    claimManagerEvents(store, projectId, [`task_failed:${failedTask.id}:run_1`], eventTurnId)
+
+    let woken = 0
+    const eventTool = createManagerActionTool({
+      store,
+      projectId,
+      policy: policyFor(store, projectId),
+      turnId: eventTurnId,
+      startWorkflow: () => { woken += 1 }
+    })
+    const recoverReceipt = await eventTool.execute({
+      projectId,
+      actionId: 'act-recover-plan-task',
+      targetRef: failedTask.id,
+      expectedVersion: managerTaskStateVersion(failedTask),
+      reason: '原合规员模型不可用，换替补接手同一计划任务',
+      action: {
+        kind: 'delegate_member_work',
+        payload: {
+          memberId: memberB,
+          taskId: failedTask.id,
+          instruction: '接手完成合规红线审查',
+          expectedResult: '合规清单.md'
+        }
+      }
+    })
+    expect(recoverReceipt.status).toBe('applied')
+    expect(woken).toBe(1)
+    const recovered = store.getTask(failedTask.id)!
+    expect(recovered.status).toBe('todo')
+    expect(recovered.assigneeMemberId).toBe(memberB)
+    const data = recoverReceipt.data as { turnId: string; messageId: string; obligationId: string | null; recoveredFailedTask: boolean }
+    expect(data.recoveredFailedTask).toBe(true)
+    expect(getMemberWorkTurn(store, data.turnId)?.sourceMessageId).toBe(kickoffMsgId)
+    expect(data.obligationId).toBeTruthy()
+    const msgRow = store.db.prepare('SELECT reply_to_id, task_id FROM team_messages WHERE id = ?').get(data.messageId) as {
+      reply_to_id?: string | null
+      task_id?: string | null
+    }
+    expect(msgRow.reply_to_id).toBe(kickoffMsgId)
+    expect(msgRow.task_id).toBe(failedTask.id)
+  })
+
+  it('无来源聊天消息的独立已确认计划任务失败后，后台换人接续允许 sourceMessageId=null 且不伪造义务', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberA = addAgentMember(store, projectId, '原成员A')
+    const memberB = addAgentMember(store, projectId, '替补成员B')
+
+    // 程序化创建已确认计划任务（无任何 CEO 群聊消息）
+    const task = store.createTask({
+      projectId,
+      title: '独立计划任务',
+      taskType: 'research',
+      agentRole: 'research',
+      assigneeMemberId: memberA,
+      execution: genericDocumentExecution([], ['交付简报'])
+    })
+    store.db
+      .prepare('INSERT INTO plan_confirmations (preview_token, project_id, task_ids_json, version, created_at) VALUES (?, ?, ?, 1, ?)')
+      .run('plan_standalone_1', projectId, JSON.stringify([task.id]), new Date().toISOString())
+    store.transitionTask({ taskId: task.id, toStatus: 'failed', actor: 'bot', reason: 'model_unavailable' })
+    const failedTask = store.getTask(task.id)!
+
+    let woken = 0
+    const tool = createManagerActionTool({
+      store,
+      projectId,
+      policy: policyFor(store, projectId),
+      turnId: 'mgr_event_standalone_fail',
+      startWorkflow: () => { woken += 1 }
+    })
+    const receipt = await tool.execute({
+      projectId,
+      actionId: 'act-recover-standalone-plan',
+      targetRef: failedTask.id,
+      expectedVersion: managerTaskStateVersion(failedTask),
+      reason: '换替补恢复独立计划任务',
+      action: {
+        kind: 'delegate_member_work',
+        payload: {
+          memberId: memberB,
+          taskId: failedTask.id,
+          instruction: '请接手完成调研简报',
+          expectedResult: '调研简报.md'
+        }
+      }
+    })
+    expect(receipt.status).toBe('applied')
+    expect(woken).toBe(1)
+    expect(store.getTask(failedTask.id)?.status).toBe('todo')
+    expect(store.getTask(failedTask.id)?.assigneeMemberId).toBe(memberB)
+    const data = receipt.data as { turnId: string; messageId: string; obligationId: string | null }
+    expect(data.obligationId).toBeNull()
+    expect(getMemberWorkTurn(store, data.turnId)?.sourceMessageId).toBeNull()
+    const obligationsCount = (store.db.prepare('SELECT COUNT(*) AS n FROM manager_request_obligations WHERE project_id = ?').get(projectId) as { n: number }).n
+    expect(obligationsCount).toBe(0)
+  })
+
+  it('member_turn_finished 按真实 requiresHumanArtifactReview 计算 requiresHumanReview（单文档任务为 false，多输出/发布任务为 true）', () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    updateManagerSettings(store, projectId, { enabled: true })
+    const memberId = addAgentMember(store, projectId, '研究成员')
+
+    const autoReviewTask = store.createTask({
+      projectId,
+      title: '单文档调研简报',
+      taskType: 'research',
+      agentRole: 'research',
+      assigneeMemberId: memberId,
+      execution: genericDocumentExecution([], ['300字内调研简报'])
+    })
+    const turnAuto = createMemberWorkTurn(store, {
+      projectId,
+      memberId,
+      managerActionId: 'act-auto-review-turn',
+      kind: 'task',
+      taskId: autoReviewTask.id,
+      title: '单文档调研简报',
+      instructionText: '完成调研简报'
+    })
+    finishMemberWorkTurn(store, turnAuto.id, {
+      status: 'succeeded',
+      resultSummary: '已交付单文档调研简报',
+      emitInquiryEvent: true
+    })
+    const autoEventRow = store.db
+      .prepare("SELECT payload_json FROM manager_events WHERE type = 'member_turn_finished' AND ref = ?")
+      .get(turnAuto.id) as { payload_json: string } | undefined
+    expect(autoEventRow).toBeTruthy()
+    expect(JSON.parse(autoEventRow!.payload_json).requiresHumanReview).toBe(false)
+
+    const multiOutputTask = store.createTask({
+      projectId,
+      title: '多产物包任务',
+      taskType: 'content',
+      agentRole: 'creative',
+      assigneeMemberId: memberId,
+      execution: {
+        mode: 'agent',
+        executorId: 'generic_agent',
+        runtimeBindingId: null,
+        runtimeId: 'cli_codex',
+        skillIds: [],
+        inputArtifactIds: [],
+        expectedOutputs: [
+          { key: 'doc_a', kind: 'document', required: true, acceptanceCriteria: ['A'] },
+          { key: 'doc_b', kind: 'document', required: true, acceptanceCriteria: ['B'] }
+        ]
+      }
+    })
+    const turnHuman = createMemberWorkTurn(store, {
+      projectId,
+      memberId,
+      managerActionId: 'act-human-review-turn',
+      kind: 'task',
+      taskId: multiOutputTask.id,
+      title: '多产物包任务',
+      instructionText: '完成多产物包'
+    })
+    finishMemberWorkTurn(store, turnHuman.id, {
+      status: 'succeeded',
+      resultSummary: '已交付多产物包',
+      emitInquiryEvent: true
+    })
+    const humanEventRow = store.db
+      .prepare("SELECT payload_json FROM manager_events WHERE type = 'member_turn_finished' AND ref = ?")
+      .get(turnHuman.id) as { payload_json: string } | undefined
+    expect(humanEventRow).toBeTruthy()
+    expect(JSON.parse(humanEventRow!.payload_json).requiresHumanReview).toBe(true)
+  })
+
+  it('dispatch_task 在上游已完成但 artifactBindings 共享授权不足时，透出真实阻塞原因而非误报上游未完成', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+
+    const upstream = store.createTask({
+      projectId,
+      title: '上游调研',
+      taskType: 'general',
+      agentRole: 'research',
+      execution: {
+        mode: 'agent',
+        executorId: 'generic_agent',
+        runtimeBindingId: null,
+        runtimeId: 'cli_codex',
+        skillIds: [],
+        inputArtifactIds: [],
+        expectedOutputs: [{ key: 'research_report', kind: 'document', required: true, acceptanceCriteria: ['完整'] }]
+      }
+    })
+    store.transitionTask({ taskId: upstream.id, toStatus: 'done', actor: 'user', reason: '已完成' })
+
+    const downstream = store.createTask({
+      projectId,
+      title: '下游文案',
+      taskType: 'general',
+      agentRole: 'creative',
+      execution: {
+        mode: 'agent',
+        executorId: 'generic_agent',
+        runtimeBindingId: null,
+        runtimeId: 'cli_codex',
+        skillIds: [],
+        inputArtifactIds: [],
+        expectedOutputs: [{ key: 'copy', kind: 'document', required: true, acceptanceCriteria: ['完整'] }],
+        artifactBindings: [{
+          port: 'research_report',
+          upstreamTaskId: upstream.id,
+          outputKey: 'research_report',
+          expectedKind: 'document'
+        }]
+      }
+    })
+    store.db
+      .prepare('INSERT INTO plan_confirmations (preview_token, project_id, task_ids_json, version, created_at) VALUES (?, ?, ?, 1, ?)')
+      .run('plan_dep_detail_1', projectId, JSON.stringify([upstream.id, downstream.id]), new Date().toISOString())
+
+    const tool = createManagerActionTool({
+      store,
+      projectId,
+      policy: policyFor(store, projectId)
+    })
+    const receipt = await tool.execute({
+      projectId,
+      actionId: 'act-dispatch-share-blocked',
+      targetRef: downstream.id,
+      expectedVersion: managerTaskStateVersion(downstream),
+      reason: '尝试派发下游任务',
+      action: {
+        kind: 'dispatch_task',
+        payload: { taskId: downstream.id }
+      }
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).not.toContain('上游任务尚未完成')
+    expect(receipt.reason).toContain('前置依赖未满足')
+  })
+})
