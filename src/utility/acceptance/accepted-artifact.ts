@@ -46,10 +46,20 @@ function outputKeyFromMetadata(metadataJson: string): string | null {
  * successful Run that produced the producer's current target, and only when it
  * is one of that task's declared required outputs.
  */
+export interface AcceptedArtifactOptions {
+  /**
+   * 仅用于 Manager 只读质检（read_artifact）：放行处于 review 态任务的当前候选产物
+   * （主候选 targetArtifactId 及同一次成功 Run / 最新 workflow_run 产出的必填兄弟产物），
+   * 不得用于下游任务正式输入门禁。
+   */
+  allowReviewCandidate?: boolean
+}
+
 export function acceptedArtifactRejectionReason(
   store: AdeStore,
   projectId: string,
-  asset: Asset
+  asset: Asset,
+  options?: AcceptedArtifactOptions
 ): AcceptedArtifactRejectionCode | null {
   if (asset.projectId !== projectId) return ACCEPTED_ARTIFACT_REJECTION.projectMismatch
   if (asset.verificationStatus === 'missing_source') return ACCEPTED_ARTIFACT_REJECTION.missingSource
@@ -62,7 +72,10 @@ export function acceptedArtifactRejectionReason(
   const producer = store.getTask(asset.taskId)
   if (!producer) return ACCEPTED_ARTIFACT_REJECTION.producerMissing
   if (producer.projectId !== projectId) return ACCEPTED_ARTIFACT_REJECTION.producerProjectMismatch
-  if (producer.status !== 'done') return ACCEPTED_ARTIFACT_REJECTION.producerNotDone
+  const allowReview = options?.allowReviewCandidate === true && producer.status === 'review'
+  if (producer.status !== 'done' && !allowReview) {
+    return ACCEPTED_ARTIFACT_REJECTION.producerNotDone
+  }
 
   if (producer.targetArtifactId === asset.id) return null
 

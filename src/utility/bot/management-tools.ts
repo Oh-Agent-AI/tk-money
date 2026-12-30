@@ -623,19 +623,6 @@ function readTextRange(
   }
 }
 
-/**
- * Manager 验收决策需要读取「处于 review 的任务的本轮待验收候选」。这是只读 QC 路径：候选尚未签收，
- * 读取结果标注 candidateStatus='pending_review'，不得当作已验收资产对外引用。仅限本项目、仅限
- * review 态任务的当前 targetArtifactId；其余未验收产物仍按验收门槛拒绝。
- */
-function isPendingReviewCandidate(store: AdeStore, projectId: string, asset: Asset): boolean {
-  if (asset.taskId === null) return false
-  const task = store.getTask(asset.taskId)
-  if (!task || task.projectId !== projectId) return false
-  if (task.status !== 'review') return false
-  return task.targetArtifactId === asset.id
-}
-
 function summarizeReadableArtifact(
   asset: Asset,
   candidateStatus: ReadArtifactSummary['candidateStatus']
@@ -1120,12 +1107,12 @@ const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
         { artifactId: input.artifactId }
       )
     }
-    // review 态任务的本轮待验收候选允许 Manager 只读质检（candidateStatus 标注区分）：
-    // 仅放宽「producer 未 done」这一道门槛；资产级失败（missing_source / unplayable 等）仍拒绝。
-    const isPendingCandidate = isPendingReviewCandidate(ctx.store, ctx.projectId, asset)
-    const rejection = acceptedArtifactRejectionReason(ctx.store, ctx.projectId, asset)
-    const gateRelaxed = isPendingCandidate && rejection === ACCEPTED_ARTIFACT_REJECTION.producerNotDone
-    if (rejection && !gateRelaxed) {
+    // review 态任务的本轮待验收候选（主候选及同次成功 Run 的必填兄弟产物）允许 Manager 只读质检，
+    // 返回 candidateStatus='pending_review' 区分；资产级失败、旧 Run 兄弟产物与非 review 任务仍拒绝。
+    const rejection = acceptedArtifactRejectionReason(ctx.store, ctx.projectId, asset, {
+      allowReviewCandidate: true
+    })
+    if (rejection) {
       return fail(
         MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_NOT_ACCEPTED,
         `产物 ${input.artifactId} 不是已验收产物（${rejection}）`,
@@ -1133,7 +1120,9 @@ const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
       )
     }
 
-    const candidateStatus: ReadArtifactSummary['candidateStatus'] = isPendingCandidate ? 'pending_review' : 'accepted'
+    const strictRejection = acceptedArtifactRejectionReason(ctx.store, ctx.projectId, asset)
+    const candidateStatus: ReadArtifactSummary['candidateStatus'] =
+      strictRejection === ACCEPTED_ARTIFACT_REJECTION.producerNotDone ? 'pending_review' : 'accepted'
     const summary = summarizeReadableArtifact(asset, candidateStatus)
     const isMedia = !TEXT_INPUT_KINDS.has(asset.kind)
     if (isMedia) {

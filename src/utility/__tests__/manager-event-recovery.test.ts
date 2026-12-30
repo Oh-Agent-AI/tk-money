@@ -34,6 +34,7 @@ import { createManagerTurnRunner } from '../bot/manager-runtime'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import type { ManagerTurnResult } from '../bot/manager-turn'
 import { createBotRuntime } from '../bot/runtime'
+import { DEFAULT_MANAGER_CEO_SYNC_TURN_BUDGET, DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from '../bot/manager-longrun'
 import {
   claimManagerEvents,
   completeManagerEvents,
@@ -1086,6 +1087,9 @@ describe('INT-15 CEO 请求与后台事件使用同一完成判定', () => {
       const statuses = tasks.map((task) => store.getTask(task.id)?.status)
       expect(statuses.every((status) => status === 'done')).toBe(true)
       expect(calls).toBeGreaterThanOrEqual(1)
+      // 同步 CEO 回复预算放宽工具动作与模型调用，但墙钟上限不超主进程 BOT_SEND(330s) IPC 桥超时
+      expect(DEFAULT_MANAGER_CEO_SYNC_TURN_BUDGET.maxToolActions).toBe(DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET.maxToolActions)
+      expect(DEFAULT_MANAGER_CEO_SYNC_TURN_BUDGET.maxWallClockMs).toBeLessThan(330_000)
     } finally {
       store.close()
     }

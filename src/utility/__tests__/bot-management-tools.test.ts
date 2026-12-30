@@ -377,6 +377,84 @@ describe('read_artifact 已验收门禁与来源标注', () => {
     }
   })
 
+  it('多产物 review 态任务：同次成功 Run 的必填兄弟产物可只读质检并标 pending_review，旧 Run 或非必填产物仍拒绝', () => {
+    const multiTask = store.createTask({
+      projectId,
+      title: '多产物待验收任务',
+      taskType: 'research',
+      agentRole: 'research',
+      execution: {
+        ...genericDocumentExecution(),
+        expectedOutputs: [
+          { key: 'report', kind: 'text', required: true, acceptanceCriteria: ['完整报告'] },
+          { key: 'checklist', kind: 'text', required: true, acceptanceCriteria: ['完整核对清单'] },
+          { key: 'notes', kind: 'text', required: false, acceptanceCriteria: ['可选草稿'] }
+        ]
+      }
+    })
+    const oldRun = store.createAgentRun({
+      projectId,
+      taskId: multiTask.id,
+      agentRole: 'research',
+      runtimeId: 'local_builtin'
+    })
+    store.updateAgentRun(oldRun.id, { status: 'succeeded' })
+
+    const currentRun = store.createAgentRun({
+      projectId,
+      taskId: multiTask.id,
+      agentRole: 'research',
+      runtimeId: 'local_builtin'
+    })
+    const createRunAsset = (name: string, content: string, runId: string, outputKey: string): Asset => {
+      const file = assetPath(name, content)
+      return store.createAsset({
+        projectId,
+        taskId: multiTask.id,
+        runId,
+        kind: 'text',
+        filePath: file.path,
+        sha256: file.sha256,
+        verificationStatus: 'verified',
+        metadataJson: JSON.stringify({ outputKey })
+      })
+    }
+    const primary = createRunAsset('multi-report.txt', '主报告正文', currentRun.id, 'report')
+    const requiredSibling = createRunAsset('multi-checklist.txt', '必填核对清单正文', currentRun.id, 'checklist')
+    const optionalSibling = createRunAsset('multi-notes.txt', '可选草稿', currentRun.id, 'notes')
+    const staleSibling = createRunAsset('multi-old-checklist.txt', '旧运行产物', oldRun.id, 'checklist')
+    store.updateAgentRun(currentRun.id, {
+      status: 'succeeded',
+      artifactIds: [primary.id, requiredSibling.id, optionalSibling.id]
+    })
+    store.updateTask({ taskId: multiTask.id, targetArtifactId: primary.id, actor: 'user' })
+    store.db.prepare("UPDATE tasks SET status = 'review' WHERE id = ?").run(multiTask.id)
+
+    // 主产物与同次成功 Run 的必填兄弟产物均可读且标 pending_review
+    for (const [assetId, expectedContent] of [
+      [primary.id, '主报告正文'],
+      [requiredSibling.id, '必填核对清单正文']
+    ] as const) {
+      const read = executeManagementTool('read_artifact', { artifactId: assetId }, { store, projectId, budget: budget() })
+      expect(read.ok).toBe(true)
+      const result = (read as { result: ReadArtifactResult }).result
+      expect(result.type).toBe('text')
+      if (result.type === 'text') {
+        expect(result.content).toBe(expectedContent)
+        expect(result.artifact.candidateStatus).toBe('pending_review')
+      }
+    }
+
+    // 非必填兄弟产物与旧 Run 兄弟产物仍被拒绝
+    for (const rejectedId of [optionalSibling.id, staleSibling.id]) {
+      const read = executeManagementTool('read_artifact', { artifactId: rejectedId }, { store, projectId, budget: budget() })
+      expect(read.ok).toBe(false)
+      if (!read.ok) {
+        expect(read.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_NOT_ACCEPTED)
+      }
+    }
+  })
+
   it('文本产物支持分块读取与越界拒绝', () => {
     const asset = createAsset({ name: 'long.txt', kind: 'text', content: '0123456789' })
     const chunk = executeManagementTool(
