@@ -394,6 +394,7 @@ describe('05D D3 · D3-2 从落库输出登记真实资产', () => {
     expect(lookup.summary.available).toBe(true)
     expect(lookup.summary.inputs).toEqual({ sourceMaterial: 'string', sourceEvidence: 'string' })
     expect(lookup.summary.effects).toEqual({ meteredTools: [], externalTools: [], agentDelegations: 3 })
+    expect(lookup.kit.steps[2]).toMatchObject({ timeoutMs: 300000 })
     expect(lookup.kit.steps[2]?.in).toEqual({
       material: '$input.sourceMaterial', evidence: '$input.sourceEvidence', draft: 'draft.draft'
     })
