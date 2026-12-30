@@ -109,15 +109,19 @@ export function assertPackageApprovalCurrent(store: AdeStore, approval: Approval
   if (JSON.stringify(payload.packageBinding) !== JSON.stringify(binding)) {
     throw new Error('内容包或人工验收记录已变更，请重新发起发布审批')
   }
-  const targetPayload = (payload as { publishTarget?: { categoryId?: string; siteUrl?: string; siteId?: string; accountTrackId?: string } | null }).publishTarget
+  const targetPayload = (payload as { publishTarget?: Record<string, unknown> | null }).publishTarget
   if (targetPayload) {
     const current = store.db.prepare(
-      'SELECT category_id, site_url, site_id, account_track_id FROM publish_targets WHERE account_track_id = ?'
-    ).get(task.accountTrackId) as { category_id?: string; site_url?: string; site_id?: string; account_track_id?: string } | undefined
-    if (!current || current.category_id !== targetPayload.categoryId || current.site_url !== targetPayload.siteUrl ||
-        current.site_id !== targetPayload.siteId || current.account_track_id !== targetPayload.accountTrackId) {
-      throw new Error('发布目标站点、账号或类目已变更，请重新发起审批')
-    }
+      `SELECT category_id, site_url, site_id, account_track_id, api_username,
+              connector_id, connector_version, policy_version, mode
+         FROM publish_targets WHERE account_track_id = ?`
+    ).get(task.accountTrackId) as SqlRow | undefined
+    const matches = current && current.category_id === targetPayload.categoryId &&
+      current.site_url === targetPayload.siteUrl && current.site_id === targetPayload.siteId &&
+      current.account_track_id === targetPayload.accountTrackId && current.api_username === targetPayload.apiUsername &&
+      current.connector_id === targetPayload.connectorId && current.connector_version === targetPayload.connectorVersion &&
+      current.policy_version === targetPayload.policyVersion && current.mode === targetPayload.mode
+    if (!matches) throw new Error('发布目标、发布者或策略已变更，请重新发起审批')
   }
 }
 

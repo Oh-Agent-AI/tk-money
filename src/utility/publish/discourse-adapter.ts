@@ -41,6 +41,7 @@ async function readTopic(
   credential: string,
   topicId: string
 ): Promise<PublisherReceipt> {
+  if (!/^[1-9]\d*$/.test(topicId)) return { outcome: 'unknown', detail: '主题 ID 无效' }
   const site = normalizePublishSiteUrl(intent.target.siteUrl)
   const response = await http.request({
     method: 'GET',
@@ -62,10 +63,9 @@ async function readTopic(
   const username = typeof first?.username === 'string' ? first.username : undefined
   const categoryId = json.category_id != null ? String(json.category_id) : undefined
   const visible = json.visible !== false && json.deleted_at == null
-  const slug = typeof json.slug === 'string' ? json.slug : 'topic'
+  const slug = typeof json.slug === 'string' && json.slug ? encodeURIComponent(json.slug) : 'topic'
   const canonicalUrl = `${site}/t/${slug}/${topicId}`
   let raw = typeof first?.raw === 'string' ? first.raw : ''
-  const cooked = typeof first?.cooked === 'string' ? first.cooked : ''
   const topicTitle = typeof json.title === 'string' ? json.title : ''
   if (!raw && postId) {
     const postResponse = await http.request({
@@ -79,14 +79,9 @@ async function readTopic(
       if (typeof postJson?.raw === 'string') raw = postJson.raw
     }
   }
-  const marker = operationMarker(intent.operationKey)
-  const snippet = intent.article.bodyMarkdown.trim().slice(0, 80)
-  const bodyOk = topicTitle === intent.title && (
-    raw.includes(snippet) ||
-    cooked.includes(snippet) ||
-    raw.includes(marker) ||
-    cooked.includes(marker)
-  )
+  const expectedRaw = articleWithMarker(intent)
+  const bodyOk = topicTitle === intent.title &&
+    raw.replace(/\r\n/g, '\n').trim() === expectedRaw.replace(/\r\n/g, '\n')
   if (!postId || !username || !categoryId) {
     return { outcome: 'unknown', detail: '主题回执缺少 post_id、作者或类目', externalId: topicId }
   }
@@ -135,6 +130,20 @@ async function readTopic(
       detail: '主题正文与候选稿无法核对'
     }
   }
+  const publicResponse = await http.request({
+    method: 'GET',
+    url: `${site}/t/${topicId}.json`,
+    headers: { Accept: 'application/json' },
+    timeoutMs: 15_000
+  })
+  const publicTopic = publicResponse.status === 200 ? parseJson(publicResponse.body) : null
+  const publicStream = publicTopic?.post_stream as { posts?: Array<{ id?: unknown }> } | undefined
+  if (!publicTopic || String(publicTopic.id) !== topicId || publicTopic.visible === false ||
+      publicTopic.deleted_at != null || String(publicTopic.category_id) !== categoryId ||
+      !Array.isArray(publicStream?.posts) || String(publicStream.posts[0]?.id) !== postId) {
+    return { outcome: 'submitted', externalId: topicId, postId, canonicalUrl, visible: false,
+      detail: '尚未验证匿名访客可读取主题，须对账' }
+  }
   return {
     outcome: 'published',
     externalId: topicId,
@@ -147,6 +156,10 @@ async function readTopic(
   }
 }
 
+function articleWithMarker(intent: PublisherIntent): string {
+  return `${intent.bodyMarkdown.trim()}\n\n${operationMarker(intent.operationKey)}`
+}
+
 async function findTopicByMarker(
   intent: PublisherIntent,
   http: PublisherHttp,
@@ -155,25 +168,18 @@ async function findTopicByMarker(
   const site = normalizePublishSiteUrl(intent.target.siteUrl)
   const marker = operationMarker(intent.operationKey)
   const query = encodeURIComponent(marker)
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const response = await http.request({
-      method: 'GET',
-      url: `${site}/search.json?q=${query}`,
-      headers: discourseHeaders(intent.target.apiUsername, credential),
-      timeoutMs: 15_000
-    })
-    if (!response.timedOut && response.status === 200) {
-      const json = parseJson(response.body)
-      const topics = Array.isArray(json?.topics) ? json!.topics as Array<Record<string, unknown>> : []
-      const posts = Array.isArray(json?.posts) ? json!.posts as Array<Record<string, unknown>> : []
-      const topicId = topics[0]?.id ?? posts[0]?.topic_id
-      if (topicId != null) return String(topicId)
-    }
-    if (attempt < 4) {
-      await new Promise((resolve) => setTimeout(resolve, 400))
-    }
-  }
-  return null
+  const response = await http.request({
+    method: 'GET',
+    url: `${site}/search.json?q=${query}`,
+    headers: discourseHeaders(intent.target.apiUsername, credential),
+    timeoutMs: 15_000
+  })
+  if (response.timedOut || response.status !== 200) return null
+  const json = parseJson(response.body)
+  const topics = Array.isArray(json?.topics) ? json.topics as Array<Record<string, unknown>> : []
+  const posts = Array.isArray(json?.posts) ? json.posts as Array<Record<string, unknown>> : []
+  const topicId = topics[0]?.id ?? posts[0]?.topic_id
+  return topicId == null ? null : String(topicId)
 }
 
 export const discoursePublisher: PublisherAdapter = {
@@ -209,7 +215,7 @@ export const discoursePublisher: PublisherAdapter = {
   },
   async publish(intent, http, credential): Promise<PublisherReceipt> {
     const site = normalizePublishSiteUrl(intent.target.siteUrl)
-    const raw = `${intent.bodyMarkdown.trim()}\n\n${operationMarker(intent.operationKey)}`
+    const raw = articleWithMarker(intent)
     const response = await http.request({
       method: 'POST',
       url: `${site}/posts.json`,
@@ -230,7 +236,7 @@ export const discoursePublisher: PublisherAdapter = {
     }
     if (response.status < 200 || response.status >= 300) {
       return {
-        outcome: 'failed_before_effect',
+        outcome: [400, 401, 403, 404, 422].includes(response.status) ? 'failed_before_effect' : 'unknown',
         transportRef: `HTTP ${response.status}`,
         detail: `Discourse 拒绝创建主题：HTTP ${response.status}`
       }
@@ -240,14 +246,18 @@ export const discoursePublisher: PublisherAdapter = {
     if (!topicId) {
       return { outcome: 'unknown', transportRef: `HTTP ${response.status}`, detail: 'HTTP 成功但未返回 topic_id，须先对账' }
     }
-    return readTopic(intent, http, credential, topicId)
-  },
-  async query(intent, http, credential): Promise<PublisherReceipt> {
-    const found = await findTopicByMarker(intent, http, credential)
-    if (!found) {
-      return { outcome: 'failed_before_effect', detail: '对账未找到带操作标识的主题，可视为未发生' }
+    try {
+      return { externalId: topicId, ...await readTopic(intent, http, credential, topicId) }
+    } catch {
+      return { outcome: 'unknown', externalId: topicId, detail: '创建主题后读取回执失败，须先对账' }
     }
-    return readTopic(intent, http, credential, found)
+  },
+  async query(intent, http, credential, previous): Promise<PublisherReceipt> {
+    const found = previous?.externalId ?? await findTopicByMarker(intent, http, credential)
+    if (!found) {
+      return { outcome: 'unknown', detail: '搜索不可用或未找到操作标识，无法确认是否已发布' }
+    }
+    return { externalId: found, ...await readTopic(intent, http, credential, found) }
   }
 }
 

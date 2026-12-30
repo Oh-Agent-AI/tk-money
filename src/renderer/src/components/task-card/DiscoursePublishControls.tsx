@@ -97,7 +97,10 @@ export function DiscoursePublishControls({
               : `发布未结算：${result.operation.status}${result.operation.lastError ? `（${result.operation.lastError}）` : ''}`)
             onChanged()
             return refresh()
-          }).catch((error: unknown) => setMessage(error instanceof Error ? error.message : String(error)))
+          }).catch(async (error: unknown) => {
+            setMessage(error instanceof Error ? error.message : String(error))
+            await refresh().catch(() => undefined)
+          })
             .finally(() => setBusy(false))
         }}
       >
@@ -107,16 +110,19 @@ export function DiscoursePublishControls({
         <div key={operation.id} className="rounded border border-border p-2">
           <p>操作 {operation.operationKey.slice(0, 12)} · {operation.status} · 尝试 {operation.attempt}</p>
           {operation.lastError && <p className="text-danger-fg">{operation.lastError}</p>}
-          {(operation.status === 'unknown' || operation.status === 'publishing') && (
+          {(['unknown', 'publishing', 'submitted', 'published', 'rejected', 'failed_before_effect'].includes(operation.status) && task.status !== 'done') && (
             <button
               type="button"
               className="underline"
+              disabled={busy}
               onClick={() => {
+                setBusy(true)
                 void window.ade.publish.reconcile({ operationKey: operation.operationKey, actor: 'user' }).then((result) => {
                   setMessage(`对账结果：${result.operation.status}`)
                   onChanged()
                   return refresh()
                 }).catch((error: unknown) => setMessage(error instanceof Error ? error.message : String(error)))
+                  .finally(() => setBusy(false))
               }}
             >
               对账
