@@ -457,7 +457,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...engineParams
         }, openTimeoutMs)
-        this.modelUsedValue = openInfo.modelUsed ?? this.opts.modelOverride ?? null
+        this.modelUsedValue = openInfo.modelUsed ?? null
         this.launchReceiptValue = parseLaunchReceipt(openInfo.launch)
         this.hostMcpStatusValue = toHostMcpAttachState(openInfo.hostMcp.status)
       } else {
@@ -478,7 +478,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         this.nativeSessionIdValue = open.nativeSessionId ?? ''
         if (!this.nativeSessionIdValue) throw new Error('agent-interaction session/open returned no nativeSessionId')
         this.resumedNativeSession = false
-        this.modelUsedValue = open.modelUsed ?? this.opts.modelOverride ?? null
+        this.modelUsedValue = open.modelUsed ?? null
         this.launchReceiptValue = parseLaunchReceipt(open.launch)
         this.hostMcpStatusValue = toHostMcpAttachState(open.hostMcp.status)
       }

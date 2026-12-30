@@ -184,7 +184,7 @@ describe('AgentInteractionSessionDriver (generic AIE driver)', () => {
     await driver.closeSession()
   })
 
-  it('falls back to modelOverride when open modelUsed absent and converts hostMcpServer Bearer token', async () => {
+  it('keeps modelUsed unknown when open omits model evidence and converts hostMcpServer Bearer token', async () => {
     const fake = createFakeClient({
       openResults: [openResult({ modelUsed: undefined }), openResult({ modelUsed: undefined })]
     })
@@ -199,7 +199,7 @@ describe('AgentInteractionSessionDriver (generic AIE driver)', () => {
       hostMcpServers: [{ name: 'legacy-mcp', url: 'http://127.0.0.1:7777/mcp', token: 'tok-abc' }]
     })
     expect(fake.recoverSession.mock.calls[0]![0]).not.toHaveProperty('effort')
-    expect(driver.modelUsed).toBe('model-fallback')
+    expect(driver.modelUsed).toBeNull()
     await driver.closeSession()
   })
 

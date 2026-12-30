@@ -384,6 +384,8 @@ export function recordMemberCompletion(
     )
 }
 
+const EXTERNAL_WAIT_PREFIX = '等待外部条件：'
+
 export function markTaskWaitingExternal(
   store: AdeStore,
   input: {
@@ -409,13 +411,13 @@ export function markTaskWaitingExternal(
       taskId: task.id,
       toStatus: 'needs_you',
       actor: 'host',
-      reason: `等待外部条件：${waitingOn}`,
-      summary: `等待外部条件：${waitingOn}`
+      reason: `${EXTERNAL_WAIT_PREFIX}${waitingOn}`,
+      summary: `${EXTERNAL_WAIT_PREFIX}${waitingOn}`
     })
   } else {
     store.updateTask({
       taskId: task.id,
-      blockedReason: `等待外部条件：${waitingOn}`,
+      blockedReason: `${EXTERNAL_WAIT_PREFIX}${waitingOn}`,
       actor: 'host'
     })
   }
@@ -446,14 +448,7 @@ export function markTaskWaitingExternal(
 }
 
 export function taskIsWaitingExternal(store: AdeStore, taskId: string): boolean {
-  const row = store.db
-    .prepare(
-      `SELECT 1 FROM member_work_turns
-        WHERE task_id = ? AND completion_outcome = 'waiting_external'
-        LIMIT 1`
-    )
-    .get(taskId)
-  if (row) return true
+  // Work turns are immutable history. Only the current unresolved blocker gates retry.
   const task = store.getTask(taskId)
-  return Boolean(task?.blockedReason?.startsWith('等待外部条件：'))
+  return Boolean(task?.blockedReason?.startsWith(EXTERNAL_WAIT_PREFIX))
 }

@@ -433,6 +433,9 @@ export function parseMemberDeliveryLiveTestPayload(
     )]
     throw new Error(`交付不符合 {summary, body} 契约${fields.length > 0 ? `（${fields.join('、')}）` : ''}`)
   }
+  if (parsed.data.outcome && parsed.data.outcome !== 'succeeded') {
+    throw new Error(`交付未成功（${parsed.data.outcome}）`)
+  }
   for (const output of parsed.data.outputs ?? []) {
     const claimed = output.path?.trim()
     if (claimed && !pathInsideRoot(runWorkDir, claimed)) {

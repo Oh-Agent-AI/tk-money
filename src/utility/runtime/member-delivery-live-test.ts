@@ -209,7 +209,10 @@ export async function runMemberDeliveryLiveTest(
       result = await runOnce()
     }
     const parsed = parseMemberDeliveryLiveTestPayload(result.data, workDir)
-    if (options.modelOverride && result.modelUsed && options.modelOverride !== result.modelUsed) {
+    if (options.modelOverride && !result.modelUsed) {
+      throw new Error('引擎未返回实际响应模型，未确认指定模型可用')
+    }
+    if (options.modelOverride && options.modelOverride !== result.modelUsed) {
       throw new Error('实测响应模型与请求不一致，未确认可用')
     }
     const modelPart = result.modelUsed ? `，模型 ${result.modelUsed}` : ''

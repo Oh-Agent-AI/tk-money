@@ -679,13 +679,12 @@ function extractRuntimePayload(opts: {
   runtimeId: BrainCliRuntimeId
   stdout: string
   outputFilePath: string | null
-  modelOverride: string | null
 }): { payload: unknown; rawOutput: string; modelUsed: string | null } {
-  const { runtimeId, stdout, outputFilePath, modelOverride } = opts
+  const { runtimeId, stdout, outputFilePath } = opts
 
   if (runtimeId === 'cli_codex') {
     const events = parseNdjsonObjects(stdout)
-    const modelUsed = findModelInEvents(events) ?? modelOverride
+    const modelUsed = findModelInEvents(events)
 
     if (outputFilePath && existsSync(outputFilePath)) {
       const fileContent = readFileSync(outputFilePath, 'utf-8').trim()
@@ -730,7 +729,7 @@ function extractRuntimePayload(opts: {
 
   if (runtimeId === 'cli_agy') {
     const events = parseNdjsonObjects(stdout)
-    const modelUsed = findModelInEvents(events) ?? modelOverride
+    const modelUsed = findModelInEvents(events)
 
     // 实测（agy 1.5.29，--output-format stream-json）事件类型：init / step_update / result，
     // 每个事件带 event 字段（旧 fixture 用 type 字段，两者都认）。
@@ -846,7 +845,7 @@ function extractRuntimePayload(opts: {
     const parsed = extractJsonValue(stdout)
     const rec = asRecord(parsed)
     if (!rec) {
-      return { payload: parsed, rawOutput: stdout, modelUsed: modelOverride }
+      return { payload: parsed, rawOutput: stdout, modelUsed: null }
     }
 
     if (rec.is_error === true) {
@@ -863,8 +862,7 @@ function extractRuntimePayload(opts: {
     const modelFromUsage = modelUsage ? Object.keys(modelUsage)[0] ?? null : null
     const modelUsed =
       (typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null) ??
-      modelFromUsage ??
-      modelOverride
+      modelFromUsage
 
     if (rec.structured_output !== undefined && rec.structured_output !== null) {
       return { payload: rec.structured_output, rawOutput: stdout, modelUsed }
@@ -878,7 +876,7 @@ function extractRuntimePayload(opts: {
   }
 
   if (runtimeId === 'cli_mcode') {
-    const modelUsed = modelOverride
+    const modelUsed = null
     if (outputFilePath && existsSync(outputFilePath)) {
       const fileContent = readFileSync(outputFilePath, 'utf-8').trim()
       if (fileContent) {
@@ -937,7 +935,7 @@ function extractRuntimePayload(opts: {
   const parsed = extractJsonValue(stdout)
   const rec = asRecord(parsed)
   if (!rec) {
-    return { payload: parsed, rawOutput: stdout, modelUsed: modelOverride }
+    return { payload: parsed, rawOutput: stdout, modelUsed: null }
   }
 
   if (rec.error !== undefined && rec.error !== null) {
@@ -956,8 +954,7 @@ function extractRuntimePayload(opts: {
   const modelFromStats = statsModels ? Object.keys(statsModels)[0] ?? null : null
   const modelUsed =
     (typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null) ??
-    modelFromStats ??
-    modelOverride
+    modelFromStats
 
   if (rec.response !== undefined && rec.response !== null) {
     return { payload: unwrapMaybeJson(rec.response), rawOutput: stdout, modelUsed }
@@ -1610,8 +1607,7 @@ async function executeStructuredCli<T>(
     extracted = extractRuntimePayload({
       runtimeId: req.runtimeId,
       stdout,
-      outputFilePath: invocation.outputFilePath,
-      modelOverride: req.modelOverride?.trim() || null
+      outputFilePath: invocation.outputFilePath
     })
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)

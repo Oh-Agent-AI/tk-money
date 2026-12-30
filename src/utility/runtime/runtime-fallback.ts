@@ -1,6 +1,9 @@
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import type { AdeStore } from '../db/store'
-import { nowIso } from '../db/store-shared'
+import type { RuntimeProviderId } from '../../shared/contracts'
+import { createMemberProfileRepository } from '../members/member-profile-repository'
+import { defaultMemberRuntimeAvailability, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { nowIso, withTransaction } from '../db/store-shared'
 
 const KEY_PREFIX = 'runtime_fallback_chain:'
 
@@ -73,58 +76,55 @@ export function maybeApplyApprovedRuntimeFallback(input: {
   pinnedRuntimeId?: string | null
   memberId?: string | null
 }): RuntimeFallbackDecision {
-  const fromRuntimeId = input.fromRuntimeId
-  if (input.failureKind !== 'quota_exhausted' && input.failureKind !== 'auth_required') {
+  const { store, projectId, memberId, costUsd, fromRuntimeId, failureKind } = input
+  if (failureKind !== 'quota_exhausted' && failureKind !== 'auth_required') {
     return { switched: false, fromRuntimeId, toRuntimeId: null, reason: 'failure_not_confirmed_for_fallback' }
   }
-  if (input.pinnedRuntimeId && input.pinnedRuntimeId === fromRuntimeId) {
-    recordFallback(input.store, input.projectId, {
-      switched: false,
-      fromRuntimeId,
-      toRuntimeId: null,
-      reason: 'execution_contract_pins_runtime'
-    })
-    return { switched: false, fromRuntimeId, toRuntimeId: null, reason: 'execution_contract_pins_runtime' }
+  const blocked = (reason: string): RuntimeFallbackDecision => {
+    const decision = { switched: false, fromRuntimeId, toRuntimeId: null, reason }
+    recordFallback(store, projectId, decision, memberId)
+    return decision
   }
-  const chain = getRuntimeFallbackChain(input.store, input.projectId)
+  if (input.pinnedRuntimeId) return blocked('execution_contract_pins_runtime')
+  const chain = getRuntimeFallbackChain(store, projectId)
   const index = chain.indexOf(fromRuntimeId)
-  if (index < 0) {
-    const decision = { switched: false, fromRuntimeId, toRuntimeId: null, reason: 'current_runtime_not_on_chain' }
-    recordFallback(input.store, input.projectId, decision)
-    return decision
+  if (index < 0) return blocked('current_runtime_not_on_chain')
+  const next = chain[index + 1]
+  if (!next) return blocked('no_preapproved_fallback')
+  if (costUsd == null || !Number.isFinite(costUsd) || costUsd < 0) return blocked('unknown_cost')
+  if (!memberId) return blocked('missing_member')
+  if (!defaultMemberRuntimeAvailability(next).available) return blocked('fallback_unavailable')
+
+  // Only change future dispatches. An old session must not overwrite a newer binding.
+  try {
+    return withTransaction(store, () => {
+      const target = { projectId, memberId }
+      const profiles = createMemberProfileRepository(store, { actor: 'host' })
+      const member = profiles.getDetail(projectId, memberId)
+      if (!member || member.kind !== 'agent' || member.status !== 'active') return blocked('ineligible_member')
+      if (resolveMemberRuntimeForMember(store, target).runtimeId !== fromRuntimeId) {
+        return blocked('binding_changed')
+      }
+      profiles.saveRuntimePreference({
+        ...target, expectedRevision: member.profileRevision,
+        runtimeId: next as RuntimeProviderId, modelOverride: null, effort: null, endpointId: null
+      })
+      store.db.prepare(
+        'UPDATE team_members SET runtime_binding_ref = ?, updated_at = ? WHERE id = ? AND project_id = ?'
+      ).run(next, nowIso(), memberId, projectId)
+      const effective = resolveMemberRuntimeForMember(store, target)
+      if (effective.runtimeId !== next || !effective.available) throw new Error('fallback binding not effective')
+      const decision = { switched: true, fromRuntimeId, toRuntimeId: next, reason: `confirmed_${input.failureKind}` }
+      recordFallback(store, projectId, decision, memberId)
+      return decision
+    })
+  } catch {
+    // Preserve the original turn failure after a rejected binding or transaction rollback.
+    return blocked('fallback_binding_rejected')
   }
-  const next = chain[index + 1] ?? null
-  if (!next) {
-    const decision = { switched: false, fromRuntimeId, toRuntimeId: null, reason: 'no_preapproved_fallback' }
-    recordFallback(input.store, input.projectId, decision)
-    return decision
-  }
-  const decision = {
-    switched: true,
-    fromRuntimeId,
-    toRuntimeId: next,
-    reason: `confirmed_${input.failureKind}`
-  }
-  recordFallback(input.store, input.projectId, decision)
-  if (input.memberId) {
-    input.store.db
-      .prepare(
-        `UPDATE team_members
-            SET runtime_binding_ref = ?, updated_at = ?
-          WHERE id = ? AND project_id = ?`
-      )
-      .run(next, nowIso(), input.memberId, input.projectId)
-  }
-  input.store.db
-    .prepare(
-      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-    )
-    .run(`runtime_fallback_active:${input.projectId}`, next, nowIso())
-  return decision
 }
 
-function recordFallback(store: AdeStore, projectId: string, decision: RuntimeFallbackDecision): void {
+function recordFallback(store: AdeStore, projectId: string, decision: RuntimeFallbackDecision, memberId?: string | null): void {
   store.recordAudit({
     projectId,
     actor: 'host',
@@ -132,6 +132,6 @@ function recordFallback(store: AdeStore, projectId: string, decision: RuntimeFal
     eventType: 'runtime_fallback',
     decision: decision.switched ? 'allowed' : 'blocked',
     reason: decision.reason,
-    metadataJson: JSON.stringify(decision)
+    metadataJson: JSON.stringify({ ...decision, memberId })
   })
 }

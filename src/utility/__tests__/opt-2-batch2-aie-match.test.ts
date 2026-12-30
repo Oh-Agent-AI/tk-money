@@ -1,3 +1,6 @@
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { createMemberProfileRepository } from '../members/member-profile-repository'
+import { seedPassedMemberDeliveryTest } from './helpers/member-delivery-fixtures'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -158,20 +161,28 @@ describe('OPT-2 Batch 2 与 AIE 宿主匹配', () => {
       title: task.title,
       instructionText: task.description
     })
+    const checkAfter = new Date(Date.now() + 60 * 60_000).toISOString()
     markTaskWaitingExternal(store, {
       projectId,
       taskId: task.id,
       turnId: turn.id,
-      pending: { waitingOn: '客户确认口径', checkAfter: '2026-12-31T00:00:00.000Z', resumeTrigger: 'customer_reply' }
+      pending: { waitingOn: '客户确认口径', checkAfter, resumeTrigger: 'customer_reply' }
     })
     const updated = store.getTask(task.id)!
     expect(updated.status).toBe('needs_you')
     expect(updated.blockedReason).toContain('等待外部条件：客户确认口径')
     expect(taskIsWaitingExternal(store, task.id)).toBe(true)
-    const due = getManagerEvent(store, `waiting_external_due:${task.id}:2026-12-31T00:00:00.000Z`)
+    const due = getManagerEvent(store, `waiting_external_due:${task.id}:${checkAfter}`)
     expect(due?.priority).toBe('high')
-    expect(due?.nextAttemptAt).toBe('2026-12-31T00:00:00.000Z')
+    expect(due?.nextAttemptAt).toBe(checkAfter)
     expect(listPendingManagerEvents(store, projectId).some((event) => event.type === 'waiting_external_due')).toBe(false)
+    store.updateTask({ taskId: task.id, actor: 'ceo', blockedReason: null })
+    store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'ceo' })
+    store.transitionTask({ taskId: task.id, toStatus: 'running', actor: 'host' })
+    store.transitionTask({ taskId: task.id, toStatus: 'failed', actor: 'host', reason: '连接失败' })
+    expect(taskIsWaitingExternal(store, task.id)).toBe(false)
+    expect(store.db.prepare('SELECT completion_outcome FROM member_work_turns WHERE id = ?').get(turn.id))
+      .toMatchObject({ completion_outcome: 'waiting_external' })
   })
 
   it('钉住的 AIE 0.7.9 在缺少观测字段时保持 unknown / unsupported，不编造配额或启动回执', () => {
@@ -210,17 +221,45 @@ describe('OPT-2 Batch 2 与 AIE 宿主匹配', () => {
       fromRuntimeId: 'cli_zcode',
       failureKind: 'quota_exhausted'
     }).reason).toBe('current_runtime_not_on_chain')
-    const switched = maybeApplyApprovedRuntimeFallback({
-      store,
-      projectId,
-      fromRuntimeId: 'cli_codex',
-      failureKind: 'quota_exhausted',
-      memberId
+    const target = { projectId, memberId }
+    seedPassedMemberDeliveryTest(store, 'cli_codex')
+    const repo = createMemberProfileRepository(store)
+    const before = repo.saveRuntimePreference({
+      ...target, runtimeId: 'cli_codex', modelOverride: 'alpha', effort: 'high', endpointId: 'old'
     })
+    const request = { ...target, store, fromRuntimeId: 'cli_codex', failureKind: 'quota_exhausted', costUsd: 0 }
+    expect(maybeApplyApprovedRuntimeFallback(request).switched).toBe(false)
+    seedPassedMemberDeliveryTest(store, 'cli_dsh')
+    for (const costUsd of [null, undefined, NaN, Infinity, -1]) {
+      expect(maybeApplyApprovedRuntimeFallback({ ...request, costUsd }).reason).toBe('unknown_cost')
+    }
+    expect(maybeApplyApprovedRuntimeFallback({ ...request, memberId: null }).switched).toBe(false)
+    expect(resolveMemberRuntimeForMember(store, target).runtimeId).toBe('cli_codex')
+    const switched = maybeApplyApprovedRuntimeFallback(request)
+    expect(resolveMemberRuntimeForMember(store, target)).toMatchObject({
+      runtimeId: 'cli_dsh', source: 'member_preference', modelOverride: null, endpointId: null, effort: null
+    })
+    expect(repo.getDetail(projectId, memberId)?.profileRevision).toBe(before.profileRevision + 1)
+    expect(maybeApplyApprovedRuntimeFallback(request).reason).toBe('binding_changed')
     expect(switched).toMatchObject({ switched: true, toRuntimeId: 'cli_dsh' })
     expect(
       (store.db.prepare('SELECT runtime_binding_ref FROM team_members WHERE id = ?').get(memberId) as { runtime_binding_ref: string }).runtime_binding_ref
     ).toBe('cli_dsh')
+  })
+
+  it('rolls back the preference and revision if the compatibility write fails', () => {
+    const { store, projectId, memberId } = setup()
+    const target = { projectId, memberId }
+    seedPassedMemberDeliveryTest(store, 'cli_dsh')
+    setRuntimeFallbackChain(store, projectId, ['cli_codex', 'cli_dsh'])
+    store.db.exec(`CREATE TRIGGER reject_runtime BEFORE UPDATE OF runtime_binding_ref ON team_members
+      WHEN NEW.runtime_binding_ref = 'cli_dsh' BEGIN SELECT RAISE(ABORT, 'write failed'); END`)
+    const result = maybeApplyApprovedRuntimeFallback({
+      ...target, store, fromRuntimeId: 'cli_codex', failureKind: 'auth_required', costUsd: 0
+    })
+    expect(result).toMatchObject({ switched: false, reason: 'fallback_binding_rejected' })
+    expect(resolveMemberRuntimeForMember(store, target).runtimeId).toBe('cli_codex')
+    expect(createMemberProfileRepository(store).getDetail(projectId, memberId)?.profileRevision).toBe(0)
   })
 
   it('CEO 可通过项目设置读写预批准备选链，未知引擎被拒绝', async () => {

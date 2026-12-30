@@ -2054,7 +2054,7 @@ export class AgentSessionService {
             observePassiveRateLimit(this.store, record.runtimeId, response.rateLimit)
           }
           if (response.stopReason === 'end_turn' && response.text.trim() &&
-            (!record.modelOverride || !response.modelUsed || response.modelUsed === record.modelOverride)) {
+            (!record.modelOverride || response.modelUsed === record.modelOverride)) {
             observeModel(this.store, record, null, false, scope, Date.now(), undefined, response.rateLimit)
           }
           return response

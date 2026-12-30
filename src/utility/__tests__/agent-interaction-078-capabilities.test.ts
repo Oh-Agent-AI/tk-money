@@ -173,7 +173,9 @@ describe.skipIf(!SIDECAR_ENTRY)('AIE 0.7.9 host capabilities against the pinned 
       processManagerOptions: {
         entryPath: SIDECAR_ENTRY!,
         enforceHashForEntryPath: true,
-        allowEnvOverride: false
+        allowEnvOverride: false,
+        codexExecutable: writeFakeCodex(dir),
+        extraEnv: { CODEX_HOME: join(dir, 'codex-home') }
       }
     })
     try {

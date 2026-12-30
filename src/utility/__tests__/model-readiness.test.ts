@@ -106,3 +106,24 @@ it('reports safe recovery hints for invalid keys and known timeout phases', () =
   expect(modelFailureHint('timeout', 'request timed out: thread/start')).toBe('session_open_timeout')
   expect(modelFailureHint('timeout', 'request timed out: session/prompt')).toBe('response_timeout')
 })
+
+it.each([
+  ['failed', 'alpha'],
+  ['waiting_external', 'alpha'],
+  ['succeeded', null],
+  ['succeeded', 'beta']
+])('does not verify a named model from outcome=%s and reported model=%s', async (outcome, modelUsed) => {
+  const store = new AdeStore(':memory:')
+  cleanups.push(() => store.close())
+  const probe = { runtimeId: 'cli_codex', modelOverride: 'alpha' }
+  const result = await runMemberDeliveryLiveTest(store, 'cli_codex', {
+    modelOverride: probe.modelOverride,
+    identity: { resolvedPath: '/tmp/codex', version: '1' },
+    cliRunnerOverride: (async () => ({
+      data: { summary: '交付摘要', body: '部分正文', outcome }, rawOutput: '{}', modelUsed, durationMs: 1
+    })) as unknown as typeof runStructuredCli
+  })
+  expect(result.ok).toBe(false)
+  expect(result.error).toContain(outcome === 'succeeded' ? '模型' : outcome)
+  expect(modelReadiness(store, probe).status).toBe('unknown')
+})

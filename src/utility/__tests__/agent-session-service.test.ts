@@ -1,3 +1,4 @@
+import { modelReadiness } from '../runtime/model-readiness'
 import { inviteTeamMember, editProjectGroup, deactivateTeamMember, listTeamMemberDirectory, readProjectGroup } from '../db/team-member-lifecycle'
 import {
   existsSync,
@@ -357,6 +358,14 @@ rl.on('line', (line) => {
     release[1]()
     const results = await Promise.all([first, second])
     expect(results.map((result) => result.stopReason)).toEqual(['end_turn', 'end_turn'])
+  })
+
+  it.each([null, 'other', 'alpha'])('only credits the requested model with matching session evidence (%s)', async (modelUsed) => {
+    const fx = setup({ modelUsed })
+    const target = { runtimeId: 'cli_codex', modelOverride: 'alpha' } as const
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', ...target })
+    await fx.service.send(session.id, 'test')
+    expect(modelReadiness(fx.store, target).status).toBe(modelUsed === 'alpha' ? 'available' : 'unknown')
   })
 
   it('records and pushes the user message before the prompt starts', async () => {
