@@ -103,7 +103,7 @@ describe('数据库迁移 v54 项目聊天天受众', () => {
     raw.close()
 
     const backupPath = `${dbPath}.before-project-chat-audience-v54.sqlite`
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)

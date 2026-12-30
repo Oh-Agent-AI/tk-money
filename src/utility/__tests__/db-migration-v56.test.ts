@@ -32,7 +32,7 @@ describe('数据库迁移 v56 成员工作回合', () => {
     `)
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     const backupPath = `${dbPath}.before-member-work-turns-v56.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {

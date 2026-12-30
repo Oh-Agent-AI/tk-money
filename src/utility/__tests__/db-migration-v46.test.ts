@@ -32,7 +32,7 @@ function v45Database() {
 
 describe('数据库迁移 v46 task_quality_report_evidence_v46', () => {
   it('V45 旧库升级前备份、新增冻结字段、旧数据保留、重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     const { dbPath, backupPath } = v45Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)

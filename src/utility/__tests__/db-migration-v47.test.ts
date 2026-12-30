@@ -37,7 +37,7 @@ function v46Database() {
 
 describe('数据库迁移 v47 team_discussion_and_handoff_v47', () => {
   it('V46 旧库升级前备份、创建共享成员消息与交接表、旧数据保留、重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     const { dbPath, backupPath } = v46Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)

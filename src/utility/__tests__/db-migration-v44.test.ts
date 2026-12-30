@@ -38,7 +38,7 @@ function makeLegacyV43Database(): { dbPath: string; backupPath: string } {
 
 describe('数据库迁移 v44 artifact_input_snapshots_v44', () => {
   it('v43 旧库升级前备份、建表与索引齐全、旧任务保留，重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     const { dbPath, backupPath } = makeLegacyV43Database()
     expect(existsSync(backupPath)).toBe(false)
 

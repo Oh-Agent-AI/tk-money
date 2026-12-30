@@ -75,7 +75,7 @@ describe('数据库迁移 v61 管家自主运营（请求义务表与成员回�
     ) as Record<(typeof sourceTables)[number], number>
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     const backupPath = `${dbPath}.before-manager-obligations-v61.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {

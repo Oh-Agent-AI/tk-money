@@ -34,7 +34,7 @@ function v44Database() {
 
 describe('数据库迁移 v45 task_quality_reviews_v45', () => {
   it('V44 旧库升级前备份、字段和索引完整、普通任务无质检定义，重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     const { dbPath, projectId, backupPath } = v44Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)

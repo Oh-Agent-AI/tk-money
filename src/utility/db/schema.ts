@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 66
+export const SCHEMA_VERSION = 67
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3230,6 +3230,13 @@ const MIGRATIONS: MigrationSpec[] = [
     name: 'controlled_publish_v66',
     up: (db) => {
       migrateControlledPublishV66(db)
+    }
+  },
+  {
+    version: 67,
+    name: 'publish_after_approval_v67',
+    up: (db) => {
+      addColumnIfMissing(db, 'publish_targets', 'dispatch_after_approval', 'INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_after_approval IN (0, 1))')
     }
   }
 ]

@@ -172,7 +172,8 @@ export function resolveApproval(
         if (status === 'approved') {
           store.db
             .prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE id = ?')
-            .run('已批准，待人工发布并登记', now, linkedTask.id)
+            .run((linkedTask.accountTrackId && store.db.prepare('SELECT 1 FROM publish_targets WHERE account_track_id = ? AND dispatch_after_approval = 1').get(linkedTask.accountTrackId))
+              ? '已批准，等待宿主执行受控发布' : '已批准，待人工发布并登记', now, linkedTask.id)
         } else if (status === 'invalidated') {
           store.db.prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE id = ?')
             .run('发布审批已撤销，须重新发起审批', now, linkedTask.id)

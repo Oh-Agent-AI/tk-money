@@ -1,6 +1,17 @@
 import { useEffect, useState } from 'react'
 import type { ExternalEffectOperation, PublishTargetConfig, Task } from '@shared/contracts'
 
+function restrictedReceiptLabel(operation: ExternalEffectOperation): string | null {
+  try {
+    const receipt = JSON.parse(operation.receiptJson ?? '{}') as {
+      authenticatedVerified?: boolean; visibility?: string; externalId?: string; postId?: string
+    }
+    if (operation.status !== 'submitted' || receipt.authenticatedVerified !== true ||
+        receipt.visibility !== 'restricted_or_unavailable') return null
+    return `已认证核对提交 · Topic ${receipt.externalId ?? '未知'} · Post ${receipt.postId ?? '未知'}（不计入公开发布）`
+  } catch { return null }
+}
+
 export function DiscoursePublishControls({
   task,
   approved,
@@ -52,7 +63,8 @@ export function DiscoursePublishControls({
             siteId: String(form.get('siteId') ?? ''),
             siteUrl: String(form.get('siteUrl') ?? ''),
             categoryId: String(form.get('categoryId') ?? ''),
-            apiUsername: String(form.get('apiUsername') ?? '')
+            apiUsername: String(form.get('apiUsername') ?? ''),
+            dispatchAfterApproval: form.get('dispatchAfterApproval') === 'on'
           }).then(() => refresh()).then(() => {
             setMessage('目标已保存')
             onChanged()
@@ -64,6 +76,7 @@ export function DiscoursePublishControls({
         <label>站点 URL<input name="siteUrl" className={field} defaultValue={target?.siteUrl ?? 'http://127.0.0.1:8080'} required /></label>
         <label>类目 ID<input name="categoryId" className={field} defaultValue={target?.categoryId ?? ''} required /></label>
         <label>API 用户名<input name="apiUsername" className={field} defaultValue={target?.apiUsername ?? ''} required /></label>
+        <label key={target?.policyVersion ?? 'new'}><input name="dispatchAfterApproval" type="checkbox" defaultChecked={target?.dispatchAfterApproval ?? false} /> 审批后由宿主自动发布（仍需批准具体稿件版本）</label>
         <button type="submit" disabled={busy} className="rounded border border-border px-2 py-1">保存目标配置</button>
       </form>
       <form
@@ -83,7 +96,7 @@ export function DiscoursePublishControls({
         <button type="submit" disabled={busy} className="rounded border border-border px-2 py-1">保存凭据</button>
       </form>
       {target && (
-        <p>当前目标：{target.siteUrl} · 类目 {target.categoryId} · 策略 {target.mode} · 待审 {target.targetReviewCapability}</p>
+        <p>当前目标：{target.siteUrl} · 类目 {target.categoryId} · 策略 {target.mode} · 待审 {target.targetReviewCapability} · 审批后自动执行 {target.dispatchAfterApproval ? '开启' : '关闭'}</p>
       )}
       <button
         type="button"
@@ -110,6 +123,7 @@ export function DiscoursePublishControls({
         <div key={operation.id} className="rounded border border-border p-2">
           <p>操作 {operation.operationKey.slice(0, 12)} · {operation.status} · 尝试 {operation.attempt}</p>
           {operation.lastError && <p className="text-danger-fg">{operation.lastError}</p>}
+          {restrictedReceiptLabel(operation) && <p>{restrictedReceiptLabel(operation)}</p>}
           {(['unknown', 'publishing', 'submitted', 'published', 'rejected', 'failed_before_effect'].includes(operation.status) && task.status !== 'done') && (
             <button
               type="button"

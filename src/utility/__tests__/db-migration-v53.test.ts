@@ -35,7 +35,7 @@ describe('数据库迁移 v53 bot_message_quoted_refs（v52→v53 双次迁移�
     raw.close()
 
     const backupPath = `${dbPath}.before-bot-message-quotes-v53.sqlite`
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(67)
     expect(existsSync(backupPath)).toBe(false)
 
     for (let pass = 0; pass < 2; pass += 1) {
