@@ -135,6 +135,9 @@ export interface BrowserSnapshot {
   links: BrowserSnapshotLink[]
   headings: BrowserSnapshotHeading[]
   source: 'host_dom'
+  /** Fixed host selector (main, role=main, article), never model-supplied. Only offset=0. */
+  mainText?: string
+  mainTextTruncated?: boolean
   /**
    * Playwright ARIA observation, when the optional semantic adapter is
    * available. Legacy text/link fields above remain the compatibility contract.

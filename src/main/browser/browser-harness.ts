@@ -213,6 +213,8 @@ function errorCodeFrom(error: unknown): string {
 const SNAPSHOT_SCRIPT = `(() => {
   const clean = (value) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim()
   const bodyText = document.body ? String(document.body.innerText || '') : ''
+  const main = document.querySelector('main, [role=main], article')
+  const mainText = main ? String(main.innerText || '') : ''
   const links = []
   for (const a of Array.from(document.querySelectorAll('a[href]')).slice(0, 200)) {
     const href = String(a.href || '')
@@ -228,6 +230,8 @@ const SNAPSHOT_SCRIPT = `(() => {
     url: String(location.href || ''),
     text: bodyText.slice(0, ${MAX_SNAPSHOT_TEXT}),
     textTruncated: bodyText.length > ${MAX_SNAPSHOT_TEXT},
+    mainText: mainText.slice(0, ${MAX_SNAPSHOT_TEXT}),
+    mainTextTruncated: mainText.length > ${MAX_SNAPSHOT_TEXT},
     links,
     headings
   }
@@ -238,6 +242,8 @@ interface ExtractedDom {
   url?: unknown
   text?: unknown
   textTruncated?: unknown
+  mainText?: unknown
+  mainTextTruncated?: unknown
   links?: unknown
   headings?: unknown
 }
@@ -247,6 +253,8 @@ function normalizeExtractedDom(raw: unknown): {
   url: string
   text: string
   textTruncated: boolean
+  mainText: string
+  mainTextTruncated: boolean
   links: Array<{ text: string; href: string }>
   headings: Array<{ level: number; text: string }>
 } {
@@ -269,6 +277,8 @@ function normalizeExtractedDom(raw: unknown): {
     url: String(record.url ?? '').slice(0, 4000),
     text: typeof record.text === 'string' ? record.text : String(record.text ?? ''),
     textTruncated: record.textTruncated === true,
+    mainText: typeof record.mainText === 'string' ? record.mainText : '',
+    mainTextTruncated: record.mainTextTruncated === true,
     links,
     headings
   }
@@ -1539,6 +1549,7 @@ export class BrowserHarness {
       links: extracted.links,
       headings: extracted.headings,
       source: 'host_dom',
+      ...(offset === 0 && extracted.mainText ? { mainText: extracted.mainText.slice(0, maxChars), mainTextTruncated: extracted.mainTextTruncated || extracted.mainText.length > maxChars } : {}),
       ...(semantic ? { semantic } : {}),
       ...(semanticError ? { semanticError } : {})
     }
