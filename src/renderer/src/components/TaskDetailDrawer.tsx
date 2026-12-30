@@ -28,6 +28,7 @@ import { FeedbackBanner } from '@renderer/components/task-card/FeedbackBanner'
 import { BasicInfoEditor } from '@renderer/components/task-card/BasicInfoEditor'
 import { RunHistoryList } from '@renderer/components/task-card/RunHistoryList'
 import { ContentPackageEditor } from '@renderer/components/task-card/ContentPackageEditor'
+import { ArticlePackageEditor } from '@renderer/components/task-card/ArticlePackageEditor'
 import { ArtifactVersionList } from '@renderer/components/task-card/ArtifactVersionList'
 import { PublishPanel } from '@renderer/components/task-card/PublishPanel'
 import { ActivityHistory } from '@renderer/components/task-card/ActivityHistory'
@@ -676,6 +677,11 @@ export function TaskDetailDrawer() {
               !task.execution?.expectedOutputs.some((output) => output.required && (output.kind === 'structured_data' || output.kind === 'image')) &&
               ['todo', 'needs_you', 'review'].includes(task.status) && (
               <ContentPackageEditor key={task.id} task={task} assets={assets}
+                onSaved={() => loadProjectData(task.projectId)} />
+            )}
+            {!hasActiveRun && ['general', 'content'].includes(task.taskType) &&
+              ['todo', 'needs_you', 'review'].includes(task.status) && (
+              <ArticlePackageEditor key={`${task.id}-article`} task={task}
                 onSaved={() => loadProjectData(task.projectId)} />
             )}
           </section>

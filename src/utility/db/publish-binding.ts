@@ -1,7 +1,14 @@
 import type { AccountTrack, Approval, Asset, Task } from '../../shared/contracts'
 import { getPlatformProfile } from '../../shared/platform-registry'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
-import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
+import {
+  assertPackagePlatform,
+  isArticlePackage,
+  packageBody,
+  packageHashtags,
+  packageMedia,
+  readContentPackage
+} from '../acceptance/content-package'
 import type { AdeStore } from './store'
 import { computeCopyHash, type SqlRow } from './store-shared'
 
@@ -49,7 +56,8 @@ export function getPackagePublishBinding(store: AdeStore, task: Task, asset: Ass
   if (rejection) throw new Error(rejection)
   const manifest = readContentPackage(asset)
   assertPackagePlatform(manifest, account.platform)
-  if (task.publishCopy?.trim() && task.publishCopy.trim() !== manifest.body) {
+  const body = packageBody(manifest)
+  if (task.publishCopy?.trim() && task.publishCopy.trim() !== body) {
     throw new Error('发布文案与已验收内容包不一致，请在内容任务创建新版本并重新验收')
   }
   return {
@@ -59,11 +67,22 @@ export function getPackagePublishBinding(store: AdeStore, task: Task, asset: Ass
     contentHash: manifest.contentHash,
     type: manifest.type,
     title: manifest.title,
-    body: manifest.body,
-    destinationUrl: manifest.destinationUrl ?? null,
-    hashtags: manifest.hashtags,
-    media: manifest.media,
-    videoRequirements: manifest.videoRequirements ?? null
+    body,
+    destinationUrl: isArticlePackage(manifest) ? null : (manifest.destinationUrl ?? null),
+    hashtags: packageHashtags(manifest),
+    media: packageMedia(manifest),
+    videoRequirements: isArticlePackage(manifest) ? null : (manifest.videoRequirements ?? null),
+    article: isArticlePackage(manifest)
+      ? {
+          summary: manifest.summary,
+          categoryKey: manifest.categoryKey,
+          locale: manifest.locale,
+          jurisdictions: manifest.jurisdictions,
+          sources: manifest.sources,
+          checkedAt: manifest.checkedAt,
+          attribution: manifest.attribution
+        }
+      : null
   }
 }
 
@@ -89,6 +108,16 @@ export function assertPackageApprovalCurrent(store: AdeStore, approval: Approval
   const binding = getPackagePublishBinding(store, task, artifact, account)
   if (JSON.stringify(payload.packageBinding) !== JSON.stringify(binding)) {
     throw new Error('内容包或人工验收记录已变更，请重新发起发布审批')
+  }
+  const targetPayload = (payload as { publishTarget?: { categoryId?: string; siteUrl?: string; siteId?: string; accountTrackId?: string } | null }).publishTarget
+  if (targetPayload) {
+    const current = store.db.prepare(
+      'SELECT category_id, site_url, site_id, account_track_id FROM publish_targets WHERE account_track_id = ?'
+    ).get(task.accountTrackId) as { category_id?: string; site_url?: string; site_id?: string; account_track_id?: string } | undefined
+    if (!current || current.category_id !== targetPayload.categoryId || current.site_url !== targetPayload.siteUrl ||
+        current.site_id !== targetPayload.siteId || current.account_track_id !== targetPayload.accountTrackId) {
+      throw new Error('发布目标站点、账号或类目已变更，请重新发起审批')
+    }
   }
 }
 

@@ -84,7 +84,8 @@ function resolveMemberForPromote(
     'channel_tiktok',
     'channel_youtube',
     'channel_x',
-    'channel_xiaohongshu'
+    'channel_xiaohongshu',
+    'channel_discourse'
   ]
   const role: AgentRole = allowedRoles.includes(rawRole as AgentRole)
     ? (rawRole as AgentRole)

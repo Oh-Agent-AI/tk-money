@@ -1284,7 +1284,7 @@ export async function previewPlanWithRuntime(
     '【硬约束】',
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
     '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；推广项目可以没有 SKU；',
-    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
+    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x、channel_xiaohongshu 或 channel_discourse）；',
     '执行契约：每项新任务必须在 execution 明确声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。本地视频拼接使用 builtin / video_assembly，按顺序填项目视频素材 ID，并声明必需 video 输出。受控工作区可以从声明的视频素材取帧交付图片；结构化数据项可设 format=csv，由宿主导出。未知字段与未知能力会按字段路径拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
     // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Manager 提示同源
     `execution 的形状（带 ? 的可省略；不写契约里没有的字段）：${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,

@@ -16,6 +16,7 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { APPROVAL_STATUS_META, ASSIGNEE_PRESETS, formatDateTime, getFileBasename, type InlineFeedback } from './meta'
 import { PackageApprovalDetails } from './PackageApprovalDetails'
 import { InlineFeedbackBox } from './FeedbackBanner'
+import { DiscoursePublishControls } from './DiscoursePublishControls'
 
 export function PublishPanel({
   task,
@@ -491,6 +492,14 @@ export function PublishPanel({
           </div>
         )}
       </div>
+
+      {accounts.find((account) => account.id === task.accountTrackId)?.platform === 'discourse' && (
+        <DiscoursePublishControls
+          task={task}
+          approved={linkedPublishApprovals.some((approval) => approval.status === 'approved')}
+          onChanged={onChanged}
+        />
+      )}
 
       <div className="rounded-lg bg-surface border border-border p-3 space-y-3">
         <div className="space-y-0.5">

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
-import { buildTextContentPackage, readContentPackage } from '../acceptance/content-package'
+import { buildTextContentPackage, packageMedia, readContentPackage } from '../acceptance/content-package'
 import { AdeStore } from '../db/store'
 import { genericDocumentExecution } from '../../shared/execution'
 
@@ -44,7 +44,7 @@ describe('CORE-04 managed content packages', () => {
       const first = await assembleContentPackage(f.store, f.dir, input)
       const newer = await assembleContentPackage(f.store, f.dir, { ...input, body: '第二版图文' })
       expect(newer.versionNo).toBe(first.versionNo + 1)
-      expect(readContentPackage(newer).media.map((item) => item.assetId)).toEqual(input.assetIds)
+      expect(packageMedia(readContentPackage(newer)).map((item) => item.assetId)).toEqual(input.assetIds)
       expect(readContentPackage(newer).contentHash).not.toBe(readContentPackage(first).contentHash)
       expect(() => f.store.updateTaskStatus(f.taskId, 'done')).toThrow(/人工验收/)
       expect(() => f.store.reviewTask({ taskId: f.taskId, decision: 'approve', actor: 'bot' })).toThrow(/用户/)

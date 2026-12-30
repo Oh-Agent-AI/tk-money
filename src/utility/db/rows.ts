@@ -535,6 +535,13 @@ export function rowToPublishRecord(row: SqlRow): PublishRecord {
     registeredBy: String(row.registered_by),
     publishedAt: String(row.published_at),
     manualReceipt: parseJsonValue(row.manual_receipt_json) as PublishRecord['manualReceipt'],
+    connectorId: row.connector_id == null ? null : String(row.connector_id),
+    siteNamespace: row.site_namespace == null ? null : String(row.site_namespace),
+    postId: row.post_id == null ? null : String(row.post_id),
+    operationKey: row.operation_key == null ? null : String(row.operation_key),
+    outcome: row.outcome == null ? null : String(row.outcome),
+    artifactVersion: row.artifact_version == null ? null : Number(row.artifact_version),
+    contentHash: row.content_hash == null ? null : String(row.content_hash),
     createdAt: String(row.created_at)
   }
 }

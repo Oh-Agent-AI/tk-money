@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 65
+export const SCHEMA_VERSION = 66
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3224,6 +3224,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateMemberCollabAieMatchV65(db)
     }
+  },
+  {
+    version: 66,
+    name: 'controlled_publish_v66',
+    up: (db) => {
+      migrateControlledPublishV66(db)
+    }
   }
 ]
 
@@ -3661,6 +3668,67 @@ function migrateMemberCollabAieMatchV65(db: DatabaseSync): void {
   addColumnIfMissing(db, 'manager_events', 'priority', "TEXT NOT NULL DEFAULT 'normal'")
   addColumnIfMissing(db, 'agent_runs', 'launch_requested_json', 'TEXT')
   addColumnIfMissing(db, 'agent_runs', 'launch_effective_json', 'TEXT')
+}
+
+/** v66：受控发布目标、外部效果操作账本，以及 publish_records 的站点命名空间列。幂等，保留旧数据。 */
+function migrateControlledPublishV66(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS publish_targets (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      account_track_id TEXT NOT NULL UNIQUE REFERENCES account_tracks(id) ON DELETE CASCADE,
+      connector_id TEXT NOT NULL,
+      connector_version TEXT NOT NULL,
+      site_id TEXT NOT NULL,
+      site_url TEXT NOT NULL,
+      category_id TEXT NOT NULL,
+      api_username TEXT NOT NULL,
+      credential_ref TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'review_then_publish',
+      auto_publish_enabled INTEGER NOT NULL DEFAULT 0,
+      target_review_capability TEXT NOT NULL DEFAULT 'unavailable',
+      policy_version TEXT NOT NULL DEFAULT '1',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS external_effect_operations (
+      id TEXT PRIMARY KEY,
+      operation_key TEXT NOT NULL UNIQUE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      account_track_id TEXT NOT NULL REFERENCES account_tracks(id) ON DELETE CASCADE,
+      artifact_id TEXT NOT NULL,
+      artifact_version INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      connector_id TEXT NOT NULL,
+      site_id TEXT NOT NULL,
+      category_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      attempt INTEGER NOT NULL DEFAULT 1,
+      lease_owner TEXT,
+      lease_expires_at TEXT,
+      status TEXT NOT NULL,
+      receipt_json TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_publish_targets_project ON publish_targets(project_id);
+    CREATE INDEX IF NOT EXISTS idx_external_effect_task ON external_effect_operations(task_id, created_at);
+  `)
+  addColumnIfMissing(db, 'publish_records', 'connector_id', 'TEXT')
+  addColumnIfMissing(db, 'publish_records', 'site_namespace', 'TEXT')
+  addColumnIfMissing(db, 'publish_records', 'post_id', 'TEXT')
+  addColumnIfMissing(db, 'publish_records', 'operation_key', 'TEXT')
+  addColumnIfMissing(db, 'publish_records', 'outcome', 'TEXT')
+  addColumnIfMissing(db, 'publish_records', 'artifact_version', 'INTEGER')
+  addColumnIfMissing(db, 'publish_records', 'content_hash', 'TEXT')
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_connector_site_external
+      ON publish_records(connector_id, site_namespace, platform_content_id)
+      WHERE connector_id IS NOT NULL AND site_namespace IS NOT NULL;
+  `)
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -4105,7 +4173,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 62, suffix: 'agent-interaction-receipts-v62' },
       { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' },
       { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' },
-      { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' }
+      { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' },
+      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

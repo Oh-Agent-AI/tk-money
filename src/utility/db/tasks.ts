@@ -32,6 +32,7 @@ export function defaultTaskTypeForRole(role: AgentRole): TaskType {
     case 'channel_youtube':
     case 'channel_x':
     case 'channel_xiaohongshu':
+    case 'channel_discourse':
       return 'publish'
     case 'creative':
       return 'content'
