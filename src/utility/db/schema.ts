@@ -10,9 +10,11 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import { backfillContextIndex, ensureContextSearchTable } from '../search/context-index'
 import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
+import { migrateFeishuChannel } from '../feishu/schema'
+
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 66
+export const SCHEMA_VERSION = 67
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3231,6 +3233,11 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateControlledPublishV66(db)
     }
+  },
+  {
+    version: 67,
+    name: 'feishu_channel_v67',
+    up: migrateFeishuChannel
   }
 ]
 
@@ -4174,7 +4181,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' },
       { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' },
       { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' },
-      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' }
+      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' },
+      { exists: hasSchema, version: 67, suffix: 'feishu-channel-v67' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
@@ -4201,6 +4209,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
   try {
     db.exec(SCHEMA_SQL)
     applyMigrations(db)
+    // Accept databases opened by the initial, unreleased v67 build.
+    migrateFeishuChannel(db)
   } catch (err) {
     try {
       db.close()

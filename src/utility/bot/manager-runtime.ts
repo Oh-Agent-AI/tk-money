@@ -510,7 +510,7 @@ export function buildManagerPrompt(input: {
   return { prompt, segments, skillTraces, skillDiagnostics, skillAssembly, toolReceipts: receipts }
 }
 
-function stripMachineReceiptText(text: string): string {
+export function stripMachineReceiptText(text: string): string {
   const lines = text.split(/\r?\n/)
   const kept: string[] = []
   let inReceipts = false
@@ -777,7 +777,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     beforeModelDispatch?: () => void
     /** cliRunner 确认子进程未启动且本回合此前未触达模型时触发，用于回退派发标记 */
     onModelNotStarted?: () => void
-  }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
+  }): Promise<{ result: ManagerTurnResult; message: BotMessage; directReply: string | null }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
   const effectiveDataDir = options.dataDir ?? options.store.dataDir ?? join(tmpdir(), 'tk-money-manager')
@@ -1150,16 +1150,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         result,
         input.relatedTaskIds
       )
+      const rendered = renderTurnMessage(result)
+      const guarded = guardMemberClaimReply(options.store, input.projectId, result, rendered, input.turnId ?? null)
       const message = appendBotMessage(options.store, {
         projectId: input.projectId,
         kind: 'text',
-        text: guardMemberClaimReply(
-          options.store,
-          input.projectId,
-          result,
-          renderTurnMessage(result),
-          input.turnId ?? null
-        ),
+        text: guarded,
         ...(linkedTasks.length === 1 ? { taskId: linkedTasks[0]!.id } : {}),
         ...(linkedTasks.length > 0
           ? { actions: linkedTasks.map((task) => openTaskAction(task.id, task.title)) }
@@ -1167,7 +1163,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         generatedBy: runtimeDisplayName(input.binding.runtimeId, input.binding.modelOverride)
       })
 
-      return { result, message }
+      const visible = stripMachineReceiptText(result.reply?.trim() || '')
+      const hasControl = result.questions.length > 0 || result.receipts.some(receipt => receipt.status === 'approval_required')
+      const directReply = visible && !result.rejectedClaims.length && !result.error &&
+        (message.audience === 'private' || !hasControl)
+        ? visible + guarded.slice(rendered.length) : null
+      return { result, message, directReply }
     }
   }
 }

@@ -108,11 +108,43 @@ export function resolveApproval(
   note?: string,
   actor = 'user'
 ): Approval {
+  return applyApprovalDecision(store, approvalId, status, note, actor === 'user')
+}
+
+interface FeishuApprovalActor {
+  accountId: string
+  appId: string
+  tenantKey: string
+  openId: string
+  requestId: string
+  cardMessageId: string
+}
+
+/** Host-only decision entry for a paired Feishu CEO after native card verification. */
+export function resolveFeishuPublishReview(
+  store: AdeStore,
+  approvalId: string,
+  status: 'approved' | 'rejected',
+  actor: FeishuApprovalActor
+): Approval {
+  const approval = getApproval(store, approvalId)
+  if (approval?.kind !== 'publish_confirm' || approval.status !== 'pending') throw new Error('审批已变更')
+  return applyApprovalDecision(store, approvalId, status, undefined, true, actor)
+}
+
+function applyApprovalDecision(
+  store: AdeStore,
+  approvalId: string,
+  status: Exclude<ApprovalStatus, 'pending'>,
+  note: string | undefined,
+  canDecidePublish: boolean,
+  feishu?: FeishuApprovalActor
+): Approval {
   const existing = getApproval(store, approvalId)
   if (!existing) {
     throw new Error(`Approval not found: ${approvalId}`)
   }
-  if (existing.kind === 'publish_confirm' && actor !== 'user') {
+  if (existing.kind === 'publish_confirm' && !canDecidePublish) {
     throw new Error('发布审批只允许用户裁决，未授权成员不能批准')
   }
   if (existing.kind === 'manager_decision' && status !== 'resolved' && status !== 'invalidated') {
@@ -188,7 +220,7 @@ export function resolveApproval(
       projectId: existing.projectId,
       accountTrackId: existing.accountTrackId,
       taskId: existing.taskId,
-      actor: 'user',
+      actor: feishu ? `feishu:${feishu.accountId}:${feishu.openId}` : 'user',
       action: `approval.${status}`,
       eventType: `approval_${status}`,
       decision: status === 'approved' || status === 'resolved' ? 'allowed' : 'blocked',
@@ -209,7 +241,8 @@ export function resolveApproval(
         approvalId,
         kind: existing.kind,
         artifactId: existing.artifactId,
-        copyHash: existing.copyHash
+        copyHash: existing.copyHash,
+        ...(feishu ? { feishu } : {})
       }
     })
 

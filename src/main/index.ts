@@ -1,3 +1,4 @@
+import { FEISHU_SECRET_RPC, feishuSecretKey, readFeishuConfig } from '../utility/feishu/config'
 import { isAbsolute, join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import type {
@@ -761,7 +762,17 @@ function registerIpcHandlers(
   handleIpc(
     IPC_CHANNELS.SECRETS_SET,
     (_event, payload: { key: string; plaintext: string }) => {
-      secrets.set(payload.key, payload.plaintext)
+      const key = payload.key.trim()
+      if (key.startsWith('FEISHU_APP_SECRET:')) {
+        const config = readFeishuConfig(join(app.getPath('userData'), 'ade-data'))
+        if (!config || key !== feishuSecretKey(config.appId) ||
+          typeof payload.plaintext !== 'string' || !/^[!-~]{1,512}$/.test(payload.plaintext)) {
+          throw new Error('飞书 App ID 或密钥与当前本地配置不匹配')
+        }
+        secrets.set(key, payload.plaintext, true)
+        return
+      }
+      secrets.set(key, payload.plaintext)
     }
   )
 
@@ -1218,7 +1229,15 @@ void app.whenReady().then(() => {
     onTeamChanged: (hint) => {
       sendTeamChanged(hint)
     },
-    onMainRpc: (method, params) => handleBrowserMainRpc(method, params)
+    onMainRpc: (method, params) => {
+      if (method === FEISHU_SECRET_RPC) {
+        const config = readFeishuConfig(dataDir)
+        if (!config || !params || typeof params !== 'object' || !('appId' in params) ||
+          params.appId !== config.appId) return null
+        return secretsStore?.getEncryptedPlaintext(feishuSecretKey(config.appId)) ?? null
+      }
+      return handleBrowserMainRpc(method, params)
+    }
   })
 
   registerIpcHandlers(utilityBridge, browserManager, secretsStore)

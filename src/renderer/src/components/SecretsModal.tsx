@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { CheckCircle2, Lock, Trash2 } from 'lucide-react'
+import { FeishuSecretSettings } from './settings/FeishuSecretSettings'
 import { DEEPSEEK_DEFAULT_BASE_URL, normalizeDshBaseUrl } from '@shared/dsh-credentials'
 
 interface SecretDef {
@@ -155,6 +156,7 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
         standalone ? 'p-5 space-y-3.5 max-h-[70vh] overflow-y-auto' : 'p-5 space-y-3.5'
       }
     >
+      <FeishuSecretSettings />
       {feedback && (
         <div className="px-3 py-2 rounded-lg bg-success-surface border border-success-fg/30 text-success-fg text-xs flex items-center gap-1.5">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
