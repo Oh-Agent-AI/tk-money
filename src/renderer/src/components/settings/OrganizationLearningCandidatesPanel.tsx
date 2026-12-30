@@ -269,6 +269,18 @@ export function OrganizationLearningCandidatesPanel({
                   </p>
                 </div>
 
+                {item.terminalFeedback && (
+                  <div className="rounded bg-card px-2 py-1 space-y-0.5 text-[10px] break-words">
+                    <div className="font-medium text-foreground">终态复盘 · {item.terminalFeedback.ruleKind === 'hard_guard_proposal' ? '硬护栏提案（未生效）' : '软经验候选'}</div>
+                    <div>运行回执：{item.terminalFeedback.sourceRunId} · {item.terminalFeedback.outcome}</div>
+                    <div>现象：{item.terminalFeedback.phenomenon}</div>
+                    <div>根因：{item.terminalFeedback.rootCause}</div>
+                    <div>建议修复：{item.terminalFeedback.proposedFix}</div>
+                    <div>验证：{item.terminalFeedback.verification}</div>
+                    <div>规则提案：{item.terminalFeedback.suggestedRule}</div>
+                    {item.terminalFeedback.evidence.map(e => <div key={e.artifactId}>证据：{e.artifactId} · v{e.version} · SHA256 {e.sha256}</div>)}
+                  </div>
+                )}
                 {item.hostFacts.length > 0 && (
                   <div className="rounded bg-card px-2 py-1 space-y-0.5">
                     <div className="text-[10px] font-medium text-foreground">宿主核实事实</div>

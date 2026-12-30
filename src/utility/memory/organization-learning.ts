@@ -41,6 +41,7 @@ import {
   type LearningCandidateOverview,
   type LearningCandidateTargetType,
   type LearningCandidateTriggerSource,
+  type TerminalLearningFeedback,
   type LearningCandidateView,
   type RejectLearningCandidateInput,
   type RevokeLearningCandidateInput,
@@ -82,6 +83,7 @@ import {
   writeTeamMemoryAppJson
 } from '../db/team-memory-settings'
 import { listBriefRowsForTask } from '../db/work-brief'
+import { terminalFeedbackForTask, terminalFeedbackCurrent } from './terminal-feedback'
 import { writeMemoryFileSync } from './memory-file'
 import { countMemoryChars, isApprovedRetroMemory } from './prompt-memory'
 
@@ -596,6 +598,7 @@ interface ExtractedCandidateDraft {
   openQuestions: string[]
   nextActions: string[]
   evidenceSummary: LearningCandidateEvidenceSummary
+  terminalFeedback?: TerminalLearningFeedback
 }
 
 function normalizeSignatureText(text: string): string {
@@ -978,6 +981,36 @@ function extractDraftFromTaskClosure(
 ): { ok: true; draft: ExtractedCandidateDraft } | { ok: false; reason: string } {
   if (task.projectId !== projectId) return { ok: false, reason: 'CROSS_PROJECT_TASK' }
   if (isRestrictedTask(store, task.id)) return { ok: false, reason: 'RESTRICTED_TASK' }
+  const terminalFeedback = terminalFeedbackForTask(store, projectId, task)
+  if (task.status === 'done') {
+    if (!terminalFeedback || terminalFeedback.outcome !== 'succeeded') {
+      return { ok: false, reason: 'NO_VERIFIED_TERMINAL_RECEIPT' }
+    }
+    const sourceRefs: TeamSourceRef[] = [
+      { kind: 'task', id: task.id, version: taskSnapshotVersion(store, task.id) },
+      { kind: 'run', id: terminalFeedback.sourceRunId, version: runSnapshotVersion(store, terminalFeedback.sourceRunId) },
+      ...terminalFeedback.evidence.map(e => ({ kind: 'artifact' as const, id: e.artifactId, version: e.version }))
+    ]
+    return { ok: true, draft: {
+      targetType: 'knowledge', triggerSource,
+      dedupeFingerprint: sha256Hex(JSON.stringify(['terminal_feedback', projectId, task.id])),
+      problem: terminalFeedback.phenomenon,
+      suggestion: terminalFeedback.suggestedRule,
+      appliesWhen: 'taskType=' + task.taskType + '; role=' + task.agentRole,
+      sourceRefs,
+      hostFacts: [{ text: terminalFeedback.phenomenon, refs: sourceRefs.map((_, i) => i), sourceKind: 'run' }],
+      modelInferences: [],
+      openQuestions: ['成功原因未独立核实，不从单次结果泛化因果。'],
+      nextActions: ['经人工批准才纳入项目经验；同类任务仍需独立验收。'],
+      evidenceSummary: {
+        taskIds: [task.id], runIds: [terminalFeedback.sourceRunId],
+        artifactIds: terminalFeedback.evidence.map(e => e.artifactId), decisionIds: [],
+        reviewInstanceId: null, reviewReportArtifactId: null, reviewEvidenceArtifactIds: [],
+        workBriefTurnIds: [], failureSignature: null, recurrenceCount: 1
+      },
+      terminalFeedback
+    }}
+  }
 
   const briefRows = listBriefRowsForTask(store, task.id, 5)
   const briefs: Array<{ turnId: string; brief: WorkBrief }> = []
@@ -1078,6 +1111,14 @@ function extractDraftFromTaskClosure(
 
   const hostFacts: LearningCandidateHostFact[] = []
   const primaryRefs = [...new Set([taskIdx, ...runIndices.slice(0, 2)])]
+  if (terminalFeedback?.outcome === 'failed') {
+    const runRefIndex = refs.findIndex(ref => ref.kind === 'run' && ref.id === terminalFeedback.sourceRunId)
+    if (runRefIndex < 0) return { ok: false, reason: 'TERMINAL_RUN_REF_MISSING' }
+    hostFacts.push({
+      text: truncateText(terminalFeedback.phenomenon, TEAM_DIGEST_LIMITS.factMaxChars),
+      refs: [taskIdx, runRefIndex], sourceKind: 'run'
+    })
+  }
   if (task.errorMessage?.trim()) {
     hostFacts.push({
       text: truncateText(
@@ -1156,7 +1197,8 @@ function extractDraftFromTaskClosure(
   const recurrenceCount = Math.max(1, countTaskFailureRecurrence(store, projectId, failureSignature))
   const isRepeated = recurrenceCount >= LEARNING_CANDIDATE_LIMITS.repeatFailureThreshold
 
-  const targetType: LearningCandidateTargetType = isRepeated
+  const hardGuard = terminalFeedback?.ruleKind === 'hard_guard_proposal'
+  const targetType: LearningCandidateTargetType = hardGuard ? 'regression_check' : isRepeated
     ? task.reviewFeedback?.trim()
       ? 'regression_check'
       : 'skill_change'
@@ -1174,7 +1216,7 @@ function extractDraftFromTaskClosure(
     `任务「${task.title}」(${task.taskType}/${task.agentRole}) 出现已核实失败/阻断：${primaryCause}（同类累计 ${recurrenceCount} 次）`,
     LEARNING_CANDIDATE_LIMITS.maxTextChars
   )
-  const suggestion = isRepeated
+  const suggestion = hardGuard ? terminalFeedback!.suggestedRule : isRepeated
     ? targetType === 'regression_check'
       ? truncateCodePoints(
           `针对 ${task.taskType}/${task.agentRole} 重复退回「${primaryCause}」（${recurrenceCount} 次）建立回归检查提案，待人工与 D5 验收`,
@@ -1203,7 +1245,7 @@ function extractDraftFromTaskClosure(
       hostFacts: hostFacts.slice(0, TEAM_DIGEST_LIMITS.maxFacts),
       modelInferences: modelInferences.slice(0, 10),
       openQuestions: openQuestions.slice(0, 10),
-      nextActions: isRepeated
+      nextActions: (isRepeated || hardGuard)
         ? [`经人工批准后创建${targetType === 'skill_change' ? '技能修订' : '回归检查'}治理任务，不自动修改权限/Skill/测试/runtime`]
         : ['经人工批准后晋升为项目已批准经验，带来源哈希供下一轮规划引用'],
       evidenceSummary: {
@@ -1217,7 +1259,8 @@ function extractDraftFromTaskClosure(
         workBriefTurnIds: briefs.map((b) => b.turnId),
         failureSignature,
         recurrenceCount
-      }
+      },
+      ...(terminalFeedback ? { terminalFeedback } : {})
     }
   }
 }
@@ -1366,6 +1409,7 @@ function saveExtractedCandidateDraft(
     hostFacts: draft.hostFacts,
     modelInferences: draft.modelInferences,
     evidenceSummary: draft.evidenceSummary,
+    ...(draft.terminalFeedback ? { terminalFeedback: draft.terminalFeedback } : {}),
     policyVersion: saved.record.digest.policyVersion,
     planVersion: saved.record.digest.planVersion ?? null,
     governanceStatus: 'proposed',
@@ -1519,7 +1563,7 @@ export function collectLearningCandidates(
         triggerSource ?? 'manual'
       )
       if (extracted.ok) drafts.push({ ref: task.id, draft: extracted.draft })
-      else if (extracted.reason !== 'NO_VERIFIED_HOST_EVIDENCE') {
+      else if (extracted.reason !== 'NO_VERIFIED_HOST_EVIDENCE' && extracted.reason !== 'NO_VERIFIED_TERMINAL_RECEIPT') {
         skippedReasons.push({ ref: task.id, reason: extracted.reason })
       }
     }
@@ -1569,6 +1613,21 @@ export function collectLearningCandidates(
  * 接入现有 team-memory-jobs 模型候选管道：为已落库的 model memory_candidate 补登组织学习治理元数据，
  * 明确标注其为未核实的模型推断（verified=false），必须走与宿主候选相同的人工审批路径。
  */
+/** Terminal host transitions only; extraction failure cannot roll back the accepted task. */
+export function collectTerminalLearningOnTaskClosure(store: AdeStore, task: Task): void {
+  if (task.status !== 'done' && task.status !== 'failed') return
+  try {
+    collectLearningCandidates(store, { projectId: task.projectId, taskId: task.id }, {
+      triggerSource: task.status === 'failed' ? 'task_failed' : 'task_closure'
+    })
+  } catch {
+    try {
+      store.recordAudit({ projectId: task.projectId, taskId: task.id, actor: 'host',
+        action: 'learning.terminal_collection_failed', eventType: 'organization_learning', decision: 'blocked',
+        reason: '终态候选采集失败；可重新采集' })
+    } catch { /* learning never blocks task closure */ }
+  }
+}
 export function registerModelLearningCandidateMeta(
   store: AdeStore,
   input: {
@@ -1834,6 +1893,10 @@ function evaluateCandidateFreshness(
     }
   }
 
+  if (!stalenessReason && meta.terminalFeedback && !terminalFeedbackCurrent(store, projectId, meta.evidenceSummary.taskIds[0] ?? '', meta.terminalFeedback)) {
+    stalenessReason = '终态运行回执或已核验文件已变更，需重新复盘'
+  }
+
   // 若为已批准 knowledge，额外校验 project_memory 与复盘批准哈希
   if (!stalenessReason && meta.approval && meta.targetType === 'knowledge') {
     const memory = meta.approval.memoryId ? store.getProjectMemory(meta.approval.memoryId) : null
@@ -1859,6 +1922,8 @@ function evaluateCandidateFreshness(
 
   const isCurrentForRecall =
     stalenessReason === null &&
+    // A hard-guard proposal is only a governance work item, never a recalled active rule.
+    meta.terminalFeedback?.ruleKind !== 'hard_guard_proposal' &&
     digest.state === 'current' &&
     meta.approval !== null &&
     meta.approval.approvedRevision === digest.revision &&
@@ -1913,6 +1978,7 @@ function buildCandidateView(
     hostFacts: meta.hostFacts,
     modelInferences: meta.modelInferences,
     evidenceSummary: meta.evidenceSummary,
+    ...(meta.terminalFeedback ? { terminalFeedback: meta.terminalFeedback } : {}),
     governanceStatus: freshness.effectiveGovernanceStatus,
     approval: meta.approval,
     rejection: meta.rejection,
@@ -2148,6 +2214,16 @@ function writeGovernanceProposalArtifact(
       '## 来源引用',
       ...sourceRefs.map((r) => `- \`${r.kind}:${r.id}:v${r.version}\``),
       '',
+      ...(meta.terminalFeedback ? [
+        '## 终态复盘（不等于根因已经证明）',
+        '来源运行：' + meta.terminalFeedback.sourceRunId,
+        '现象：' + meta.terminalFeedback.phenomenon,
+        '根因：' + meta.terminalFeedback.rootCause,
+        '建议修复：' + meta.terminalFeedback.proposedFix,
+        '验证要求：' + meta.terminalFeedback.verification,
+        '规则类型：' + meta.terminalFeedback.ruleKind + '；仅提案',
+        ''
+      ] : []),
       '## 安全边界',
       '- 本提案不会自动修改任何权限、Skill 文件、测试文件或 Runtime 绑定。',
       '- 须由人工评审并通过既有 D5 验收流程后方可实施。',
@@ -2912,6 +2988,7 @@ export function isLearningPromotionCurrent(
     return false
   }
 
+  if (meta.terminalFeedback && !terminalFeedbackCurrent(store, projectId, meta.evidenceSummary.taskIds[0] ?? '', meta.terminalFeedback)) return false
   const currentPolicy = getProjectLearningPolicyVersion(store, projectId)
   if (candidateGovernancePolicy(
     String(row.origin), String(row.policy_version), String(row.authorization_version), String(row.input_hash), meta
