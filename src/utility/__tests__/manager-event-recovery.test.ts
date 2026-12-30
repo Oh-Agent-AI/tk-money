@@ -1044,6 +1044,52 @@ describe('INT-15 CEO 请求与后台事件使用同一完成判定', () => {
       store.close()
     }
   })
+
+  it('CEO 回复回合用长程预算：超过 12 次工具动作的重度开局不被截断（Fix 3 回归）', async () => {
+    // 旧预算硬顶 maxToolActions=12：重度战略开局恰好用满 12 次后落 needs_manual 暂停卡。
+    // 长程预算（maxToolActions=36）应让 13 个验收动作全部执行；若仍被 12 截断，第 13 个
+    // 会被预算拒绝、对应任务停在 review，本断言即失败。
+    const ACTION_COUNT = 13 // > 12：旧预算会拒掉第 13 个，新预算应全部通过
+    let tasks: Task[] = []
+    let calls = 0
+    const cliRunner = (async (request: { prompt: string }) => {
+      calls += 1
+      if (calls === 1) {
+        // 第一次模型调用：提交覆盖全部待验收任务的验收动作
+        const actions = tasks.map((task, index) => ({
+          actionId: `ceo-accept-${index}`,
+          targetRef: task.id,
+          expectedVersion: managerTaskStateVersion(task),
+          reason: '交付符合验收标准',
+          action: {
+            kind: 'review_delivery' as const,
+            payload: { taskId: task.id, decision: 'accept' as const, feedback: '符合要求' }
+          }
+        }))
+        return { data: { reply: '这批交付都符合验收标准，逐一验收。', actions }, modelUsed: 'stub' }
+      }
+      return { data: { reply: '验收完成。', actions: [] }, modelUsed: 'stub' }
+    }) as unknown as typeof runStructuredCli
+    const { store, projectId, bot } = botSetup(cliRunner)
+    try {
+      tasks = Array.from({ length: ACTION_COUNT }, (_, index) => {
+        const task = store.createTask({
+          projectId,
+          taskType: 'general',
+          agentRole: 'coordinator',
+          title: `待验收交付 ${index + 1}`
+        })
+        return store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'bot' })
+      })
+      await bot.send(projectId, '请把这批交付都验收掉')
+      // 13 个动作全部执行（旧预算 12 会拒掉第 13 个，使其停在 review）
+      const statuses = tasks.map((task) => store.getTask(task.id)?.status)
+      expect(statuses.every((status) => status === 'done')).toBe(true)
+      expect(calls).toBeGreaterThanOrEqual(1)
+    } finally {
+      store.close()
+    }
+  })
 })
 
 

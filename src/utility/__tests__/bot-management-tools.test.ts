@@ -309,7 +309,7 @@ describe('read_artifact 已验收门禁与来源标注', () => {
       expect(importedResult.content).toBe('导入素材正文')
       expect(importedResult.artifact.origin).toBe('imported_asset')
       expect(importedResult.artifact.originLabel).toContain('导入素材')
-      expect(importedResult.artifact.accepted).toBe(true)
+      expect(importedResult.artifact.candidateStatus).toBe('accepted')
     }
 
     const doneTask = store.createTask({
@@ -334,6 +334,46 @@ describe('read_artifact 已验收门禁与来源标注', () => {
     if (acceptedResult.type === 'text') {
       expect(acceptedResult.content).toBe('已验收正文')
       expect(acceptedResult.artifact.origin).toBe('task_output')
+    }
+  })
+
+  it('review 态任务的待验收候选可只读质检并标注 pending_review；非当前候选仍拒绝', () => {
+    const reviewTask = store.createTask({
+      projectId,
+      title: '待验收调研简报',
+      taskType: 'research',
+      agentRole: 'research',
+      execution: genericDocumentExecution()
+    })
+    const candidate = createAsset({ taskId: reviewTask.id, name: 'brief.txt', kind: 'text', content: '候选正文' })
+    store.updateTask({ taskId: reviewTask.id, targetArtifactId: candidate.id, actor: 'user' })
+    store.db.prepare("UPDATE tasks SET status = 'review' WHERE id = ?").run(reviewTask.id)
+
+    const read = executeManagementTool(
+      'read_artifact',
+      { artifactId: candidate.id },
+      { store, projectId, budget: budget() }
+    )
+    expect(read.ok).toBe(true)
+    const result = (read as { result: ReadArtifactResult }).result
+    expect(result.type).toBe('text')
+    if (result.type === 'text') {
+      expect(result.content).toBe('候选正文')
+      expect(result.artifact.candidateStatus).toBe('pending_review')
+      expect(result.artifact.origin).toBe('task_output')
+      expect(result.artifact.originLabel).toContain('待验收候选')
+    }
+
+    // 候选读取仅限当前 targetArtifactId：同一任务的非当前产物仍按未验收拒绝
+    const sibling = createAsset({ taskId: reviewTask.id, name: 'other.txt', kind: 'text', content: '兄弟产物' })
+    const siblingRead = executeManagementTool(
+      'read_artifact',
+      { artifactId: sibling.id },
+      { store, projectId, budget: budget() }
+    )
+    expect(siblingRead.ok).toBe(false)
+    if (!siblingRead.ok) {
+      expect(siblingRead.code).toBe(MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_NOT_ACCEPTED)
     }
   })
 

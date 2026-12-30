@@ -121,7 +121,8 @@ export function TaskDetailDrawer() {
     setPrimaryView,
     selectBenchmark,
     loadTaskRuns,
-    loadProjectData
+    loadProjectData,
+    refreshProjectOperationalData
   } = useAdeStore()
 
   // V1.5-02：扩展卡片协作详情，与看板卡片共用同一个独立开关（默认关闭）
@@ -139,7 +140,9 @@ export function TaskDetailDrawer() {
   const candidateCheckByTaskId = useTaskCandidateChecks(Boolean(task), summaryTasks, assets)
   const quality = selectedTaskId ? candidateCheckByTaskId[selectedTaskId]?.quality : undefined
   const { context: workContext, planHistory, stale, refresh } = useTaskWorkContext(boardD5D, task, null)
-  const { data: delegationOverview } = useBoardDelegations(task?.projectId ?? null)
+  const { data: delegationOverview } = useBoardDelegations(task?.projectId ?? null, {
+    refreshKey: task ? `${task.status}:${task.updatedAt}:${task.targetArtifactId ?? ''}` : ''
+  })
   const originDelegationGroup = useMemo(() => {
     if (!task || !delegationOverview) return null
     return (
@@ -227,6 +230,29 @@ export function TaskDetailDrawer() {
     setDetailsOpen(false)
     void loadTaskRuns(selectedTaskId)
   }, [selectedTaskId, loadTaskRuns])
+
+  // 打开任务抽屉及收到同项目团队动态（如后台返工提交 v2 候选）时静默刷新任务与产物，避免顶部候选停留在旧版本。
+  const taskProjectId = task?.projectId ?? null
+  useEffect(() => {
+    if (!selectedTaskId || !taskProjectId) return
+    void refreshProjectOperationalData(taskProjectId).catch(() => undefined)
+    const subscribe = typeof window !== 'undefined' ? window.ade?.team?.onChanged : undefined
+    if (!subscribe) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const unsubscribe = subscribe((hint) => {
+      if (hint?.projectId !== taskProjectId) return
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        void refreshProjectOperationalData(taskProjectId).catch(() => undefined)
+        void loadTaskRuns(selectedTaskId)
+      }, 200)
+    })
+    return () => {
+      if (timer) clearTimeout(timer)
+      unsubscribe()
+    }
+  }, [selectedTaskId, taskProjectId, refreshProjectOperationalData, loadTaskRuns])
 
   // V1.5-02：详情里的协作摘要取自共享缓存；何时重读见 useCollaborationSummaries
   const collaborationSummary = selectedTaskId

@@ -37,6 +37,7 @@ import { isTaskAllowedByExecutionAuthorization } from '../db/task-execution-auth
 import {
   bindUpstreamArtifact,
   dependencySatisfied,
+  evaluateDependency,
   hasActiveDependents,
   hasOpenHumanItems,
   automaticRunAllowed,
@@ -724,15 +725,23 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
 
   for (const t of store.listTasks(projectId)) {
     if (t.status !== 'todo') continue
-    const dependencies = store.listTaskDependencies(t.id)
-    if (dependencies.length > 0 && !dependencySatisfied(store, t)) {
-      for (const dependency of dependencies) {
-        const parent = store.getTask(dependency.upstreamTaskId)
-        waitingOnTasks.push(
-          parent
-            ? `「${t.title}」等待上游任务「${parent.title}」（当前 ${parent.status}）`
-            : `「${t.title}」的上游任务 ${dependency.upstreamTaskId} 不存在，已阻塞`
-        )
+    const decision = evaluateDependency(store, t)
+    if (!decision.satisfied) {
+      if (decision.blockers.length > 0) {
+        for (const blocker of decision.blockers) {
+          if (blocker.blockedReason === '等待上游任务完成') {
+            const parent = store.getTask(blocker.upstreamTaskId)
+            waitingOnTasks.push(
+              parent
+                ? `「${t.title}」等待上游任务「${parent.title}」（当前 ${parent.status}）`
+                : `「${t.title}」的上游任务 ${blocker.upstreamTaskId} 不存在，已阻塞`
+            )
+          } else {
+            waitingOnTasks.push(`「${t.title}」前置未满足（${blocker.blockedReason}）：${blocker.detail}`)
+          }
+        }
+      } else if (decision.detail) {
+        waitingOnTasks.push(`「${t.title}」前置未满足：${decision.detail}`)
       }
     }
   }

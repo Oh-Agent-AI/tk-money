@@ -6,19 +6,26 @@
  * - 写操作与同工单详情回读在同一个事务中：任一步抛错都回滚，不会出现『写成功但详情失败』。
  * - 不新增表 / 列 / 迁移。
  */
+import { join } from 'node:path'
 import type {
   WorkOrder,
   WorkOrderAcceptanceChecks,
   WorkOrderAcceptanceVerdict,
-  WorkOrderProposalContent
+  WorkOrderProposalContent,
+  WorkOrderLinkPurpose
 } from '../../shared/work-order-contracts'
-import { WORK_ORDER_ACCEPTANCE_VERDICTS, validateWorkOrderProposalContent } from '../../shared/work-order-contracts'
+import {
+  WORK_ORDER_ACCEPTANCE_VERDICTS,
+  WORK_ORDER_LINK_PURPOSES,
+  validateWorkOrderProposalContent
+} from '../../shared/work-order-contracts'
 import {
   WORK_ORDER_CEO_TRANSITION_ACTIONS,
   type WorkOrderCeoTransitionAction,
   type WorkOrderCloseResult,
   type WorkOrderConfirmResult,
   type WorkOrderCreateResult,
+  type WorkOrderLinkTaskResult,
   type WorkOrderResolveBlockerResult,
   type WorkOrderTransitionResult
 } from '../../shared/work-order-action-contracts'
@@ -32,9 +39,13 @@ import {
   createWorkOrderProposal,
   getWorkOrder,
   getWorkOrderProposal,
+  getWorkOrderTaskLink,
+  linkTask,
   submitWorkOrderProposal,
   transitionWorkOrder
 } from './work-orders'
+import { createWorkerScope, listWorkerScopes } from './worker-collaboration'
+import { ensureArtifactBindingSharesForProject } from '../executor/artifact-binding-resolution'
 import { ensureDefaultTeam } from './team-collaboration'
 import { getWorkOrderDetailView, requireWorkOrderViewId } from './work-order-views'
 import { closeWorkOrderBlocker, getWorkOrderBlocker } from './work-order-blockers'
@@ -280,5 +291,111 @@ export function resolveWorkOrderBlockerAction(
     })
     const detail = getWorkOrderDetailView(store, projectId, orderId)
     return { blocker: receipt.blocker, detail }
+  })
+}
+
+function readOptionalStringList(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error(field + ' 必须是字符串数组')
+  return value.map((item, idx) => {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`${field}[${idx}] 必须是非空字符串`)
+    }
+    return item.trim()
+  })
+}
+
+function backfillCompletedTaskWorkerScope(
+  store: AdeStore,
+  order: WorkOrder,
+  taskId: string,
+  dataDir: string | undefined
+): string | null {
+  if (!dataDir || order.state !== 'active' || order.baselineVersion < 1) return null
+  const task = store.getTask(taskId)
+  if (!task || task.projectId !== order.projectId || task.status !== 'done') return null
+  if (task.execution?.executorId !== 'generic_agent') return null
+  const hasScope = listWorkerScopes(store, { taskId: task.id, projectId: order.projectId }).some(
+    (scope) =>
+      scope.status !== 'cancelled' &&
+      scope.orderId === order.id &&
+      scope.baselineVersion === order.baselineVersion
+  )
+  if (hasScope) return null
+  const runRow = store.db
+    .prepare(
+      `SELECT id FROM agent_runs
+        WHERE task_id = ? AND project_id = ? AND status = 'succeeded'
+        ORDER BY finished_at DESC, started_at DESC LIMIT 1`
+    )
+    .get(task.id, order.projectId) as { id?: string } | undefined
+  const runId = typeof runRow?.id === 'string' && runRow.id ? runRow.id : null
+  if (!runId) return null
+  const scope = createWorkerScope(store, {
+    orderId: order.id,
+    taskId: task.id,
+    runId,
+    workerId: task.assigneeMemberId ?? `worker:${task.agentRole}:${runId}`,
+    workspaceDir: join(dataDir, 'workers', order.id, task.id, runId)
+  })
+  return scope.id
+}
+
+/** 将任务显式关联到已确认工单当前基线；若任务已绑定同一工单同基线则幂等返回并补建共享。 */
+export function linkWorkOrderTaskAction(
+  store: AdeStore,
+  raw: unknown,
+  options?: { dataDir?: string }
+): WorkOrderLinkTaskResult {
+  const rec = asInputRecord(raw)
+  const projectId = requireWorkOrderViewId(rec.projectId, 'projectId')
+  const orderId = requireWorkOrderViewId(rec.orderId, 'orderId')
+  const taskId = requireWorkOrderViewId(rec.taskId, 'taskId')
+  if (
+    typeof rec.purpose !== 'string' ||
+    !(WORK_ORDER_LINK_PURPOSES as readonly string[]).includes(rec.purpose)
+  ) {
+    throw new Error('purpose 必须是 ' + WORK_ORDER_LINK_PURPOSES.join(' / ') + ' 之一')
+  }
+  const purpose = rec.purpose as WorkOrderLinkPurpose
+  const criterionIds = readOptionalStringList(rec.criterionIds, 'criterionIds')
+  const supports = readOptionalStringList(rec.supports, 'supports')
+  const purposeNote = optionalText(rec.purposeNote, 'purposeNote')
+  const question = readReason(rec.question)
+  const stopCondition = readReason(rec.stopCondition)
+  const reviewAt = readReason(rec.reviewAt)
+  const resourceLimit = readReason(rec.resourceLimit)
+  return withTransaction(store, () => {
+    const order = requireOwnedOrder(store, projectId, orderId)
+    const existing = getWorkOrderTaskLink(store, taskId)
+    let created = false
+    let link = existing
+    if (
+      existing &&
+      existing.orderId === order.id &&
+      existing.projectId === projectId &&
+      existing.baselineVersion === order.baselineVersion
+    ) {
+      created = false
+    } else {
+      link = linkTask(store, {
+        taskId,
+        orderId: order.id,
+        baselineVersion: order.baselineVersion,
+        purpose,
+        ...(criterionIds !== undefined ? { criterionIds } : {}),
+        ...(supports !== undefined ? { supports } : {}),
+        ...(purposeNote !== undefined ? { purposeNote } : {}),
+        question,
+        stopCondition,
+        reviewAt,
+        resourceLimit
+      })
+      created = true
+    }
+    const backfilledScopeId = backfillCompletedTaskWorkerScope(store, order, taskId, options?.dataDir)
+    const sharedIds = ensureArtifactBindingSharesForProject(store, projectId)
+    const detail = getWorkOrderDetailView(store, projectId, orderId)
+    return { link: link!, created, backfilledScopeId, sharedIds, detail }
   })
 }

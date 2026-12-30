@@ -517,7 +517,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           // 库已关闭时不再重扫。
         }
         if (!managerEnabled) return
-        void processManagerEvents(projectId).catch((err) => {
+        // 执行循环收尾：此时若有 task_failed / task_review_ready / task_blocked 等状态迁移事件，
+        // 跳过 10 分钟合并窗口立即唤醒管家（退避 next_attempt_at 与 ManagerTurnGate 串行不变），
+        // 避免多任务 DAG 卡在待验收/故障唤醒上。
+        void processManagerEvents(projectId, { ignoreWindowMs: true }).catch((err) => {
           const msg = err instanceof Error ? err.message : String(err)
           console.error(`[manager] 事件唤醒失败：${msg}`)
         })
@@ -559,6 +562,33 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       })
       rememberDelegatedTurn(targetProjectId, turnId)
       const eventQuoteId = resolveManagerReplyQuoteId(store, targetProjectId, { events })
+      const relatedTaskIds: string[] = []
+      const seenTaskIds = new Set<string>()
+      for (const ev of events) {
+        let candidateTaskId: string | null = null
+        if (
+          ev.type === 'task_review_ready' ||
+          ev.type === 'task_accepted' ||
+          ev.type === 'task_failed' ||
+          ev.type === 'task_blocked' ||
+          ev.type === 'task_comment_added'
+        ) {
+          candidateTaskId = ev.ref
+        } else if (ev.type === 'member_turn_finished' && ev.payloadJson) {
+          try {
+            const parsed = JSON.parse(ev.payloadJson) as { taskId?: unknown }
+            if (typeof parsed.taskId === 'string' && parsed.taskId.trim()) {
+              candidateTaskId = parsed.taskId.trim()
+            }
+          } catch {
+            // ignore malformed payload
+          }
+        }
+        if (candidateTaskId && !seenTaskIds.has(candidateTaskId)) {
+          seenTaskIds.add(candidateTaskId)
+          relatedTaskIds.push(candidateTaskId)
+        }
+      }
       return runWithTurnId(targetProjectId, turnId, () =>
         runWithTurnReplyTo(targetProjectId, eventQuoteId, () => runner.run({
         projectId: targetProjectId,
@@ -566,6 +596,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         binding,
         trigger: 'event',
         turnId,
+        ...(relatedTaskIds.length > 0 ? { relatedTaskIds } : {}),
         paused: Boolean(store.getBotState(targetProjectId)?.paused),
         ...(longRun
           ? { budgetOverride: longRun.budget, onCheckpoint: longRun.onCheckpoint }
@@ -1230,6 +1261,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         const runner = createManagerTurnRunner({
           store,
           dataDir,
+          // Fix 3：CEO 回复回合在发送路径同步执行、不走 dispatcher 的长程续跑，
+          // 默认预算硬顶 12 次工具动作；重度战略开局（记忆+工单+组队+计划）恰好用满
+          // 12 次后落 needs_manual 暂停卡。这里接入长程总额度（3 倍单回合额度），
+          // 让重度开局能用满额度完成规划/组队/派工，而不是被截断。
+          budget: DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET,
           skillsDir: options.skillsDir,
           cliRunnerOverride: options.cliRunnerOverride,
           ...(options.sessions ? { sessions: options.sessions } : {}),

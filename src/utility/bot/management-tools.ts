@@ -9,7 +9,7 @@ import {
   parseWorkBrief,
   type WorkBrief
 } from '../../shared/work-brief'
-import { acceptedArtifactRejectionReason, isImportedArtifact } from '../acceptance/accepted-artifact'
+import { ACCEPTED_ARTIFACT_REJECTION, acceptedArtifactRejectionReason, isImportedArtifact } from '../acceptance/accepted-artifact'
 import { plannerExecutionCapabilities } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { countBriefRowsForTask, listBriefRowsForTask } from '../db/work-brief'
@@ -295,7 +295,11 @@ export interface ReadArtifactSummary {
   /** 来源：任务产出或导入素材（导入素材必须标明来源） */
   origin: 'task_output' | 'imported_asset'
   originLabel: string
-  accepted: true
+  /**
+   * 候选状态：pending_review = 处于 review 的任务的本轮待验收候选（仅供 Manager 验收决策只读质检，
+   * 不是已签收正式资产，不得对外引用或作为下游已验收输入）；accepted = 已签收产物或导入素材。
+   */
+  candidateStatus: 'pending_review' | 'accepted'
 }
 
 export interface ReadArtifactTextResult {
@@ -619,8 +623,30 @@ function readTextRange(
   }
 }
 
-function summarizeReadableArtifact(asset: Asset): ReadArtifactSummary {
+/**
+ * Manager 验收决策需要读取「处于 review 的任务的本轮待验收候选」。这是只读 QC 路径：候选尚未签收，
+ * 读取结果标注 candidateStatus='pending_review'，不得当作已验收资产对外引用。仅限本项目、仅限
+ * review 态任务的当前 targetArtifactId；其余未验收产物仍按验收门槛拒绝。
+ */
+function isPendingReviewCandidate(store: AdeStore, projectId: string, asset: Asset): boolean {
+  if (asset.taskId === null) return false
+  const task = store.getTask(asset.taskId)
+  if (!task || task.projectId !== projectId) return false
+  if (task.status !== 'review') return false
+  return task.targetArtifactId === asset.id
+}
+
+function summarizeReadableArtifact(
+  asset: Asset,
+  candidateStatus: ReadArtifactSummary['candidateStatus']
+): ReadArtifactSummary {
   const origin = isImportedArtifact(asset) ? 'imported_asset' : 'task_output'
+  const originLabel =
+    origin === 'imported_asset'
+      ? '导入素材（非任务产出，人工导入）'
+      : candidateStatus === 'pending_review'
+        ? '任务产出（待验收候选，非已签收资产）'
+        : '任务产出（已验收）'
   return {
     id: asset.id,
     kind: asset.kind,
@@ -633,9 +659,8 @@ function summarizeReadableArtifact(asset: Asset): ReadArtifactSummary {
     skuId: asset.skuId,
     createdAt: asset.createdAt,
     origin,
-    originLabel:
-      origin === 'imported_asset' ? '导入素材（非任务产出，人工导入）' : '任务产出（已验收）',
-    accepted: true
+    originLabel,
+    candidateStatus
   }
 }
 
@@ -1075,7 +1100,8 @@ const SEARCH_RESOURCES_TOOL: ManagementToolDefinition = {
 
 const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
   id: 'read_artifact',
-  description: '读取已验收产物；导入素材标明来源；媒体产物只返回宿主核验的证据引用。',
+  description:
+    '读取已验收产物；review 态任务的待验收候选可只读质检并标注 candidateStatus=pending_review（未签收，不得当正式资产）；导入素材标明来源；媒体产物只返回宿主核验的证据引用。',
   risk: 'read',
   inputSchema: READ_ARTIFACT_SCHEMA,
   execute: (input: z.infer<typeof READ_ARTIFACT_SCHEMA>, ctx) => {
@@ -1094,8 +1120,12 @@ const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
         { artifactId: input.artifactId }
       )
     }
+    // review 态任务的本轮待验收候选允许 Manager 只读质检（candidateStatus 标注区分）：
+    // 仅放宽「producer 未 done」这一道门槛；资产级失败（missing_source / unplayable 等）仍拒绝。
+    const isPendingCandidate = isPendingReviewCandidate(ctx.store, ctx.projectId, asset)
     const rejection = acceptedArtifactRejectionReason(ctx.store, ctx.projectId, asset)
-    if (rejection) {
+    const gateRelaxed = isPendingCandidate && rejection === ACCEPTED_ARTIFACT_REJECTION.producerNotDone
+    if (rejection && !gateRelaxed) {
       return fail(
         MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_NOT_ACCEPTED,
         `产物 ${input.artifactId} 不是已验收产物（${rejection}）`,
@@ -1103,7 +1133,8 @@ const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
       )
     }
 
-    const summary = summarizeReadableArtifact(asset)
+    const candidateStatus: ReadArtifactSummary['candidateStatus'] = isPendingCandidate ? 'pending_review' : 'accepted'
+    const summary = summarizeReadableArtifact(asset, candidateStatus)
     const isMedia = !TEXT_INPUT_KINDS.has(asset.kind)
     if (isMedia) {
       const result: ReadArtifactMediaResult = {
@@ -1192,7 +1223,7 @@ const GET_TASK_BRIEFS_TOOL: ManagementToolDefinition = {
 const GET_TEAM_TOOL: ManagementToolDefinition = {
   id: 'get_team',
   description:
-    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、模型覆盖（modelOverride；null 表示使用 runtime 默认模型）、在办任务数、进行中回合数与最近简报结果，只读。另带 targetRuntime（按成员规则解析的目标引擎可用性及其 failureKind/recoveryHint）、lastFailureKind（最近一次失败回合/任务的 failureKind）与 failureKind（lastFailureKind 优先，否则取目标引擎不可用的 failureKind），用于按结构化 failureKind 判断原因并选替代成员/引擎。modelOverride 非空且 failureKind=model_unavailable 说明是该成员的模型覆盖不可用，引擎默认模型与新建成员不受影响。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
+    '查看团队名册：每个成员的名字、成员 id、角色、状态、引擎、模型覆盖（modelOverride；null 表示使用 runtime 默认模型）、在办任务数、进行中回合数与最近简报结果，只读。另带 targetRuntime（按成员规则解析的目标引擎可用性及其 failureKind/recoveryHint）、lastFailureKind（最近一次失败回合/任务的 failureKind）与 failureKind（lastFailureKind 优先，否则取目标引擎不可用的 failureKind），用于按结构化 failureKind 判断原因并选替代成员/引擎。modelReadiness 是当前配置的近期观察，unknown 不等于不可用，turn 不代表正式交付实测；不要给替补重复使用已明确失败的同一配置。modelOverride 非空且 failureKind=model_unavailable 说明是该成员的模型覆盖不可用，引擎默认模型与新建成员不受影响。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。省略 memberId 列全队；传成员 id 看这个成员的在办任务清单。',
   risk: 'read',
   inputSchema: GET_TEAM_SCHEMA,
   execute: (input: z.infer<typeof GET_TEAM_SCHEMA>, ctx) => {
@@ -1216,7 +1247,8 @@ const GET_TEAM_TOOL: ManagementToolDefinition = {
     const withEngineLiveTest = (member: ManagementMemberSummary): GetTeamMemberItem => {
       const targetRuntime = targetByMemberId.get(member.memberId) ?? buildGetTeamTargetRuntime(ctx.store, ctx.projectId, member)
       const lastFailureKind = lastFailureByMember.get(member.memberId) ?? null
-      const failureKind = lastFailureKind ?? targetRuntime.failureKind
+      const failureKind = member.modelReadiness?.failureKind ?? targetRuntime.failureKind ??
+        (member.modelReadiness?.status === 'available' ? null : lastFailureKind)
       if (!member.runtimeId) {
         return {
           ...member,

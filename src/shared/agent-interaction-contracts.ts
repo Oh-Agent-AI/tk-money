@@ -129,6 +129,10 @@ export const runtimeModelsResultSchema = z.object({
     id: z.string().min(1),
     label: z.string(),
     provider: z.string().optional(),
+    description: z.string().optional(),
+    effortOptions: z.array(z.string()).optional(),
+    defaultEffort: z.string().optional(),
+    serviceTiers: z.array(z.string()).optional(),
     isDefault: z.boolean().optional()
   })),
   effortOptions: z.array(z.string())

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliDshRuntime } from '../runtime/cli-detector'
 import { dshAcpSessionCapabilitySnapshot } from '../runtime/dsh-acp-client'
-import { buildAieAcpRuntimeLaunch, buildAieZcodeRuntimeLaunch, buildDefaultAieAcpLaunches } from '../agent-interaction/acp-launch'
+import { buildAieAcpRuntimeLaunch, buildAieZcodeRuntimeLaunch, buildDefaultAieAcpLaunches, windowsDshDesktopShim } from '../agent-interaction/acp-launch'
 import { BackendSelector, resolveSessionBackendChoice } from '../agent-interaction/backend-selector'
 import { AgentInteractionRuntimeHost } from '../agent-interaction/runtime-host'
 import { AgentInteractionSessionDriver, AIE_SESSION_DRIVER_ADAPTER_VERSION, aieSessionDriverCapabilitySnapshot } from '../agent-interaction/session-driver'
@@ -31,6 +31,18 @@ function tempDir(prefix: string): string {
 }
 
 describe('AIE-03.1 ACP launch 组装（与 legacy DshAcpSession 同源）', () => {
+  it('launches the existing Windows desktop DSH shim without shell expansion of unsafe paths', () => {
+    const shim = String.raw`C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`
+    const command = { executable: String.raw`C:\Program Files\DeepSeek Harness\DeepSeek Harness.exe`, prefixArgs: [], resolvedPath: shim }
+    const root = String.raw`C:\Windows`
+    expect(windowsDshDesktopShim(command, root, () => true)).toEqual({
+      executable: String.raw`C:\Windows\System32\cmd.exe`,
+      args: ['/d', '/v:off', '/c', 'call', shim, '--profile', 'acp']
+    })
+    expect(windowsDshDesktopShim({...command, resolvedPath: shim.replace('Program Files', '%USERPROFILE%')}, root, () => true)).toBeNull()
+    expect(windowsDshDesktopShim(command, root, () => false)).toBeNull()
+  })
+
   it('cli_dsh launch preserves bundled Node executable, prefixArgs, isolated envPolicy and DSH_HOME/DSH_AGENTS_HOME', async () => {
     const cmd: ResolvedCommand = {
       executable: '/opt/node24/bin/node',

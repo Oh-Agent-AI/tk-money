@@ -33,6 +33,7 @@ import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
 import { syncObligationsForTurn } from './manager-obligations'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
+import { requiresHumanArtifactReview } from './task-lifecycle'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
 export type MemberWorkTurnStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
@@ -380,6 +381,10 @@ function enqueueTurnFinished(
   }
   const failure = memberTurnFailureSummary(store, turn, failureOverride)
   const memberRuntime = resolveMemberRuntimeForMember(store, { projectId: turn.projectId, memberId: turn.memberId })
+  const boundTask = turn.taskId ? store.getTask(turn.taskId) : null
+  const requiresHumanReview = turn.kind === 'task' && boundTask !== null
+    ? boundTask.taskType === 'publish' || requiresHumanArtifactReview(store, boundTask)
+    : false
   enqueueManagerEvent(store, turn.projectId, event, {
     turnId: turn.id,
     memberId: turn.memberId,
@@ -390,7 +395,7 @@ function enqueueTurnFinished(
     resultSummary: turn.resultSummary,
     artifactRefs: JSON.parse(turn.artifactRefsJson || '[]'),
     blockerText: turn.blockerText,
-    requiresHumanReview: turn.kind === 'task',
+    requiresHumanReview,
     runtimeId: memberRuntime.runtimeId,
     memberModelOverride: memberRuntime.modelOverride,
     failure,

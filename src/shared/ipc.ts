@@ -167,6 +167,8 @@ import type {
   WorkOrderCloseResult,
   WorkOrderConfirmRequest,
   WorkOrderConfirmResult,
+  WorkOrderLinkTaskRequest,
+  WorkOrderLinkTaskResult,
   WorkOrderResolveBlockerRequest,
   WorkOrderResolveBlockerResult,
   WorkOrderTransitionRequest,
@@ -326,6 +328,7 @@ export const IPC_CHANNELS = {
   WORK_ORDERS_CLOSE: 'ade:workOrders:close',
   WORK_ORDERS_TRANSITION: 'ade:workOrders:transition',
   WORK_ORDERS_RESOLVE_BLOCKER: 'ade:workOrders:resolveBlocker',
+  WORK_ORDERS_LINK_TASK: 'ade:workOrders:linkTask',
   WORK_ORDERS_INBOX: 'ade:workOrders:inbox',
   WORK_ORDERS_INBOX_MARK_READ: 'ade:workOrders:inboxMarkRead',
   APPROVALS_LIST: 'ade:approvals:list',
@@ -460,7 +463,17 @@ export interface FilePickerOptions {
   directory?: boolean
 }
 
+export interface UtilityStatusEvent {
+  state: 'starting' | 'running' | 'restarting' | 'stopped' | 'failed'
+  pid?: number
+  restartCount: number
+  maxRestarts: number
+  lastExitCode?: number
+  error?: string
+}
+
 export interface AdeRendererApi {
+  onUtilityStatus?(listener: (status: UtilityStatusEvent) => void): () => void
   projects: {
     list(): Promise<Project[]>
     listCosts(projectId: string): Promise<CostEntry[]>
@@ -689,7 +702,7 @@ export interface AdeRendererApi {
     /** 删除某项目的覆盖，回到沿用全局默认，返回删除后生效的绑定 */
     clearProjectBinding(projectId: string, agentRole: AgentRole): Promise<RuntimeBinding>
     setupList(options?: { refresh?: boolean }): Promise<RuntimeSetupView[]>
-    getSetup(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
+    getSetup(runtimeId: RuntimeProviderId, modelOverride?: string): Promise<RuntimeSetupView>
     refreshSetup(input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }): Promise<RuntimeSetupView[]>
     setBinaryPath(input: { runtimeId: RuntimeProviderId; binaryPath: string | null }): Promise<RuntimeSetupView>
     prepareInstall(runtimeId: RuntimeProviderId): Promise<RuntimeInstallPlan>
@@ -698,7 +711,7 @@ export interface AdeRendererApi {
     getInstallState(operationId: string): Promise<RuntimeInstallState>
     getInstallLogs(operationId: string): Promise<RuntimeInstallLogs>
     verify(runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol'): Promise<RuntimeSetupView>
-    runRealProbe(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
+    runRealProbe(runtimeId: RuntimeProviderId, modelOverride?: string): Promise<RuntimeSetupView>
     authPrepare(runtimeId: RuntimeProviderId): Promise<RuntimeAuthState>
     authRespond(input: { operationId: string; response: string }): Promise<RuntimeAuthState>
     authVerify(runtimeId: RuntimeProviderId): Promise<RuntimeAuthState>
@@ -741,6 +754,8 @@ export interface AdeRendererApi {
     transition(input: WorkOrderTransitionRequest): Promise<WorkOrderTransitionResult>
     /** R4 M6-B：解除 open 阻塞（引用处理证据 / 任务 / 覆盖，由宿主重算验证）。 */
     resolveBlocker(input: WorkOrderResolveBlockerRequest): Promise<WorkOrderResolveBlockerResult>
+    /** 将任务显式关联到已确认工单当前基线，并补建符合条件的正式产物共享授权。 */
+    linkTask(input: WorkOrderLinkTaskRequest): Promise<WorkOrderLinkTaskResult>
     /** R4 M6-C：CEO 统一收件箱（只读聚合，按最晚介入时间排序）。 */
     inbox(projectId: string): Promise<CeoInboxView>
     /** R4 M6-C：只写 app_settings 的已读时间，不改变 unresolved。 */

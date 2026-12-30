@@ -359,7 +359,11 @@ export class AgentInteractionProcessManager {
 
   private cleanupOwnedCwd(): void {
     if (this.ownedTechnicalCwd) {
-      try { rmSync(this.ownedTechnicalCwd, { recursive: true, force: true }) } catch { /* best effort */ }
+      try {
+        rmSync(this.ownedTechnicalCwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch (error) {
+        console.warn('[agent-interaction] temporary directory cleanup failed:', (error as NodeJS.ErrnoException).code ?? 'unknown')
+      }
       this.ownedTechnicalCwd = null
     }
   }

@@ -1,3 +1,4 @@
+import { beginModelScope, modelFailureHint, modelScope, observeModel } from '../runtime/model-readiness'
 import { computeModelListCacheContext } from '../runtime/model-list'
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { memberPauseBlockReason } from '../db/member-execution-pause-query'
@@ -2039,7 +2040,21 @@ export class AgentSessionService {
     const previous = this.sendQueues.get(sessionId) ?? Promise.resolve()
     const result = previous
       .catch(() => undefined) // 前一回合失败不能卡住后面的排队
-      .then(() => this.runTurn(record, session, text, options, turn, turnHooks))
+      .then(async () => {
+        const scope = modelScope(record)
+        try {
+          const response = await this.runTurn(record, session, text, options, turn, turnHooks)
+          if (response.stopReason === 'end_turn' && response.text.trim() &&
+            (!record.modelOverride || !response.modelUsed || response.modelUsed === record.modelOverride)) {
+            observeModel(this.store, record, null, false, scope)
+          }
+          return response
+        } catch (error) {
+          const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
+          observeModel(this.store, record, failure.kind, false, scope, Date.now(), modelFailureHint(failure.kind, failure.message, 'turn'))
+          throw error
+        }
+      })
       .catch((error: unknown) => {
         const failure = ensureEngineFailureAttached(error, { runtime: record.runtimeId, source: 'agent_session_service' })
         // 会话启动失败与回合失败统一在此收口写一次失败审计（用户主动取消不算引擎故障，不记审计）
@@ -3268,6 +3283,15 @@ export class AgentSessionService {
         this.store.updateAgentSession(current.id, { status: 'failed' })
         throw new Error(`运行时 ${current.runtimeId} 不支持原生会话驱动`)
       }
+      // Every open path (panel, member context, run) starts here, so blocking model failures are recorded once.
+      const modelTarget = { runtimeId: current.runtimeId, modelOverride, endpointId: current.endpointId ?? null }
+      let startScope = modelScope(modelTarget)
+      const observeStartFailure = (error: unknown): void => {
+        const failure = readAttachedEngineFailure(error) ??
+          classifyEngineFailure({ runtime: current.runtimeId, error, source: 'agent_session_open' })
+        observeModel(this.store, modelTarget, failure.kind, false, startScope, Date.now(),
+          modelFailureHint(failure.kind, failure.message, 'open'))
+      }
       // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server / ZCode app-server）
       try {
         const built = await this.buildSessionDriver({
@@ -3286,6 +3310,7 @@ export class AgentSessionService {
         session = built.driver
         builtHostToolsAttached = built.hostToolsAttached
       } catch (error) {
+        observeStartFailure(error)
         this.store.updateAgentSession(current.id, { status: 'failed' })
         throw error
       }
@@ -3305,6 +3330,7 @@ export class AgentSessionService {
         }
         this.capabilityPassports.set(current.id, resolvedPassport.passport)
         this.sessionWorkspaces.set(current.id, workDir)
+        startScope = await beginModelScope(modelTarget)
         const started = await session.start()
         const previousNativeId = current.nativeSessionId?.trim() ?? ''
         startedNativeIdForInfo = started.sessionId
@@ -3342,6 +3368,7 @@ export class AgentSessionService {
         }
         return session
       } catch (error) {
+        observeStartFailure(error)
         markSessionNativeStartFailed(error)
         this.capabilityPassports.delete(current.id)
         this.adeMcp.revokeSession(current.id)

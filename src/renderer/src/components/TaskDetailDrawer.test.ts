@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import type { Task } from '@shared/contracts'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Asset, Task } from '@shared/contracts'
 import type { TaskWorkActionView } from '@shared/d5d-board-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -108,5 +108,56 @@ describe('D5-D 任务工作上下文快捷动作', () => {
 
     expect(useUiShellStore.getState().mainView).toBe('project-team')
     expect(useAdeStore.getState().selectedTaskId).toBeNull()
+  })
+
+  it('refreshProjectOperationalData 静默刷新后台返工后的 v2 候选，不清空 error 或切到 loading', async () => {
+    const v1Task = task({ id: 'task-1', status: 'review', targetArtifactId: 'asset-v1' })
+    const v2Task = task({ id: 'task-1', status: 'review', targetArtifactId: 'asset-v2' })
+    const v2Asset: Asset = {
+      id: 'asset-v2',
+      projectId: 'project-1',
+      skuId: null,
+      taskId: 'task-1',
+      runId: 'run-2',
+      versionNo: 2,
+      inputHash: 'hash-v2',
+      outputLabel: '推广文案 v2',
+      verificationStatus: 'pending_verification',
+      kind: 'document',
+      filePath: '/tmp/copy-v2.md',
+      sha256: 'sha-v2',
+      durationMs: null,
+      metadataJson: '{}',
+      createdAt: '2026-12-29T00:00:00.000Z'
+    }
+    const previousWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      ade: {
+        tasks: { list: vi.fn().mockResolvedValue([v2Task]) },
+        publish: { list: vi.fn().mockResolvedValue([]) },
+        approvals: { list: vi.fn().mockResolvedValue([]) },
+        workbench: { summary: vi.fn().mockResolvedValue(null) },
+        accounts: { list: vi.fn().mockResolvedValue([]) },
+        assets: { list: vi.fn().mockResolvedValue([v2Asset]) },
+        audit: { list: vi.fn().mockResolvedValue([]) }
+      }
+    }
+    try {
+      useAdeStore.setState({
+        selectedProjectId: 'project-1',
+        tasks: [v1Task],
+        assets: [],
+        loading: false,
+        error: '保留现有提示'
+      })
+      await useAdeStore.getState().refreshProjectOperationalData('project-1')
+      const next = useAdeStore.getState()
+      expect(next.tasks[0]?.targetArtifactId).toBe('asset-v2')
+      expect(next.assets.map((a) => a.id)).toEqual(['asset-v2'])
+      expect(next.loading).toBe(false)
+      expect(next.error).toBe('保留现有提示')
+    } finally {
+      ;(globalThis as { window?: unknown }).window = previousWindow
+    }
   })
 })

@@ -131,6 +131,7 @@ export type ManagerAction =
   | { kind: 'team_member_invite'; payload: TeamMemberInvitePayload }
   | { kind: 'team_member_deactivate'; payload: TeamMemberDeactivatePayload }
   | { kind: 'propose_work_order'; payload: ProposeWorkOrderPayload }
+  | { kind: 'link_work_order_task'; payload: LinkWorkOrderTaskPayload }
   | { kind: 'record_metrics'; payload: RecordMetricsPayload }
   | { kind: 'assign_member_work'; payload: AssignMemberWorkPayload }
   | { kind: 'delegate_member_work'; payload: DelegateMemberWorkPayload }
@@ -153,6 +154,19 @@ export interface ProposeWorkOrderPayload {
   timezone?: string | null
   pendingAuthorizations?: string[]
   notes?: string | null
+}
+
+export interface LinkWorkOrderTaskPayload {
+  orderId: string
+  taskId: string
+  purpose: 'direct' | 'support' | 'exploration'
+  criterionIds?: string[]
+  supports?: string[]
+  purposeNote?: string
+  question?: string | null
+  stopCondition?: string | null
+  reviewAt?: string | null
+  resourceLimit?: string | null
 }
 
 export interface AssignMemberWorkPayload {
@@ -560,6 +574,7 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   team_member_invite: 'pre_authorized',
   team_member_deactivate: 'pre_authorized',
   propose_work_order: 'auto',
+  link_work_order_task: 'auto',
   record_metrics: 'auto',
   assign_member_work: 'pre_authorized',
   delegate_member_work: 'pre_authorized',

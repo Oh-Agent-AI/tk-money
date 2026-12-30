@@ -491,3 +491,27 @@ it('preserves the sidecar rejection on open before any prompt is dispatched', as
   expect(failure).toMatchObject({ kind: 'model_unavailable', retryable: false })
   expect(fake.sendSession).not.toHaveBeenCalled()
 })
+
+it('reports a DeepSeek invalid API key turn failure as auth_required even from older sidecars', async () => {
+  const fake = createFakeClient({
+    onSend: (_params, getHandlers) => {
+      setTimeout(() => {
+        void emitEvent(getHandlers(), event({
+          attemptId: 'att-key',
+          seq: 1,
+          kind: 'turn.completed',
+          payload: {
+            status: 'failed',
+            failureKind: 'agent_execution_failed',
+            failure: { failureKind: 'agent_execution_failed', retryable: false, message: 'Internal error: turn failed: Authentication Fails, Your api key: ****0000 is invalid' }
+          }
+        }))
+      }, 5)
+    }
+  })
+  const driver = new AgentInteractionSessionDriver(makeDriverOpts(fake, { runtimeId: 'cli_dsh' }))
+  await driver.start()
+  const failure = await driver.prompt('hi', { attemptId: 'att-key' }).catch(readAttachedEngineFailure)
+  expect(failure).toMatchObject({ kind: 'auth_required', retryable: false })
+  await driver.closeSession()
+})

@@ -782,7 +782,7 @@ export function shareAcceptedTaskArtifactsWithDownstream(
             action: WORKER_COLLABORATION_WIRING_ACTIONS.SHARE_CREATED,
             eventType: 'worker_collab_share',
             decision: 'allowed',
-            reason: '已验收产物 ' + asset.id + ' 共享给下游任务 ' + candidate.id,
+            reason: `已将验收产物（v${asset.versionNo}）共享给下游任务「${candidate.title}」`,
             metadata: {
               shareId: shared.share.id,
               sourceScopeId: sourceScope.id,

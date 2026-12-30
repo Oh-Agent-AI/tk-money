@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { Readable, Writable } from 'node:stream'
 import type { ZodType } from 'zod'
 import {
@@ -524,6 +525,16 @@ export class AgentInteractionClient {
     deadlineMs?: number
   }, timeoutMs = 60_000): Promise<AgentInteractionRecoverResult> {
     return this.request('session/recover', params, { timeoutMs, schema: sessionRecoverResultSchema })
+  }
+
+  readCodexAccount(cwd: string) {
+    const schema = z.object({
+      accountPresent: z.boolean().nullable(),
+      authStatus: z.enum(['missing', 'unknown']),
+      quotaStatus: z.enum(['exhausted', 'unknown']),
+      checkedAt: z.string()
+    })
+    return this.request<z.infer<typeof schema>>('account/read', { runtimeId: 'cli_codex', cwd }, { timeoutMs: 20_000, schema })
   }
 
   runtimeModels(params: {

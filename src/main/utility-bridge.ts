@@ -1,15 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { utilityProcess, type UtilityProcess } from 'electron'
-import type { UtilityRpcRequest, UtilityRpcResponse } from '@shared/ipc'
-
-export interface UtilityStatusEvent {
-  state: 'starting' | 'running' | 'restarting' | 'stopped' | 'failed'
-  pid?: number
-  restartCount: number
-  maxRestarts: number
-  lastExitCode?: number
-  error?: string
-}
+import type { UtilityRpcRequest, UtilityRpcResponse, UtilityStatusEvent } from '@shared/ipc'
+import { redactFailureDetail } from '@shared/chat/engine-failure-copy'
 
 export interface UtilityBridgeOptions {
   utilityPath: string
@@ -107,10 +99,16 @@ export class UtilityBridge {
         ...(this.dshRuntimeDir ? { ADE_DSH_RUNTIME_DIR: this.dshRuntimeDir } : {}),
         ...(this.dshNodeExecutable ? { ADE_DSH_NODE_EXECUTABLE: this.dshNodeExecutable } : {})
       },
-      serviceName: 'tk-money-utility'
+      serviceName: 'tk-money-utility',
+      stdio: 'pipe'
     })
 
     this.child = proc
+    let stderrTail = ''
+    proc.stdout?.resume()
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-8192)
+    })
 
     proc.on('spawn', () => {
       if (this.child !== proc) {
@@ -138,9 +136,8 @@ export class UtilityBridge {
     })
 
     proc.on('exit', (code: number) => {
-      if (this.child === proc) {
-        this.child = null
-      }
+      if (this.child !== proc) return
+      this.child = null
       if (this.healthyResetTimer) {
         clearTimeout(this.healthyResetTimer)
         this.healthyResetTimer = null
@@ -158,6 +155,9 @@ export class UtilityBridge {
         return
       }
 
+      console.warn('[utility] exited unexpectedly', {
+        code, stderr: redactFailureDetail(stderrTail, 2000)
+      })
       this.scheduleRestart(code)
     })
   }

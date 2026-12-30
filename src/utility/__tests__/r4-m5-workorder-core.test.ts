@@ -910,4 +910,33 @@ describe('M5-A Worker 上下文与摘要一致性', () => {
     expect(summary.timestamps.confirmedAt).toBe(active.receipt.confirmedAt)
     expect(getOrderSummary(store, 'wo-missing')).toBeNull()
   })
+
+  it('confirmOrder 接受省略可选 window 字段的验收条件（绑定 SQLite NULL 且不破坏 contentHash）', () => {
+    const content = sampleContent()
+    const baseCriterion = content.criteria[0]
+    const criterionWithoutWindow = { ...baseCriterion }
+    delete (criterionWithoutWindow as { window?: unknown }).window
+    const created = createWorkOrderProposal(store, {
+      projectId,
+      content: {
+        ...content,
+        criteria: [criterionWithoutWindow as typeof baseCriterion]
+      }
+    })
+    const submitted = submitWorkOrderProposal(store, {
+      proposalId: created.proposal.id,
+      expectedRevision: created.order.revision,
+      actor: 'ceo'
+    })
+    const receipt = confirmOrder(store, {
+      proposalId: submitted.proposal.id,
+      expectedRevision: submitted.order.revision,
+      requestId: 'req-omitted-window',
+      actor: 'ceo'
+    })
+    expect(receipt.state).toBe('active')
+    expect(receipt.baselineVersion).toBe(1)
+    const summary = getOrderSummary(store, created.order.id)
+    expect(summary?.criteria[0]?.window).toBeNull()
+  })
 })

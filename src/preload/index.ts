@@ -43,6 +43,7 @@ import {
   IPC_CHANNELS,
   type AdeRendererApi,
   type FilePickerOptions,
+  type UtilityStatusEvent,
   type WindowChromeState
 } from '@shared/ipc'
 import type {
@@ -54,6 +55,7 @@ import type {
 import type {
   WorkOrderCloseRequest,
   WorkOrderConfirmRequest,
+  WorkOrderLinkTaskRequest,
   WorkOrderResolveBlockerRequest,
   WorkOrderTransitionRequest
 } from '@shared/work-order-action-contracts'
@@ -63,6 +65,11 @@ import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
 import type { TeamChangedHint, TeamDeliveryState, TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
 
 const api: AdeRendererApi = {
+  onUtilityStatus: (listener) => {
+    const handler = (_event: IpcRendererEvent, status: UtilityStatusEvent) => listener(status)
+    ipcRenderer.on(IPC_CHANNELS.EVENT_UTILITY_STATUS, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.EVENT_UTILITY_STATUS, handler)
+  },
   projects: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
     listCosts: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_LIST, { projectId }),
@@ -296,8 +303,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING, { projectId, agentRole }),
     setupList: (options?: { refresh?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_LIST, options),
-    getSetup: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId }),
+    getSetup: (runtimeId: RuntimeProviderId, modelOverride?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId, ...(modelOverride ? { modelOverride } : {}) }),
     refreshSetup: (input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REFRESH, input),
     setBinaryPath: (input: { runtimeId: RuntimeProviderId; binaryPath: string | null }) =>
@@ -314,8 +321,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_LOGS, { operationId }),
     verify: (runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol') =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_VERIFY, { runtimeId, level }),
-    runRealProbe: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE, { runtimeId, approved: true }),
+    runRealProbe: (runtimeId: RuntimeProviderId, modelOverride?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE, { runtimeId, approved: true, ...(modelOverride !== undefined ? { modelOverride } : {}) }),
     authPrepare: (runtimeId: RuntimeProviderId) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE, { runtimeId }),
     authRespond: (input: { operationId: string; response: string }) =>
@@ -374,6 +381,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_TRANSITION, input),
     resolveBlocker: (input: WorkOrderResolveBlockerRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER, input),
+    linkTask: (input: WorkOrderLinkTaskRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_LINK_TASK, input),
     inbox: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_INBOX, { projectId }),
     markInboxRead: (input: CeoInboxMarkReadRequest) =>

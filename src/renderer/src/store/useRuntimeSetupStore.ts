@@ -158,7 +158,7 @@ export const useRuntimeSetupStore = create<RuntimeSetupStoreState>((set, get) =>
     set({ error: null })
     try {
       const view = await window.ade.runtimes.verify(runtimeId, level)
-      await get().load({ refresh: false })
+      set((state) => ({ views: state.views.map((item) => item.runtimeId === view.runtimeId ? view : item) }))
       return view
     } catch (error) {
       set({ error: cleanError(error) })

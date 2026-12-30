@@ -1261,6 +1261,19 @@ export interface PlanScope {
   learningRequired?: boolean
 }
 
+export interface PlanWorkOrderLink {
+  orderId: string
+  purpose: 'direct' | 'support' | 'exploration'
+  criterionIds?: string[]
+  /** 计划内支撑的下游任务 key 或已存在任务 ID（仅 purpose="support" 时使用）。 */
+  supportsKeys?: string[]
+  purposeNote?: string
+  question?: string | null
+  stopCondition?: string | null
+  reviewAt?: string | null
+  resourceLimit?: string | null
+}
+
 export interface PlanPreviewItem {
   assigneeMemberId?: string | null
   key: string
@@ -1283,6 +1296,8 @@ export interface PlanPreviewItem {
   dependsOnKeys?: string[]
   /** D5 A2：普通任务按输入端口声明的上游输出绑定（workflow_kit 使用 execution.workflow.bindings）。 */
   artifactBindings?: Readonly<Record<string, { from: 'task'; taskKey: string; outputKey: string }>>
+  /** 显式关联已确认工单基线（确认计划或补丁时在同事务写入 work_order_task_links，不伪造未声明归属）。 */
+  workOrderLink?: PlanWorkOrderLink
   reviewTarget?: ReviewTarget
   executorSupported: boolean
   /** Verified by the host, optionally proposed by the planner. */

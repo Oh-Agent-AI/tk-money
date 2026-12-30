@@ -11,6 +11,7 @@ import type { ReviewTarget } from '../../shared/review-quality'
 import type { PlanTaskSnapshotView } from '../../shared/d5d-board-contracts'
 import type {
   CreateTaskInput,
+  PlanWorkOrderLink,
   SkillMeta,
   Task,
   UpdateTaskInput
@@ -26,6 +27,7 @@ import {
   type PlanArtifactBindings
 } from '../../shared/artifact-bindings'
 import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
+import { linkTask } from '../db/work-orders'
 import { bindTaskReviewCandidates, reviewCandidateReference } from '../db/task-quality'
 import { nowIso } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
@@ -89,6 +91,7 @@ interface PendingAddition {
   explicitKeys: string[]
   implicitKeys: string[]
   reviewTarget?: ReviewTarget
+  workOrderLink?: PlanWorkOrderLink
 }
 
 function reject(code: string, message: string): never {
@@ -414,7 +417,8 @@ export function applyPlanPatch(
               ...(prepared.artifactBindings ? { artifactBindings: prepared.artifactBindings } : {}),
               explicitKeys: normalizedDependencyKeys(item),
               implicitKeys: normalizedWorkflowDependencyKeys(item, normalizedInput, prepared.artifactBindings),
-              ...(item.reviewTarget ? { reviewTarget: item.reviewTarget } : {})
+              ...(item.reviewTarget ? { reviewTarget: item.reviewTarget } : {}),
+              ...(item.workOrderLink ? { workOrderLink: item.workOrderLink } : {})
             })
             keyMap.set(item.key, item.key)
             break
@@ -859,6 +863,25 @@ export function applyPlanPatch(
           dependencies: dependencyInputs(explicitTaskIds, implicitTaskIds)
         })
         ensureArtifactBindingShares(store, taskId)
+      }
+      for (const [key, addition] of additions) {
+        const woLink = addition.workOrderLink
+        if (!woLink) continue
+        const createdId = finalTaskIds.get(key)
+        if (!createdId) continue
+        const supports = woLink.supportsKeys?.map((ref) => finalTaskIds.get(ref) ?? ref)
+        linkTask(store, {
+          taskId: createdId,
+          orderId: woLink.orderId,
+          purpose: woLink.purpose,
+          ...(woLink.criterionIds !== undefined ? { criterionIds: woLink.criterionIds } : {}),
+          ...(supports !== undefined ? { supports } : {}),
+          ...(woLink.purposeNote !== undefined ? { purposeNote: woLink.purposeNote } : {}),
+          question: woLink.question ?? null,
+          stopCondition: woLink.stopCondition ?? null,
+          reviewAt: woLink.reviewAt ?? null,
+          resourceLimit: woLink.resourceLimit ?? null
+        })
       }
       for (const addedTaskId of addedTaskIds) {
         ensureArtifactBindingShares(store, addedTaskId)

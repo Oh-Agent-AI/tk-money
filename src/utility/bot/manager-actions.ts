@@ -157,6 +157,20 @@ const PlanLearningSchema = z
   })
   .strict()
 
+const PlanWorkOrderLinkSchema = z
+  .object({
+    orderId: z.string().min(1),
+    purpose: z.enum(['direct', 'support', 'exploration']),
+    criterionIds: z.array(z.string().min(1)).optional(),
+    supportsKeys: z.array(z.string().min(1)).optional(),
+    purposeNote: z.string().optional(),
+    question: z.string().nullable().optional(),
+    stopCondition: z.string().nullable().optional(),
+    reviewAt: z.string().nullable().optional(),
+    resourceLimit: z.string().nullable().optional()
+  })
+  .strict()
+
 const ManagerPlanItemSchema = z
   .object({
     key: z.string().min(1),
@@ -194,6 +208,7 @@ const ManagerPlanItemSchema = z
         outputKey: z.string().min(1)
       }).strict()
     ).optional(),
+    workOrderLink: PlanWorkOrderLinkSchema.optional(),
     executorSupported: z.boolean().default(false),
     execution: TaskExecutionSchema.optional(),
     // ManagerPlanItem 扩展字段
@@ -536,6 +551,25 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
         .object({
           taskId: z.string().min(1),
           reason: z.string().min(1)
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('link_work_order_task'),
+      payload: z
+        .object({
+          orderId: z.string().min(1),
+          taskId: z.string().min(1),
+          purpose: z.enum(['direct', 'support', 'exploration']),
+          criterionIds: z.array(z.string().min(1)).optional(),
+          supports: z.array(z.string().min(1)).optional(),
+          purposeNote: z.string().optional(),
+          question: z.string().nullable().optional(),
+          stopCondition: z.string().nullable().optional(),
+          reviewAt: z.string().nullable().optional(),
+          resourceLimit: z.string().nullable().optional()
         })
         .strict()
     })

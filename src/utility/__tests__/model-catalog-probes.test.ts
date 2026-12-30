@@ -28,7 +28,7 @@ import {
 import {
   listCodexModelPages,
   parseCodexModelListPage,
-  probeCodexModelList
+  probeCodexModelList, readCodexAccountMetadata
 } from '../runtime/model-probes/codex-model-probe'
 import {
   listCatalogModels,
@@ -247,6 +247,23 @@ process.on('SIGTERM', () => process.exit(0))
       { limit: 100, includeHidden: false },
       { limit: 100, includeHidden: false, cursor: 'cursor-2' }
     ])
+  }, 15_000)
+
+  it('reads only a sanitized Codex account observation without creating a thread or refreshing login', async () => {
+    const dir = makeTempDir('codex-account-probe-')
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', line => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') send({ id: msg.id, result: {} })
+  else if (msg.method === 'account/read' && msg.params.refreshToken === false) {
+    send({ id: msg.id, result: { account: { type: 'chatgpt', email: 'private@example.invalid' } } })
+  } else if (msg.id != null) send({ id: msg.id, error: { code: -32601, message: 'unexpected RPC' } })
+})
+`)
+    const account = await readCodexAccountMetadata({ commandOverride: commandFor(script), workDir: dir })
+    expect(account).toEqual({
+      accountPresent: true, authStatus: 'unknown', quotaStatus: 'unknown', checkedAt: expect.any(String)
+    })
   }, 15_000)
 
   it('忽略 SIGTERM 的卡死 app-server 超时后被 SIGKILL 回收（pid 不存在）', async () => {
@@ -693,7 +710,7 @@ process.exit(7)
 })
 
 describe('listRuntimeModels 10 runtime 分派、缓存 TTL、force 与 in-flight 去重', () => {
-  it('cli_gemini / cli_zcode / cli_mmx / local_builtin 返回 catalog 且不拉起任何探测子进程', async () => {
+  it('cli_gemini / cli_mmx / local_builtin 返回 catalog 且不拉起任何探测子进程', async () => {
     const dir = makeTempDir('no-spawn-')
     const marker = join(dir, 'spawned.marker')
     const spawnProbeScript = makeAgentScript(`
@@ -713,7 +730,7 @@ process.exit(1)
       'gemini-3.5-flash-lite'
     ])
 
-    for (const runtimeId of ['cli_zcode', 'cli_mmx', 'local_builtin'] as const) {
+    for (const runtimeId of ['cli_mmx', 'local_builtin'] as const) {
       const view = await listRuntimeModels(runtimeId, {
         commandOverride: commandFor(spawnProbeScript)
       })
@@ -737,7 +754,7 @@ process.exit(1)
       'local_builtin'
     ]
     expect(allTen).toHaveLength(10)
-    // 为 6 个可探测 runtime 提供快失败脚本（不触真机，不联网），验证各自独立缓存键与回退
+    // 为 7 个可探测 runtime 提供快失败脚本（不触真机，不联网），验证各自独立缓存键与回退
     const failScript = makeAgentScript(`process.exit(1)`)
     for (const runtimeId of allTen) {
       const view = await listRuntimeModels(runtimeId, {

@@ -102,6 +102,16 @@ function AppShell() {
   }, [])
 
   useEffect(() => {
+    return window.ade?.onUtilityStatus?.((status) => {
+      if (status.state === 'restarting') {
+        useAdeStore.setState({ error: '引擎服务意外退出，正在重启。请在恢复后重试。' })
+      } else if (status.state === 'failed') {
+        useAdeStore.setState({ error: '引擎服务无法自动恢复，请重启应用。' })
+      }
+    })
+  }, [])
+
+  useEffect(() => {
     void bootstrap()
   }, [bootstrap])
 

@@ -9,6 +9,7 @@ import {
   withProbeTimeout
 } from './probe-process'
 import type { ModelProbeOptions } from './types'
+import type { RuntimeSetupView } from '../../../shared/runtime-setup-contracts'
 
 export interface CodexDiscoveredModel {
   id: string
@@ -147,62 +148,58 @@ export async function listCodexModelPages(
   return { models, complete }
 }
 
-/**
- * 独立轻量 Codex app-server 探测：spawn codex app-server → initialize → model/list 分页 →
- * 立即回收进程。不开 thread（model/list 不依赖会话线程），不消耗模型生成额度。
- */
-export async function probeCodexModelList(
-  options: ModelProbeOptions = {}
-): Promise<CodexDiscoveredModel[]> {
-  const timeoutMs = clampProbeTimeout(
-    options.timeoutMs,
-    CODEX_MODEL_PROBE_DEFAULT_TIMEOUT_MS
-  )
-  const workDir = options.workDir ?? tmpdir()
-  const resolved = options.commandOverride
-    ? options.commandOverride
-    : await toSpawnableCommand(resolveCliCommand('cli_codex'))
-  if (!resolved) {
-    throw new Error('Codex CLI (codex) is not installed or could not be resolved')
-  }
-
-  // 与会话驱动一致地禁用内置 MCP/apps，避免为列模型拉起用户 MCP 服务
+async function withCodexMetadataProbe<T>(
+  options: ModelProbeOptions,
+  run: (client: ProbeJsonRpcClient) => Promise<T>,
+  label: string
+): Promise<T> {
+  const timeoutMs = clampProbeTimeout(options.timeoutMs, CODEX_MODEL_PROBE_DEFAULT_TIMEOUT_MS)
+  const resolved = options.commandOverride ?? await toSpawnableCommand(resolveCliCommand('cli_codex'))
+  if (!resolved) throw new Error('Codex CLI (codex) is not installed or could not be resolved')
   const handle = spawnProbeProcess({
     command: resolved,
     args: ['app-server', '-c', 'mcp_servers={}', '-c', 'features.apps=false'],
-    cwd: workDir
+    cwd: options.workDir ?? tmpdir()
   })
   const client = new ProbeJsonRpcClient(handle)
   try {
-    return await withProbeTimeout(
-      async () => {
-        await client.request('initialize', {
-          clientInfo: { name: 'tk-money', version: '1' },
-          clientCapabilities: { optOutNotificationMethods: ['turn/diff/updated'] }
-        })
-        client.notify('initialized')
-        const listing = await listCodexModelPages((params) =>
-          client.request('model/list', params)
-        )
-        if (listing.models.length === 0) {
-          throw new Error('Codex app-server model/list 未返回任何可用模型')
-        }
-        return listing.models
-      },
-      timeoutMs,
-      `Codex 模型列表探测超时（${timeoutMs}ms 内未完成 model/list）`,
-      options.signal
-    )
+    return await withProbeTimeout(async () => {
+      await client.request('initialize', {
+        clientInfo: { name: 'tk-money', version: '1' },
+        clientCapabilities: { optOutNotificationMethods: ['turn/diff/updated'] }
+      })
+      client.notify('initialized')
+      return run(client)
+    }, timeoutMs, `${label}探测超时（${timeoutMs}ms）`, options.signal)
   } catch (error) {
     client.failAll(error instanceof Error ? error : new Error(String(error)))
     throw error
   } finally {
-    try {
-      handle.endStdin()
-    } catch {
-      // ignore
-    }
-    // Codex 退出前会刷新本地 models cache：先给短暂 stdin EOF 宽限再 SIGTERM
+    try { handle.endStdin() } catch { /* process already exited */ }
     await handle.stop({ eofGraceMs: 600, termGraceMs: 800 })
   }
+}
+
+export async function probeCodexModelList(options: ModelProbeOptions = {}): Promise<CodexDiscoveredModel[]> {
+  return withCodexMetadataProbe(options, async (client) => {
+    const listing = await listCodexModelPages((params) => client.request('model/list', params))
+    if (listing.models.length === 0) throw new Error('Codex app-server model/list 未返回任何可用模型')
+    return listing.models
+  }, 'Codex 模型列表')
+}
+
+/** Read-only compatibility path for a locked sidecar without account/read. */
+export async function readCodexAccountMetadata(
+  options: ModelProbeOptions
+): Promise<NonNullable<RuntimeSetupView['accountObservation']>> {
+  return withCodexMetadataProbe({ ...options, timeoutMs: options.timeoutMs ?? 11_000 }, async (client) => {
+    const result = await client.request('account/read', { refreshToken: false })
+    if (!isRecord(result)) throw new Error('Codex account/read 返回格式无效')
+    return {
+      accountPresent: isRecord(result.account) ? true : result.account === null ? false : null,
+      authStatus: result.account === null && result.requiresOpenaiAuth === true ? 'missing' : 'unknown',
+      quotaStatus: 'unknown',
+      checkedAt: new Date().toISOString()
+    }
+  }, 'Codex 账户')
 }

@@ -19,10 +19,11 @@ function emptyOverview(projectId: string): BoardDelegationOverviewResult {
 
 export function useBoardDelegations(
   projectId: string | null,
-  options?: { includeClosed?: boolean; limit?: number }
+  options?: { includeClosed?: boolean; limit?: number; refreshKey?: string }
 ): UseBoardDelegationsState {
   const includeClosed = options?.includeClosed === true
   const limit = options?.limit
+  const refreshKey = options?.refreshKey ?? ''
   const [data, setData] = useState<BoardDelegationOverviewResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -65,7 +66,7 @@ export function useBoardDelegations(
         if (requestIdRef.current !== reqId) return
         setLoading(false)
       })
-  }, [projectId, includeClosed, limit, reloadNonce])
+  }, [projectId, includeClosed, limit, reloadNonce, refreshKey])
 
   useEffect(() => {
     if (!projectId) return

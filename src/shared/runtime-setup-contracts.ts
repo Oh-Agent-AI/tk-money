@@ -78,6 +78,14 @@ export interface RuntimeSetupView {
   realRun: { ok: boolean; at: string; error: string | null } | null
   /** 落库的「实测一次」结果；从没跑过或已随版本作废时是 not_run */
   liveTest: RuntimeSetupLiveTestState
+  modelReadiness?: import('./model-readiness').ModelReadiness
+  accountObservation?: {
+    accountPresent: boolean | null
+    authStatus: 'expired' | 'missing' | 'unknown'
+    quotaStatus: 'exhausted' | 'unknown'
+    checkedAt: string
+    detail?: string
+  } | null
   install: {
     available: boolean
     sourceUrl: string | null

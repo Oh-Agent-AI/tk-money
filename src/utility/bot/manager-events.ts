@@ -523,7 +523,7 @@ export function renderManagerEventBatch(
 ): string {
   const lines: string[] = [
     '【经营事件唤醒】',
-    '以下事件在同一批 Manager 回合中合并处理。必须保留每一条事件（eventId 均在其中），并逐条给出处理结论，不得丢弃：'
+    '以下事件在同一批 Manager 回合中合并处理。请逐条核对并处理每一条事件，不得遗漏；面向 CEO 的中文回复请直接用任务标题/工单标题说明结论，不要把 eventId、task_xxx、wo_xxx、ast_xxx 等内部系统标识直接写进给用户看的正文里（关联任务卡片会由宿主自动附在消息下方）：'
   ]
   const validKinds = new Set<string>(ENGINE_FAILURE_KINDS)
   for (const [index, event] of events.entries()) {
@@ -805,13 +805,26 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
 
   function schedulePendingRetry(projectId: string): void {
     try {
-      const at = getEarliestPendingManagerEventRetryAt(store, projectId)
-      if (!at) {
+      // 最早的可处理时间取两者较早：退避中的 next_attempt_at，或窗口解锁时间
+      // （确有被窗口挡住的 pending 事件、且窗口仍在阻挡时）。窗口型 rate_limited 不再
+      // 只等 10 分钟周期 drain 漂移，到点精确唤醒；退避仍照常遵守。
+      const backoffAt = getEarliestPendingManagerEventRetryAt(store, projectId)
+      const pendingCount = countPendingManagerEvents(store, projectId)
+      const lastProcessedAt = getLastManagerEventProcessedAt(store, projectId)
+      const candidateMs: number[] = []
+      if (backoffAt != null) {
+        const backoffMs = Date.parse(backoffAt)
+        if (Number.isFinite(backoffMs)) candidateMs.push(backoffMs)
+      }
+      if (pendingCount > 0 && lastProcessedAt != null) {
+        const unblockMs = Date.parse(lastProcessedAt) + windowMs
+        if (Number.isFinite(unblockMs) && unblockMs > clock()) candidateMs.push(unblockMs)
+      }
+      if (candidateMs.length === 0) {
         clearRetryTimer(projectId)
         return
       }
-      const atMs = Date.parse(at)
-      if (!Number.isFinite(atMs)) return
+      const atMs = Math.min(...candidateMs)
       const existing = retryTimers.get(projectId)
       if (existing && existing.atMs === atMs) return
       clearRetryTimer(projectId)

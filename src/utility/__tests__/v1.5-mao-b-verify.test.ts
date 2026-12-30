@@ -272,6 +272,23 @@ describe('C1 成员交付实测', () => {
     expect(MEMBER_DELIVERY_LIVE_TEST_PROMPT).toContain('交付键：delivery')
   })
 
+  it('named probe uses the requested model once and never stamps a runtime-wide success', async () => {
+    const store = newStore()
+    let calls = 0
+    const result = await runMemberDeliveryLiveTest(store, 'cli_codex', {
+      modelOverride: 'selected-model',
+      identity: LIVE_TEST_IDENTITY,
+      cliRunnerOverride: async (input) => {
+        expect(input.modelOverride).toBe('selected-model')
+        calls++
+        throw new Error('request timed out')
+      }
+    })
+    expect(result.ok).toBe(false)
+    expect(calls).toBe(1)
+    expect(listRuntimeLiveTestObservations(store).cli_codex).toBeUndefined()
+  })
+
   it('C1d0 ACP 交付实测超时放宽，首次 timeout 自动重试一次', async () => {
     const store = newStore()
     expect(liveTestTimeoutMsFor('cli_agy')).toBeGreaterThanOrEqual(150_000)

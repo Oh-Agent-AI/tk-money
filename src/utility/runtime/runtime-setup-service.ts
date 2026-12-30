@@ -1,3 +1,5 @@
+import { probeCodexAccount } from '../agent-interaction/acp-model-discovery'
+import { modelReadiness } from './model-readiness'
 import { needsCodexLogin, CODEX_AUTH_REQUIRED } from './codex-auth'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
@@ -53,6 +55,7 @@ import {
 } from '../db/runtime-setup'
 import {
   detectInstalledRuntimes,
+  getCachedRuntimeDetection,
   refreshRuntimeSearchEnvironment,
   resolveRuntimeCliDetailed,
   updateRuntimeCliOverrides
@@ -558,6 +561,7 @@ export class RuntimeSetupService {
       protocol,
       status: this.deriveStatus(runtimeId, binary, auth, protocol, activeInstall, latestInstall, realRun),
       realRun,
+      modelReadiness: modelReadiness(this.store, { runtimeId }),
       liveTest,
       install: {
         available: installReason === null,
@@ -863,8 +867,15 @@ export class RuntimeSetupService {
     if (!id) throw new Error(`不支持的 Runtime：${runtimeId}`)
     if (level === 'binary') return this.getState(id)
     if (level === 'auth') {
-      const states = await this.listStates({ refresh: true })
-      return states.find((state) => state.runtimeId === id)!
+      if (id !== 'cli_codex') {
+        const states = await this.listStates({ refresh: true })
+        return states.find((state) => state.runtimeId === id)!
+      }
+      const accountObservation = await probeCodexAccount(this.dataDir)
+      return {
+        ...this.toView(id, getCachedRuntimeDetection()?.runtimes ?? []),
+        accountObservation
+      }
     }
     const infos = await detectInstalledRuntimes()
     const binary = this.binaryState(id, infos.find((item) => item.id === id))
@@ -912,12 +923,19 @@ export class RuntimeSetupService {
     return this.getState(id)
   }
 
-  async runRealProbe(runtimeId: RuntimeProviderId, approved: true): Promise<RuntimeSetupView> {
+  async runRealProbe(runtimeId: RuntimeProviderId, approved: true, modelOverride?: string): Promise<RuntimeSetupView> {
     if (approved !== true) throw new Error('真实调用需要用户明确确认。')
     const id = runtimeForId(runtimeId)
     if (!id) throw new Error(`不支持的 Runtime：${runtimeId}`)
     // 实测当时的二进制身份先取好，落库后由读取方与当前身份比对（随版本作废）。
     // 没跑起来（未获批准、Runtime 不支持，执行器抛错）不写记录。
+    if (modelOverride !== undefined) {
+      const model = modelOverride.trim()
+      if (!model || model.length > 256 || /^-|[\x00-\x1F]/.test(model)) throw new Error('模型 ID 无效')
+      const result = await runMemberDeliveryLiveTest(this.store, id, { modelOverride: model })
+      if (!result.ok) throw new Error(result.error || '指定模型交付实测失败')
+      return { ...await this.getState(id), modelReadiness: modelReadiness(this.store, {runtimeId:id, modelOverride:model}) }
+    }
     const before = await this.getState(id)
     const result = await this.realProbeRunner(id)
     saveRuntimeLiveTestObservation(this.store, id, {

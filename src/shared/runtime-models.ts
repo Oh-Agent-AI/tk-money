@@ -2,6 +2,7 @@ import type { RuntimeProviderId } from './contracts'
 
 /** 模型栏的一项 */
 export interface RuntimeModelOption {
+  readiness?: import('./model-readiness').ModelReadiness
   id: string
   label: string
   description?: string

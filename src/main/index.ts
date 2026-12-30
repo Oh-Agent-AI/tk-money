@@ -12,7 +12,7 @@ import type {
   StoryboardBlueprint,
   Task
 } from '@shared/contracts'
-import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@shared/ipc'
+import { IPC_CHANNELS, type FilePickerOptions, type UtilityStatusEvent, type WindowChromeState } from '@shared/ipc'
 import { AccountBrowserManager } from './browser/account-browser-manager'
 import { BrowserHarness, BrowserHarnessError } from './browser/browser-harness'
 import {
@@ -51,7 +51,7 @@ import {
 } from '@shared/dsh-credentials'
 import { collectDshProvisionedCredentials } from './dsh-credentials'
 import { SecretsStore } from './secrets'
-import { UtilityBridge, type UtilityStatusEvent } from './utility-bridge'
+import { UtilityBridge } from './utility-bridge'
 
 registerMediaScheme()
 
@@ -435,6 +435,7 @@ function registerIpcHandlers(
     IPC_CHANNELS.WORK_ORDERS_CLOSE,
     IPC_CHANNELS.WORK_ORDERS_TRANSITION,
     IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER,
+    IPC_CHANNELS.WORK_ORDERS_LINK_TASK,
     IPC_CHANNELS.WORK_ORDERS_INBOX,
     IPC_CHANNELS.WORK_ORDERS_INBOX_MARK_READ,
     IPC_CHANNELS.APPROVALS_LIST,
@@ -1184,7 +1185,7 @@ void app.whenReady().then(() => {
     skillsDir,
     dshRuntimeDir,
     dshNodeExecutable,
-    ...(app.isPackaged ? { packagedResources: resourcesDir } : {}),
+    packagedResources: resourcesDir,
     onStatusChange: (status) => {
       sendUtilityStatus(status)
     },
