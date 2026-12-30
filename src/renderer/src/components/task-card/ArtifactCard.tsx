@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Clapperboard, FileWarning, FolderArchive, FolderOpen, RefreshCw } from 'lucide-react'
 import type { Asset, ContentPackageManifest, Task } from '@shared/contracts'
+import { isArticleManifest } from './article-manifest'
 import { toMediaUrl } from '@renderer/components/ReplicationStudio'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -21,6 +22,26 @@ function ContentPackagePreview({ assetId }: { assetId: string }) {
 
   if (error) return <p role="alert" className="text-xs text-danger-fg">{error}</p>
   if (!manifest) return <p className="text-xs text-fg-muted">正在读取内容包…</p>
+  if (isArticleManifest(manifest)) {
+    return (
+      <div className="space-y-2 text-xs text-foreground">
+        <p className="font-medium break-words">{manifest.title}</p>
+        <p className="text-fg-muted break-words">{manifest.summary}</p>
+        <p className="whitespace-pre-wrap break-words">{manifest.bodyMarkdown}</p>
+        <p>类目 {manifest.categoryKey} · {manifest.locale} · 核验 {manifest.checkedAt}</p>
+        {manifest.tags.length > 0 && <p>{manifest.tags.join(' ')}</p>}
+        <div>
+          <p className="text-fg-subtle">来源</p>
+          {manifest.sources.map((source) => (
+            <p key={source.sourceId} className="break-all">
+              {source.sourceId} · {source.canonicalUrl} · {source.permission} · {source.retrievedAt}
+            </p>
+          ))}
+        </div>
+        <p className="text-fg-subtle">{manifest.attribution.editorialDisclosure}</p>
+      </div>
+    )
+  }
   return (
     <div className="space-y-2 text-xs text-foreground">
       <p className="whitespace-pre-wrap break-words">{manifest.body}</p>

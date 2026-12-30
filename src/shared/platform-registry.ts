@@ -67,6 +67,32 @@ export const PLATFORM_REGISTRY: readonly PlatformProfile[] = [
     supportsProductAttachment: false,
     adsSpendEnabled: false,
     opened: true
+  },
+  {
+    id: 'discourse',
+    label: 'Discourse',
+    defaultLandingUrl: null,
+    contentTypes: ['article', 'text'],
+    supportedMetrics: ['views', 'clicks'],
+    skillIds: [],
+    accountKinds: ['discourse_site'],
+    publishRole: 'channel_discourse',
+    supportsProductAttachment: false,
+    adsSpendEnabled: false,
+    opened: true
+  },
+  {
+    id: 'owned_site',
+    label: '自建站',
+    defaultLandingUrl: null,
+    contentTypes: ['article', 'text'],
+    supportedMetrics: ['views', 'clicks'],
+    skillIds: [],
+    accountKinds: ['owned_site_account'],
+    publishRole: null,
+    supportsProductAttachment: false,
+    adsSpendEnabled: false,
+    opened: false
   }
 ]
 
@@ -80,7 +106,9 @@ export const ACCOUNT_KIND_LABEL: Record<AccountKind, string> = {
   tiktok_affiliate: 'TikTok 达人带货号',
   youtube_channel: 'YouTube Shorts 频道',
   x_profile: 'X 账号',
-  xiaohongshu_profile: '小红书账号'
+  xiaohongshu_profile: '小红书账号',
+  discourse_site: 'Discourse 站点',
+  owned_site_account: '自建站账号'
 }
 
 export function listOpenedPlatforms(): PlatformProfile[] {

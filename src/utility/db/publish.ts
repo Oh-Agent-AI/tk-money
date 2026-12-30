@@ -9,6 +9,7 @@ import {
   type SqlRow
 } from './store-shared'
 import { assertPackageApprovalCurrent, assertPublishAccount, getPackagePublishBinding } from './publish-binding'
+import { getPublishTarget } from '../publish/publish-targets'
 import { rowToApproval, rowToPublishRecord } from './rows'
 import type { AdeStore } from './store'
 import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from './task-lifecycle'
@@ -113,7 +114,8 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
         artifactVersion: targetAsset!.versionNo,
         copyHash,
         publishCopy: packageBinding?.body ?? task.publishCopy ?? '',
-        packageBinding
+        packageBinding,
+        publishTarget: getPublishTarget(store, account.id)
       })
     })
 
@@ -159,9 +161,26 @@ const PUBLISH_HOSTS: Record<string, string[]> = {
   xiaohongshu: ['xiaohongshu.com', 'xhslink.com']
 }
 
-function validatePublishedUrl(raw: string, platform: string, contentId: string): string {
+function discourseSiteUrl(store: AdeStore, accountTrackId: string): string | null {
+  try {
+    const row = store.db.prepare('SELECT site_url FROM publish_targets WHERE account_track_id = ?').get(accountTrackId) as { site_url?: string } | undefined
+    return row?.site_url ?? null
+  } catch {
+    return null
+  }
+}
+
+function validatePublishedUrl(raw: string, platform: string, contentId: string, discourseOrigin?: string | null): string {
   try {
     const url = new URL(raw)
+    if (platform === 'discourse') {
+      if (!discourseOrigin) throw new Error('Discourse 人工登记须先配置目标站点')
+      const expected = new URL(discourseOrigin)
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && url.origin === expected.origin) {
+        return url.href
+      }
+      throw new Error('发布链接须是目标平台的有效 HTTP(S) 地址')
+    }
     if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
         PUBLISH_HOSTS[platform]?.some((host) => url.hostname === host || url.hostname.endsWith('.' + host))) {
       if (platform === 'x' && !url.pathname.split('/').some((part, index, parts) =>
@@ -170,8 +189,8 @@ function validatePublishedUrl(raw: string, platform: string, contentId: string):
       }
       return url.href
     }
-  } catch {
-    // 把非法地址统一作为平台不匹配处理。
+  } catch (error) {
+    if (error instanceof Error && /目标平台|Discourse/.test(error.message)) throw error
   }
   throw new Error('发布链接须是目标平台的有效 HTTP(S) 地址')
 }
@@ -199,9 +218,22 @@ export function registerPublish(
   }
 
   // Retries for the same delivery stay idempotent. A content ID cannot complete another task.
-  const matches = store.db.prepare(
-    `SELECT * FROM publish_records WHERE platform = ? AND platform_content_id = ?`
-  ).all(account.platform, platformContentId) as SqlRow[]
+  const discourseTarget = account.platform === 'discourse'
+    ? store.db.prepare('SELECT site_id, site_url, connector_id FROM publish_targets WHERE account_track_id = ?').get(account.id) as
+      { site_id?: string; site_url?: string; connector_id?: string } | undefined
+    : undefined
+  const matches = discourseTarget?.site_id && discourseTarget.site_url
+    ? store.db.prepare(
+      `SELECT * FROM publish_records
+       WHERE connector_id = ? AND site_namespace = ? AND platform_content_id = ?`
+    ).all(
+      discourseTarget.connector_id ?? 'discourse',
+      `${discourseTarget.site_id}@${discourseTarget.site_url}`,
+      platformContentId
+    ) as SqlRow[]
+    : store.db.prepare(
+      `SELECT * FROM publish_records WHERE platform = ? AND platform_content_id = ?`
+    ).all(account.platform, platformContentId) as SqlRow[]
   if (matches.length > 0) {
     if (matches.some((row) =>
       row.task_id !== task.id || row.account_track_id !== account.id ||
@@ -325,7 +357,12 @@ export function registerPublish(
     if (!evidenceRef || evidenceRef.length > 2000 || !publishedUrl || !input.publishedAt) {
       throw new Error('登记内容包发布须填写平台链接、实际发布时间和证据引用')
     }
-    publishedUrl = validatePublishedUrl(publishedUrl, account.platform, platformContentId)
+    publishedUrl = validatePublishedUrl(
+      publishedUrl,
+      account.platform,
+      platformContentId,
+      discourseSiteUrl(store, account.id)
+    )
     const actual = Date.parse(input.publishedAt)
     const approvedAt = Date.parse(validApproval.resolvedAt ?? '')
     if (!Number.isFinite(actual) || !Number.isFinite(approvedAt) ||

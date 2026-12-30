@@ -237,6 +237,8 @@ const api: AdeRendererApi = {
     readContentPackage: (assetId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_READ_CONTENT_PACKAGE, assetId),
     assembleContentPackage: (input: ContentPackageInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE, input),
+    assembleArticlePackage: (input: import('../shared/contracts').ArticlePackageInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_ASSEMBLE_ARTICLE_PACKAGE, input),
     review: (input: ReviewTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_REVIEW, input),
     submitCandidate: (input: import('../shared/contracts').SubmitTaskCandidateInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_SUBMIT_CANDIDATE, input),
@@ -413,7 +415,21 @@ const api: AdeRendererApi = {
     requestApproval: (taskId: string, actor?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_REQUEST_APPROVAL, { taskId, actor }),
     register: (input: RegisterPublishInput) =>
-      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_REGISTER, input)
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_REGISTER, input),
+    configureTarget: (input: import('../shared/contracts').ConfigurePublishTargetInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_CONFIGURE_TARGET, input),
+    setCredential: (accountTrackId: string, secret: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_SET_CREDENTIAL, { accountTrackId, secret }),
+    hasCredential: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_HAS_CREDENTIAL, { accountTrackId }),
+    getTarget: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_GET_TARGET, { accountTrackId }),
+    execute: (input: import('../shared/contracts').ExecuteControlledPublishInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_EXECUTE, input),
+    reconcile: (input: import('../shared/contracts').ReconcilePublishOperationInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_RECONCILE, input),
+    listOperations: (taskId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_LIST_OPERATIONS, { taskId })
   },
 
   workbench: {

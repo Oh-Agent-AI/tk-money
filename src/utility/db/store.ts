@@ -678,8 +678,8 @@ export class AdeStore {
     return createApproval(this, input)
   }
 
-  resolveApproval(approvalId: string, status: Exclude<ApprovalStatus, 'pending'>, note?: string): Approval {
-    return resolveApproval(this, approvalId, status, note)
+  resolveApproval(approvalId: string, status: Exclude<ApprovalStatus, 'pending'>, note?: string, actor = 'user'): Approval {
+    return resolveApproval(this, approvalId, status, note, actor)
   }
 
   requestPublishApproval(taskId: string, actor = 'user'): Approval {

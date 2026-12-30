@@ -401,6 +401,14 @@ const EXECUTOR_CAPABILITIES: readonly ExecutorCapability[] = [
     summary: '小红书只支持人工发布登记，不自动发笔记，也不花费广告预算'
   },
   {
+    agentRole: 'channel_discourse',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: 'Discourse 由宿主受控发布服务执行，渠道角色本身不直接发帖'
+  },
+  {
     agentRole: 'growth_analyst',
     supported: false,
     supportsPause: false,

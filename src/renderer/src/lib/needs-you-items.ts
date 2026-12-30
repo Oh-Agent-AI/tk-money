@@ -73,6 +73,7 @@ const AGENT_ROLE_LABEL: Record<AgentRole, string> = {
   channel_youtube: 'YT Shorts',
   channel_x: 'X',
   channel_xiaohongshu: '小红书',
+  channel_discourse: 'Discourse',
   growth_analyst: '增长复盘'
 }
 

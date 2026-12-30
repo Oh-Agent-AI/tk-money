@@ -251,6 +251,7 @@ export const IPC_CHANNELS = {
   TASKS_REVIEW: 'ade:tasks:review',
   TASKS_SUBMIT_CANDIDATE: 'ade:tasks:submitCandidate',
   TASKS_ASSEMBLE_CONTENT_PACKAGE: 'ade:tasks:assembleContentPackage',
+  TASKS_ASSEMBLE_ARTICLE_PACKAGE: 'ade:tasks:assembleArticlePackage',
   TASKS_READ_CONTENT_PACKAGE: 'ade:tasks:readContentPackage',
   TASKS_RUN_EXECUTOR: 'ade:tasks:runExecutor',
   TASKS_CANCEL_RUN: 'ade:tasks:cancelRun',
@@ -333,6 +334,13 @@ export const IPC_CHANNELS = {
   PUBLISH_LIST: 'ade:publish:list',
   PUBLISH_REQUEST_APPROVAL: 'ade:publish:requestApproval',
   PUBLISH_REGISTER: 'ade:publish:register',
+  PUBLISH_CONFIGURE_TARGET: 'ade:publish:configureTarget',
+  PUBLISH_SET_CREDENTIAL: 'ade:publish:setCredential',
+  PUBLISH_HAS_CREDENTIAL: 'ade:publish:hasCredential',
+  PUBLISH_GET_TARGET: 'ade:publish:getTarget',
+  PUBLISH_EXECUTE: 'ade:publish:execute',
+  PUBLISH_RECONCILE: 'ade:publish:reconcile',
+  PUBLISH_LIST_OPERATIONS: 'ade:publish:listOperations',
   WORKBENCH_SUMMARY: 'ade:workbench:summary',
   WORK_ORDERS_LIST: 'ade:workOrders:list',
   WORK_ORDERS_DETAIL: 'ade:workOrders:detail',
@@ -613,6 +621,7 @@ export interface AdeRendererApi {
     review(input: ReviewTaskInput): Promise<ReviewTaskResult>
     submitCandidate(input: import('./contracts').SubmitTaskCandidateInput): Promise<import('./contracts').SubmitTaskCandidateResult>
     assembleContentPackage(input: ContentPackageInput): Promise<Asset>
+    assembleArticlePackage(input: import('./contracts').ArticlePackageInput): Promise<Asset>
     readContentPackage(assetId: string): Promise<ContentPackageManifest>
     /** 普通任务返回 {task, run}；工作流任务走启动路径，登记后立即返回（05D D2）。 */
     runExecutor(taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }): Promise<RunTaskExecutorResult>
@@ -769,6 +778,19 @@ export interface AdeRendererApi {
     list(projectId: string, taskId?: string): Promise<PublishRecord[]>
     requestApproval(taskId: string, actor?: string): Promise<Approval>
     register(input: RegisterPublishInput): Promise<{ record: PublishRecord; deduplicated: boolean }>
+    configureTarget(input: import('./contracts').ConfigurePublishTargetInput): Promise<import('./contracts').PublishTargetConfig>
+    setCredential(accountTrackId: string, secret: string): Promise<{ configured: boolean }>
+    hasCredential(accountTrackId: string): Promise<boolean>
+    getTarget(accountTrackId: string): Promise<import('./contracts').PublishTargetConfig | null>
+    execute(input: import('./contracts').ExecuteControlledPublishInput): Promise<{
+      operation: import('./contracts').ExternalEffectOperation
+      record: PublishRecord | null
+    }>
+    reconcile(input: import('./contracts').ReconcilePublishOperationInput): Promise<{
+      operation: import('./contracts').ExternalEffectOperation
+      record: PublishRecord | null
+    }>
+    listOperations(taskId: string): Promise<import('./contracts').ExternalEffectOperation[]>
   }
   workbench: {
     summary(projectId: string): Promise<WorkbenchSummary>

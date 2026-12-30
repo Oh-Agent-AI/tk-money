@@ -105,11 +105,15 @@ export function resolveApproval(
   store: AdeStore,
   approvalId: string,
   status: Exclude<ApprovalStatus, 'pending'>,
-  note?: string
+  note?: string,
+  actor = 'user'
 ): Approval {
   const existing = getApproval(store, approvalId)
   if (!existing) {
     throw new Error(`Approval not found: ${approvalId}`)
+  }
+  if (existing.kind === 'publish_confirm' && actor !== 'user') {
+    throw new Error('发布审批只允许用户裁决，未授权成员不能批准')
   }
   if (existing.kind === 'manager_decision' && status !== 'resolved' && status !== 'invalidated') {
     throw new Error('管家决策请通过选项裁决（状态 resolved + 选项 key），不能直接批准或驳回')

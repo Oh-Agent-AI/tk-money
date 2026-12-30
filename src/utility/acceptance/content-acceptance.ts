@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { assertStructuredCsv, readStructuredDelivery } from './structured-data'
-import { readContentPackage } from './content-package'
+import { isArticlePackage, readContentPackage } from './content-package'
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Asset, AssetVerificationStatus, Task, TaskExecution } from '../../shared/contracts'
@@ -124,7 +124,7 @@ export function deliveryRejectionReason(
   if (asset.kind === 'content_package') {
     try {
       const manifest = readContentPackage(asset)
-      if (manifest.media.length > 0) {
+      if (!isArticlePackage(manifest) && manifest.media.length > 0) {
         const proof = JSON.parse(asset.metadataJson) as { decodedContentHash?: string }
         if (proof.decodedContentHash !== manifest.contentHash || !resolveAsset) {
           return '内容包缺少宿主媒体解码证据'
