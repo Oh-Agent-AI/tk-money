@@ -296,14 +296,18 @@ export function listManagerEventsNeedingManual(store: AdeStore, projectId: strin
   return rows.map(rowToManagerEvent)
 }
 
-/** 最近一次成功批处理的完成时间，用于同项目唤醒频控（不是去重）。 */
+/**
+ * 最近一次成功批处理的完成时间，用于同项目后台唤醒频控（不是去重）。
+ * 排除 ceo_request：CEO 消息走同步回合、不占后台频控窗口，避免一条 CEO 消息压低其后
+ * 10 分钟内所有后台任务事件（task_failed / task_review_ready / task_blocked）的唤醒。
+ */
 export function getLastManagerEventProcessedAt(
   store: AdeStore,
   projectId: string
 ): string | null {
   const row = store.db
     .prepare(
-      "SELECT MAX(processed_at) AS last_at FROM manager_events WHERE project_id = ? AND status = 'processed'"
+      "SELECT MAX(processed_at) AS last_at FROM manager_events WHERE project_id = ? AND status = 'processed' AND type != 'ceo_request'"
     )
     .get(projectId) as SqlRow | undefined
   return row?.last_at == null ? null : String(row.last_at)

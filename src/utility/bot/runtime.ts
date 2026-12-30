@@ -517,7 +517,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           // 库已关闭时不再重扫。
         }
         if (!managerEnabled) return
-        void processManagerEvents(projectId).catch((err) => {
+        // 执行循环收尾：此时若有 task_failed / task_review_ready / task_blocked 等状态迁移事件，
+        // 跳过 10 分钟合并窗口立即唤醒管家（退避 next_attempt_at 与 ManagerTurnGate 串行不变），
+        // 避免多任务 DAG 卡在待验收/故障唤醒上。
+        void processManagerEvents(projectId, { ignoreWindowMs: true }).catch((err) => {
           const msg = err instanceof Error ? err.message : String(err)
           console.error(`[manager] 事件唤醒失败：${msg}`)
         })

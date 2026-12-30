@@ -805,13 +805,26 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
 
   function schedulePendingRetry(projectId: string): void {
     try {
-      const at = getEarliestPendingManagerEventRetryAt(store, projectId)
-      if (!at) {
+      // 最早的可处理时间取两者较早：退避中的 next_attempt_at，或窗口解锁时间
+      // （确有被窗口挡住的 pending 事件、且窗口仍在阻挡时）。窗口型 rate_limited 不再
+      // 只等 10 分钟周期 drain 漂移，到点精确唤醒；退避仍照常遵守。
+      const backoffAt = getEarliestPendingManagerEventRetryAt(store, projectId)
+      const pendingCount = countPendingManagerEvents(store, projectId)
+      const lastProcessedAt = getLastManagerEventProcessedAt(store, projectId)
+      const candidateMs: number[] = []
+      if (backoffAt != null) {
+        const backoffMs = Date.parse(backoffAt)
+        if (Number.isFinite(backoffMs)) candidateMs.push(backoffMs)
+      }
+      if (pendingCount > 0 && lastProcessedAt != null) {
+        const unblockMs = Date.parse(lastProcessedAt) + windowMs
+        if (Number.isFinite(unblockMs) && unblockMs > clock()) candidateMs.push(unblockMs)
+      }
+      if (candidateMs.length === 0) {
         clearRetryTimer(projectId)
         return
       }
-      const atMs = Date.parse(at)
-      if (!Number.isFinite(atMs)) return
+      const atMs = Math.min(...candidateMs)
       const existing = retryTimers.get(projectId)
       if (existing && existing.atMs === atMs) return
       clearRetryTimer(projectId)

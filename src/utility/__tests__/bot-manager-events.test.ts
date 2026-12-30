@@ -257,6 +257,76 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
     }
   })
 
+  it('ceo_request 不压低后台唤醒窗口：处理 CEO 消息后，后台任务事件仍可立即唤醒（Fix 2a 回归）', async () => {
+    const { store, projectId } = setup()
+    try {
+      const base = Date.parse('2026-12-15T10:00:00.000Z')
+      const windowMs = 10 * 60 * 1000
+      let calls = 0
+      const dispatcher = createManagerEventDispatcher({
+        store,
+        windowMs,
+        runTurn: async () => {
+          calls += 1
+          return turnResult()
+        }
+      })
+      // 处理 CEO 消息（同步回合语义，不占后台频控窗口）
+      enqueueManagerEvent(store, projectId, event({ eventId: 'ceo-1', type: 'ceo_request', ref: 'msg-1' }))
+      const ceoDrain = await dispatcher.drain(projectId, { nowMs: base })
+      expect(ceoDrain.status).toBe('processed')
+      expect(calls).toBe(1)
+
+      // 1 秒后到一条后台任务事件：因 ceo_request 被排除出频控参照，应直接处理而非 rate_limited。
+      // 修复前 getLastManagerEventProcessedAt 含 ceo_request，这里会被判 rate_limited。
+      enqueueManagerEvent(store, projectId, event({ eventId: 'bg-1', type: 'task_failed', ref: 'task-1' }))
+      const bgDrain = await dispatcher.drain(projectId, { nowMs: base + 1000 })
+      expect(bgDrain.status).toBe('processed')
+      expect(bgDrain.eventIds).toEqual(['bg-1'])
+      expect(calls).toBe(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('窗口型 rate_limited 到解锁点精确唤醒：schedulePendingRetry 按 nextAllowedAt 挂定时器，不再等周期 drain 漂移（Fix 2b 回归）', async () => {
+    const { store, projectId } = setup()
+    try {
+      const windowMs = 120 // 小窗口：测试里定时器很快到期
+      let calls = 0
+      const dispatcher = createManagerEventDispatcher({
+        store,
+        windowMs,
+        runTurn: async () => {
+          calls += 1
+          return turnResult()
+        }
+      })
+      // 先处理一条事件建立 lastProcessedAt（不传 nowMs → 会走 schedulePendingRetry）
+      enqueueManagerEvent(store, projectId, event({ eventId: 'rt-1', type: 'task_failed', ref: 'task-1' }))
+      const first = await dispatcher.drain(projectId)
+      expect(first.status).toBe('processed')
+      expect(calls).toBe(1)
+
+      // 立即再入一条并 drain → 被窗口挡住 rate_limited；schedulePendingRetry 应按解锁点挂定时器
+      enqueueManagerEvent(store, projectId, event({ eventId: 'rt-2', type: 'task_review_ready', ref: 'task-2' }))
+      const limited = await dispatcher.drain(projectId)
+      expect(limited.status).toBe('rate_limited')
+      expect(getManagerEvent(store, 'rt-2')?.status).toBe('pending')
+      expect(calls).toBe(1)
+
+      // 等定时器触发（解锁点 = 首条 processedAt + windowMs）：rt-2 应被自动处理，无需人工 force
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && getManagerEvent(store, 'rt-2')?.status !== 'processed') {
+        await new Promise<void>((resolve) => setTimeout(resolve, 20))
+      }
+      expect(getManagerEvent(store, 'rt-2')?.status).toBe('processed')
+      expect(calls).toBe(2)
+    } finally {
+      store.close()
+    }
+  })
+
   it('同项目回合串行排队；处理失败的事件回到 pending 可重试', async () => {
     const { store, projectId } = setup()
     try {
@@ -438,6 +508,49 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       expect(prompts[0]).toContain('task_failed')
       expect(getManagerEvent(store, 'wake-1')?.status).toBe('processed')
       expect(store.listBotMessages(project.id).some((message) => message.text.includes('已逐条评估事件'))).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('循环收尾唤醒路径：ignoreWindowMs 跳过合并窗口立即唤醒，状态迁移事件不必等 10 分钟（Fix 2c 回归）', async () => {
+    // Fix 2c：工作流循环 .finally() 的唤醒现在带 ignoreWindowMs，让 task_failed / task_review_ready
+    // 等状态迁移事件不必等 10 分钟合并窗口。这里验证 bot.processManagerEvents 的 ignoreWindowMs 路径确实绕开窗口。
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({
+        name: '事件回合接线',
+        category: 'SaaS',
+        businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
+      })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: project.id })
+      allowFreeManagerRuntime(store, project.id, 'cli_codex')
+      updateManagerSettings(store, project.id, { enabled: true })
+      const cliRunner = (async () => {
+        return { data: { reply: '已逐条评估事件，暂无需要执行的动作。' }, modelUsed: 'stub' }
+      }) as unknown as typeof runStructuredCli
+      const bot = createBotRuntime({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => [],
+        cliRunnerOverride: cliRunner
+      })
+      // 先处理一条事件建立频控参照时间
+      enqueueManagerEvent(store, project.id, event({ eventId: 'loop-a', type: 'task_failed', ref: 'task-a' }))
+      const first = await bot.processManagerEvents(project.id, { force: true })
+      expect(first.status).toBe('processed')
+
+      // 立即再入一条并 drain：默认频控挡住（rate_limited）
+      enqueueManagerEvent(store, project.id, event({ eventId: 'loop-b', type: 'task_review_ready', ref: 'task-b' }))
+      const blocked = await bot.processManagerEvents(project.id)
+      expect(blocked.status).toBe('rate_limited')
+
+      // 循环收尾唤醒路径：ignoreWindowMs 绕开窗口立即唤醒（Fix 2c 接上的就是这条）
+      const woken = await bot.processManagerEvents(project.id, { ignoreWindowMs: true })
+      expect(woken.status).toBe('processed')
+      expect(woken.eventIds).toContain('loop-b')
+      expect(getManagerEvent(store, 'loop-b')?.status).toBe('processed')
     } finally {
       store.close()
     }
