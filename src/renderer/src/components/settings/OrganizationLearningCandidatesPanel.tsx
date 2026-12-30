@@ -8,6 +8,9 @@ import type {
 import { formatDateTime } from '@renderer/components/okr/okr-helpers'
 import {
   candidatePromotionNote,
+  LEARNING_CANDIDATE_INTRO,
+  LEARNING_CANDIDATE_EMPTY,
+  terminalRecallLabel,
   formatSourceRefLabel,
   learningGovernanceStatusLabel,
   learningOriginLabel,
@@ -175,8 +178,8 @@ export function OrganizationLearningCandidatesPanel({
       <div className="flex items-center justify-between gap-2">
         <div>
           <div className="text-xs font-semibold text-foreground">组织学习改进候选与审批</div>
-          <p className="text-[10px] text-fg-muted leading-relaxed">
-            仅从同项目宿主核实失败、WorkBrief 与 D5 质检报告提取；候选未经有权人批准指定版本/哈希不会成为规则。
+          <p className="text-xs text-fg-muted leading-relaxed">
+            {LEARNING_CANDIDATE_INTRO}
           </p>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -219,7 +222,7 @@ export function OrganizationLearningCandidatesPanel({
         </div>
       ) : !overview || overview.items.length === 0 ? (
         <p className="text-[11px] text-fg-muted">
-          暂无组织学习候选。任务失败、独立质检判定需修改或点击「扫描候选」后会在此列出待审阅项。
+          {LEARNING_CANDIDATE_EMPTY}
         </p>
       ) : (
         <div className="space-y-2">
@@ -270,15 +273,23 @@ export function OrganizationLearningCandidatesPanel({
                 </div>
 
                 {item.terminalFeedback && (
-                  <div className="rounded bg-card px-2 py-1 space-y-0.5 text-[10px] break-words">
-                    <div className="font-medium text-foreground">终态复盘 · {item.terminalFeedback.ruleKind === 'hard_guard_proposal' ? '硬护栏提案（未生效）' : '软经验候选'}</div>
-                    <div>运行回执：{item.terminalFeedback.sourceRunId} · {item.terminalFeedback.outcome}</div>
-                    <div>现象：{item.terminalFeedback.phenomenon}</div>
-                    <div>根因：{item.terminalFeedback.rootCause}</div>
-                    <div>建议修复：{item.terminalFeedback.proposedFix}</div>
-                    <div>验证：{item.terminalFeedback.verification}</div>
-                    <div>规则提案：{item.terminalFeedback.suggestedRule}</div>
-                    {item.terminalFeedback.evidence.map(e => <div key={e.artifactId}>证据：{e.artifactId} · v{e.version} · SHA256 {e.sha256}</div>)}
+                  <div className="rounded-md bg-card border border-border px-3 py-2.5 space-y-1.5 text-xs leading-relaxed break-words">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-foreground">终态复盘 · {item.terminalFeedback.ruleKind === 'hard_guard_proposal' ? '硬护栏提案（未生效）' : '软经验候选'}</div>
+                      <span data-testid="terminal-recall-state" className="rounded border border-border px-1.5 py-0.5 text-[11px] font-medium text-info-fg">{terminalRecallLabel(item)}</span>
+                    </div>
+                    <div className="text-fg-muted">运行回执：{item.terminalFeedback.sourceRunId} · {item.terminalFeedback.outcome}</div>
+                    <div><span className="text-fg-muted">现象：</span>{item.terminalFeedback.phenomenon}</div>
+                    <div><span className="text-fg-muted">根因：</span>{item.terminalFeedback.rootCause}</div>
+                    <div><span className="text-fg-muted">建议修复：</span>{item.terminalFeedback.proposedFix}</div>
+                    <div><span className="text-fg-muted">验证：</span>{item.terminalFeedback.verification}</div>
+                    <div><span className="text-fg-muted">规则提案：</span>{item.terminalFeedback.suggestedRule}</div>
+                    {item.terminalFeedback.evidence.map(e => (
+                      <details key={e.artifactId} className="rounded border border-border px-2 py-1 text-[11px]">
+                        <summary className="cursor-pointer text-fg-muted">证据 {e.artifactId} · v{e.version} · SHA256 {shortCandidateHash(e.sha256)}…（展开查看）</summary>
+                        <div data-testid="terminal-evidence-hash" className="mt-1 break-all font-mono text-foreground">{e.sha256}</div>
+                      </details>
+                    ))}
                   </div>
                 )}
                 {item.hostFacts.length > 0 && (

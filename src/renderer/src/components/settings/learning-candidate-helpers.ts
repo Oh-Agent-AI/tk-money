@@ -70,3 +70,15 @@ export function candidatePromotionNote(item: LearningCandidateView): string | nu
   }
   return null
 }
+
+export const LEARNING_CANDIDATE_INTRO =
+  '从同项目已核实终态回执（成功或失败）、WorkBrief 与 D5 质检报告提取。软经验经人工批准指定版本和哈希后才可召回；硬护栏批准仅生成治理任务，验收前不生效。'
+export const LEARNING_CANDIDATE_EMPTY =
+  '暂无组织学习候选。任务真实验收完成、失败、独立质检判定需修改，或点击「扫描候选」后，符合证据要求的项会在此待审阅。'
+
+export function terminalRecallLabel(item: LearningCandidateView): string {
+  if (item.governanceStatus === 'proposed') return '待审批 · 不召回'
+  if (item.governanceStatus !== 'approved') return '当前不可召回'
+  if (item.approval?.governanceTaskId) return '治理任务 · 规则未激活'
+  return item.isCurrentForRecall ? '已批准 · 可召回' : '当前不可召回'
+}
