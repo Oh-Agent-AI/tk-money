@@ -13,7 +13,7 @@ const VALID_SCOPES = new Set<SkillMeta['scope']>([
   'custom'
 ])
 
-const VALID_PLATFORMS = new Set<Platform>(['tiktok', 'youtube_shorts', 'x', 'xiaohongshu'])
+const VALID_PLATFORMS = new Set<Platform>(['tiktok', 'youtube_shorts', 'x', 'xiaohongshu', 'discourse', 'owned_site'])
 
 const VALID_STAGES = new Set<AccountStage>([
   'setup',

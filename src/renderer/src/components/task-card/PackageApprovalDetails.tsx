@@ -16,6 +16,7 @@ export function PackageApprovalDetails({ approval }: { approval: Approval }) {
         videoRequirements?: {
           width: number; height: number; minDurationMs: number; maxDurationMs: number
         } | null
+        article?: { summary?: string; sources?: unknown[] }
       }
     } | null
     const binding = payload?.packageBinding
@@ -37,6 +38,12 @@ export function PackageApprovalDetails({ approval }: { approval: Approval }) {
             视频要求：{binding.videoRequirements.width}×{binding.videoRequirements.height}，
             {binding.videoRequirements.minDurationMs}–{binding.videoRequirements.maxDurationMs} ms
           </p>
+        )}
+        {binding.article && (
+          <div className="space-y-1 text-fg-subtle">
+            <p>文章摘要：{binding.article.summary}</p>
+            <p>来源数：{Array.isArray(binding.article.sources) ? binding.article.sources.length : 0}</p>
+          </div>
         )}
       </div>
     )

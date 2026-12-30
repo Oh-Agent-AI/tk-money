@@ -7,7 +7,7 @@ import type { SanitizedWorkBriefSelfReport } from './work-brief'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
-export type Platform = 'tiktok' | 'youtube_shorts' | 'x' | 'xiaohongshu'
+export type Platform = 'tiktok' | 'youtube_shorts' | 'x' | 'xiaohongshu' | 'discourse' | 'owned_site'
 
 export type AccountKind =
   | 'tiktok_official'
@@ -16,9 +16,11 @@ export type AccountKind =
   | 'youtube_channel'
   | 'x_profile'
   | 'xiaohongshu_profile'
+  | 'discourse_site'
+  | 'owned_site_account'
 
 /** Content forms a platform can carry. Not an agent role. */
-export type ContentType = 'text' | 'image_post' | 'short_video'
+export type ContentType = 'text' | 'image_post' | 'short_video' | 'article'
 
 export type BusinessDomain = 'ecommerce' | 'saas_growth' | 'website_monetization' | 'creator'
 
@@ -81,6 +83,7 @@ export const AGENT_ROLES = [
   'channel_youtube',
   'channel_x',
   'channel_xiaohongshu',
+  'channel_discourse',
   'growth_analyst'
 ] as const
 export type AgentRole = (typeof AGENT_ROLES)[number]
@@ -441,7 +444,7 @@ export interface ContentPackageInput {
   videoRequirements?: { width: number; height: number; minDurationMs: number; maxDurationMs: number }
 }
 
-export interface ContentPackageManifest {
+export interface LegacyContentPackageManifest {
   schemaVersion: 1
   type: ContentPackageType
   title: string
@@ -451,6 +454,116 @@ export interface ContentPackageManifest {
   videoRequirements?: ContentPackageInput['videoRequirements']
   media: Array<{ assetId: string; version: number; sha256: string }>
   contentHash: string
+}
+
+export type SourceEvidencePermission = 'public_authorized' | 'licensed' | 'own' | 'unknown'
+
+export interface SourceEvidence {
+  sourceId: string
+  canonicalUrl: string
+  retrievedAt: string
+  evidenceHash: string
+  locator?: string
+  permission: SourceEvidencePermission
+  freshness?: string
+}
+
+export interface ArticleCandidateManifest {
+  schemaVersion: 2
+  type: 'article'
+  title: string
+  summary: string
+  bodyMarkdown: string
+  categoryKey: string
+  tags: string[]
+  locale: string
+  jurisdictions: string[]
+  sources: SourceEvidence[]
+  checkedAt: string
+  attribution: { authorId: string; editorialDisclosure: string }
+  contentHash: string
+}
+
+export type ContentPackageManifest = LegacyContentPackageManifest | ArticleCandidateManifest
+
+export interface ArticlePackageInput {
+  taskId: string
+  title?: string
+  summary: string
+  bodyMarkdown: string
+  categoryKey: string
+  tags?: string[]
+  locale?: string
+  jurisdictions?: string[]
+  sources: SourceEvidence[]
+  checkedAt?: string
+  attribution: { authorId: string; editorialDisclosure: string }
+}
+
+export type PublishPolicyMode = 'target_review' | 'review_then_publish' | 'auto_publish'
+
+export interface PublishTargetConfig {
+  id: string
+  projectId: string
+  accountTrackId: string
+  connectorId: string
+  connectorVersion: string
+  siteId: string
+  siteUrl: string
+  categoryId: string
+  apiUsername: string
+  credentialRef: string
+  mode: PublishPolicyMode
+  autoPublishEnabled: boolean
+  targetReviewCapability: 'unavailable' | 'verified'
+  policyVersion: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ConfigurePublishTargetInput {
+  accountTrackId: string
+  connectorId: string
+  connectorVersion?: string
+  siteId: string
+  siteUrl: string
+  categoryId: string
+  apiUsername: string
+  mode?: PublishPolicyMode
+}
+
+export interface ExternalEffectOperation {
+  id: string
+  operationKey: string
+  projectId: string
+  taskId: string
+  accountTrackId: string
+  artifactId: string
+  artifactVersion: number
+  contentHash: string
+  connectorId: string
+  siteId: string
+  categoryId: string
+  action: string
+  requestHash: string
+  attempt: number
+  leaseOwner: string | null
+  leaseExpiresAt: string | null
+  status: string
+  receiptJson: string | null
+  lastError: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ExecuteControlledPublishInput {
+  taskId: string
+  actor?: string
+}
+
+export interface ReconcilePublishOperationInput {
+  operationKey: string
+  actor?: string
 }
 
 export interface Asset {
@@ -1244,6 +1357,13 @@ export interface PublishRecord {
   registeredBy: string
   publishedAt: string
   manualReceipt?: ManualPublishReceipt | null
+  connectorId?: string | null
+  siteNamespace?: string | null
+  postId?: string | null
+  operationKey?: string | null
+  outcome?: string | null
+  artifactVersion?: number | null
+  contentHash?: string | null
   createdAt: string
 }
 

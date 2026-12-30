@@ -378,7 +378,8 @@ export const CHANNEL_ROLES: ReadonlySet<AgentRole> = new Set([
   'channel_tiktok',
   'channel_youtube',
   'channel_x',
-  'channel_xiaohongshu'
+  'channel_xiaohongshu',
+  'channel_discourse'
 ])
 
 export const MANUAL_STEP_MARK = '尚未接入自动执行器'

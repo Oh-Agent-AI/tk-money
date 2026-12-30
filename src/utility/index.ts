@@ -57,6 +57,14 @@ import {
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
+import { assembleArticlePackage } from './acceptance/assemble-article-package'
+import { configurePublishTarget, getPublishTarget } from './publish/publish-targets'
+import { discourseCredentialRef, hasPublishCredential, setPublishCredential } from './publish/credential-store'
+import {
+  executeControlledPublish,
+  listExternalEffectOperations,
+  reconcilePublishOperation
+} from './publish/external-effect-service'
 import { ScopeInputQueue } from './chat/input-queue'
 import { listRuntimeModels } from './runtime/model-list'
 import { randomUUID } from 'node:crypto'
@@ -86,6 +94,8 @@ import type {
   ProjectMemoryReconfirmInput,
   ProjectMemoryUpdateInput,
   RecordMetricInput,
+  ExecuteControlledPublishInput,
+  ReconcilePublishOperationInput,
   RegisterPublishInput,
   ReviewTaskInput,
   RunReplicationInput,
@@ -1075,6 +1085,9 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE:
         return await assembleContentPackage(store, dataDir, unwrapSingle<unknown>(params))
 
+      case IPC_CHANNELS.TASKS_ASSEMBLE_ARTICLE_PACKAGE:
+        return await assembleArticlePackage(store, dataDir, unwrapSingle<unknown>(params))
+
       case IPC_CHANNELS.TASKS_READ_CONTENT_PACKAGE: {
         const asset = store.getAsset(unwrapSingle<string>(params))
         if (!asset || asset.kind !== 'content_package') throw new Error('找不到内容包')
@@ -2005,6 +2018,47 @@ export function createUtilityRuntime(options?: {
         const registered = store.registerPublish(input)
         scheduleAfterTaskCompletion(input.taskId)
         return registered
+      }
+
+      case IPC_CHANNELS.PUBLISH_CONFIGURE_TARGET:
+        return configurePublishTarget(store, unwrapSingle(params))
+
+      case IPC_CHANNELS.PUBLISH_SET_CREDENTIAL: {
+        const rec = asRecord(params)
+        const accountTrackId = String(rec.accountTrackId ?? '')
+        const secret = String(rec.secret ?? '')
+        if (!accountTrackId) throw new Error('缺少账号')
+        setPublishCredential(dataDir, discourseCredentialRef(accountTrackId), secret)
+        return { configured: true }
+      }
+
+      case IPC_CHANNELS.PUBLISH_HAS_CREDENTIAL: {
+        const rec = asRecord(params)
+        return hasPublishCredential(dataDir, discourseCredentialRef(String(rec.accountTrackId ?? '')))
+      }
+
+      case IPC_CHANNELS.PUBLISH_GET_TARGET: {
+        const rec = asRecord(params)
+        return getPublishTarget(store, String(rec.accountTrackId ?? ''))
+      }
+
+      case IPC_CHANNELS.PUBLISH_EXECUTE: {
+        const incoming = unwrapSingle<ExecuteControlledPublishInput>(params)
+        const result = await executeControlledPublish(store, { dataDir }, { ...incoming, actor: 'user' })
+        if (result.record) scheduleAfterTaskCompletion(result.record.taskId)
+        return result
+      }
+
+      case IPC_CHANNELS.PUBLISH_RECONCILE: {
+        const incoming = unwrapSingle<ReconcilePublishOperationInput>(params)
+        const result = await reconcilePublishOperation(store, { dataDir }, { ...incoming, actor: 'user' })
+        if (result.record) scheduleAfterTaskCompletion(result.record.taskId)
+        return result
+      }
+
+      case IPC_CHANNELS.PUBLISH_LIST_OPERATIONS: {
+        const rec = asRecord(params)
+        return listExternalEffectOperations(store, String(rec.taskId ?? ''))
       }
 
       case IPC_CHANNELS.WORKBENCH_SUMMARY:

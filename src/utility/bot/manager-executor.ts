@@ -1628,7 +1628,7 @@ function performDelegateMemberWork(
       }))
     }
     const roleForTask = (
-      ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst', 'channel_tiktok', 'channel_youtube', 'channel_x', 'channel_xiaohongshu'].includes(member.role)
+      ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst', 'channel_tiktok', 'channel_youtube', 'channel_x', 'channel_xiaohongshu', 'channel_discourse'].includes(member.role)
         ? member.role
         : 'creative'
     ) as Task['agentRole']
