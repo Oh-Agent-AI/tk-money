@@ -126,7 +126,10 @@ import {
   recordMemberClaimUnbackedAudit
 } from './creation-claim'
 import { resolveManagerRuntimeBinding } from '../db/orchestrator-config'
-import { DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from './manager-longrun'
+import {
+  DEFAULT_MANAGER_CEO_SYNC_TURN_BUDGET,
+  DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET
+} from './manager-longrun'
 import { admitManagerEventForDispatch } from '../scheduler/service'
 import { DEFAULT_MANAGER_TURN_BUDGET } from '../../shared/manager-contracts'
 import type { runStructuredCli } from '../runtime/cli-runner'
@@ -1262,10 +1265,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           store,
           dataDir,
           // Fix 3：CEO 回复回合在发送路径同步执行、不走 dispatcher 的长程续跑，
-          // 默认预算硬顶 12 次工具动作；重度战略开局（记忆+工单+组队+计划）恰好用满
-          // 12 次后落 needs_manual 暂停卡。这里接入长程总额度（3 倍单回合额度），
-          // 让重度开局能用满额度完成规划/组队/派工，而不是被截断。
-          budget: DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET,
+          // 放宽模型调用与工具动作上限（24 / 36）避免重度开局被 12 次截断，同时将墙钟上限
+          // 保持在单回合 240s 内，严守主进程 BOT_SEND(330s)/TEAM_SEND(340s) IPC 桥超时边界。
+          budget: DEFAULT_MANAGER_CEO_SYNC_TURN_BUDGET,
           skillsDir: options.skillsDir,
           cliRunnerOverride: options.cliRunnerOverride,
           ...(options.sessions ? { sessions: options.sessions } : {}),
