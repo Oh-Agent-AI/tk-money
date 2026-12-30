@@ -4,7 +4,7 @@ import { mergedDependencyKeys } from '../../shared/dependency-keys'
 import type { ManagerPlanProposal } from '../../shared/manager-contracts'
 import { canAutoExecute, classifyExecution } from '../../shared/execution'
 import { parseProposedExecution } from '../../shared/execution'
-import { parseManagerAction } from '../bot/manager-actions'
+import { parseManagerAction, parseManagerTurn } from '../bot/manager-actions'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { validatePlanGraph } from '../coordinator/plan-graph'
 import { applyPlanPatch } from '../coordinator/plan-patch'
@@ -111,6 +111,61 @@ function caught(fn: () => unknown): unknown {
 }
 
 describe('D5 A02 · 新旧依赖协议与完整有序图', () => {
+  it('接受四阶段提案中省略的三个 nullable 字段，并保留依赖和独立审稿', () => {
+    const { store, projectId } = setup()
+    const items = [
+      taskItem('research'),
+      taskItem('draft', { dependsOnKeys: ['research'] }),
+      taskItem('review', {
+        reviewTarget: { taskKey: 'draft', required: true, independentReviewer: true }
+      }),
+      taskItem('prepare', { dependsOnKey: 'review', requiresHumanConfirm: true })
+    ]
+    for (const item of items) {
+      delete item.accountTrackId
+      delete item.skuId
+      if (item.key !== 'prepare') delete item.dependsOnKey
+    }
+    const parsed = parseManagerTurn({ actions: [{
+      actionId: 'four-stage',
+      targetRef: projectId,
+      expectedVersion: 0,
+      reason: '生产中文文章',
+      action: { kind: 'propose_plan', payload: { summary: '四阶段内容生产', items } }
+    }] })
+    if (!parsed.ok) throw new Error(parsed.reason)
+    expect(parsed.rejectedActions).toEqual([])
+    const proposal = parsed.value.actions?.[0]?.action
+    if (proposal?.kind !== 'propose_plan') throw new Error('缺少计划提案')
+    const preview = buildPlanPreviewFromManagerProposal({ store, projectId, proposal: proposal.payload })
+    expect(preview.items.map(({ accountTrackId, skuId }) => [accountTrackId, skuId]))
+      .toEqual(items.map(() => [null, null]))
+    expect(preview.items[1]).toMatchObject({ dependsOnKey: null, dependsOnKeys: ['research'] })
+    expect(preview.items[2]).toMatchObject({ dependsOnKey: null, reviewTarget: { required: true, independentReviewer: true } })
+    expect(preview.items[3]).toMatchObject({ dependsOnKey: 'review', requiresHumanConfirm: true })
+  })
+
+  it('一次反馈多个 wire 字段错误及多任务的宿主错误', () => {
+    const { store, projectId } = setup()
+    const malformed = parseManagerAction({
+      kind: 'propose_plan',
+      payload: { summary: 'invalid', items: [taskItem('first', { title: undefined, deliverable: undefined })] }
+    })
+    expect(malformed).toMatchObject({ ok: false, reason: expect.stringMatching(/items\.0\.title.*items\.0\.deliverable/) })
+    const invalid = caught(() => buildPreview(store, projectId, [
+      taskItem('first', { accountTrackId: 'foreign-account' }),
+      taskItem('second', { skuId: 'foreign-sku' }),
+      taskItem('publish', { taskType: 'publish', accountTrackId: undefined })
+    ]))
+    expect(invalid).toMatchObject({ issues: expect.arrayContaining([
+      expect.objectContaining({ taskKey: 'first', field: 'accountTrackId' }),
+      expect.objectContaining({ taskKey: 'second', field: 'skuId' }),
+      expect.objectContaining({ taskKey: 'publish', code: 'PUBLISH_ACCOUNT_REQUIRED' }),
+      expect.objectContaining({ taskKey: 'publish', field: 'requiresHumanConfirm' })
+    ]) })
+    expect(store.listTasks(projectId)).toHaveLength(0)
+  })
+
   it('真实 schema 接受一致的新旧依赖，数组按首次出现去重，重复任务 key 整单拒绝', () => {
     const { store, projectId } = setup()
     const preview = buildPreview(store, projectId, [

@@ -97,6 +97,7 @@ import {
   type ManagerTurnResult,
   type ManagerTurnStep
 } from './manager-turn'
+import { formatProjectTaskProgress, projectTaskProgress } from './report'
 import { appendBotMessage, openTaskAction } from './messages'
 import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
 import { auditStaleManagerTurnLease, managerTurnLeaseHeld } from './manager-events'
@@ -239,6 +240,7 @@ const ACTION_PAYLOAD_GUIDE = [
   // V1.5 计划自动确认：纯任务计划默认由宿主立即确认开工；带目标提案停在计划卡片等 CEO。
   '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }。纯任务计划默认会被宿主自动确认并开始执行；带 objectiveProposal 的计划会停在计划卡片等 CEO 确认；计划是否真的开始以回执为准，不要在回执之前说已开始。',
   // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Coordinator 提示同源
+  '  accountTrackId、skuId、dependsOnKey、humanConfirmNote 无对应值时可省略（等同 null）。涉及账号或 SKU 时填真实 ID；发布任务仍须绑定目标账号并经过审批。多上游用 dependsOnKeys。',
   '  每个新任务必须提供 execution（必填），不能省略；可选择 human 明确交由人工处理。',
   `  execution = ${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
   '  execution 说明：executorId 填已登记执行器或 null；inputArtifactIds 与 expectedOutputs 必填（可为空列表）；runtimeId、runtimeMode、工作区预算与 browserResearch 可省略。不要写契约里没有的字段。',
@@ -246,6 +248,7 @@ const ACTION_PAYLOAD_GUIDE = [
   '  验收要求只来自 expectedOutputs[].acceptanceCriteria；不要按角色自动附带商品外观或剪映草稿标准。',
   '  本地视频拼接：builtin + video_assembly，inputArtifactIds 按播放顺序填项目视频素材，expectedOutputs 只声明一项必需的 video 输出（key 为 video）。',
   '  工作流 Kit 任务（仅当【资源】的工作流 Kit 目录已启用时）：builtin + executorId="workflow_kit" + workflow = { method: { source: "kit", kitId, version }, bindings: { <Kit 输入端口名>: { from: "literal", value }、{ from: "asset", artifactId, version } 或计划期 { from: "task", taskKey, outputKey } }, selectionReason }。version 必须是目录里的精确版本（如 1.0.0）；每个 Kit 输入都要有绑定；expectedOutputs 只声明 Kit 的必需输出（string 端口用 kind="text"）；inputArtifactIds 填空列表，宿主按 asset 绑定派生；不写 runtimeId、runtimeMode、工作区预算与 browserResearch。宿主只对无任务输入的项做静态试算，from=task 不生成试算回执；任务确认后保持待办，不会改交其他执行器。',
+  '  article-production 输出待人工验收的文章交接数据与审稿记录。装配独立文章包时由操作人按来源 ID 从原证据填回来源及许可，并明确填写栏目和署名。文章包和发布按各自门禁处理。',
   '  用户明确指定 Kit 时优先按 Kit 规划；Kit 不可用或目录未启用就如实说明原因并请用户决定，不要自行改成普通任务。用户明确要求普通任务时不要选 Kit。不要提交 workflowTrial 这类宿主摘要（试算结果由宿主计算）；executorSupported 与账号展示字段由宿主重算。',
   '  结构化数据需要 CSV 时在输出项写 format="csv"；人工任务 executorId 填 null，expectedOutputs 可为空。',
   '  ManagerPlanItem = { key, assigneeMemberId?: string（指定执行成员时使用 get_team 返回的本项目活跃 Agent ID）, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"channel_discourse"|"growth_analyst", accountTrackId: string|null, accountName?: string|null, accountStage?: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode?: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, dependsOnKeys?: string[], reviewTarget?: { taskKey, required: boolean, independentReviewer: boolean, checkDefinitionId?: string, checkIds?: string[], featureMap?: { mapId, version, definitionHash, sourcePath? }, candidateRef?: string }, artifactBindings?: { [port]: { from: "task", taskKey, outputKey } }, workOrderLink?: { orderId, purpose: "direct"|"support"|"exploration", criterionIds?: string[], supportsKeys?: string[], purposeNote?: string, question?: string|null, stopCondition?: string|null, reviewAt?: string|null, resourceLimit?: string|null }, executorSupported?: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
@@ -374,7 +377,8 @@ function renderHistory(history: readonly ManagerTurnStep[]): string {
       }
     }
     for (const receipt of step.receipts) {
-      lines.push(`  - ${receipt.actionId}: ${receipt.status}${receipt.reason ? `（${receipt.reason}）` : ''}`)
+      const data = receipt.data === undefined ? '' : ` 数据：${JSON.stringify(receipt.data).slice(0, 4_000)}`
+      lines.push(`  - ${receipt.actionId}: ${receipt.status}${receipt.reason ? `（${receipt.reason}）` : ''}${data}`)
     }
   }
   return lines.join('\n')
@@ -516,7 +520,7 @@ function stripMachineReceiptText(text: string): string {
   let inReceipts = false
   for (const line of lines) {
     const trimmed = line.trim()
-    if (trimmed === '【管理动作回执】') {
+    if (trimmed === '【管理动作回执】' || trimmed === MANAGER_TURN_FACTS_HEADER) {
       inReceipts = true
       continue
     }
@@ -530,9 +534,7 @@ function stripMachineReceiptText(text: string): string {
 }
 
 function userFacingFallback(result: ManagerTurnResult): string {
-  const applied = result.receipts.filter((receipt) => receipt.status === 'applied')
-  if (applied.length > 0) return '已按你的要求处理。'
-  if (result.receipts.length > 0) return '这一步没有做成。'
+  if (result.receipts.length > 0) return '本回合处理结果见宿主记录。'
   return '（本回合没有产出结论）'
 }
 
@@ -584,6 +586,7 @@ function appliedButAwaitingCeo(receipt: ManagerActionReceipt, kind: string | und
  * 查不到提案时为 undefined。
  */
 function receiptFactsStatusWord(receipt: ManagerActionReceipt, kind?: string): string {
+  if (receiptOutcomeUnknown(receipt)) return '结果待核实'
   switch (receipt.status) {
     case 'applied': {
       if (appliedButAwaitingCeo(receipt, kind)) return AWAITING_CEO_WORD
@@ -662,10 +665,34 @@ export function renderTurnActionFactsSection(
   return [MANAGER_TURN_FACTS_HEADER, ...rendered].join('\n')
 }
 
-function renderTurnMessage(result: ManagerTurnResult): string {
+function receiptOutcomeUnknown(receipt: ManagerActionReceipt): boolean {
+  const outcome = (receipt.data as { outcome?: unknown } | undefined)?.outcome
+  return outcome === 'unknown' || outcome === 'result_unknown' || outcome === 'uncertain'
+}
+
+const COMPLETION_CLAIM = /(?:全部|都|均|全数).{0,8}(?:完成|结束|收尾|收工)|(?:任务|计划|工作流|项目).{0,12}(?:已完成|完成了|已结束)|(?:已完成|完成了).{0,10}(?:任务|计划|工作流|项目)|(?:all|fully)\s+(?:\w+\s+){0,3}(?:complete|done|finished)|(?:tasks?|plan|workflow|project)\s+(?:is |are )?(?:complete|done|finished)\b/i
+const APPROVAL_CLAIM = /已.{0,3}签收|签收(?:通过|成功|完成)|验收(?:已?通过|成功|完成)|(?:通过|完成|已)验收|已(?:获)?批准|审批(?:已?通过|完成)|\b(?:accepted|approved|signed off)\b/i
+
+function renderTurnMessage(store: AdeStore, projectId: string, result: ManagerTurnResult): string {
   const visible = stripMachineReceiptText(result.reply?.trim() || '')
   const loginRequired = result.error?.reason.includes(CODEX_AUTH_REQUIRED)
-  const lines: string[] = [visible || (loginRequired ? '本次请求已暂停。' : userFacingFallback(result))]
+  const reviewAttempt = result.steps.some((step) =>
+    step.turn.actions?.some((proposal) => proposal.action.kind === 'review_delivery')
+  )
+  const unknown = result.receipts.some(receiptOutcomeUnknown)
+  // 生命周期结论只展示宿主事实。回执原因包含已执行的验收和候选版本，也包含实际拒绝原因。
+  const approvalClaim = APPROVAL_CLAIM.test(visible)
+  const hostStatusOnly = reviewAttempt || unknown || COMPLETION_CLAIM.test(visible) || approvalClaim
+  const lines: string[] = hostStatusOnly
+    ? [formatProjectTaskProgress(projectTaskProgress(store, projectId))]
+    : [visible || (loginRequired ? '本次请求已暂停。' : userFacingFallback(result))]
+  if (approvalClaim && !result.receipts.some((receipt) =>
+    receipt.status === 'applied' &&
+    (receipt.data as { kind?: unknown } | undefined)?.kind === 'delivery_accepted' &&
+    (receipt.data as { taskStatus?: unknown }).taskStatus === 'done'
+  )) {
+    lines.push('本回合没有已提交的交付验收回执。')
+  }
   const factsSection = renderTurnActionFactsSection(result.receipts, result.steps)
   if (factsSection !== '') {
     lines.push('', factsSection)
@@ -1157,7 +1184,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           options.store,
           input.projectId,
           result,
-          renderTurnMessage(result),
+          renderTurnMessage(options.store, input.projectId, result),
           input.turnId ?? null
         ),
         ...(linkedTasks.length === 1 ? { taskId: linkedTasks[0]!.id } : {}),

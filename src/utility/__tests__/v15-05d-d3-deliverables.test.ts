@@ -8,6 +8,7 @@
  * 多产物用测试里手工构造的 Kit（两个 agent 步骤、两个必需输出）测：清单为主交付、逐项关联真实资产。
  * 全程零 Agent 调用（这一层根本没有驱动）。
  */
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,6 +29,7 @@ import {
   workflowOutputsDir,
   workflowRunDirName
 } from '../executor/workflow-deliverables'
+import { builtinKitCatalog } from '../kits'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
 
 const tempDirs: string[] = []
@@ -46,8 +48,9 @@ const LITERAL = '材料 A 第 1 页：样本组共 20 人。'
 const REPORT = '简报：「样本组共 20 人」，出处见材料 A 第 1 页。'
 
 function baseExecution(
-  expectedOutputs: Array<{ key: string; kind: 'text'; required: boolean; acceptanceCriteria: string[] }>,
-  kitId = 'research-report'
+  expectedOutputs: Array<{ key: string; kind: 'text' | 'structured_data'; required: boolean; acceptanceCriteria: string[] }>,
+  kitId = 'research-report',
+  inputs: Record<string, string> = { source: LITERAL }
 ) {
   const parsed = parseProposedExecution({
     mode: 'builtin',
@@ -56,7 +59,7 @@ function baseExecution(
     expectedOutputs,
     workflow: {
       method: { source: 'kit', kitId, version: '1.0.0' },
-      bindings: { source: { from: 'literal', value: LITERAL } },
+      bindings: Object.fromEntries(Object.entries(inputs).map(([key, value]) => [key, { from: 'literal', value }])),
       selectionReason: '测试：复用固定 Kit'
     }
   }, { skillIds: [] })
@@ -78,8 +81,9 @@ interface Rig {
 /** 摆好「运行成功 + 输出已落库」的现场，返回登记入口。 */
 function rig(options: {
   report?: string
-  expectedOutputs?: Array<{ key: string; kind: 'text'; required: boolean }>
+  expectedOutputs?: Array<{ key: string; kind: 'text' | 'structured_data'; required: boolean }>
   kit?: Record<string, unknown>
+  inputs?: Record<string, string>
   catalogChecks?: Record<string, readonly string[]>
 } = {}): Rig {
   const withCriteria = (options.expectedOutputs ?? [{ key: 'report', kind: 'text' as const, required: true }]).map(
@@ -96,7 +100,7 @@ function rig(options: {
     title: '交付登记任务',
     taskType: 'general',
     agentRole: 'research',
-    execution: baseExecution(expected, kitId)
+    execution: baseExecution(expected, kitId, options.inputs)
   })
   const kit = (options.kit ?? {
     id: 'research-report',
@@ -132,7 +136,7 @@ function rig(options: {
     revision: 1,
     leaseOwner: 'd3-test',
     kit: kit as never,
-    items: [{ itemId, input: { source: LITERAL } }],
+    items: [{ itemId, input: options.inputs ?? { source: LITERAL } }],
     modelConfig: null,
     budget: null,
     confirmed: { planHash: 'd3-deliverables-plan' } as never,
@@ -377,6 +381,71 @@ describe('05D D3 · D3-2 从落库输出登记真实资产', () => {
       expect(rig1.store.getTask(rig1.taskId)!.targetArtifactId).toBeNull()
     } finally {
       rig1.store.close()
+    }
+  })
+
+  it.each([
+    { passed: false, review: REPORT, rejection: 'reviewPassed' },
+    { passed: true, review: '审稿：原文称「样本组共 88 人」。', rejection: 'quotes.in_inputs' },
+    { passed: true, review: REPORT, rejection: null }
+  ])('article Kit gates candidate registration ($rejection)', ({ passed, review, rejection }) => {
+    const lookup = builtinKitCatalog().lookup('article-production', '1.0.0')
+    if (lookup.status !== 'ok') throw new Error('Missing built-in article Kit')
+    expect(lookup.summary.available).toBe(true)
+    expect(lookup.summary.inputs).toEqual({ sourceMaterial: 'string', sourceEvidence: 'string' })
+    expect(lookup.summary.effects).toEqual({ meteredTools: [], externalTools: [], agentDelegations: 3 })
+    expect(lookup.kit.steps[2]?.in).toEqual({
+      material: '$input.sourceMaterial', evidence: '$input.sourceEvidence', draft: 'draft.draft'
+    })
+    const sourceEvidence = JSON.stringify([{
+      sourceId: 'source-a',
+      canonicalUrl: 'https://example.com/research',
+      retrievedAt: '2026-12-30T00:00:00Z',
+      evidenceHash: createHash('sha256').update(LITERAL).digest('hex'),
+      permission: 'own'
+    }])
+    const candidate = JSON.stringify({
+      title: '如何阅读小样本报告',
+      summary: '以样本规模说明结论边界。',
+      bodyMarkdown: '研究共有 20 名参与者。这个样本不足以代表全部人群。',
+      locale: 'zh-CN',
+      sourceIds: ['source-a'],
+      missingEvidence: []
+    })
+    const fixture = rig({
+      kit: { ...lookup.kit },
+      inputs: { sourceMaterial: LITERAL, sourceEvidence },
+      expectedOutputs: [
+        { key: 'articleCandidate', kind: 'text', required: true },
+        { key: 'sourceReview', kind: 'text', required: true },
+        { key: 'reviewPassed', kind: 'structured_data', required: true }
+      ],
+      catalogChecks: { sourceReview: ['quotes.in_inputs'] }
+    })
+    try {
+      const { store, runId, itemId, taskId } = fixture
+      store.db.prepare('DELETE FROM workflow_item_outputs WHERE run_id = ?').run(runId)
+      const outputs = { articleCandidate: candidate, sourceReview: review, reviewPassed: passed }
+      persistWorkflowItemOutputs(store, runId, 1, itemId, Object.entries(outputs).map(([outputKey, value]) => ({
+        outputKey,
+        portSchema: typeof value,
+        sha256: digestOf(value),
+        byteLength: Buffer.byteLength(canonicalJson(value)),
+        valueJson: canonicalJson(value)
+      })))
+      const outcome = fixture.register()
+      if (rejection === null) {
+        expect(outcome).toMatchObject({ ok: true, registered: 3 })
+        expect(outcome.assets.every((asset) => asset.verificationStatus === 'pending_verification')).toBe(true)
+        expect(outcome.assets.map((asset) => asset.kind)).not.toContain('content_package')
+      } else {
+        expect(outcome).toMatchObject({ ok: false, reason: expect.stringContaining(rejection) })
+        expect(store.getTask(taskId)?.targetArtifactId).toBeNull()
+      }
+      expect(store.getTask(taskId)?.status).not.toBe('done')
+      expect(store.db.prepare('SELECT COUNT(*) AS n FROM external_effect_operations').get()).toEqual({ n: 0 })
+    } finally {
+      fixture.store.close()
     }
   })
 

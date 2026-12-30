@@ -476,7 +476,7 @@ function rejectedByHost(
   detail: string,
   issues: readonly PlanIssue[]
 ): ManagerActionReceipt {
-  const body = issues.length > 0 ? formatPlanIssues(issues) : detail
+  const body = issues.length > 0 ? formatPlanIssues(issues, issues.length) : detail
   return {
     actionId,
     status: 'rejected',
@@ -2537,7 +2537,7 @@ function performManagerAction(
           actionId: envelope.actionId,
           status: 'applied',
           reason:
-            `计划未能自动确认（${issues[0]?.reason ?? errMsg}）：没有创建任务，也没有派工。` +
+            `计划未能自动确认（${issues.length > 0 ? formatPlanIssues(issues, issues.length) : errMsg}）：没有创建任务，也没有派工。` +
             `计划卡片（消息 ${message.id}）等待 CEO 处理；可修正后重新提交计划`,
           data: planProposedData({
             messageId: message.id,
@@ -2621,6 +2621,9 @@ function performManagerAction(
         throw new Error('该交付需要 CEO 人工验收，Manager 不得自动验收')
       }
       const decision = action.payload.decision === 'accept' ? 'approve' : 'reject'
+      if (decision === 'approve' && taskIsWaitingExternal(store, task.id)) {
+        throw new Error('任务的外部结果尚待核实，不能验收')
+      }
       const reworkLimit = decision === 'reject'
         ? qualityReworkLimitReason(store, task.id, options.policy.maxRecoveryAttempts)
         : null
@@ -2639,7 +2642,7 @@ function performManagerAction(
         })
         return applied(`已停止任务「${blocked.title}」的自动返工并升级人工：${reworkLimit}`)
       }
-      store.reviewTask({
+      const reviewed = store.reviewTask({
         taskId: task.id,
         decision,
         feedback: action.payload.feedback,
@@ -2649,9 +2652,26 @@ function performManagerAction(
           ? { candidateVersionNo: action.payload.candidateVersionNo }
           : {})
       })
-      return decision === 'approve'
-        ? applied(`已验收任务「${task.title}」`, true)
-        : applied(`已退回任务「${task.title}」返工：${action.payload.feedback}`, true)
+      if (decision === 'reject') {
+        return applied(`已退回任务「${task.title}」返工：${action.payload.feedback}`, true)
+      }
+      const candidate = reviewed.targetArtifactId ? store.getAsset(reviewed.targetArtifactId) : null
+      const versionLabel = candidate ? `（v${candidate.versionNo}）` : ''
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已验收任务「${reviewed.title}」${versionLabel}`,
+          data: {
+            kind: 'delivery_accepted',
+            taskId: reviewed.id,
+            taskStatus: reviewed.status,
+            candidateArtifactId: candidate?.id ?? null,
+            candidateVersionNo: candidate?.versionNo ?? null
+          }
+        },
+        wakeWorkflow: true
+      }
     }
 
     case 'resolve_blocker': {

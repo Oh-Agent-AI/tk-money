@@ -182,7 +182,7 @@ export interface PlanItemValidation {
 }
 
 /** 把问题列表拼成一行说明：任务「键」[错误码] · 字段路径：原因 → 修复建议。 */
-export function formatPlanIssues(issues: readonly PlanIssue[], limit = 5): string {
+export function formatPlanIssues(issues: readonly Pick<PlanIssue, 'code' | 'taskKey' | 'field' | 'reason' | 'resolution'>[], limit = 5): string {
   return issues
     .slice(0, limit)
     .map(({ code, taskKey, field, reason, resolution }) =>

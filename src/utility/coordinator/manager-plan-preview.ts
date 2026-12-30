@@ -23,6 +23,7 @@ import {
   validateArtifactTaskBindings,
   validatePlanItem,
   validateWorkflowTaskBindings,
+  type PlanIssue,
   type PlanValidationScope
 } from './plan-validation'
 
@@ -99,17 +100,21 @@ export function buildPlanPreviewFromManagerProposal(
   const scope = projectPlanScope({
     ...(input.skills ? { skills: input.skills } : {})
   })
-  let items: PlanPreviewItem[]
-  try {
-    items = proposal.items.map((item) =>
-      normalizeManagerPlanItemForHost(store, projectId, item, scope, { allowTaskBindings: true })
-    )
-  } catch (error) {
+  const items: PlanPreviewItem[] = []
+  const itemIssues: PlanIssue[] = []
+  for (const item of proposal.items) {
+    try {
+      items.push(normalizeManagerPlanItemForHost(store, projectId, item, scope, { allowTaskBindings: true }))
+    } catch (error) {
+      if (!(error instanceof PlanInputError) || error.issues.length === 0) throw error
+      itemIssues.push(...error.issues)
+    }
+  }
+  if (itemIssues.length > 0) {
     // HC-08：自由文本与模型提案里的网址不能直接当授权。校验失败时只把未授权来源记为
     // 待 CEO 审批的候选（pending）；这份计划仍被拒绝，直到 CEO 明确批准后重新规划。
     if (
-      error instanceof PlanInputError &&
-      error.issues.some((issue) => issue.code === PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER)
+      itemIssues.some((issue) => issue.code === PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER)
     ) {
       proposeBrowserSourceCandidatesFromPlan({
         store,
@@ -122,7 +127,7 @@ export function buildPlanPreviewFromManagerProposal(
         ...(input.now ? { now: input.now } : {})
       })
     }
-    throw error
+    throw new PlanInputError(itemIssues[0]!.code, formatPlanIssues(itemIssues), itemIssues)
   }
   const stamped = items.map((item) => stampPreviewItem(item, false))
   validatePlanGraph(stamped)

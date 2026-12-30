@@ -167,7 +167,7 @@ function planCandidates(
           reason: `输出「${output.key}」的端口 Schema 是 ${row.portSchema}（${expectedKind}），任务声明的种类是 ${output.kind}（条目 ${itemId}）；类型不一致不能登记候选`
         }
       }
-      if (mustPass.has(row.outputKey) && row.valueJson !== 'true') {
+      if (mustPass.has(run.kit.outputs[row.outputKey]) && row.valueJson !== 'true') {
         return {
           ok: false,
           reason: `mustPass 输出「${output.key}」的落库值不是 true（条目 ${row.itemId}），必须通过的条件没有满足`

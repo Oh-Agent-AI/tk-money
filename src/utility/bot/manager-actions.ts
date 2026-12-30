@@ -181,17 +181,18 @@ const ManagerPlanItemSchema = z
     taskType: TaskTypeSchema,
     agentRole: AgentRoleSchema,
     assigneeMemberId: z.string().trim().min(1).nullish(),
-    accountTrackId: z.string().nullable(),
+    // 缺省仅表示未绑定，发布与账号/SKU 约束仍由宿主校验。
+    accountTrackId: z.string().nullable().default(null),
     // 以下展示字段由宿主按真实账号 / SKU / 执行契约重算；模型可以省略，省略与显式 null 等价。
     accountName: z.string().nullable().default(null),
     accountStage: AccountStageSchema.nullable().default(null),
-    skuId: z.string().nullable(),
+    skuId: z.string().nullable().default(null),
     skuCode: z.string().nullable().default(null),
     skills: z.array(z.string()),
     estimatedCostUsd: z.number(),
     requiresHumanConfirm: z.boolean(),
-    humanConfirmNote: z.string().nullable(),
-    dependsOnKey: z.string().nullable(),
+    humanConfirmNote: z.string().nullable().default(null),
+    dependsOnKey: z.string().nullable().default(null),
     dependsOnKeys: z.array(z.string().min(1)).optional(),
     reviewTarget: z.object({
       taskKey: z.string().min(1),
@@ -721,11 +722,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function formatZodIssue(error: z.ZodError): string {
-  const issue = error.issues[0]
-  if (!issue) return '不符合契约格式'
-  const path = issue.path.length > 0 ? issue.path.join('.') : '(root)'
-  return path + ': ' + issue.message
+function formatZodIssues(error: z.ZodError): string {
+  return error.issues.map((issue) => {
+    const path = issue.path.length > 0 ? issue.path.join('.') : '(root)'
+    return path + ': ' + issue.message
+  }).join('；') || '不符合契约格式'
 }
 
 function isUnknownActionKind(kind: unknown): boolean {
@@ -756,7 +757,7 @@ export function parseManagerAction(input: unknown): ManagerParseResult<ManagerAc
     return {
       ok: false,
       code,
-      reason: '动作格式不符合契约：' + formatZodIssue(parsed.error)
+      reason: '动作格式不符合契约：' + formatZodIssues(parsed.error)
     }
   }
   return { ok: true, value: parsed.data }
@@ -781,7 +782,7 @@ export function parseManagerActionProposal(input: unknown): ManagerParseResult<M
     return {
       ok: false,
       code,
-      reason: '动作提案不符合契约：' + formatZodIssue(parsed.error)
+      reason: '动作提案不符合契约：' + formatZodIssues(parsed.error)
     }
   }
   return { ok: true, value: parsed.data }
@@ -820,7 +821,7 @@ export function parseManagerTurn(input: unknown): ManagerTurnParseResult {
     return {
       ok: false,
       code,
-      reason: '管理回合输出不符合契约：' + formatZodIssue(parsed.error)
+      reason: '管理回合输出不符合契约：' + formatZodIssues(parsed.error)
     }
   }
   const wire = parsed.data

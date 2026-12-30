@@ -1142,6 +1142,9 @@ export class WorkflowRunCoordinator {
     for (const name of run.kit.acceptance.required) {
       if (outputs[name] === undefined) gaps.push(`必需输出「${name}」缺失，不能签收`)
     }
+    for (const ref of run.kit.acceptance.mustPass) {
+      if (result.ports[ref] !== true) gaps.push(`必需检查「${ref}」未通过，不能签收`)
+    }
     for (const step of run.plan.steps) {
       if (result.steps[step.id]?.status === 'skipped' && step.outputs && Object.keys(step.outputs).length > 0) {
         const feedsRequired = Object.values(run.kit.outputs).some((ref) => ref.startsWith(`${step.id}.`))

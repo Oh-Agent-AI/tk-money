@@ -6,6 +6,7 @@
  * 新增内置 Kit 只在这里追加一条登记：Kit 原文、来源说明，以及必需输出上的具名检查。
  * 每条登记都由 buildKitCatalog 校验——有问题的定义登记为不可用并带上原因，不影响其他 Kit。
  */
+import articleProductionKit from './article-production.json'
 import researchReportKit from './research-report.json'
 import { buildKitCatalog, type KitCatalog } from '../workflow/kit-catalog'
 
@@ -19,6 +20,11 @@ export const BUILTIN_KIT_ENTRIES = [
     kit: researchReportKit as unknown,
     source: 'builtin',
     checks: { report: ['quotes.in_inputs'] }
+  },
+  {
+    kit: articleProductionKit as unknown,
+    source: 'builtin',
+    checks: { sourceReview: ['quotes.in_inputs'] }
   }
 ] as const
 
