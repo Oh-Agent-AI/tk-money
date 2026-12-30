@@ -52,7 +52,7 @@ export interface PublisherAdapter {
   capabilities: PublisherCapabilities
   validateTarget(target: PublishTargetConfig): Promise<PublisherValidationResult>
   publish(intent: PublisherIntent, http: PublisherHttp, credential: string): Promise<PublisherReceipt>
-  query(intent: PublisherIntent, http: PublisherHttp, credential: string): Promise<PublisherReceipt>
+  query(intent: PublisherIntent, http: PublisherHttp, credential: string, previous?: PublisherReceipt): Promise<PublisherReceipt>
 }
 
 const adapters = new Map<string, PublisherAdapter>()

@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { assembleArticlePackage } from '../acceptance/assemble-article-package'
 import { AdeStore } from '../db/store'
 import { configurePublishTarget } from '../publish/publish-targets'
 import { executeControlledPublish, reconcilePublishOperation } from '../publish/external-effect-service'
+import { createFetchPublisherHttp } from '../publish/fetch-http'
 import type { PublisherHttp } from '../publish/publisher-registry'
 
 const evidenceHash = createHash('sha256').update('synthetic-source').digest('hex')
@@ -36,6 +37,9 @@ class FakeDiscourse implements PublisherHttp {
   topics = new Map<string, { title: string; raw: string; username: string; category: string; postId: string }>()
   mode: 'ok' | 'timeout-after-write' | 'http200-no-topic' = 'ok'
   nextId = 10
+  searchUnavailable = false
+  publicAccess = true
+  changedBody = false
 
   async request(input: { method: string; url: string; headers: Record<string, string>; body?: string; timeoutMs: number }) {
     const url = new URL(input.url)
@@ -61,6 +65,7 @@ class FakeDiscourse implements PublisherHttp {
     }
     const topicMatch = url.pathname.match(/^\/t\/(\d+)\.json$/)
     if (input.method === 'GET' && topicMatch) {
+      if (!input.headers['Api-Key'] && !this.publicAccess) return { status: 403, body: '{}' }
       const topic = this.topics.get(topicMatch[1])
       if (!topic) return { status: 404, body: '{}' }
       return {
@@ -71,11 +76,12 @@ class FakeDiscourse implements PublisherHttp {
           slug: 'synthetic',
           category_id: Number(topic.category),
           visible: true,
-          post_stream: { posts: [{ id: Number(topic.postId), username: topic.username, raw: topic.raw, cooked: topic.title }] }
+          post_stream: { posts: [{ id: Number(topic.postId), username: topic.username, raw: this.changedBody ? topic.raw + '追加的未经批准文字' : topic.raw, cooked: topic.title }] }
         })
       }
     }
     if (input.method === 'GET' && url.pathname === '/search.json') {
+      if (this.searchUnavailable) return { status: 503, body: '{}' }
       const q = url.searchParams.get('q') ?? ''
       const found = [...this.topics.entries()].find(([, topic]) => topic.raw.includes(q))
       return {
@@ -279,4 +285,102 @@ describe('A2 external effect service', () => {
       f.close()
     }
   })
+})
+
+
+it('blocks a second POST when search cannot determine whether the first write succeeded', async () => {
+  const f = await setup()
+  const http = new FakeDiscourse()
+  const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+  const request = { taskId: f.publish.id, actor: 'user' }
+  try {
+    f.store.resolveApproval(f.store.requestPublishApproval(f.publish.id).id, 'approved')
+    http.mode = 'timeout-after-write'
+    const first = await executeControlledPublish(f.store, deps, request)
+    http.searchUnavailable = true
+    const result = await reconcilePublishOperation(f.store, deps, { operationKey: first.operation.operationKey })
+    expect(result.operation.status).toBe('unknown')
+    await expect(executeControlledPublish(f.store, deps, request)).rejects.toThrow(/对账/)
+    expect(http.posts).toBe(1)
+  } finally {
+    f.close()
+  }
+})
+
+it('rejects an approval from before the publishing identity changed', async () => {
+  const f = await setup()
+  const http = new FakeDiscourse()
+  const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+  try {
+    f.store.resolveApproval(f.store.requestPublishApproval(f.publish.id).id, 'approved')
+    configurePublishTarget(f.store, {
+      accountTrackId: f.account.id, connectorId: 'discourse', siteId: 'site-a',
+      siteUrl: 'http://127.0.0.1:18080', categoryId: '7', apiUsername: 'publisher_replaced'
+    })
+    await expect(executeControlledPublish(f.store, deps, { taskId: f.publish.id })).rejects.toThrow(/发布者/)
+    expect(http.posts).toBe(0)
+  } finally {
+    f.close()
+  }
+})
+
+it.each(['private topic', 'edited body', 'local settlement failure', 'legacy published receipt'])(
+  'settles %s only after the original topic can be verified and recorded',
+  async (scenario) => {
+    const f = await setup()
+    const http = new FakeDiscourse()
+    const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+    const execute = () => executeControlledPublish(f.store, deps, { taskId: f.publish.id })
+    try {
+      f.store.resolveApproval(f.store.requestPublishApproval(f.publish.id).id, 'approved')
+      http.publicAccess = scenario !== 'private topic'
+      http.changedBody = scenario === 'edited body'
+      if (scenario === 'local settlement failure' || scenario === 'legacy published receipt') {
+        f.store.db.exec(`CREATE TRIGGER fail_settlement BEFORE INSERT ON publish_records
+          BEGIN SELECT RAISE(ABORT, 'local settlement failed'); END`)
+        await expect(execute()).rejects.toThrow('local settlement failed')
+        const current = f.store.db.prepare('SELECT status FROM external_effect_operations').get()
+        expect(current).toMatchObject({ status: 'unknown' })
+        f.store.db.exec('DROP TRIGGER fail_settlement')
+        if (scenario === 'legacy published receipt') {
+          f.store.db.exec("UPDATE external_effect_operations SET status = 'published'")
+        }
+      } else {
+        const first = await execute()
+        expect(first.operation.status).toBe(scenario === 'private topic' ? 'submitted' : 'unknown')
+      }
+      expect(f.store.getTask(f.publish.id)?.status).toBe('needs_you')
+      expect(f.store.listPublishRecords(f.projectId)).toHaveLength(0)
+      const row = f.store.db.prepare('SELECT operation_key FROM external_effect_operations').get() as { operation_key: string }
+      http.publicAccess = true
+      http.changedBody = false
+      http.searchUnavailable = true
+      const recovery = await reconcilePublishOperation(f.store, deps, { operationKey: row.operation_key })
+      expect(recovery.operation.status).toBe('published')
+      expect(recovery.record?.platformContentId).toBe('10')
+      expect(f.store.getTask(f.publish.id)?.status).toBe('done')
+      expect(http.posts).toBe(1)
+      expect(f.store.listPublishRecords(f.projectId)).toHaveLength(1)
+    } finally {
+      f.close()
+    }
+  }
+)
+
+
+it('refuses redirects in the publishing HTTP transport', async () => {
+  const fetchOnce = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('redirect rejected'))
+  vi.stubGlobal('fetch', fetchOnce)
+  try {
+    const http = createFetchPublisherHttp()
+    await expect(http.request({
+      method: 'POST', url: 'https://discourse.example/posts.json',
+      headers: { 'Api-Key': 'test-key' }, body: '{}', timeoutMs: 1000
+    })).rejects.toThrow('redirect rejected')
+    expect(fetchOnce).toHaveBeenCalledExactlyOnceWith(
+      'https://discourse.example/posts.json', expect.objectContaining({ redirect: 'error' })
+    )
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

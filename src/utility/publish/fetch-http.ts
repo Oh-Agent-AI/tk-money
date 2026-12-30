@@ -8,6 +8,7 @@ export function createFetchPublisherHttp(): PublisherHttp {
       try {
         const response = await fetch(input.url, {
           method: input.method,
+          redirect: 'error',
           headers: input.headers,
           body: input.body,
           signal: controller.signal

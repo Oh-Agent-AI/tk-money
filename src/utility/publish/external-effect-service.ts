@@ -9,7 +9,7 @@ import type {
 import { isArticlePackage, readContentPackage } from '../acceptance/content-package'
 import { evaluateDependency } from '../bot/dependency-gate'
 import { getPublishTarget } from './publish-targets'
-import { assertPackageApprovalCurrent, assertPublishAccount, getPackagePublishBinding } from '../db/publish-binding'
+import { assertPackageApprovalCurrent, assertPublishAccount } from '../db/publish-binding'
 import { rowToApproval, rowToPublishRecord } from '../db/rows'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from '../db/stop-block-guard'
 import { newId, nowIso, withTransaction, computeCopyHash, type SqlRow } from '../db/store-shared'
@@ -23,7 +23,7 @@ import type { PublisherHttp, PublisherIntent, PublisherReceipt } from './publish
 import { siteNamespace } from './site-url'
 import './discourse-adapter'
 
-const LEASE_MS = 30_000
+const LEASE_MS = 90_000
 
 export interface ExternalEffectDeps {
   dataDir: string
@@ -161,9 +161,7 @@ function loadPublishContext(store: AdeStore, taskId: string) {
   if (!validApproval) {
     throw new Error('缺少与当前账号、文章版本一致的有效发布审批')
   }
-  if (task.status === 'needs_you') {
-    assertPackageApprovalCurrent(store, validApproval, task)
-  }
+  assertPackageApprovalCurrent(store, validApproval, task)
   let approvalPayload: { publishTarget?: { categoryId?: string; siteUrl?: string; siteId?: string } | null } = {}
   try {
     approvalPayload = JSON.parse(validApproval.payloadJson ?? '{}') as typeof approvalPayload
@@ -173,13 +171,7 @@ function loadPublishContext(store: AdeStore, taskId: string) {
   if (!approvalPayload.publishTarget) {
     throw new Error('发布审批未绑定目标站点与类目，请重新发起审批')
   }
-  const binding = getPackagePublishBinding(store, task, asset, account)
-  if (binding.article?.categoryKey && target.categoryId && binding.article.categoryKey !== target.categoryId &&
-      binding.article.categoryKey !== `category:${target.categoryId}`) {
-    // categoryKey is an editorial key; target.categoryId is the site category.
-    // Isolation is enforced by the configured target, not by rewriting the article.
-  }
-  return { task, account, target, asset, article: manifest, approval: validApproval, binding }
+  return { task, account, target, asset, article: manifest, approval: validApproval }
 }
 
 function claimOperation(
@@ -201,6 +193,9 @@ function claimOperation(
   }
 ): ExternalEffectOperation {
   return withTransaction(store, () => {
+    const outstanding = listExternalEffectOperations(store, input.taskId).some((op) =>
+      requiresReconciliation(op) || (op.status === 'claimed' && leaseIsLive(op, input.now)))
+    if (outstanding) throw new Error('存在尚未结算或已完成的发布操作，请先对账')
     const existing = getOperation(store, input.operationKey)
     const nowIsoValue = input.now.toISOString()
     const leaseExpires = new Date(input.now.getTime() + LEASE_MS).toISOString()
@@ -232,19 +227,10 @@ function claimOperation(
       )
       return getOperation(store, input.operationKey)!
     }
-    if (existing.status === 'published') return existing
-    if (existing.status === 'unknown') {
-      throw new Error('外部效果状态未知，须先对账，不能直接重试')
-    }
     if (existing.requestHash !== input.requestHash) {
       throw new Error('同一操作键的请求哈希已变化，拒绝覆盖')
     }
-    const leaseLive = existing.leaseExpiresAt && Date.parse(existing.leaseExpiresAt) > input.now.getTime()
-    if (leaseLive && existing.leaseOwner && existing.leaseOwner !== input.leaseOwner &&
-        (existing.status === 'claimed' || existing.status === 'publishing')) {
-      throw new Error('另一执行者持有有效发布租约，拒绝并发写入')
-    }
-    if (existing.status === 'failed_before_effect' || existing.status === 'claimed' || existing.status === 'publishing') {
+    if (existing.status === 'failed_before_effect' || existing.status === 'claimed') {
       store.db.prepare(
         `UPDATE external_effect_operations
          SET lease_owner = ?, lease_expires_at = ?, attempt = attempt + 1,
@@ -299,7 +285,7 @@ function settlePublished(
        WHERE connector_id = ? AND site_namespace = ? AND platform_content_id = ?`
     ).get(input.connectorId, input.siteNamespace, input.topicId) as SqlRow | undefined
     if (existing) {
-      if (String(existing.task_id) !== input.taskId) {
+      if (String(existing.task_id) !== input.taskId || existing.operation_key !== input.operationKey) {
         throw new Error('该站点主题已登记到其他任务')
       }
       return rowToPublishRecord(existing)
@@ -367,6 +353,112 @@ function intentFrom(ctx: ReturnType<typeof loadPublishContext>, operationKey: st
   }
 }
 
+function readReceipt(operation: ExternalEffectOperation): PublisherReceipt | undefined {
+  return operation.receiptJson ? JSON.parse(operation.receiptJson) as PublisherReceipt : undefined
+}
+
+function requiresReconciliation(operation: ExternalEffectOperation): boolean {
+  // Older builds also called an empty search a failed_before_effect, without a POST receipt.
+  if (operation.status === 'failed_before_effect') {
+    return !/^HTTP (400|401|403|404|422)$/.test(readReceipt(operation)?.transportRef ?? '')
+  }
+  return operation.status !== 'claimed'
+}
+
+function leaseIsLive(operation: ExternalEffectOperation, now: Date): boolean {
+  return Boolean(operation.leaseExpiresAt && Date.parse(operation.leaseExpiresAt) > now.getTime())
+}
+
+type PublishContext = ReturnType<typeof loadPublishContext>
+
+function requestIdentity(ctx: PublishContext) {
+  return {
+    title: ctx.article.title,
+    body: ctx.article.bodyMarkdown,
+    categoryId: ctx.target.categoryId,
+    siteUrl: ctx.target.siteUrl,
+    contentHash: ctx.article.contentHash
+  }
+}
+
+function requestHash(ctx: PublishContext): string {
+  return hashRequest({
+    ...requestIdentity(ctx),
+    apiUsername: ctx.target.apiUsername,
+    connectorVersion: ctx.target.connectorVersion
+  })
+}
+
+function assertOperationMatches(ctx: PublishContext, operation: ExternalEffectOperation): void {
+  if (ctx.account.id !== operation.accountTrackId || ctx.asset.id !== operation.artifactId ||
+      ctx.asset.versionNo !== operation.artifactVersion || ctx.article.contentHash !== operation.contentHash ||
+      ctx.target.connectorId !== operation.connectorId || ctx.target.siteId !== operation.siteId ||
+      ctx.target.categoryId !== operation.categoryId ||
+      (operation.requestHash !== requestHash(ctx) && operation.requestHash !== hashRequest(requestIdentity(ctx)))) {
+    throw new Error('当前任务或目标与原发布操作不一致，无法自动对账')
+  }
+}
+
+function assertContextUnchanged(store: AdeStore, ctx: PublishContext): void {
+  const current = loadPublishContext(store, ctx.task.id)
+  if (current.approval.id !== ctx.approval.id || requestHash(current) !== requestHash(ctx)) {
+    throw new Error('等待期间发布审批或目标已变更')
+  }
+}
+
+function findRecord(store: AdeStore, operationKey: string): PublishRecord | null {
+  const row = store.db.prepare('SELECT * FROM publish_records WHERE operation_key = ?')
+    .get(operationKey) as SqlRow | undefined
+  return row ? rowToPublishRecord(row) : null
+}
+
+function finishPublish(
+  store: AdeStore,
+  ctx: PublishContext,
+  operationKey: string,
+  receipt: PublisherReceipt,
+  actor: string,
+  readOnly: boolean
+): { operation: ExternalEffectOperation; record: PublishRecord | null } {
+  const existing = findRecord(store, operationKey)
+  if (existing) return { operation: getOperation(store, operationKey)!, record: existing }
+  const { externalId, postId, canonicalUrl } = receipt
+  if (receipt.outcome === 'published' && externalId && postId && canonicalUrl) {
+    // Keep the remote receipt durable before entering local settlement so it can be replayed.
+    updateOperation(store, operationKey, { status: 'unknown', receipt })
+    return withTransaction(store, () => {
+      assertContextUnchanged(store, ctx)
+      const record = settlePublished(store, {
+        taskId: ctx.task.id,
+        accountTrackId: ctx.account.id,
+        artifactId: ctx.asset.id,
+        artifactVersion: ctx.asset.versionNo,
+        contentHash: ctx.article.contentHash,
+        platform: ctx.account.platform,
+        topicId: externalId,
+        postId,
+        url: canonicalUrl,
+        operationKey,
+        connectorId: ctx.target.connectorId,
+        siteNamespace: siteNamespace(ctx.target.siteId, ctx.target.siteUrl),
+        actor
+      })
+      updateOperation(store, operationKey, { status: 'published', receipt })
+      return { operation: getOperation(store, operationKey)!, record }
+    })
+  }
+
+  const status = !readOnly && receipt.outcome === 'failed_before_effect' ? 'failed_before_effect'
+    : receipt.outcome === 'submitted' ? 'submitted' : 'unknown'
+  updateOperation(store, operationKey, { status, receipt, lastError: receipt.detail ?? receipt.outcome })
+  store.recordActivity({
+    projectId: ctx.task.projectId, accountTrackId: ctx.account.id, taskId: ctx.task.id,
+    actor, action: 'publish.controlled_unsettled', eventType: 'publish_controlled_unsettled',
+    decision: 'blocked', reason: receipt.detail ?? receipt.outcome
+  })
+  return { operation: getOperation(store, operationKey)!, record: null }
+}
+
 export async function executeControlledPublish(
   store: AdeStore,
   deps: ExternalEffectDeps,
@@ -384,14 +476,14 @@ export async function executeControlledPublish(
     if (existingRecord && existingOp) {
       return { operation: existingOp, record: rowToPublishRecord(existingRecord) }
     }
+    throw new Error('发布任务已结束，请核对已有发布记录')
   }
+
   const ctx = loadPublishContext(store, input.taskId)
-  if (ctx.task.status !== 'needs_you' && ctx.task.status !== 'done') {
-    throw new Error(`受控发布失败：任务当前状态为 ${ctx.task.status}`)
-  }
   const adapter = requirePublisher(ctx.target.connectorId, ctx.target.connectorVersion)
   const validation = await adapter.validateTarget(ctx.target)
   if (!validation.ok) throw new Error(validation.reason ?? '目标校验失败')
+  assertContextUnchanged(store, ctx)
   const operationKey = buildOperationKey({
     projectId: ctx.task.projectId,
     taskId: ctx.task.id,
@@ -404,25 +496,9 @@ export async function executeControlledPublish(
     categoryId: ctx.target.categoryId,
     action: 'publish'
   })
-  const requestHash = hashRequest({
-    title: ctx.article.title,
-    body: ctx.article.bodyMarkdown,
-    categoryId: ctx.target.categoryId,
-    siteUrl: ctx.target.siteUrl,
-    contentHash: ctx.article.contentHash
-  })
   const credential = (deps.readCredential ?? ((ref: string) => readPublishCredential(deps.dataDir, ref)))(ctx.target.credentialRef)
   if (!credential) throw new Error('缺少服务端发布凭据，已拒绝外部调用')
-  const now = deps.now?.() ?? new Date()
-  const leaseOwner = deps.leaseOwner ?? `host-${randomUUID()}`
-  const prior = getOperation(store, operationKey)
-  if (prior?.status === 'unknown' || prior?.status === 'publishing') {
-    const leaseLive = prior.leaseExpiresAt && Date.parse(prior.leaseExpiresAt) > now.getTime()
-    if (prior.status === 'unknown' || !leaseLive || prior.leaseOwner !== leaseOwner) {
-      throw new Error('外部效果状态未知或上次写入未结算，须先对账，不能直接重试')
-    }
-  }
-  const claimed = claimOperation(store, {
+  claimOperation(store, {
     operationKey,
     projectId: ctx.task.projectId,
     taskId: ctx.task.id,
@@ -433,83 +509,23 @@ export async function executeControlledPublish(
     connectorId: ctx.target.connectorId,
     siteId: ctx.target.siteId,
     categoryId: ctx.target.categoryId,
-    requestHash,
-    leaseOwner,
-    now
+    requestHash: requestHash(ctx),
+    leaseOwner: deps.leaseOwner ?? `host-${randomUUID()}`,
+    now: deps.now?.() ?? new Date()
   })
-  if (claimed.status === 'published' && claimed.receiptJson) {
-    const receipt = JSON.parse(claimed.receiptJson) as PublisherReceipt
-    if (receipt.externalId && receipt.postId && receipt.canonicalUrl) {
-      const record = settlePublished(store, {
-        taskId: ctx.task.id,
-        accountTrackId: ctx.account.id,
-        artifactId: ctx.asset.id,
-        artifactVersion: ctx.asset.versionNo,
-        contentHash: ctx.article.contentHash,
-        platform: ctx.account.platform,
-        topicId: receipt.externalId,
-        postId: receipt.postId,
-        url: receipt.canonicalUrl,
-        operationKey,
-        connectorId: ctx.target.connectorId,
-        siteNamespace: siteNamespace(ctx.target.siteId, ctx.target.siteUrl),
-        actor: input.actor ?? 'user'
-      })
-      return { operation: getOperation(store, operationKey)!, record }
-    }
-  }
-
-  // Last check immediately before the external write.
-  loadPublishContext(store, input.taskId)
   updateOperation(store, operationKey, { status: 'publishing' })
   const http = deps.http ?? createFetchPublisherHttp()
   let receipt: PublisherReceipt
   try {
     receipt = await adapter.publish(intentFrom(ctx, operationKey), http, credential)
-  } catch (error) {
-    updateOperation(store, operationKey, {
-      status: 'unknown',
-      lastError: error instanceof Error ? error.message : String(error)
-    })
-    throw new Error('外部写入结果不明，已记为 unknown，须先对账')
+  } catch {
+    receipt = { outcome: 'unknown', detail: '外部写入结果不明，须先对账' }
   }
-
-  if (receipt.outcome === 'unknown') {
-    updateOperation(store, operationKey, { status: 'unknown', receipt, lastError: receipt.detail ?? 'unknown' })
-    store.recordActivity({
-      projectId: ctx.task.projectId,
-      accountTrackId: ctx.account.id,
-      taskId: ctx.task.id,
-      actor: input.actor ?? 'user',
-      action: 'publish.controlled_unknown',
-      eventType: 'publish_controlled_unknown',
-      decision: 'blocked',
-      reason: receipt.detail ?? '外部效果未知'
-    })
-    return { operation: getOperation(store, operationKey)!, record: null }
+  const result = finishPublish(store, ctx, operationKey, receipt, input.actor ?? 'user', false)
+  if (result.operation.status === 'failed_before_effect') {
+    throw new Error(receipt.detail ?? '发布请求被拒绝')
   }
-  if (receipt.outcome !== 'published' || !receipt.externalId || !receipt.postId || !receipt.canonicalUrl) {
-    const status = receipt.outcome === 'failed_before_effect' ? 'failed_before_effect' : receipt.outcome
-    updateOperation(store, operationKey, { status, receipt, lastError: receipt.detail ?? receipt.outcome })
-    throw new Error(receipt.detail ?? `发布未验证成功：${receipt.outcome}`)
-  }
-  updateOperation(store, operationKey, { status: 'published', receipt })
-  const record = settlePublished(store, {
-    taskId: ctx.task.id,
-    accountTrackId: ctx.account.id,
-    artifactId: ctx.asset.id,
-    artifactVersion: ctx.asset.versionNo,
-    contentHash: ctx.article.contentHash,
-    platform: ctx.account.platform,
-    topicId: receipt.externalId,
-    postId: receipt.postId,
-    url: receipt.canonicalUrl,
-    operationKey,
-    connectorId: ctx.target.connectorId,
-    siteNamespace: siteNamespace(ctx.target.siteId, ctx.target.siteUrl),
-    actor: input.actor ?? 'user'
-  })
-  return { operation: getOperation(store, operationKey)!, record }
+  return result
 }
 
 export async function reconcilePublishOperation(
@@ -520,52 +536,25 @@ export async function reconcilePublishOperation(
   assertHostActor(input.actor, '发布对账')
   const operation = getOperation(store, input.operationKey)
   if (!operation) throw new Error('找不到外部效果操作')
-  if (operation.status === 'published' && operation.receiptJson) {
-    return { operation, record: null }
+  const existing = findRecord(store, operation.operationKey)
+  if (existing) return { operation, record: existing }
+  if (!requiresReconciliation(operation)) throw new Error(`当前状态 ${operation.status} 不需要对账`)
+  if (operation.status === 'publishing' && leaseIsLive(operation, deps.now?.() ?? new Date())) {
+    throw new Error('发布仍在运行，请等待后再对账')
   }
-  if (operation.status !== 'unknown' && operation.status !== 'publishing') {
-    throw new Error(`当前状态 ${operation.status} 不需要对账`)
-  }
+
   const ctx = loadPublishContext(store, operation.taskId)
+  assertOperationMatches(ctx, operation)
   const adapter = requirePublisher(ctx.target.connectorId, ctx.target.connectorVersion)
   const credential = (deps.readCredential ?? ((ref: string) => readPublishCredential(deps.dataDir, ref)))(ctx.target.credentialRef)
   if (!credential) throw new Error('缺少服务端发布凭据，无法对账')
   const http = deps.http ?? createFetchPublisherHttp()
-  const receipt = await adapter.query(intentFrom(ctx, operation.operationKey), http, credential)
-  if (receipt.outcome === 'published' && receipt.externalId && receipt.postId && receipt.canonicalUrl) {
-    updateOperation(store, operation.operationKey, { status: 'published', receipt })
-    const record = settlePublished(store, {
-      taskId: ctx.task.id,
-      accountTrackId: ctx.account.id,
-      artifactId: ctx.asset.id,
-      artifactVersion: ctx.asset.versionNo,
-      contentHash: ctx.article.contentHash,
-      platform: ctx.account.platform,
-      topicId: receipt.externalId,
-      postId: receipt.postId,
-      url: receipt.canonicalUrl,
-      operationKey: operation.operationKey,
-      connectorId: ctx.target.connectorId,
-      siteNamespace: siteNamespace(ctx.target.siteId, ctx.target.siteUrl),
-      actor: input.actor ?? 'user'
-    })
-    return { operation: getOperation(store, operation.operationKey)!, record }
+  const previous = readReceipt(operation)
+  let receipt: PublisherReceipt
+  try {
+    receipt = await adapter.query(intentFrom(ctx, operation.operationKey), http, credential, previous)
+  } catch {
+    receipt = { outcome: 'unknown', externalId: previous?.externalId, detail: '对账读取失败，无法确认发布结果' }
   }
-  if (receipt.outcome === 'failed_before_effect') {
-    updateOperation(store, operation.operationKey, {
-      status: 'failed_before_effect',
-      receipt,
-      lastError: receipt.detail ?? 'confirmed_no_effect'
-    })
-    return { operation: getOperation(store, operation.operationKey)!, record: null }
-  }
-  updateOperation(store, operation.operationKey, {
-    status: 'unknown',
-    receipt,
-    lastError: receipt.detail ?? 'needs_you'
-  })
-  store.db.prepare(
-    `UPDATE tasks SET status = 'needs_you', blocked_reason = ?, updated_at = ? WHERE id = ?`
-  ).run('外部发布结果未知，等待人工对账', nowIso(), ctx.task.id)
-  return { operation: getOperation(store, operation.operationKey)!, record: null }
+  return finishPublish(store, ctx, operation.operationKey, receipt, input.actor ?? 'user', true)
 }
