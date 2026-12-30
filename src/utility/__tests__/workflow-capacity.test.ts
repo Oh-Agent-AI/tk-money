@@ -5,6 +5,7 @@ import { describe,it,expect } from 'vitest'
 import { AdeStore } from '../db/store'
 import { registerWorkflowRun, updateWorkflowItemState } from '../db/workflow-runs'
 import { workflowCapacity } from '../executor/workflow-capacity'
+import { buildManagementContext,renderManagementContextAsText } from '../bot/management-context'
 import { insertWorkflowTaskStart } from '../db/workflow-task-starts'
 import { setAgentRunStopBlock,clearAgentRunStopBlock } from '../db/agent-runs'
 import { updateManagerSettings } from '../db/manager-policy'
@@ -41,4 +42,28 @@ describe('durable workflow capacity guard (one DB, no network)',()=>{
       expect(workflowCapacity(store,p.id)).toMatchObject({deviceOccupied:2,available:false})
     }finally{store.close();rmSync(dir,{recursive:true,force:true})}
   })
+})
+
+it('Manager resource snapshot exposes only aggregate other-project capacity; corrupt registry fails closed, no writes or stale allowance',()=>{
+  const store=new AdeStore(':memory:')
+  try{
+    const p=store.createProject({name:'visible P',category:'QA'}),q=store.createProject({name:'PRIVATE-OTHER-PROJECT',category:'QA'})
+    const a=addTask(store,p.id,'Visible own'),b=addTask(store,q.id,'PRIVATE-OTHER-TASK'),c=addTask(store,q.id,'Other legacy')
+    const first=buildManagementContext(store,p.id).resource.workflowStartCapacity!
+    expect(first.availableStartSlots).toBe(2)
+    register(store,p.id,a.id,'own-run');register(store,q.id,b.id,'PRIVATE-OTHER-RUN');register(store,q.id,c.id,'legacy-over-capacity')
+    updateWorkflowItemState(store,'own-run','item','waiting_review')
+    const before=store.db.prepare('select total_changes() n').get()
+    const ctx=buildManagementContext(store,p.id),summary=ctx.resource.workflowStartCapacity!
+    expect(summary).toMatchObject({scope:'single_utility_db_workflow_only',projectOccupied:1,storeOccupied:3,availableStartSlots:0,pausedRetainsSlot:true,unknownRetainsSlot:true,ordinaryNativeIncluded:false,projectReasons:{paused:1}})
+    const serialized=JSON.stringify(ctx.resource),render=renderManagementContextAsText(ctx)
+    expect(serialized).not.toContain(q.id);expect(serialized).not.toContain(b.id);expect(serialized).not.toContain('PRIVATE-OTHER');expect(render).not.toContain(q.id);expect(render).toContain('当前可新增 0 个');expect(render).toContain('容量不是授权')
+    expect(store.db.prepare('select total_changes() n').get()).toEqual(before)
+    // Corrupt persisted declaration must not look terminal/free. No JSON body is surfaced to Manager.
+    store.db.prepare("UPDATE workflow_runs SET items_json='not-json' WHERE id='own-run'").run()
+    updateWorkflowItemState(store,'own-run','item','completed');updateWorkflowItemState(store,'PRIVATE-OTHER-RUN','item','completed')
+    const corrupt=buildManagementContext(store,p.id).resource.workflowStartCapacity!
+    expect(corrupt).toMatchObject({projectOccupied:1,storeOccupied:2,availableStartSlots:0,projectReasons:{registry_inconsistent:1}})
+    expect(first.availableStartSlots).toBe(2) // old immutable snapshot not authority; live host now denies
+  }finally{store.close()}
 })
