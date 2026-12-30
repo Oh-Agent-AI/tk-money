@@ -1,0 +1,69 @@
+{
+  "schema": "project-feature-map/v1",
+  "mapId": "static-html-document",
+  "version": "1.0.0",
+  "title": "Static HTML deliverable smoke",
+  "description": "Host serves exactly one verified document artifact without scripts or external assets.",
+  "appType": "web",
+  "candidateProvisioning": {
+    "kind": "single_html_artifact"
+  },
+  "checks": [
+    {
+      "id": "document-visible-after-reload",
+      "title": "Read the exact candidate document",
+      "runner": "playwright_loopback",
+      "entry": {
+        "route": "/",
+        "surface": "web",
+        "method": "GET"
+      },
+      "preconditions": [
+        "Single verified HTML document artifact; exact host authorization and approved loopback port"
+      ],
+      "steps": [
+        {
+          "action": "observe",
+          "target": "body"
+        },
+        {
+          "action": "reload"
+        }
+      ],
+      "assertions": [
+        {
+          "kind": "text_visible",
+          "target": "body",
+          "expected": "Candidate build",
+          "description": "Approved candidate content remains visible after reload"
+        }
+      ],
+      "edgeBehaviors": {
+        "exception": "Unavailable browser, occupied port or invalid document cannot pass",
+        "cancellation": "Listener closes and stale evidence cannot register",
+        "persistence": "Same immutable approved bytes are served on reload; does not claim application storage correctness"
+      },
+      "evidenceRequirements": [
+        {
+          "kind": "evidence_manifest",
+          "required": true,
+          "redactSensitive": true
+        },
+        {
+          "kind": "screenshot",
+          "required": true
+        },
+        {
+          "kind": "dom_snapshot",
+          "required": true,
+          "redactSensitive": true
+        },
+        {
+          "kind": "assertion_log",
+          "required": true,
+          "redactSensitive": true
+        }
+      ]
+    }
+  ]
+}

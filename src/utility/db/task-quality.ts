@@ -705,7 +705,14 @@ function validateTaskReviewReport(
       matchedChecks: pinned.matchedChecks,
       candidateRef,
       candidateArtifactsSha256,
-      evidenceAssetsByRef
+      evidenceAssetsByRef,
+      ...(pinned.map.candidateProvisioning?.kind === 'single_html_artifact' && instance
+        ? { staticCandidate: {
+          instanceId: instance.id, targetTaskId: instance.targetTaskId, targetRunId: instance.targetRunId,
+          artifactId: instance.candidateArtifactId, versionNo: instance.candidateVersionNo,
+          sha256: instance.artifacts.find(item => item.artifactId === instance.candidateArtifactId)?.sha256 ?? '',
+          report
+        } } : {})
     })
   }
   return { payload, bindings: [...bindings.values()], reportSha256: report.sha256.trim().toLowerCase() }

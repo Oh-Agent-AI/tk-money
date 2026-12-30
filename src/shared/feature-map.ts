@@ -152,6 +152,8 @@ export interface ProjectFeatureMapDocument {
   title: string
   description?: string
   appType?: FeatureMapAppType
+  /** Explicit host-only candidate serving, limited to a single immutable HTML artifact. */
+  candidateProvisioning?: { kind: 'single_html_artifact' }
   checks: FeatureMapCheck[]
 }
 
@@ -196,6 +198,7 @@ export interface ProjectFeatureMapSummary {
   title: string
   description?: string
   appType?: FeatureMapAppType
+  candidateProvisioning?: { kind: 'single_html_artifact' }
   sourcePath: string
   sourceFormat: 'json' | 'md'
   definitionHash: string

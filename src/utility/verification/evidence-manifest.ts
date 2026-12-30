@@ -21,6 +21,7 @@
  *   against the pinned Feature Map definition and host receipt.
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import {
@@ -406,6 +407,10 @@ export interface VerifyFeatureMapReportInput {
   candidateRef: string
   candidateArtifactsSha256: string
   evidenceAssetsByRef: ReadonlyMap<string, Asset>
+  staticCandidate?: {
+    instanceId: string; targetTaskId: string; targetRunId: string | null
+    artifactId: string; versionNo: number; sha256: string; report: Asset
+  }
 }
 
 /**
@@ -595,6 +600,24 @@ export function verifyFeatureMapReviewReport(input: VerifyFeatureMapReportInput)
           )
         }
 
+        if (input.staticCandidate) {
+          const c = input.staticCandidate
+          const staticBinding = manifest.staticHostBinding
+          if (!staticBinding || receipt.executionMode !== 'real_playwright' ||
+              !isDeepStrictEqual(staticBinding, receipt.staticHostBinding) ||
+              staticBinding.projectId !== projectId || staticBinding.reviewTaskId !== reviewTaskId ||
+              staticBinding.runId !== runId || staticBinding.instanceId !== c.instanceId ||
+              staticBinding.targetTaskId !== c.targetTaskId || staticBinding.targetRunId !== c.targetRunId ||
+              staticBinding.candidateArtifactId !== c.artifactId || staticBinding.candidateVersionNo !== c.versionNo ||
+              staticBinding.candidateSha256 !== c.sha256 || staticBinding.candidateArtifactsSha256 !== candidateArtifactsSha256 ||
+              staticBinding.provisioner !== 'single_html_artifact' || staticBinding.javascriptEnabled !== false ||
+              staticBinding.provisioningId !== receipt.candidateProvisioningId ||
+              staticBinding.origin !== receipt.environment.allowedOrigin ||
+              !isDeepStrictEqual(receipt.outputBindings, {
+                manifest: { artifactId: evidenceAsset.id, versionNo: evidenceAsset.versionNo, sha256: evidenceAsset.sha256 },
+                report: { artifactId: c.report.id, versionNo: c.report.versionNo, sha256: c.report.sha256 }
+              })) throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：静态 Kit 需要精确候选输入、真实宿主供给、浏览器及报告/证据输出版本绑定')
+        }
         verifyPlaywrightHostReceipt({
           receipt,
           store,

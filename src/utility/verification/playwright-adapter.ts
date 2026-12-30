@@ -19,6 +19,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -46,6 +47,7 @@ import {
   sanitizeUrlForEvidence,
   VERIFICATION_EVIDENCE_SCHEMA,
   type HostVerificationRunnerReceipt,
+  type StaticHtmlHostBinding,
   type VerificationAssertionObservation,
   type VerificationCheckObservation,
   type VerificationEvidenceArtifact,
@@ -70,6 +72,7 @@ import {
   sealPlaywrightVerificationResult
 } from './host-runner-receipt'
 import { isKnownSyntheticSiteOrigin } from './synthetic-site'
+import { readStaticCandidateEvidence, type StaticCandidateReservation } from './static-candidate-provisioner'
 
 /** Minimal structural subset of Playwright APIs used by the adapter (enables clean testing & strict typing). */
 export interface VerificationPlaywrightLocator {
@@ -120,6 +123,7 @@ export interface VerificationPlaywrightBrowser {
     viewport?: { width: number; height: number }
     acceptDownloads?: boolean
     serviceWorkers?: 'allow' | 'block'
+    javaScriptEnabled?: boolean
   }): Promise<VerificationPlaywrightContext>
   close(): Promise<void>
 }
@@ -163,6 +167,8 @@ export interface RunPlaywrightVerificationInput {
   beforeEachCheck?: (check: FeatureMapCheck) => Promise<void> | void
   /** Host execution fence. Checked before launch and before each browser action. */
   beforeBrowserAction?: () => Promise<void>
+  /** Host-bound static candidate; JavaScript is disabled and injected browser launchers never qualify. */
+  staticHostBinding?: StaticHtmlHostBinding
   signal?: AbortSignal
   /** Default timeout per step/assertion (ms, capped by FEATURE_MAP_LIMITS.maxStepTimeoutMs). */
   defaultTimeoutMs?: number
@@ -180,6 +186,13 @@ export interface RunPlaywrightVerificationResult {
   manifestSha256: string
   reportPath: string
   reportSha256: string
+}
+
+function usableStaticPng(path: string): boolean {
+  const bytes = readFileSync(path)
+  return bytes.length > 32 && bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) &&
+    bytes.subarray(12, 16).toString('ascii') === 'IHDR' &&
+    bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(20) > 0
 }
 
 function sha256Buffer(content: Buffer | string): string {
@@ -580,11 +593,15 @@ export async function runPlaywrightFeatureVerification(
       targetKind: effectiveTargetKind,
       executionMode,
       environment,
-      reason
+      reason,
+      staticHostBinding: input.staticHostBinding
     })
   }
 
   const allowedOrigin = new URL(input.baseUrl).origin
+  if (input.staticHostBinding && (input.browserLauncher || input.staticHostBinding.origin !== allowedOrigin ||
+      input.staticHostBinding.javascriptEnabled !== false || effectiveTargetKind !== 'app_candidate'))
+    throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：静态宿主验证要求真实浏览器、环回来源与禁用 JS')
   const launcher = input.browserLauncher ?? launchRealPlaywrightChromium
   await input.beforeBrowserAction?.()
 
@@ -617,7 +634,8 @@ export async function runPlaywrightFeatureVerification(
       targetKind: effectiveTargetKind,
       executionMode,
       environment,
-      reason
+      reason,
+      staticHostBinding: input.staticHostBinding
     })
   }
 
@@ -636,7 +654,8 @@ export async function runPlaywrightFeatureVerification(
     context = await launched.browser.newContext({
       viewport: { width: 1280, height: 720 },
       acceptDownloads: false,
-      serviceWorkers: 'block'
+      serviceWorkers: 'block',
+      ...(input.staticHostBinding ? { javaScriptEnabled: false } : {})
     })
     await context.clearCookies()
     await context.route('**/*', async (route) => {
@@ -776,7 +795,8 @@ export async function runPlaywrightFeatureVerification(
         const screenshotAbs = join(outputDir, screenshotRel)
         try {
           await page.screenshot({ path: screenshotAbs, fullPage: true })
-          if (existsSync(screenshotAbs) && statSync(screenshotAbs).size > 0) {
+          if (existsSync(screenshotAbs) && statSync(screenshotAbs).size > 0 &&
+                (!input.staticHostBinding || usableStaticPng(screenshotAbs))) {
             const artId = `ev_shot_${safeId}`
             artifacts.push({
               id: artId,
@@ -795,6 +815,11 @@ export async function runPlaywrightFeatureVerification(
           const msg = sanitizeEvidenceText(err instanceof Error ? err.message : String(err), 300)
           appendCheckError(`screenshot failed: ${msg}`)
         }
+      }
+
+      if (check.evidenceRequirements.some(req => req.kind === 'screenshot' && req.required) &&
+          !artifacts.some(art => art.checkId === check.id && art.kind === 'screenshot')) {
+        appendCheckError('required screenshot missing, empty or invalid')
       }
 
       // Capture sanitized DOM text snapshot
@@ -911,6 +936,7 @@ export async function runPlaywrightFeatureVerification(
     candidateRef,
     commitSha,
     targetKind: effectiveTargetKind,
+    ...(input.staticHostBinding ? { staticHostBinding: input.staticHostBinding } : {}),
     environment,
     checks: checkObservations,
     artifacts,
@@ -991,6 +1017,7 @@ function writeInconclusiveOutputs(input: {
   executionMode: VerificationExecutionMode
   environment: VerificationEvidenceEnvironment
   reason: string
+  staticHostBinding?: StaticHtmlHostBinding
 }): RunPlaywrightVerificationResult {
   const now = new Date().toISOString()
   const checks: VerificationCheckObservation[] = input.selectedChecks.map((check) => ({
@@ -1018,6 +1045,7 @@ function writeInconclusiveOutputs(input: {
     candidateRef: input.candidateRef,
     commitSha: input.commitSha,
     targetKind: input.targetKind,
+    ...(input.staticHostBinding ? { staticHostBinding: input.staticHostBinding } : {}),
     environment: input.environment,
     checks,
     artifacts: [],
@@ -1090,6 +1118,7 @@ export interface RegisterFeatureVerificationReviewInput {
   verification: RunPlaywrightVerificationResult
   /** Only the ordinary host review path supplies the live provisioning reservation. */
   provisioning?: { id: string; instanceId: string; origin: string }
+  staticReservation?: StaticCandidateReservation
 }
 
 export interface RegisterFeatureVerificationReviewResult {
@@ -1161,6 +1190,15 @@ export function registerFeatureVerificationReview(
         provisioning.origin !== seal.allowedOrigin || seal.targetKind !== 'app_candidate' ||
         verification.manifest.commitSha !== null || verification.report.definitionBinding?.commitSha !== null) {
       throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：宿主验证需要绑定当前运行候选的实际供给凭证')
+    }
+    const staticBinding = input.staticReservation ? readStaticCandidateEvidence(input.staticReservation) : null
+    if (verification.manifest.staticHostBinding || input.staticReservation) {
+      if (!staticBinding || !isDeepStrictEqual(verification.manifest.staticHostBinding, staticBinding) ||
+          seal.executionMode !== 'real_playwright' || staticBinding.projectId !== reviewer.projectId ||
+          staticBinding.reviewTaskId !== reviewer.id || staticBinding.runId !== input.runId ||
+          staticBinding.instanceId !== activeInstance.id || staticBinding.provisioningId !== provisioning.id ||
+          staticBinding.candidateArtifactsSha256 !== activeInstance.artifactsSha256)
+        throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：静态宿主凭证不属于当前真实运行')
     }
     const sourcePath = reviewer.reviewTarget?.featureMap?.sourcePath
     if (!sourcePath || verification.manifest.sourcePath !== sourcePath ||
@@ -1235,6 +1273,10 @@ export function registerFeatureVerificationReview(
       candidateRef: activeInstance.candidateRef,
       candidateArtifactsSha256: activeInstance.artifactsSha256,
       candidateProvisioningId: provisioning.id,
+      ...(staticBinding ? { staticHostBinding: staticBinding, outputBindings: {
+        manifest: { artifactId: evidenceAsset.id, versionNo: evidenceAsset.versionNo, sha256: evidenceAsset.sha256 },
+        report: { artifactId: reportAsset.id, versionNo: reportAsset.versionNo, sha256: reportAsset.sha256 }
+      } } : {}),
       commitSha: verification.manifest.commitSha,
       targetKind: seal.targetKind,
       executionMode: seal.executionMode,

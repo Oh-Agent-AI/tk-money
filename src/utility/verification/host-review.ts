@@ -17,6 +17,7 @@ import { createAbortError } from '../runtime/run-controller'
 import { resolvePinnedFeatureMap } from './feature-map'
 import { registerFeatureVerificationReview, runPlaywrightFeatureVerification } from './playwright-adapter'
 import { isKnownSyntheticSiteOrigin } from './synthetic-site'
+import { reserveStaticCandidate, readStaticCandidateEvidence, trustedChromiumExecutable, type StaticCandidateReservation } from './static-candidate-provisioner'
 
 export interface CandidateVerificationBinding {
   projectId: string
@@ -148,6 +149,7 @@ export async function executeHostFeatureReview(input: {
   if (runs.has(run.id)) throw new Error('REVIEW_REPORT_ALREADY_REGISTERED：宿主验证已在进行中')
   runs.add(run.id)
 
+  let staticReservation: StaticCandidateReservation | undefined
   let grant: BrowserGrant | undefined
   let release: Promise<void> | undefined
   let outputDir: string | undefined
@@ -161,11 +163,16 @@ export async function executeHostFeatureReview(input: {
   signal.addEventListener('abort', onAbort, { once: true })
   try {
     const { binding, map } = assertCurrent()
+    if (map.candidateProvisioning?.kind === 'single_html_artifact') {
+      staticReservation = await reserveStaticCandidate(store, binding, signal)
+    }
     const readProvisioning = () => {
       if (!isDeepStrictEqual(assertCurrent().binding, binding)) {
         throw new Error('REVIEW_TARGET_STALE：宿主验证绑定已变化')
       }
-      const proof = dependencies?.lookupRunningCandidate(structuredClone(binding))
+      const proof = staticReservation
+        ? staticReservation.lookup(structuredClone(binding))
+        : dependencies?.lookupRunningCandidate(structuredClone(binding))
       if (!proof?.id?.trim() || !(Date.parse(proof.expiresAt) > Date.now()) ||
           !isDeepStrictEqual(proof.binding, binding) || isKnownSyntheticSiteOrigin(binding.origin)) {
         throw new Error('FEATURE_VERIFICATION_PROVISIONING_REQUIRED：宿主须证明当前候选产物正在授权环回来源运行')
@@ -217,16 +224,20 @@ export async function executeHostFeatureReview(input: {
     }
     await beforeBrowserAction()
     outputDir = mkdtempSync(join(input.runWorkDir, 'feature-verification-'))
-    const verification = await (dependencies?.run ?? runPlaywrightFeatureVerification)({
+    const staticHostBinding = staticReservation ? readStaticCandidateEvidence(staticReservation) : null
+    if (staticReservation && !staticHostBinding) throw new Error('FEATURE_VERIFICATION_PROVISIONING_REQUIRED：静态候选租约已失效')
+    const verification = await (staticReservation ? runPlaywrightFeatureVerification : (dependencies?.run ?? runPlaywrightFeatureVerification))({
       featureMap: map, checkIds: binding.checkIds, candidateRef: binding.candidateRef,
-      baseUrl: binding.origin, targetKind: 'app_candidate', outputDir, signal, beforeBrowserAction
+      baseUrl: binding.origin, targetKind: 'app_candidate', outputDir, signal, beforeBrowserAction,
+      ...(staticHostBinding ? { staticHostBinding, executablePath: trustedChromiumExecutable() } : {})
     })
     await beforeBrowserAction()
     const result = withTransaction(store, () => {
       assertProvisioning()
       const registered = registerFeatureVerificationReview(store, {
         reviewTaskId: task.id, runId: run.id, verification,
-        provisioning: { id: provisioningId, instanceId: binding.instanceId, origin: binding.origin }
+        provisioning: { id: provisioningId, instanceId: binding.instanceId, origin: binding.origin },
+        ...(staticReservation ? { staticReservation } : {})
       })
       const summary = `宿主功能验证：${registered.instance.verdict}。等待 D5 验收。`
       store.updateTask({ taskId: task.id, targetArtifactId: registered.reportAsset.id, blockedReason: null, actor: task.agentRole })
@@ -243,6 +254,7 @@ export async function executeHostFeatureReview(input: {
       // while waiting for the cleanup RPC.
       if (committed) void revoke()
       else await revoke()
+      await staticReservation?.close()
       if (!committed && outputDir) rmSync(outputDir, { recursive: true, force: true })
     } finally {
       runs.delete(run.id)

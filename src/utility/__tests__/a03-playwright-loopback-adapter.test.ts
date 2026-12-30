@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -41,6 +41,7 @@ import { getToolSpec } from '../tools/tool-registry'
 import { findHostVerificationRunnerReceipt } from '../verification/host-runner-receipt'
 import type { HostFeatureVerificationDependencies } from '../verification/host-review'
 import { startSyntheticVerificationSite } from '../verification/synthetic-site'
+import { trustedChromiumExecutable } from '../verification/static-candidate-provisioner'
 
 const tempDirs: string[] = []
 const stores: AdeStore[] = []
@@ -73,6 +74,7 @@ function createLoopbackSyntheticBrowserLauncher(options: {
   injectWebSocketAttempt?: string
   injectRedirectUrl?: string
   injectSensitiveText?: string
+  emptyScreenshot?: boolean
 } = {}): {
   launcher: PlaywrightBrowserLauncher
   cookiesClearedCount: () => number
@@ -258,7 +260,7 @@ function createLoopbackSyntheticBrowserLauncher(options: {
                   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
                   Buffer.from(`loopback-shot:${currentUrl}:${Date.now()}`)
                 ])
-                writeFileSync(path, png)
+                writeFileSync(path, options.emptyScreenshot ? Buffer.alloc(0) : png)
               },
               close: async () => undefined
             }
@@ -280,7 +282,7 @@ function createLoopbackSyntheticBrowserLauncher(options: {
 }
 
 describe('Work Package A · 受控 Loopback Playwright 验证适配器与 D5 接线', () => {
-  async function ordinaryReviewFixture(origin: string, extraOrigin?: string) {
+  async function ordinaryReviewFixture(origin: string, extraOrigin?: string, staticHtml?: string) {
     vi.stubEnv('ADE_BROWSER_RESEARCH_ALLOW_PRIVATE', '1')
     const dataDir = makeTempDir()
     const projectDir = makeTempDir()
@@ -293,6 +295,7 @@ describe('Work Package A · 受控 Loopback Playwright 验证适配器与 D5 接
     mkdirSync(join(projectDir, 'verification', 'features'), { recursive: true })
     writeFileSync(join(projectDir, 'verification', 'features', 'candidate.json'), JSON.stringify({
       ...example,
+      ...(staticHtml !== undefined ? { candidateProvisioning: { kind: 'single_html_artifact' } } : {}),
       checks: [{
         ...sampleCheck,
         entry: { ...sampleCheck.entry, route: '/' },
@@ -319,7 +322,7 @@ describe('Work Package A · 受控 Loopback Playwright 验证适配器与 D5 接
     })
     const producerRun = store.createAgentRun({ taskId: target.id, projectId: project.id, runtimeId: 'cli_codex', status: 'succeeded' })
     const candidatePath = join(runWorkDir, 'candidate.html')
-    const candidateBody = '<html><body>Candidate build</body></html>'
+    const candidateBody = staticHtml ?? '<html><body>Candidate build</body></html>'
     writeFileSync(candidatePath, candidateBody)
     const candidate = store.createAsset({
       projectId: project.id, taskId: target.id, runId: producerRun.id, kind: 'document',
@@ -405,6 +408,160 @@ describe('Work Package A · 受控 Loopback Playwright 验证适配器与 D5 接
     return { store, project, target, task, run, instance, candidate, candidatePath, runWorkDir,
       controller, cliRunner, execute, transport, provision, getGrant: () => grant, dropGrant: () => { grant = undefined } }
   }
+
+  const staticHtml = '<!doctype html><html><head><style>body{font-family:sans-serif;background:#f4f7fa;color:#142235;margin:48px}main{background:white;padding:32px;border-radius:12px}h1{color:#21704e}</style></head><body><main><h1>Candidate build</h1><p>Immutable approved document, independently verified.</p><p>Read-only host candidate proof</p></main></body></html>'
+  async function unusedOrigin(): Promise<string> {
+    const server = createServer()
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    await new Promise<void>(r => server.close(() => r()))
+    return origin
+  }
+
+  it.skipIf(!trustedChromiumExecutable())('static Kit: real Chromium and ordinary D5 host launch/doctor/evidence/cleanup with canonical signoff', async () => {
+    const origin = await unusedOrigin()
+    const fx = await ordinaryReviewFixture(origin, undefined, staticHtml)
+    fx.store.savePlanConfirmation('static-confirmed-plan', fx.project.id, [fx.task.id])
+    const result = await fx.execute()
+    expect(result.task.status).toBe('review')
+    expect(result.run.artifactIds).toHaveLength(2)
+    expect(fx.cliRunner).not.toHaveBeenCalled()
+    const report = registerDeliveredTaskReviewReport(fx.store, fx.task.id)!
+    expect(report.verdict).toBe('pass')
+    const receipt = findHostVerificationRunnerReceipt(fx.store, {
+      projectId: fx.project.id, reviewTaskId: fx.task.id, runId: fx.run.id,
+      manifestArtifactId: report.evidence![0]!.artifactId
+    })!
+    expect(receipt.executionMode).toBe('real_playwright')
+    expect(receipt.staticHostBinding).toMatchObject({
+      projectId: fx.project.id, reviewTaskId: fx.task.id, runId: fx.run.id,
+      targetTaskId: fx.target.id, candidateArtifactId: fx.candidate.id, candidateVersionNo: fx.candidate.versionNo,
+      candidateSha256: fx.candidate.sha256, candidateArtifactsSha256: fx.instance.artifactsSha256,
+      javascriptEnabled: false, provisioner: 'single_html_artifact', origin
+    })
+    expect(receipt.outputBindings?.manifest.artifactId).toBe(receipt.manifestArtifactId)
+    expect(receipt.outputBindings?.report.artifactId).toBe(report.reportArtifactId)
+    const evidence = fx.store.getAsset(receipt.manifestArtifactId)!
+    const manifest = JSON.parse(readFileSync(evidence.filePath, 'utf8'))
+    expect(manifest.staticHostBinding).toEqual(receipt.staticHostBinding)
+    const shot = manifest.artifacts.find((a: { kind: string }) => a.kind === 'screenshot')
+    expect(shot.bytes).toBeGreaterThan(100)
+    const shotPath = resolve(evidence.filePath, '..', shot.relativePath)
+    expect(readFileSync(shotPath).subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))).toBe(true)
+    const qa = process.env.ADE_STATIC_KIT_PROOF_DIR
+    if (qa) {
+      mkdirSync(qa, { recursive: true })
+      copyFileSync(shotPath, join(qa, 'static-candidate-real-chromium.png'))
+      writeFileSync(join(qa, 'static-candidate-receipt.json'), JSON.stringify(receipt,null,2))
+      copyFileSync(evidence.filePath, join(qa, 'static-candidate-manifest.json'))
+      mkdirSync(join(qa, 'evidence'), { recursive: true })
+      for (const item of manifest.artifacts as Array<{ relativePath: string }>) {
+        copyFileSync(resolve(evidence.filePath, '..', item.relativePath), join(qa, item.relativePath))
+      }
+      copyFileSync(fx.candidate.filePath, join(qa, 'candidate.html'))
+      copyFileSync(fx.store.getAsset(receipt.outputBindings!.report.artifactId)!.filePath, join(qa, 'review_report.json'))
+    }
+    await expect(fetch(origin)).rejects.toThrow()
+    await expect(fx.execute()).rejects.toThrow(/REVIEW_TARGET_STALE/)
+    expect(fx.store.listTaskArtifacts(fx.task.id)).toHaveLength(2)
+    expect(fx.store.reviewTask({ taskId: fx.task.id, decision: 'approve', actor: 'user' }).status).toBe('done')
+    expect(taskQualityAcceptanceBlockers(fx.store, fx.target.id, undefined, { verifyFiles: true })).toEqual([])
+    expect(fx.store.reviewTask({ taskId: fx.target.id, decision: 'approve', actor: 'user', candidateArtifactId: fx.candidate.id }).status).toBe('done')
+    if (qa) writeFileSync(join(qa, 'acceptance-summary.json'), JSON.stringify({
+      browserExecution: receipt.executionMode,
+      candidateType: 'synthetic business example served as actual frozen HTML artifact',
+      browserGrantTransport: 'test seam (not Electron Main RPC)',
+      reviewTask: fx.store.getTask(fx.task.id)?.status,
+      targetTask: fx.store.getTask(fx.target.id)?.status,
+      listenerClosed: true, duplicateReviewRejected: true,
+      originalTaskSystem: 'D5 review/report/approval'
+    }, null, 2))
+  }, 30_000)
+
+  it.skipIf(!trustedChromiumExecutable())('static Kit: real Chromium fails assertion and cannot sign off', async () => {
+    const origin = await unusedOrigin()
+    const fx = await ordinaryReviewFixture(origin, undefined, staticHtml.replace('Candidate build','Wrong candidate'))
+    fx.store.savePlanConfirmation('static-fail-plan', fx.project.id, [fx.task.id])
+    const result = await fx.execute()
+    expect(result.task.status).toBe('review')
+    const report = registerDeliveredTaskReviewReport(fx.store, fx.task.id)!
+    expect(report.verdict).toBe('changes_required')
+    expect(taskQualityAcceptanceBlockers(fx.store, fx.target.id, undefined, { verifyFiles: true }).length).toBeGreaterThan(0)
+    await expect(fetch(origin)).rejects.toThrow()
+  }, 30_000)
+
+  it.skipIf(!trustedChromiumExecutable())('static Kit final gate rejects a real screenshot emptied after registration', async () => {
+    const origin = await unusedOrigin()
+    const fx = await ordinaryReviewFixture(origin, undefined, staticHtml)
+    fx.store.savePlanConfirmation('static-empty-proof', fx.project.id, [fx.task.id])
+    await fx.execute()
+    const instance = registerDeliveredTaskReviewReport(fx.store, fx.task.id)!
+    expect(instance.verdict).toBe('pass')
+    const evidence = fx.store.getAsset(instance.evidence![0]!.artifactId)!
+    const manifest = JSON.parse(readFileSync(evidence.filePath, 'utf8'))
+    const shot = manifest.artifacts.find((a: { kind: string }) => a.kind === 'screenshot')
+    writeFileSync(resolve(evidence.filePath, '..', shot.relativePath), Buffer.alloc(0))
+    expect(() => fx.store.reviewTask({ taskId: fx.task.id, decision: 'approve', actor: 'user' })).toThrow(/证据|EVIDENCE/)
+    expect(taskQualityAcceptanceBlockers(fx.store, fx.target.id, undefined, { verifyFiles: true }).length).toBeGreaterThan(0)
+    expect(fx.store.getTask(fx.target.id)?.status).not.toBe('done')
+    await expect(fetch(origin)).rejects.toThrow()
+  }, 30_000)
+
+  it.each(['script', 'external resource', 'tampered bytes', 'no approval'])('static Kit rejects %s before grant and does not bind a listener', async scenario => {
+    const origin=await unusedOrigin()
+    const html = scenario === 'script' ? '<html><body>Candidate build<script>alert(1)</script></body></html>'
+      : scenario === 'external resource' ? '<html><body>Candidate build<img src="http://192.168.1.1/a.png"></body></html>' : staticHtml
+    const fx=await ordinaryReviewFixture(origin,undefined,html)
+    if(scenario !== 'no approval') fx.store.savePlanConfirmation('static-negative',fx.project.id,[fx.task.id])
+    if(scenario === 'tampered bytes') writeFileSync(fx.candidatePath,'changed')
+    await expect(fx.execute()).rejects.toThrow(/PROVISIONING_REQUIRED|REVIEW_TARGET_STALE|AUTH_REQUIRED/)
+    expect(fx.transport).not.toHaveBeenCalled()
+    expect(fx.store.listTaskArtifacts(fx.task.id)).toEqual([])
+    await expect(fetch(origin)).rejects.toThrow()
+  })
+
+  it('static Kit refuses an occupied port rather than verifying an unrelated app', async () => {
+    const other = createServer((_req,res)=>res.end('Unrelated server'))
+    await new Promise<void>(r=>other.listen(0,'127.0.0.1',r))
+    const origin=`http://127.0.0.1:${(other.address() as AddressInfo).port}`
+    try {
+      const fx=await ordinaryReviewFixture(origin,undefined,staticHtml)
+      fx.store.savePlanConfirmation('static-occupied',fx.project.id,[fx.task.id])
+      await expect(fx.execute()).rejects.toThrow(/PROVISIONING_REQUIRED/)
+      expect(fx.transport).not.toHaveBeenCalled()
+      expect(await (await fetch(origin)).text()).toBe('Unrelated server')
+      expect(fx.store.listTaskArtifacts(fx.task.id)).toEqual([])
+    } finally { await new Promise<void>(r=>other.close(()=>r())) }
+  })
+
+  it.each(['cancelled','artifact changed'])('static Kit closes listener and rejects stale %s before browser', async scenario => {
+    const origin=await unusedOrigin()
+    const fx=await ordinaryReviewFixture(origin,undefined,staticHtml)
+    fx.store.savePlanConfirmation('static-stale',fx.project.id,[fx.task.id])
+    const original=fx.transport.getMockImplementation()!
+    fx.transport.mockImplementation(async (method,params) => {
+      const result=await original(method,params)
+      if(method===BROWSER_MAIN_RPC_METHODS.CREATE_GRANT){
+        if(scenario==='cancelled')fx.controller.abort()
+        else writeFileSync(fx.candidatePath,'changed during grant')
+      }
+      return result
+    })
+    await expect(fx.execute()).rejects.toThrow(/cancelled|PROVISIONING_REQUIRED|REVIEW_TARGET_STALE/)
+    expect(fx.store.listTaskArtifacts(fx.task.id)).toEqual([])
+    await expect(fetch(origin)).rejects.toThrow()
+  })
+
+  it('required empty screenshot cannot produce a PASS', async () => {
+    const site=await startSyntheticVerificationSite()
+    try {
+      const map=loadProjectFeatureMapsFromDir(resolve('docs/examples')).maps.find(x=>x.mapId==='orders-loopback-smoke')!
+      const {launcher}=createLoopbackSyntheticBrowserLauncher({emptyScreenshot:true})
+      const result=await runPlaywrightFeatureVerification({featureMap:map,baseUrl:site.baseUrl,outputDir:makeTempDir(),browserLauncher:launcher})
+      expect(result.verdict).not.toBe('pass')
+      expect(result.manifest.artifacts.some(a=>a.kind==='screenshot')).toBe(false)
+    } finally {await site.close()}
+  })
 
   it('runs an ordinary D5 review with an attested artifact and the exact live grant, then keeps canonical signoff', async () => {
     let candidatePath: string
