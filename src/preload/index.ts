@@ -55,6 +55,7 @@ import type {
 import type {
   WorkOrderCloseRequest,
   WorkOrderConfirmRequest,
+  WorkOrderLinkTaskRequest,
   WorkOrderResolveBlockerRequest,
   WorkOrderTransitionRequest
 } from '@shared/work-order-action-contracts'
@@ -380,6 +381,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_TRANSITION, input),
     resolveBlocker: (input: WorkOrderResolveBlockerRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER, input),
+    linkTask: (input: WorkOrderLinkTaskRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_LINK_TASK, input),
     inbox: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_INBOX, { projectId }),
     markInboxRead: (input: CeoInboxMarkReadRequest) =>

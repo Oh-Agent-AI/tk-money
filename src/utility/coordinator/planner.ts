@@ -36,6 +36,7 @@ import {
   workflowInputDependencyKeys
 } from '../../shared/dependency-keys'
 import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
+import { linkTask } from '../db/work-orders'
 import { workflowTaskPlanBindings } from '../../shared/artifact-bindings'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { currentTurnAudience } from '../bot/turn-audience'
@@ -2184,6 +2185,25 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanHostOptions): Con
 
       createdByKey.set(row.item.key, created)
       createdTasks.push(created)
+    }
+    for (const row of prepared.values()) {
+      const woLink = row.item.workOrderLink
+      if (!woLink) continue
+      const created = createdByKey.get(row.item.key)
+      if (!created) continue
+      const supports = woLink.supportsKeys?.map((ref: string) => createdByKey.get(ref)?.id ?? ref)
+      linkTask(store, {
+        taskId: created.id,
+        orderId: woLink.orderId,
+        purpose: woLink.purpose,
+        ...(woLink.criterionIds !== undefined ? { criterionIds: woLink.criterionIds } : {}),
+        ...(supports !== undefined ? { supports } : {}),
+        ...(woLink.purposeNote !== undefined ? { purposeNote: woLink.purposeNote } : {}),
+        question: woLink.question ?? null,
+        stopCondition: woLink.stopCondition ?? null,
+        reviewAt: woLink.reviewAt ?? null,
+        resourceLimit: woLink.resourceLimit ?? null
+      })
     }
     for (const createdTask of createdTasks) ensureArtifactBindingShares(store, createdTask.id)
 

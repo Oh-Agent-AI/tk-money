@@ -64,6 +64,7 @@ import { confirmPlan } from '../coordinator/planner'
 import type { ConfirmPlanResult } from '../../shared/contracts'
 import { planConfirmIssuesFromError, recordFailedConfirmAttempt } from './actions'
 import { proposeWorkOrder, recordMetrics } from './operating-tools'
+import { linkWorkOrderTaskAction } from '../db/work-order-actions'
 import { qualityReworkLimitReason } from '../db/task-quality'
 import { computePreFlightIssues } from './preflight'
 import { managerTaskStateVersion } from './manager-versions'
@@ -158,6 +159,7 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'team_member_invite',
   'team_member_deactivate',
   'propose_work_order',
+  'link_work_order_task',
   'record_metrics',
   'assign_member_work',
   'delegate_member_work',
@@ -188,6 +190,8 @@ export interface ManagerActionToolOptions {
   authorizationRevision?: number
   /** 本回合的 CEO 消息（propose_plan 的 prompt 元数据） */
   text?: string
+  /** 宿主数据目录（用于在任务完成后补建工单关联时回填 WorkerScope 工作区路径） */
+  dataDir?: string
   /** 已加载的技能目录；提供后计划提案与补丁会按统一规则校验技能范围 */
   skills?: readonly SkillMeta[]
   /** 本回合 ID：已生效的动作记进幂等账本时带上它，回合中断后重试可据此只继续未完成的部分（INT-15） */
@@ -209,7 +213,7 @@ export interface ManagerActionToolOptions {
 
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
   const action = envelope.action
-  if (action.kind === 'dispatch_task' || action.kind === 'review_delivery' || action.kind === 'resolve_blocker') {
+  if (action.kind === 'dispatch_task' || action.kind === 'review_delivery' || action.kind === 'resolve_blocker' || action.kind === 'link_work_order_task') {
     return action.payload.taskId
   }
   if (action.kind === 'reassign_task' || action.kind === 'cancel_task') {
@@ -515,7 +519,8 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
       switch (action.kind) {
         case 'dispatch_task':
         case 'review_delivery':
-        case 'resolve_blocker': {
+        case 'resolve_blocker':
+        case 'link_work_order_task': {
           if (targetRef !== action.payload.taskId) return null
           return resolveTask(action.payload.taskId)?.projectId ?? null
         }
@@ -569,7 +574,8 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
       switch (action.kind) {
         case 'dispatch_task':
         case 'review_delivery':
-        case 'resolve_blocker': {
+        case 'resolve_blocker':
+        case 'link_work_order_task': {
           const task = resolveTask(action.payload.taskId)
           return task ? managerTaskStateVersion(task) : null
         }
@@ -2807,6 +2813,42 @@ function performManagerAction(
           data: created
         },
         wakeWorkflow: false
+      }
+    }
+
+    case 'link_work_order_task': {
+      const task = taskForAction(store, projectId, envelope)
+      assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+      const linked = linkWorkOrderTaskAction(
+        store,
+        {
+          projectId,
+          ...action.payload,
+          actor: 'manager'
+        },
+        { ...(options.dataDir ? { dataDir: options.dataDir } : {}) }
+      )
+      const shareSuffix = linked.sharedIds.length > 0 ? `，已补建 ${linked.sharedIds.length} 条产物共享授权` : ''
+      const scopeSuffix = linked.backfilledScopeId ? `，已为已完成任务回填 WorkerScope(${linked.backfilledScopeId})` : ''
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: linked.created
+            ? `已将任务「${task.title}」关联到工单 ${linked.link.orderId} 基线 v${linked.link.baselineVersion}（purpose=${linked.link.purpose}）${scopeSuffix}${shareSuffix}`
+            : `任务「${task.title}」已关联到工单 ${linked.link.orderId} 基线 v${linked.link.baselineVersion}${scopeSuffix}${shareSuffix}`,
+          data: {
+            linkId: linked.link.id,
+            orderId: linked.link.orderId,
+            baselineVersion: linked.link.baselineVersion,
+            taskId: linked.link.taskId,
+            purpose: linked.link.purpose,
+            created: linked.created,
+            backfilledScopeId: linked.backfilledScopeId,
+            sharedIds: linked.sharedIds
+          }
+        },
+        wakeWorkflow: true
       }
     }
 

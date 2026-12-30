@@ -55,6 +55,13 @@ import type { TeamMemberSummary } from '../../shared/manager-contracts'
 import { listTeamMembersReadOnly } from '../db/team-collaboration'
 import { listTeamMemberDirectoryReadOnly } from '../db/team-member-lifecycle'
 import {
+  getWorkOrderBaseline,
+  getWorkOrderTaskLink,
+  listWorkOrderCriteria,
+  listWorkOrderTaskLinks,
+  listWorkOrders
+} from '../db/work-orders'
+import {
   acceptedArtifactRejectionReason,
   isAcceptedArtifact,
   isImportedArtifact
@@ -238,6 +245,17 @@ export interface ManagementKeyResultSummary {
   latestEvaluation: Pick<KrEvaluation, 'actual' | 'score' | 'evaluatedAt' | 'kind'> | null
 }
 
+export interface ManagementWorkOrderSummary {
+  id: string
+  title: string
+  state: string
+  baselineVersion: number
+  revision: number
+  confirmedAt: string | null
+  criteria: Array<{ id: string; statement: string; required: boolean }>
+  linkedTaskIds: string[]
+}
+
 export interface ObjectiveLayer extends ManagementLayerBase {
   objective: Pick<
     Objective,
@@ -245,6 +263,7 @@ export interface ObjectiveLayer extends ManagementLayerBase {
   > | null
   keyResults: ManagementKeyResultSummary[]
   score: ObjectiveScore | null
+  workOrders?: ManagementWorkOrderSummary[]
 }
 
 export interface ManagementTaskSummary {
@@ -276,6 +295,8 @@ export interface ManagementTaskSummary {
   commentCount: number
   /** seq 最大的一条评论摘录；没有评论为 null。text 截到 120 字 */
   latestComment: { text: string; createdAt: string; synced: boolean } | null
+  /** 任务当前关联的工单 ID（未关联时为 null）。 */
+  workOrderId?: string | null
   createdAt: string
   updatedAt: string
   completedAt: string | null
@@ -335,6 +356,8 @@ export interface ManagementPlanSummary {
   planId: string
   version: number
   taskCount: number
+  /** 任务当前关联的工单 ID（未关联时为 null）。 */
+  workOrderId?: string | null
   createdAt: string
 }
 
@@ -349,6 +372,8 @@ export interface ManagementArtifactSummary {
   skuId: string | null
   sha256: string
   durationMs: number | null
+  /** 任务当前关联的工单 ID（未关联时为 null）。 */
+  workOrderId?: string | null
   createdAt: string
   /** 是否为已验收产物（复用 acceptance/accepted-artifact.ts 的单一判定） */
   isAccepted: boolean
@@ -468,6 +493,8 @@ export interface ManagementReservationSummary {
   expiresAt: string
   resolvedAt: string | null
   releaseReason: string | null
+  /** 任务当前关联的工单 ID（未关联时为 null）。 */
+  workOrderId?: string | null
   createdAt: string
   receiptAmountUsd: number | null
 }
@@ -512,6 +539,8 @@ export interface ManagementMemorySummary {
   kind: 'ceo_instruction' | 'approved_retro'
   source: 'ceo' | 'retro'
   content: string
+  /** 任务当前关联的工单 ID（未关联时为 null）。 */
+  workOrderId?: string | null
   createdAt: string
   sourceRetrospectiveId: string | null
   approvedContentHash: string | null
@@ -553,6 +582,8 @@ export interface ConstraintApprovalSummary {
   taskId: string | null
   accountTrackId: string | null
   artifactId: string | null
+  /** 任务当前关联的工单 ID（未关联时为 null）。 */
+  workOrderId?: string | null
   createdAt: string
 }
 
@@ -758,7 +789,8 @@ function summarizeTask(
   task: Task,
   latestBrief: WorkBriefSummary | null = null,
   assigneeName: string | null = null,
-  comments: TaskCommentSummary = NO_TASK_COMMENTS
+  comments: TaskCommentSummary = NO_TASK_COMMENTS,
+  workOrderId: string | null = null
 ): ManagementTaskSummary {
   return {
     id: task.id,
@@ -783,6 +815,7 @@ function summarizeTask(
     latestBrief,
     commentCount: comments.commentCount,
     latestComment: comments.latestComment,
+    ...(workOrderId ? { workOrderId } : {}),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     completedAt: task.completedAt
@@ -1052,6 +1085,29 @@ export function buildManagementContext(
           new Map(latestEvaluations.map((evaluation) => [evaluation.keyResultId, evaluation.score]))
         )
       : null
+  const projectWorkOrders: ManagementWorkOrderSummary[] = listWorkOrders(store, projectId).map((order) => {
+    const baseline = order.baselineVersion >= 1 ? getWorkOrderBaseline(store, order.id, order.baselineVersion) : null
+    const criteria = order.baselineVersion >= 1
+      ? listWorkOrderCriteria(store, order.id, order.baselineVersion)
+      : []
+    const links = order.baselineVersion >= 1
+      ? listWorkOrderTaskLinks(store, order.id, order.baselineVersion)
+      : []
+    return {
+      id: order.id,
+      title: order.title,
+      state: order.state,
+      baselineVersion: order.baselineVersion,
+      revision: order.revision,
+      confirmedAt: baseline?.approvedAt ?? null,
+      criteria: criteria.map((criterion) => ({
+        id: criterion.id,
+        statement: criterion.statement,
+        required: criterion.required
+      })),
+      linkedTaskIds: links.map((link) => link.taskId)
+    }
+  })
   const objectiveLayer: ObjectiveLayer = {
     truncated: false,
     truncationNote: null,
@@ -1087,7 +1143,8 @@ export function buildManagementContext(
           : null
       }
     }),
-    score
+    score,
+    ...(projectWorkOrders.length > 0 ? { workOrders: projectWorkOrders } : {})
   }
 
   // ---------- delivery ----------
@@ -1110,7 +1167,8 @@ export function buildManagementContext(
         task,
         briefSummaries.get(task.id) ?? null,
         task.assigneeMemberId ? teamRoster.nameById.get(task.assigneeMemberId) ?? null : null,
-        commentSummaries.get(task.id) ?? NO_TASK_COMMENTS
+        commentSummaries.get(task.id) ?? NO_TASK_COMMENTS,
+        getWorkOrderTaskLink(store, task.id)?.orderId ?? null
       )
     ),
     limits.tasks
@@ -1516,6 +1574,18 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
     }
   } else {
     lines.push('当前没有进行中的周期目标。')
+  }
+  if (ctx.objective.workOrders && ctx.objective.workOrders.length > 0) {
+    lines.push(`经营工单（共 ${ctx.objective.workOrders.length} 条）：`)
+    for (const wo of ctx.objective.workOrders) {
+      const criteriaText = wo.criteria.length > 0
+        ? wo.criteria.map((c) => `${c.id}${c.required ? '(必需)' : '(可选)'}`).join('、')
+        : '无已确认条件'
+      const confirmedText = wo.confirmedAt ? `，确认于 ${wo.confirmedAt}` : ''
+      lines.push(
+        `- ${wo.id}「${wo.title}」状态=${wo.state}，基线=v${wo.baselineVersion}（r${wo.revision}${confirmedText}），条件=[${criteriaText}]，已关联任务=${wo.linkedTaskIds.length}项`
+      )
+    }
   }
 
   // 3. delivery

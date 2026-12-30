@@ -178,6 +178,7 @@ import {
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
+  linkWorkOrderTaskAction,
   resolveWorkOrderBlockerAction,
   transitionWorkOrderAction
 } from './db/work-order-actions'
@@ -2041,6 +2042,12 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER:
         return resolveWorkOrderBlockerAction(store, params)
+
+      case IPC_CHANNELS.WORK_ORDERS_LINK_TASK: {
+        const result = linkWorkOrderTaskAction(store, params, { dataDir })
+        bot.requestWorkflowScheduling(result.detail.summary.order.projectId)
+        return result
+      }
 
       case IPC_CHANNELS.WORK_ORDERS_INBOX: {
         const rec = asRecord(params)

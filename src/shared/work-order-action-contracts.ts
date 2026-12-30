@@ -11,7 +11,9 @@ import type {
   WorkOrderAcceptanceReceipt,
   WorkOrderAcceptanceVerdict,
   WorkOrderConfirmationReceipt,
-  WorkOrderProposalContent
+  WorkOrderProposalContent,
+  WorkOrderTaskLink,
+  WorkOrderLinkPurpose
 } from './work-order-contracts'
 import type { WorkOrderDetailView } from './work-order-view-contracts'
 import type {
@@ -115,5 +117,29 @@ export interface WorkOrderResolveBlockerRequest {
 
 export interface WorkOrderResolveBlockerResult {
   blocker: WorkOrderBlocker
+  detail: WorkOrderDetailView
+}
+
+/** 将项目任务显式关联到已确认工单的当前基线（用于正式产物共享与覆盖追踪）。 */
+export interface WorkOrderLinkTaskRequest {
+  projectId: string
+  orderId: string
+  taskId: string
+  purpose: WorkOrderLinkPurpose
+  criterionIds?: string[]
+  supports?: string[]
+  purposeNote?: string
+  question?: string | null
+  stopCondition?: string | null
+  reviewAt?: string | null
+  resourceLimit?: string | null
+  actor?: string
+}
+
+export interface WorkOrderLinkTaskResult {
+  link: WorkOrderTaskLink
+  created: boolean
+  backfilledScopeId: string | null
+  sharedIds: string[]
   detail: WorkOrderDetailView
 }
