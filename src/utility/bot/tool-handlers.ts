@@ -1,3 +1,5 @@
+import { workflowCapacity } from '../executor/workflow-capacity'
+import { workflowRunBatchStatus, workflowBatchTerminal } from '../db/workflow-runs'
 import type { BotMessage, RuntimeBinding } from '../../shared/contracts'
 import type { WorkflowRunRow } from '../db/workflow-runs'
 import type { AdeStore } from '../db/store'
@@ -710,6 +712,14 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
             itemId: args.itemId
           })
           return { status: 'error', reason: upstream }
+        }
+        // Retry of a terminal batch would consume a new slot. Paused/nonterminal batches already hold one.
+        if (workflowBatchTerminal(workflowRunBatchStatus(store,row.id))) {
+          const capacity=workflowCapacity(store,projectId)
+          if(capacity.occupants.some(o=>o.taskId===row.taskId&&o.reason==='unsettled execution/stop')) {
+            return {status:'error',reason:'WORKFLOW_RECONCILIATION_REQUIRED：等待停止与在途调用结算确认'}
+          }
+          if(!capacity.available) return {status:'error',reason:'WORKFLOW_CAPACITY_FULL：等待当前工作流结算后再重试'}
         }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         // 05D D2：运行重新推进之前把它归属的任务放回进行中（端口只给 todo/running 的任务派发）；重试没被接受就停回原状
