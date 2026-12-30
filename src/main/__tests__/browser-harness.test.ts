@@ -89,6 +89,7 @@ const mockState = vi.hoisted(() => {
     headings: [{ level: 1, text: 'Example' }]
   }
 
+  let capturePayload: { png: Buffer; width: number; height: number } = { png: Buffer.from('fake-png-bytes'), width: 640, height: 480 }
   class MockWC extends Emitter {
     readonly session: MockSession
     url = ''
@@ -96,8 +97,8 @@ const mockState = vi.hoisted(() => {
     destroyed = false
     executeJavaScript = vi.fn(async () => snapshotPayload)
     capturePage = vi.fn(async () => ({
-      toPNG: () => Buffer.from('fake-png-bytes'),
-      getSize: () => ({ width: 640, height: 480 })
+      toPNG: () => capturePayload.png,
+      getSize: () => ({ width: capturePayload.width, height: capturePayload.height })
     }))
     stop = vi.fn()
     close = vi.fn(() => {
@@ -148,7 +149,11 @@ const mockState = vi.hoisted(() => {
     setSnapshotPayload(payload: unknown) {
       snapshotPayload = payload
     },
+    setCapturePayload(png: Buffer, width: number, height: number) {
+      capturePayload = { png, width, height }
+    },
     reset() {
+      capturePayload = { png: Buffer.from('fake-png-bytes'), width: 640, height: 480 }
       sessions.clear()
       loadImpl = null
       snapshotPayload = {
@@ -296,6 +301,26 @@ describe('BrowserHarness grants', () => {
 })
 
 describe('BrowserHarness navigation receipts and observation', () => {
+  it.each([
+    { png: Buffer.alloc(0), width: 640, height: 480 },
+    { png: Buffer.from('nonempty'), width: 0, height: 480 },
+    { png: Buffer.from('nonempty'), width: 640, height: 0 },
+    { png: Buffer.from('nonempty'), width: NaN, height: 480 }
+  ])('rejects an empty or invalid screenshot without writing a receipt file (%j)', async ({ png, width, height }) => {
+    const harness = makeHarness()
+    try {
+      const grant = makeGrant(harness)
+      const lease = await harness.open(grant.id)
+      const nav = await harness.navigate(lease.leaseId, 'https://example.com/page')
+      expect(nav.status).toBe('loaded')
+      mockState.setCapturePayload(png, width, height)
+      await expect(harness.screenshot(lease.leaseId, nav.pageRevision)).rejects.toMatchObject({
+        code: 'BROWSER_SCREENSHOT_EMPTY'
+      })
+      expect(existsSync(join(dataDir, 'browser-evidence'))).toBe(false)
+    } finally { harness.dispose() }
+  })
+
   it('returns loaded only after loadURL resolves and binds snapshots/screenshots to a page revision', async () => {
     const harness = makeHarness()
     try {
