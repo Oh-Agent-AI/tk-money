@@ -276,6 +276,13 @@ describe('AgentInteractionClient', () => {
     expect(sessionOpenResultSchema.safeParse({ ...baseOpen, modelUsed: null }).success).toBe(true)
     expect(sessionOpenResultSchema.safeParse({ ...baseOpen, modelUsed: 'gpt-x' }).success).toBe(true)
     expect(sessionOpenResultSchema.safeParse({ ...baseOpen, modelUsed: 123 }).success).toBe(false)
+    expect(sessionOpenResultSchema.safeParse({
+      ...baseOpen,
+      launch: {
+        requested: { model: 'gpt-x', effort: 'high', argNames: ['app-server'] },
+        effective: { model: 'gpt-x', effort: null, argNames: ['app-server'] }
+      }
+    }).success).toBe(true)
 
     const h = harness()
     const openP = h.client.openSession({ sessionId: 's1', runtimeId: 'cli_dsh', generation: 'g1', cwd: '/tmp', effort: 'high' })

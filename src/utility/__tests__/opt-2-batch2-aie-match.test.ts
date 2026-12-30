@@ -174,8 +174,8 @@ describe('OPT-2 Batch 2 与 AIE 宿主匹配', () => {
     expect(listPendingManagerEvents(store, projectId).some((event) => event.type === 'waiting_external_due')).toBe(false)
   })
 
-  it('钉住的 AIE 0.7.7 缺少新字段时保持 unknown / unsupported，不编造配额或启动回执', () => {
-    expect(lock.version).toBe('0.7.7')
+  it('钉住的 AIE 0.7.8 在缺少观测字段时保持 unknown / unsupported，不编造配额或启动回执', () => {
+    expect(lock.version).toBe('0.7.8')
     expect(parseRateLimitObservation(undefined)).toBeNull()
     expect(parseLaunchReceipt(undefined)).toBeNull()
     expect(runtimeSteerSupported({})).toBe(false)
