@@ -104,26 +104,24 @@ function ProgressIcon({ tone }: { tone: ProgressTone }) {
 }
 
 export function TaskDetailDrawer() {
-  const {
-    selectedProjectId,
-    selectedTaskId,
-    selectTask,
-    tasks,
-    accounts,
-    skus,
-    assets,
-    approvals,
-    publishRecords,
-    executorCapabilities,
-    taskRunsByTaskId,
-    runningTaskIds,
-    settingsOpen,
-    setPrimaryView,
-    selectBenchmark,
-    loadTaskRuns,
-    loadProjectData,
-    refreshProjectOperationalData
-  } = useAdeStore()
+  const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const selectedTaskId = useAdeStore((s) => s.selectedTaskId)
+  const selectTask = useAdeStore((s) => s.selectTask)
+  const tasks = useAdeStore((s) => s.tasks)
+  const accounts = useAdeStore((s) => s.accounts)
+  const skus = useAdeStore((s) => s.skus)
+  const assets = useAdeStore((s) => s.assets)
+  const approvals = useAdeStore((s) => s.approvals)
+  const publishRecords = useAdeStore((s) => s.publishRecords)
+  const executorCapabilities = useAdeStore((s) => s.executorCapabilities)
+  const taskRunsByTaskId = useAdeStore((s) => s.taskRunsByTaskId)
+  const runningTaskIds = useAdeStore((s) => s.runningTaskIds)
+  const settingsOpen = useAdeStore((s) => s.settingsOpen)
+  const setPrimaryView = useAdeStore((s) => s.setPrimaryView)
+  const selectBenchmark = useAdeStore((s) => s.selectBenchmark)
+  const loadTaskRuns = useAdeStore((s) => s.loadTaskRuns)
+  const loadProjectData = useAdeStore((s) => s.loadProjectData)
+  const refreshProjectOperationalData = useAdeStore((s) => s.refreshProjectOperationalData)
 
   // V1.5-02：扩展卡片协作详情，与看板卡片共用同一个独立开关（默认关闭）
   const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)

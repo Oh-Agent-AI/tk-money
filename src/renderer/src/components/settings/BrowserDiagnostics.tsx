@@ -21,7 +21,9 @@ function proxyStatusText(status: BrowserProxyStatus | null | undefined, hasConfi
 }
 
 export function BrowserDiagnostics() {
-  const { accounts, selectedAccountId, browserState } = useAdeStore()
+  const accounts = useAdeStore((s) => s.accounts)
+  const selectedAccountId = useAdeStore((s) => s.selectedAccountId)
+  const browserState = useAdeStore((s) => s.browserState)
   const [verifying, setVerifying] = useState(false)
   const [verifyError, setVerifyError] = useState<string | null>(null)
 

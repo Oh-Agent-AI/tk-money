@@ -30,7 +30,8 @@ export function SettingsModal({
   onOpenChange,
   onTabChange
 }: SettingsModalProps) {
-  const { auditLogs, runtimes } = useAdeStore()
+  const auditLogs = useAdeStore((s) => s.auditLogs)
+  const runtimes = useAdeStore((s) => s.runtimes)
   const { locale, setLocale, t } = useI18n()
 
   const availableExternalCliCount = runtimes.filter(

@@ -34,6 +34,10 @@ const preLegacy = runNode([path.join(SCRIPT_DIR, 'check-legacy-boundary.mjs')])
 if (preLegacy !== 0) process.exit(preLegacy)
 const preSplit = runNode([path.join(SCRIPT_DIR, 'check-parallel-test-split.mjs')])
 if (preSplit !== 0) process.exit(preSplit)
+const preStore = runNode([path.join(SCRIPT_DIR, 'check-ade-store-subscriptions.mjs')])
+if (preStore !== 0) process.exit(preStore)
+const preTimeouts = runNode([path.join(SCRIPT_DIR, 'check-test-timeouts.mjs')])
+if (preTimeouts !== 0) process.exit(preTimeouts)
 
 const userArgs = process.argv.slice(2)
 if (userArgs.length > 0) {

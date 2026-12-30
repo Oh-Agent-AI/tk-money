@@ -128,14 +128,12 @@ function formatCompactJson(raw: string | null | undefined): string {
 }
 
 export function EngineSettingsContent() {
-  const {
-    runtimes,
-    globalRuntimeBindings,
-    detectingRuntimes,
-    detectRuntimes,
-    loadGlobalRuntimeBindings,
-    setRuntimeBinding
-  } = useAdeStore()
+  const runtimes = useAdeStore((s) => s.runtimes)
+  const globalRuntimeBindings = useAdeStore((s) => s.globalRuntimeBindings)
+  const detectingRuntimes = useAdeStore((s) => s.detectingRuntimes)
+  const detectRuntimes = useAdeStore((s) => s.detectRuntimes)
+  const loadGlobalRuntimeBindings = useAdeStore((s) => s.loadGlobalRuntimeBindings)
+  const setRuntimeBinding = useAdeStore((s) => s.setRuntimeBinding)
 
   const [bindingDrafts, setBindingDrafts] = useState<Record<string, RoleBindingDraft>>({})
   const [savingRole, setSavingRole] = useState<AgentRole | null>(null)
@@ -437,7 +435,8 @@ export function EngineSettingsContent() {
 }
 
 function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
-  const { auditLogs, refreshAudit } = useAdeStore()
+  const auditLogs = useAdeStore((s) => s.auditLogs)
+  const refreshAudit = useAdeStore((s) => s.refreshAudit)
   const [decisionFilter, setDecisionFilter] = useState<'all' | AuditLog['decision']>('all')
   const [refreshing, setRefreshing] = useState(false)
 
@@ -572,7 +571,9 @@ function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
 }
 
 function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
-  const { skills, tools, executorCapabilities } = useAdeStore()
+  const skills = useAdeStore((s) => s.skills)
+  const tools = useAdeStore((s) => s.tools)
+  const executorCapabilities = useAdeStore((s) => s.executorCapabilities)
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null)
 
   // 已实现工具排前，未实现（仅规划）排后；组内保持登记顺序

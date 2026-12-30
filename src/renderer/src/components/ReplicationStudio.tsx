@@ -115,24 +115,22 @@ function getOutputLabelBadgeClass(label: string): string {
 }
 
 export function ReplicationStudio() {
-  const {
-    selectedProjectId,
-    selectedAccountId,
-    skus,
-    tasks,
-    assets,
-    benchmarks,
-    selectedBenchmarkId,
-    runtimes,
-    lastCloneResult,
-    replicationBusy,
-    analyzingBusy,
-    importAsset,
-    analyzeBenchmark,
-    selectBenchmark,
-    updateBlueprint,
-    runReplication
-  } = useAdeStore()
+  const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const selectedAccountId = useAdeStore((s) => s.selectedAccountId)
+  const skus = useAdeStore((s) => s.skus)
+  const tasks = useAdeStore((s) => s.tasks)
+  const assets = useAdeStore((s) => s.assets)
+  const benchmarks = useAdeStore((s) => s.benchmarks)
+  const selectedBenchmarkId = useAdeStore((s) => s.selectedBenchmarkId)
+  const runtimes = useAdeStore((s) => s.runtimes)
+  const lastCloneResult = useAdeStore((s) => s.lastCloneResult)
+  const replicationBusy = useAdeStore((s) => s.replicationBusy)
+  const analyzingBusy = useAdeStore((s) => s.analyzingBusy)
+  const importAsset = useAdeStore((s) => s.importAsset)
+  const analyzeBenchmark = useAdeStore((s) => s.analyzeBenchmark)
+  const selectBenchmark = useAdeStore((s) => s.selectBenchmark)
+  const updateBlueprint = useAdeStore((s) => s.updateBlueprint)
+  const runReplication = useAdeStore((s) => s.runReplication)
 
   const [platform, setPlatform] = useState<Platform>('tiktok')
   const [cloneMode, setCloneMode] = useState<CloneMode>('fast')

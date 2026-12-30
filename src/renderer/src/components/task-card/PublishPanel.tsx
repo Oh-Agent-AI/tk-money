@@ -26,8 +26,14 @@ export function PublishPanel({
   onFeedback: (feedback: InlineFeedback) => void
   onChanged: () => void
 }) {
-  const { accounts, assets, approvals, publishRecords, updateTask, requestPublishApproval, resolveApproval, registerPublish } =
-    useAdeStore()
+  const accounts = useAdeStore((s) => s.accounts)
+  const assets = useAdeStore((s) => s.assets)
+  const approvals = useAdeStore((s) => s.approvals)
+  const publishRecords = useAdeStore((s) => s.publishRecords)
+  const updateTask = useAdeStore((s) => s.updateTask)
+  const requestPublishApproval = useAdeStore((s) => s.requestPublishApproval)
+  const resolveApproval = useAdeStore((s) => s.resolveApproval)
+  const registerPublish = useAdeStore((s) => s.registerPublish)
 
   // Linked artifacts: taskId matches OR targetArtifactId matches, newest versionNo first
   const linkedArtifacts = assets

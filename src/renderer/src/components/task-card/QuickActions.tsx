@@ -29,15 +29,13 @@ export function QuickActions({
   onChanged: () => void
   onOpenRunHistory?: () => void
 }) {
-  const {
-    runTaskExecutor,
-    cancelTaskRun,
-    reconcileStoppedTask,
-    loadTaskRuns,
-    requestPublishApproval,
-    resolveApproval,
-    reviewTask
-  } = useAdeStore()
+  const runTaskExecutor = useAdeStore((s) => s.runTaskExecutor)
+  const cancelTaskRun = useAdeStore((s) => s.cancelTaskRun)
+  const reconcileStoppedTask = useAdeStore((s) => s.reconcileStoppedTask)
+  const loadTaskRuns = useAdeStore((s) => s.loadTaskRuns)
+  const requestPublishApproval = useAdeStore((s) => s.requestPublishApproval)
+  const resolveApproval = useAdeStore((s) => s.resolveApproval)
+  const reviewTask = useAdeStore((s) => s.reviewTask)
   const assets = useAdeStore((s) => s.assets)
 
   const loadTaskStopSummaries = useAdeStore((s) => s.loadTaskStopSummaries)

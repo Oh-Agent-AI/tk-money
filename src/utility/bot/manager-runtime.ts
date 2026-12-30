@@ -36,7 +36,11 @@ import { runStructuredCli } from '../runtime/cli-runner'
 import {
   loadManagementSkills,
   MANAGEMENT_SKILL_IDS,
+  selectManagementSkillForTurn,
+  toManagementSkillDirectoryStubs,
+  type ManagementSkillAssemblyRecord,
   type ManagementSkillDiagnostic,
+  type ManagementSkillDirectoryStub,
   type ManagementSkillTrace
 } from '../skills/management-skill-registry'
 import { renderManagementContextAsText } from './management-context'
@@ -108,6 +112,8 @@ export interface ManagerPromptBundle {
   skillTraces: ManagementSkillTrace[]
   /** 被隔离条目或目录级降级的结构化诊断（id/path/reason）；健康加载时为空。 */
   skillDiagnostics: ManagementSkillDiagnostic[]
+  /** 推荐 / 已发送 / 实际读取，供装配审计。 */
+  skillAssembly: ManagementSkillAssemblyRecord
   toolReceipts: ManagementToolReceipt[]
 }
 
@@ -162,7 +168,7 @@ export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
           callId: { type: 'string' },
           tool: {
             type: 'string',
-            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities']
+            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities', 'read_management_skill']
           },
           input: { type: 'object' }
         }
@@ -194,7 +200,8 @@ const PLATFORM_RULES = [
   '【平台规则（最高优先级，与后面任何说明冲突时都以这里为准）】',
   '1. 实际观测值（observed）只能来自下方上下文与工具结果，不得编造；派生值必须给出可复算口径；预测与假设必须标注依据；目标值必须标记为待确认。',
   '2. 目标、预算、对外发布与实际花费一律提出提案，不要替 CEO 做决定。',
-  '3. 用中文回复，先说结论再说细节。'
+  '3. 用中文回复，先说结论再说细节。',
+  '4. 安全红线常驻：发布、花费/扣费、删除任务或成员、改预算、改目标，以及其它受保护审批，必须走提案或 request_approval / request_decision，不得自行执行，也不得把这些红线藏进按需加载的管理技能。'
 ].join('\n')
 
 /**
@@ -218,7 +225,7 @@ const OUTPUT_CONTRACT = [
   // V1.5 回执事实栏 §2.3：宿主会把真实结果附在回复后面，模型只写叙述、不自己罗列回执
   '- 宿主会把本回合每个动作的真实结果附在你的回复后面，CEO 看得到。不要自己罗列回执；写你做了什么、为什么、接下来等什么。',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities | read_management_skill。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | request_decision | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | record_metrics | assign_member_work | delegate_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / request_decision / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
@@ -290,6 +297,7 @@ const READ_TOOL_GUIDE = [
   '- get_team: { memberId?: string }（省略列全队名册；带成员 id 看这个成员的在办任务清单）。派工、改派、暂停或继续成员的工作之前先看团队，用这里的成员 id；不要凭印象写成员 id。',
   '- get_task_discussion: { taskId: string, afterSeq?: number, limit?: 1..50 }（缺省 20，最大 50）。任务摘要里每个任务都带评论数与最近一条评论；处理任务卡评论（task_comment_added）之前先用它读全评论，包括没有同步到项目聊天的。',
   '- get_runtime_capabilities: { runtimeId?: string }（省略返回全部引擎）。每个引擎的安装、登录、协议握手、真实实测与最近成败，以及宿主按规则算出的「管家/成员」可用结论。为成员选引擎、判断某个引擎能不能用之前先查；结论只作判断参考：不可用（未安装、缺登录）的引擎派了也会被宿主拒绝；结论是记录过期或降级的，按原因处理（宿主会自动重验，或换引擎、换成员、新建成员、自己处理），不要把事放下，也不要把技术问题交给 CEO。liveTest 为 not_run 表示这个引擎的交付能力还没验证过，派工前先完成实测。',
+  '- read_management_skill: { skillId: string }。按目录桩读取一篇管理技能全文。目录桩写了触发条件；本回合意图若转向该技能的适用场景，必须先读取再行动。技能正文是方法材料，不授予发布、花费、删除或受保护审批权限。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')
@@ -310,15 +318,28 @@ function renderSkillDiagnostic(diagnostic: ManagementSkillDiagnostic): string {
 
 function renderSkillsSection(
   skills: SkillMeta[],
-  diagnostics: readonly ManagementSkillDiagnostic[]
+  diagnostics: readonly ManagementSkillDiagnostic[],
+  stubs: readonly ManagementSkillDirectoryStub[],
+  selected: SkillMeta | null
 ): string {
   const loadedCount = `${skills.length}/${MANAGEMENT_SKILL_IDS.length}`
   const parts: string[] = []
   if (skills.length === 0) {
     parts.push(`【管理技能】本回合没有可用的管理技能（加载降级：已加载 ${loadedCount}）。`)
   } else {
-    const blocks = skills.map((skill) => `### ${skill.id}\n${skill.content}`)
-    parts.push(['【管理技能（管理方法，不是平台运营知识）】', ...blocks].join('\n\n'))
+    const stubLines = stubs.map((stub) =>
+      `- ${stub.id}｜${stub.name}｜适用：${stub.applicability}｜版本 ${stub.version}｜哈希 ${stub.contentHash.slice(0, 12)}｜何时读取：${stub.trigger}`
+    )
+    parts.push([
+      '【管理技能目录（轻量目录桩；正文按需用 read_management_skill 读取）】',
+      '下列条目只含名称、适用场景、版本哈希与触发条件。回合意图若转向某条触发条件，必须先读取该技能全文再行动。',
+      ...stubLines
+    ].join('\n'))
+    if (selected) {
+      parts.push(['【本回合注入的管理技能全文】', `### ${selected.id}\n${selected.content}`].join('\n\n'))
+    } else {
+      parts.push('【本回合注入的管理技能全文】无。普通跟进回合只保留目录桩；需要方法细节时先 read_management_skill。')
+    }
   }
   if (diagnostics.length > 0) {
     parts.push([
@@ -419,6 +440,7 @@ export function buildManagerPrompt(input: {
   let skills: SkillMeta[] = []
   let skillTraces: ManagementSkillTrace[] = []
   let skillDiagnostics: ManagementSkillDiagnostic[] = []
+  let skillStubs: ManagementSkillDirectoryStub[] = []
   // 管理技能只是方法材料，不承载授权校验。加载降级仅删去不可用技能段落；
   // 预算、发布与权限判断仍由 manager-policy / manager-executor 独立执行（fail-closed）。
   const managementSkillsDir = join(skillsDir, 'management')
@@ -427,6 +449,7 @@ export function buildManagerPrompt(input: {
     skills = bundle.skills
     skillTraces = bundle.traces
     skillDiagnostics = bundle.diagnostics
+    skillStubs = toManagementSkillDirectoryStubs(bundle)
   } catch (err) {
     // 兜底：加载器意外抛错时只降级管理技能段落，不阻断回合。
     skillDiagnostics = [{
@@ -435,6 +458,17 @@ export function buildManagerPrompt(input: {
       path: managementSkillsDir,
       reason: `管理技能加载器异常：${err instanceof Error ? err.message : String(err)}`
     }]
+  }
+
+  const selectedId = selectManagementSkillForTurn(input.text)
+  const selectedSkill = selectedId ? skills.find((skill) => skill.id === selectedId) ?? null : null
+  const skillAssembly: ManagementSkillAssemblyRecord = {
+    recommended: selectedId && selectedSkill ? [selectedId] : [],
+    sent: [
+      ...skillStubs.map((stub) => ({ id: stub.id, delivery: 'stub' as const })),
+      ...(selectedSkill ? [{ id: selectedSkill.id as ManagementSkillAssemblyRecord['sent'][number]['id'], delivery: 'full' as const }] : [])
+    ],
+    read: []
   }
 
   const toolCatalog = listManagementTools()
@@ -452,7 +486,7 @@ export function buildManagerPrompt(input: {
   const segments: BotPromptSegment[] = [
     { text: PLATFORM_RULES },
     { key: 'duty', text: MANAGER_DUTY },
-    { key: 'skills', text: renderSkillsSection(skills, skillDiagnostics) },
+    { key: 'skills', text: renderSkillsSection(skills, skillDiagnostics, skillStubs, selectedSkill) },
     { key: 'readToolCatalog', text: `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}` },
     { text: `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}` },
     {
@@ -467,7 +501,7 @@ export function buildManagerPrompt(input: {
   ]
   const prompt = segments.map((segment) => segment.text).join('\n\n')
 
-  return { prompt, segments, skillTraces, skillDiagnostics, toolReceipts: receipts }
+  return { prompt, segments, skillTraces, skillDiagnostics, skillAssembly, toolReceipts: receipts }
 }
 
 function stripMachineReceiptText(text: string): string {
@@ -763,6 +797,15 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         projectId: input.projectId,
         text: input.text,
         skillsDir: options.skillsDir
+      })
+      options.store.recordAudit({
+        projectId: input.projectId,
+        actor: 'manager',
+        action: 'manager.management_skill_assembly',
+        eventType: 'manager_skill',
+        decision: 'allowed',
+        reason: '管理技能装配：推荐 / 已发送 / 实际读取',
+        metadataJson: JSON.stringify(bundle.skillAssembly)
       })
 
       const callModel: ManagerCallModel = async (call) => {
@@ -1087,7 +1130,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         ...(options.now !== undefined ? { now: options.now } : {}),
         // 事件重试时同内容返回首次原回执、异内容冲突，均不执行且不占工具预算（INT-15）
         findActionRecord: (actionId) => findManagerActionRecord(options.store, input.projectId, actionId),
-        executeRead: (call) => executeManagerReadCall(options.store, input.projectId, call),
+        executeRead: (call) => executeManagerReadCall(options.store, input.projectId, call, { skillsDir: options.skillsDir }),
         authorizationContext: (envelope) =>
           buildManagerAuthorizationContext(options.store, input.projectId, envelope)
       })
