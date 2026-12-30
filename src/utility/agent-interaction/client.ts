@@ -138,6 +138,7 @@ export interface AgentInteractionClientOptions {
 }
 
 export class AgentInteractionClient {
+  lastInitialize: AgentInteractionInitializeResult | null = null
   private readonly pending = new Map<string, PendingEntry>()
   private readonly maxFrameBytes: number
   private readonly defaultTimeoutMs: number
@@ -447,12 +448,14 @@ export class AgentInteractionClient {
     this.terminate(new AgentInteractionTransportError('CLIENT_CLOSED', 'client closed by host', false), false)
   }
 
-  initialize(clientName = 'tk-money-host', timeoutMs = 15_000): Promise<AgentInteractionInitializeResult> {
-    return this.request('initialize', {
+  async initialize(clientName = 'tk-money-host', timeoutMs = 15_000): Promise<AgentInteractionInitializeResult> {
+    const result = await this.request('initialize', {
       protocolVersion: AGENT_INTERACTION_PROTOCOL_VERSION,
       clientName,
       deadlineMs: timeoutMs
     }, { timeoutMs, schema: initializeResultSchema })
+    this.lastInitialize = result
+    return result
   }
 
   openSession(params: {
@@ -528,13 +531,24 @@ export class AgentInteractionClient {
   }
 
   readCodexAccount(cwd: string) {
+    // Protocol 0.7.8 may report quotaStatus=available plus optional timedOut/rateLimit.
+    // Setup UI still maps anything other than exhausted to unknown.
     const schema = z.object({
+      runtimeId: z.string().optional(),
       accountPresent: z.boolean().nullable(),
       authStatus: z.enum(['missing', 'unknown']),
-      quotaStatus: z.enum(['exhausted', 'unknown']),
-      checkedAt: z.string()
+      quotaStatus: z.enum(['exhausted', 'available', 'unknown']),
+      checkedAt: z.string(),
+      timedOut: z.boolean().optional(),
+      rateLimit: z.unknown().nullable().optional()
     })
     return this.request<z.infer<typeof schema>>('account/read', { runtimeId: 'cli_codex', cwd }, { timeoutMs: 20_000, schema })
+      .then((parsed) => ({
+        accountPresent: parsed.accountPresent,
+        authStatus: parsed.authStatus,
+        quotaStatus: parsed.quotaStatus === 'exhausted' ? 'exhausted' as const : 'unknown' as const,
+        checkedAt: parsed.checkedAt
+      }))
   }
 
   runtimeModels(params: {
@@ -547,6 +561,21 @@ export class AgentInteractionClient {
 
   runtimeCapabilities(runtimeId?: string): Promise<unknown> {
     return this.request('runtime/capabilities', runtimeId ? { runtimeId } : {})
+  }
+
+  steerSession(params: {
+    sessionId: string
+    generation: string
+    text: string
+    turnId?: string | null
+    attemptId?: string
+    deadlineMs?: number
+  }, timeoutMs = 15_000): Promise<unknown> {
+    return this.request('session/steer', params, { timeoutMs })
+  }
+
+  readRuntimeQuota(params: { runtimeId: string; cwd?: string }, timeoutMs = 5_000): Promise<unknown> {
+    return this.request('runtime/quota', params, { timeoutMs })
   }
 
   shutdown(timeoutMs = 5_000): Promise<{ ok: boolean }> {

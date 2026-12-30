@@ -39,6 +39,12 @@ import { getWorkOrderTaskLink } from '../db/work-orders'
 import { listRunCheckpoints } from '../db/run-checkpoints'
 import { recordExecutionAuthorizationAudit } from '../guardrails/execution-authorization-context'
 import { resolveSessionWorkerScope } from './ade-mcp-resources'
+import {
+  askMemberQuestion,
+  consumeQueuedMemberNotes,
+  reportMemberProgress,
+  waitForMemberQuestionAnswer
+} from '../db/member-collab'
 import type { AdeMcpToolDefinition } from './ade-mcp-credentials'
 import type { AdeMcpSessionRuntimeState } from './ade-mcp-authorization'
 
@@ -47,7 +53,9 @@ export const TEAM_MCP_ACTIONS = {
   readMessages: 'mcp.ade.team.messages.read',
   sendMessage: 'mcp.ade.team.message.send',
   workProgress: 'mcp.ade.work.progress.read',
-  taskDiscussion: 'mcp.ade.team.discussion.read'
+  taskDiscussion: 'mcp.ade.team.discussion.read',
+  workAsk: 'mcp.ade.work.ask',
+  reportProgress: 'mcp.ade.work.progress.report'
 } as const
 
 export const TEAM_MCP_TOOL_NAMES = [
@@ -55,7 +63,9 @@ export const TEAM_MCP_TOOL_NAMES = [
   'ade_team_read_messages',
   'ade_team_send_message',
   'ade_work_get_progress',
-  'ade_task_discussion_read'
+  'ade_task_discussion_read',
+  'ade_work_ask',
+  'ade_work_report_progress'
 ] as const
 
 export type TeamMcpToolName = (typeof TEAM_MCP_TOOL_NAMES)[number]
@@ -139,6 +149,48 @@ export const TEAM_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
       required: ['taskId'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'ade_work_ask',
+    action: TEAM_MCP_ACTIONS.workAsk,
+    description:
+      'Ask the project manager a question as the host-bound member. blocking=true saves a checkpoint, hangs this call until the manager answers, then returns the answer so the same turn can continue. Does not accept projectId or memberId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string' },
+        blocking: { type: 'boolean' },
+        options: {
+          type: 'array',
+          maxItems: 4,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['key', 'label'],
+            properties: { key: { type: 'string' }, label: { type: 'string' } }
+          }
+        },
+        taskId: { type: 'string' }
+      },
+      required: ['question'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ade_work_report_progress',
+    action: TEAM_MCP_ACTIONS.reportProgress,
+    description:
+      'Record a passive progress note for the current member turn. This never wakes the manager. Does not accept projectId or memberId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note: { type: 'string' },
+        stage: { type: 'string' },
+        taskId: { type: 'string' }
+      },
+      required: ['note'],
+      additionalProperties: false
+    }
   }
 ]
 
@@ -172,13 +224,26 @@ const taskDiscussionSchema = z.object({
   afterSeq: z.number().int().min(0).optional(),
   limit: z.number().int().min(1).max(50).optional()
 }).strict()
+const workAskSchema = z.object({
+  question: z.string().trim().min(1).max(2000),
+  blocking: z.boolean().optional(),
+  options: z.array(z.object({ key: nonEmpty('key'), label: z.string().trim().min(1).max(200) }).strict()).max(4).optional(),
+  taskId: nonEmpty('taskId').optional()
+}).strict()
+const reportProgressSchema = z.object({
+  note: z.string().trim().min(1).max(500),
+  stage: z.string().trim().min(1).max(80).optional(),
+  taskId: nonEmpty('taskId').optional()
+}).strict()
 
 const ALLOWED_KEYS: Record<TeamMcpToolName, readonly string[]> = {
   ade_team_list_members: [],
   ade_team_read_messages: ['afterSeq', 'afterChangeSeq', 'limit', 'taskId'],
   ade_team_send_message: ['text', 'mentionIds', 'replyToId', 'taskId', 'requestReply', 'publishToProject', 'mode', 'clientRequestId'],
   ade_work_get_progress: ['taskId', 'runId', 'limit'],
-  ade_task_discussion_read: ['taskId', 'afterSeq', 'limit']
+  ade_task_discussion_read: ['taskId', 'afterSeq', 'limit'],
+  ade_work_ask: ['question', 'blocking', 'options', 'taskId'],
+  ade_work_report_progress: ['note', 'stage', 'taskId']
 }
 
 const SCHEMAS: Record<TeamMcpToolName, z.ZodType> = {
@@ -186,7 +251,9 @@ const SCHEMAS: Record<TeamMcpToolName, z.ZodType> = {
   ade_team_read_messages: readMessagesSchema,
   ade_team_send_message: sendMessageSchema,
   ade_work_get_progress: workProgressSchema,
-  ade_task_discussion_read: taskDiscussionSchema
+  ade_task_discussion_read: taskDiscussionSchema,
+  ade_work_ask: workAskSchema,
+  ade_work_report_progress: reportProgressSchema
 }
 
 const HOST_DERIVED_KEYS = new Set([
@@ -775,6 +842,64 @@ export async function executeTeamMcpTool(input: {
         hasMore: eligible.length > page.length,
         consumptionAdvanced: false
       })
+    }
+
+    if (toolName === 'ade_work_ask') {
+      const taskId = v.taskId as string | undefined
+      if (taskId) {
+        const scope = checkTaskAndRunScope(store, state.session, state, principal.memberId, principal.projectId, taskId)
+        if (!scope.ok) {
+          auditDenial(store, sessionId, projectId, definition.action, scope.code, scope.reason, requestId, scope.crossProject)
+          return jsonResult({ error: 'authorization_denied', code: scope.code, reason: scope.reason }, true)
+        }
+      }
+      const asked = askMemberQuestion(store, {
+        projectId: principal.projectId,
+        memberId: principal.memberId,
+        question: String(v.question),
+        blocking: v.blocking === true,
+        options: (v.options as Array<{ key: string; label: string }> | undefined) ?? [],
+        taskId: taskId ?? null,
+        sessionId
+      })
+      if (asked.blocking) {
+        const settled = await waitForMemberQuestionAnswer(store, asked.id)
+        if (settled.status === 'answered' && settled.answer) {
+          consumeQueuedMemberNotes(store, principal.projectId, principal.memberId)
+          return jsonResult({
+            questionId: settled.id,
+            status: settled.status,
+            blocking: true,
+            checkpointSaved: Boolean(settled.checkpointJson),
+            answer: settled.answer,
+            resumed: true
+          })
+        }
+        return jsonResult({
+          questionId: settled.id,
+          status: settled.status,
+          blocking: true,
+          checkpointSaved: Boolean(settled.checkpointJson),
+          hung: true,
+          resumed: false
+        })
+      }
+      return jsonResult({
+        questionId: asked.id,
+        status: asked.status,
+        blocking: asked.blocking,
+        checkpointSaved: Boolean(asked.checkpointJson)
+      })
+    }
+
+    if (toolName === 'ade_work_report_progress') {
+      const reported = reportMemberProgress(store, {
+        projectId: principal.projectId,
+        memberId: principal.memberId,
+        note: String(v.note),
+        stage: (v.stage as string | undefined) ?? null
+      })
+      return jsonResult(reported)
     }
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : ''

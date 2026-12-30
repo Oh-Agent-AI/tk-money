@@ -37,7 +37,10 @@ export function RunHistoryList({
   onFeedback: (feedback: InlineFeedback) => void
   onChanged: () => void
 }) {
-  const { runTaskExecutor, cancelTaskRun, getRunLog, loadTaskRuns } = useAdeStore()
+  const runTaskExecutor = useAdeStore((s) => s.runTaskExecutor)
+  const cancelTaskRun = useAdeStore((s) => s.cancelTaskRun)
+  const getRunLog = useAdeStore((s) => s.getRunLog)
+  const loadTaskRuns = useAdeStore((s) => s.loadTaskRuns)
   const roleMeta = ROLE_META[task.agentRole]
   const canExecute = Boolean(capability?.supported)
   const canRetry = Boolean(capability?.supported && capability?.supportsRetry)

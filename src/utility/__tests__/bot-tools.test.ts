@@ -339,9 +339,11 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
       'ade_team_list_members',
       'ade_team_read_messages',
       'ade_team_send_message',
+      'ade_work_ask',
       'ade_work_get_progress',
       'ade_work_order_propose',
       'ade_work_order_read',
+      'ade_work_report_progress',
       // tools/list 按名字排序展开（ADE_BOT_WORKFLOW_TOOL_NAMES 的定义顺序是 status/cancel/decision/retry）
       'ade_workflow_cancel',
       'ade_workflow_decision',
@@ -428,8 +430,10 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
       'ade_team_list_members',
       'ade_team_read_messages',
       'ade_team_send_message',
+      'ade_work_ask',
       'ade_work_get_progress',
       'ade_work_order_read',
+      'ade_work_report_progress',
       'ade_workspace_read'
     ])
     expect(call!.isError).toBe(true)

@@ -103,9 +103,9 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       })
       const drained = await dispatcher.drain(projectId)
       expect(drained.status).toBe('processed')
-      expect(drained.eventIds).toEqual(['ceo-1', 'fail-1', 'review-1', 'metric-1'])
+      expect(drained.eventIds).toEqual(['fail-1', 'review-1', 'ceo-1', 'metric-1'])
       expect(calls).toHaveLength(1)
-      expect(calls[0].eventIds).toEqual(['ceo-1', 'fail-1', 'review-1', 'metric-1'])
+      expect(calls[0].eventIds).toEqual(['fail-1', 'review-1', 'ceo-1', 'metric-1'])
       for (const entry of events) {
         expect(calls[0].text).toContain(entry.eventId)
         expect(calls[0].text).toContain(entry.type)
@@ -141,7 +141,7 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       enqueueManagerEvent(store, projectId, event({ eventId: 'win-1', type: 'task_failed', ref: 'task-w1' }))
       expect((await dispatcher.drain(projectId, { nowMs: base })).status).toBe('processed')
 
-      enqueueManagerEvent(store, projectId, event({ eventId: 'win-2', type: 'member_turn_finished', ref: 'turn-w2' }))
+      enqueueManagerEvent(store, projectId, event({ eventId: 'win-2', type: 'project_idle', ref: 'project-w2' }))
       expect((await dispatcher.drain(projectId, { nowMs: base + 1000 })).status).toBe('rate_limited')
       expect(calls).toBe(1)
 
@@ -232,7 +232,7 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       expect(first.status).toBe('processed')
       expect(calls).toBe(1)
 
-      enqueueManagerEvent(store, projectId, event({ eventId: 'ev-2', type: 'task_review_ready', ref: 'task-2' }))
+      enqueueManagerEvent(store, projectId, event({ eventId: 'ev-2', type: 'project_idle', ref: 'project-2' }))
       const limited = await dispatcher.drain(projectId, { nowMs: base + 1000 })
       expect(limited.status).toBe('rate_limited')
       expect(limited.nextAllowedAt).toBe(new Date(base + windowMs).toISOString())
@@ -308,8 +308,8 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       expect(first.status).toBe('processed')
       expect(calls).toBe(1)
 
-      // 立即再入一条并 drain → 被窗口挡住 rate_limited；schedulePendingRetry 应按解锁点挂定时器
-      enqueueManagerEvent(store, projectId, event({ eventId: 'rt-2', type: 'task_review_ready', ref: 'task-2' }))
+      // 立即再入一条 normal 优先级事件并 drain → 被窗口挡住 rate_limited；schedulePendingRetry 应按解锁点挂定时器
+      enqueueManagerEvent(store, projectId, event({ eventId: 'rt-2', type: 'project_idle', ref: projectId }))
       const limited = await dispatcher.drain(projectId)
       expect(limited.status).toBe('rate_limited')
       expect(getManagerEvent(store, 'rt-2')?.status).toBe('pending')
@@ -541,8 +541,8 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
       const first = await bot.processManagerEvents(project.id, { force: true })
       expect(first.status).toBe('processed')
 
-      // 立即再入一条并 drain：默认频控挡住（rate_limited）
-      enqueueManagerEvent(store, project.id, event({ eventId: 'loop-b', type: 'task_review_ready', ref: 'task-b' }))
+      // 立即再入一条 normal 优先级事件并 drain：默认频控挡住（rate_limited）
+      enqueueManagerEvent(store, project.id, event({ eventId: 'loop-b', type: 'task_accepted', ref: 'task-b' }))
       const blocked = await bot.processManagerEvents(project.id)
       expect(blocked.status).toBe('rate_limited')
 

@@ -203,6 +203,8 @@ export const IPC_CHANNELS = {
   PROJECT_COST_AUTHORIZATION_GET: 'ade:projects:costs:authorization:get',
   PROJECT_COST_AUTHORIZATION_CONFIRM: 'ade:projects:costs:authorization:confirm',
   PROJECT_COST_AUTHORIZATION_REVOKE: 'ade:projects:costs:authorization:revoke',
+  PROJECT_RUNTIME_FALLBACK_CHAIN_GET: 'ade:projects:runtimeFallbackChain:get',
+  PROJECT_RUNTIME_FALLBACK_CHAIN_SET: 'ade:projects:runtimeFallbackChain:set',
   BROWSER_SOURCE_AUTHORIZATIONS_LIST: 'ade:browserSources:list',
   BROWSER_SOURCE_CANDIDATES_LIST: 'ade:browserSources:candidates:list',
   BROWSER_SOURCE_CANDIDATES_SUBMIT: 'ade:browserSources:candidates:submit',
@@ -504,6 +506,9 @@ export interface AdeRendererApi {
     confirmCostAuthorization(input: ConfirmCostAuthorizationInput): Promise<CostAuthorization>
     /** 撤销授权：此后不再发起任何自动化调用，已产生的预占与费用保留待对账 */
     revokeCostAuthorization(projectId: string, reason?: string): Promise<CostAuthorization>
+    /** 项目级预批准备选引擎链；空链表示不允许自动切换 */
+    getRuntimeFallbackChain(projectId: string): Promise<string[]>
+    setRuntimeFallbackChain(projectId: string, chain: string[]): Promise<string[]>
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>

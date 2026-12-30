@@ -86,9 +86,17 @@ function promptFor(skillsRoot: string): ManagerPromptBundle {
 
 function expectHealthySkillsInPrompt(promptBundle: ManagerPromptBundle, skills: { id: string; content: string }[]): void {
   expect(promptBundle.skillTraces.map((trace) => trace.id)).toEqual(skills.map((skill) => skill.id))
+  expect(promptBundle.prompt).toContain('【管理技能目录')
   for (const skill of skills) {
-    expect(promptBundle.prompt).toContain(`### ${skill.id}\n`)
-    expect(promptBundle.prompt).toContain(skill.content)
+    expect(promptBundle.prompt).toContain(skill.id)
+    expect(promptBundle.prompt).toContain('何时读取：')
+    const sentFull = promptBundle.skillAssembly.sent.some((item) => item.id === skill.id && item.delivery === 'full')
+    if (sentFull) {
+      expect(promptBundle.prompt).toContain(`### ${skill.id}\n`)
+      expect(promptBundle.prompt).toContain(skill.content)
+    } else {
+      expect(promptBundle.prompt).not.toContain(skill.content)
+    }
   }
 }
 

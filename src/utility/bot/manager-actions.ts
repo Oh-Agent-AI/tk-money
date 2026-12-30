@@ -381,7 +381,8 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
         .object({
           subject: z.string().trim().min(1).max(200),
           detail: z.string().trim().min(1).max(2000),
-          options: ManagerDecisionOptionsSchema
+          options: ManagerDecisionOptionsSchema,
+          questionId: z.string().min(1).optional()
         })
         .strict()
     })
@@ -584,6 +585,25 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
           timezone: z.string().optional(),
           observation: z.record(z.unknown()).optional(),
           rows: z.array(z.record(z.unknown())).optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('answer_member_question'),
+      payload: z.object({ questionId: z.string().min(1), answer: z.string().min(1) }).strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('send_member_note'),
+      payload: z
+        .object({
+          memberId: z.string().min(1),
+          text: z.string().min(1).max(2000),
+          deliver: z.enum(['steer', 'next_turn']),
+          turnId: z.string().min(1).optional()
         })
         .strict()
     })

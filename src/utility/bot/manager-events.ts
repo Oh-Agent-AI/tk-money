@@ -50,6 +50,13 @@ import {
 import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../db/manager-state'
 import { markMemberWorkTurnsConfirmed } from '../db/member-work-turns'
 import { getManagerSettings } from '../db/manager-policy'
+
+function readProjectManagerEventWindowMs(store: AdeStore, projectId: string, fallbackMs: number): number {
+  const raw = (store.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(`manager_event_window_ms:${projectId}`) as { value?: string } | undefined)?.value
+  if (raw == null || raw === '') return fallbackMs
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallbackMs
+}
 import {
   buildObligationView,
   findObligationForCeoEvent,
@@ -538,6 +545,16 @@ export function renderManagerEventBatch(
         ...(payload !== null ? { payload } : {})
       })}`
     )
+    if (event.type === 'scheduled_check' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>
+      const scheduledFor = typeof record.scheduledFor === 'string' ? record.scheduledFor : null
+      const timezone = typeof record.timezone === 'string' ? record.timezone : null
+      if (scheduledFor || timezone) {
+        lines.push(
+          `   ↳ 原排期：scheduledFor=${scheduledFor ?? 'unknown'}，timezone=${timezone ?? 'unknown'}。失败重跑沿用该原始排期时间与时区，不要改写成当前时刻。`
+        )
+      }
+    }
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       const failure = (payload as Record<string, unknown>).failure
       if (failure && typeof failure === 'object' && !Array.isArray(failure)) {
@@ -867,15 +884,18 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
     }
     const eventIds = events.map((event) => event.eventId)
     const lastProcessedAt = getLastManagerEventProcessedAt(store, projectId)
+    const projectWindowMs = readProjectManagerEventWindowMs(store, projectId, windowMs)
+    const priorityBypass = events.some((event) => event.priority === 'urgent' || event.priority === 'high')
     // ignoreWindowMs：只跳过窗口合并频控（用于成员回合完成后的即时接续唤醒），仍不忽略 next_attempt_at 退避
-    if (!force && drainOptions.ignoreWindowMs !== true && windowMs > 0 && lastProcessedAt) {
+    // urgent / high 事件同样跳过合并窗口；退避与 ManagerTurnGate 仍然生效
+    if (!force && drainOptions.ignoreWindowMs !== true && !priorityBypass && projectWindowMs > 0 && lastProcessedAt) {
       const lastMs = Date.parse(lastProcessedAt)
-      if (Number.isFinite(lastMs) && nowMs - lastMs < windowMs) {
+      if (Number.isFinite(lastMs) && nowMs - lastMs < projectWindowMs) {
         return {
           status: 'rate_limited',
           eventIds,
           events,
-          nextAllowedAt: new Date(lastMs + windowMs).toISOString(),
+          nextAllowedAt: new Date(lastMs + projectWindowMs).toISOString(),
           remainingPending
         }
       }

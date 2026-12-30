@@ -666,7 +666,9 @@ export const MANAGER_EVENT_TYPE_LABEL: Record<ManagerEventType, string> = {
   member_turn_finished: '成员回合结束',
   task_comment_added: '任务卡新评论',
   decision_resolved: '决策裁决',
-  task_blocked: '上游取消待处理'
+  task_blocked: '上游取消待处理',
+  member_question: '成员提问',
+  waiting_external_due: '等待外部条件到期'
 }
 
 /** 费用门禁导致的事件失败（按宿主的稳定错误码判断，不解析自然语言）。 */

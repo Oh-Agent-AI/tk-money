@@ -104,6 +104,14 @@ import {
   type MemberExecutionPorts
 } from '../db/member-execution-control'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
+import {
+  answerMemberQuestion,
+  escalateMemberQuestion,
+  queueMemberNote
+} from '../db/member-collab'
+import { trySteerMemberSession } from '../agent-interaction/live-steer'
+import { listOpenMemberWorkTurnsForMember } from '../db/member-work-turns'
+import { taskIsWaitingExternal } from '../db/member-collab'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import {
   TeamMemberLifecycleError,
@@ -167,7 +175,9 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'start_member_work',
   'continue_member_work',
   'reassign_task',
-  'cancel_task'
+  'cancel_task',
+  'answer_member_question',
+  'send_member_note'
 ]
 
 export interface ManagerLiveAuthorization {
@@ -209,6 +219,8 @@ export interface ManagerActionToolOptions {
   /** 测试注入：team_member_invite 的成员交付实测执行器（默认走真实 runMemberDeliveryLiveTest） */
   memberDeliveryLiveTestRunner?: (runtimeId: RuntimeProviderId) => Promise<RuntimeTestResult>
   memberExecutionPorts?: import('../db/member-execution-control').MemberExecutionPorts
+  /** Set by the async action tool after a live steer attempt. Missing means queued_next_turn. */
+  pendingSteerReceipt?: 'steered' | 'queued_next_turn'
 }
 
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
@@ -560,6 +572,14 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           if (targetRef !== action.payload.taskId) return null
           return resolveTask(action.payload.taskId)?.projectId ?? null
         }
+        case 'answer_member_question': {
+          if (targetRef !== action.payload.questionId) return null
+          return projectId
+        }
+        case 'send_member_note': {
+          if (targetRef !== action.payload.memberId) return null
+          return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
+        }
         case 'request_approval':
         case 'request_decision':
         case 'propose_memory': {
@@ -617,6 +637,14 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         case 'cancel_task': {
           const task = resolveTask(action.payload.taskId)
           return task ? managerTaskStateVersion(task) : null
+        }
+        case 'answer_member_question':
+          return targetRef === action.payload.questionId ? 0 : null
+        case 'send_member_note': {
+          const member = getTeamMemberById(store, action.payload.memberId)
+          return member && member.projectId === projectId && targetRef === member.id
+            ? teamMemberVersion(member)
+            : null
         }
         case 'request_approval':
         case 'request_decision':
@@ -2642,6 +2670,9 @@ function performManagerAction(
         throw new Error('重规划需要先提交含新执行契约的替代任务，并交由 CEO 确认')
       }
       if (strategy === 'retry') {
+        if (taskIsWaitingExternal(store, task.id)) {
+          throw new Error(`任务「${task.title}」正在等待外部条件，不能盲目重试`)
+        }
         store.transitionTask({
           taskId: task.id,
           toStatus: 'todo',
@@ -2727,6 +2758,13 @@ function performManagerAction(
         options: action.payload.options,
         managerActionId: envelope.actionId
       })
+      if (action.payload.questionId) {
+        escalateMemberQuestion(store, {
+          projectId,
+          questionId: action.payload.questionId,
+          decisionId: decision.approval.id
+        })
+      }
       return {
         receipt: {
           actionId: envelope.actionId,
@@ -2741,6 +2779,41 @@ function performManagerAction(
         },
         wakeWorkflow: false
       }
+    }
+
+    case 'answer_member_question': {
+      const answered = answerMemberQuestion(store, {
+        projectId,
+        questionId: action.payload.questionId,
+        answer: action.payload.answer,
+        answeredBy: 'manager'
+      })
+      return applied(
+        `已回答成员提问 ${answered.id}；成员可在下一回合继续，检查点已保留`,
+        false
+      )
+    }
+
+    case 'send_member_note': {
+      const member = getTeamMemberById(store, action.payload.memberId)
+      if (!member || member.projectId !== projectId) {
+        throw new Error(`成员 ${action.payload.memberId} 不属于当前项目`)
+      }
+      const openTurn = listOpenMemberWorkTurnsForMember(store, projectId, member.id)[0]
+      const note = queueMemberNote(store, {
+        projectId,
+        memberId: member.id,
+        text: action.payload.text,
+        requestedDelivery: action.payload.deliver,
+        receiptStatus: options.pendingSteerReceipt ?? 'queued_next_turn',
+        turnId: action.payload.turnId ?? openTurn?.id ?? null
+      })
+      return applied(
+        note.receiptStatus === 'steered'
+          ? `已向成员 ${member.displayName} 实时送达指示`
+          : `当前引擎不支持实时转向，指示已排队，将在下一回合送达（queued_next_turn）`,
+        false
+      )
     }
 
     case 'propose_memory': {
@@ -3241,6 +3314,20 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         options.afterPlanPatchAuthorization?.()
       }
 
+      let pendingSteerReceipt: 'steered' | 'queued_next_turn' | undefined
+      if (safeEnvelope.action.kind === 'send_member_note' && safeEnvelope.action.payload.deliver === 'steer') {
+        const openTurn = listOpenMemberWorkTurnsForMember(store, projectId, safeEnvelope.action.payload.memberId)[0]
+        const steered = await trySteerMemberSession({
+          projectId,
+          memberId: safeEnvelope.action.payload.memberId,
+          sessionId: openTurn?.sessionId ?? null,
+          text: safeEnvelope.action.payload.text
+        })
+        pendingSteerReceipt = steered.delivered ? 'steered' : 'queued_next_turn'
+      } else if (safeEnvelope.action.kind === 'send_member_note') {
+        pendingSteerReceipt = 'queued_next_turn'
+      }
+
       try {
         // 只允许已授权项目成员的问询在写事务外做零提示词握手。写入前重新校验版本与授权。
         if (safeEnvelope.action.kind === 'delegate_member_work' && !safeEnvelope.action.payload.taskId) {
@@ -3296,7 +3383,11 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
               )
             }
           }
-          const outcome = performManagerAction(options, safeEnvelope, authorizeForWrite)
+          const outcome = performManagerAction(
+            pendingSteerReceipt ? { ...options, pendingSteerReceipt } : options,
+            safeEnvelope,
+            authorizeForWrite
+          )
           wakeWorkflow = outcome.wakeWorkflow
           if (outcome.receipt.status === 'applied') {
             recordManagerActionApplied(

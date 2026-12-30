@@ -5,7 +5,8 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { AUDIT_DECISION_META, formatCompactJson, formatDateTime } from './meta'
 
 export function ActivityHistory({ task, projectId }: { task: Task; projectId: string | null }) {
-  const { auditLogs, refreshAudit } = useAdeStore()
+  const auditLogs = useAdeStore((s) => s.auditLogs)
+  const refreshAudit = useAdeStore((s) => s.refreshAudit)
   const [taskAuditLogs, setTaskAuditLogs] = useState<AuditLog[]>([])
   const [loading, setLoading] = useState(false)
 

@@ -20,7 +20,8 @@ export function isManagerReadToolId(tool: unknown): tool is ManagerReadToolId {
 export function executeManagerReadCall(
   store: AdeStore,
   projectId: string,
-  call: ManagerReadCall
+  call: ManagerReadCall,
+  options: { skillsDir?: string } = {}
 ): ManagerReadReceipt {
   const base = { callId: call.callId, tool: call.tool }
   if (!isManagerReadToolId(call.tool)) {
@@ -41,7 +42,11 @@ export function executeManagerReadCall(
     }
   }
   try {
-    const outcome = executeManagementTool(call.tool, call.input, { store, projectId })
+    const outcome = executeManagementTool(call.tool, call.input, {
+      store,
+      projectId,
+      ...(options.skillsDir ? { skillsDir: options.skillsDir } : {})
+    })
     if (outcome.ok) {
       return { ...base, status: 'ok', result: outcome.result }
     }

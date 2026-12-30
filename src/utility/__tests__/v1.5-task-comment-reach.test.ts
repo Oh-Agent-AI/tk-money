@@ -442,7 +442,7 @@ describe('A 任务卡评论唤醒管家', () => {
 
 describe('E 任务卡评论不变量', () => {
   it('E1 SCHEMA_VERSION 仍是 59，本包不升 schema', () => {
-    expect(SCHEMA_VERSION).toBe(63)
+    expect(SCHEMA_VERSION).toBe(65)
   })
 
   it('E2 团队工具纳入会话适配器指纹（G15）：configDigest 与含全部 TEAM_MCP_TOOL_DEFINITIONS 的名单一致', () => {
@@ -475,7 +475,7 @@ describe('E 任务卡评论不变量', () => {
     }
   })
 
-  it('E3 其它事件仍受 10 分钟频控：刚处理过的项目上 task_failed 不带 force 地 drain 得到 rate_limited', async () => {
+  it('E3 普通事件仍受 10 分钟频控：刚处理过的项目上 project_idle 不带 force 地 drain 得到 rate_limited', async () => {
     const fx = setupFixture()
     const dispatcher = createManagerEventDispatcher({
       store: fx.store,
@@ -500,7 +500,7 @@ describe('E 任务卡评论不变量', () => {
     })
     enqueueManagerEvent(fx.store, fx.projectId, {
       eventId: 'e3-prime',
-      type: 'task_failed',
+      type: 'project_idle',
       ref: fx.taskId,
       occurredAt: new Date().toISOString(),
       stateVersion: 1
@@ -509,7 +509,7 @@ describe('E 任务卡评论不变量', () => {
     expect(first.status).toBe('processed')
     enqueueManagerEvent(fx.store, fx.projectId, {
       eventId: 'e3-second',
-      type: 'task_failed',
+      type: 'project_idle',
       ref: fx.taskId,
       occurredAt: new Date().toISOString(),
       stateVersion: 1

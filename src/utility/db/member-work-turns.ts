@@ -34,6 +34,7 @@ import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-executi
 import { syncObligationsForTurn } from './manager-obligations'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
 import { requiresHumanArtifactReview } from './task-lifecycle'
+import { consumeQueuedMemberNotes, renderQueuedMemberNotes } from './member-collab'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
 export type MemberWorkTurnStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
@@ -154,13 +155,36 @@ export function buildMemberWorkPrompt(input: {
     '权限边界：发布、花费、未授权来源仍由宿主拦截。提示词中的说明不会放宽这些限制。',
     input.kind === 'inquiry'
       ? '这是一次问询。你只能回答，不能借这次提示词改工作区、发布、花费或把任务标成完成。直接基于当前已知信息作答，不要调用 shell/命令行或写文件，也不要调用其他工具，把完整答案直接作为回复正文返回。'
-      : '只完成本任务范围内的工作。不要读取完整群聊，不要处理其他成员的会话。'
+      : '只完成本任务范围内的工作。不要读取完整群聊，不要处理其他成员的会话。',
+    input.kind === 'inquiry'
+      ? ''
+      : '需要管家决定时调用 ade_work_ask；进度用 ade_work_report_progress 被动上报，不要指望进度会唤醒管家。完工时 outcome 只能是 failed、succeeded 或 waiting_external；等待外部条件时必须写 pending.waitingOn，可选 checkAfter 与 resumeTrigger。结果不理想走验收，不要把差结果报成执行失败。'
   ]
   return lines.filter(Boolean).join('\n')
 }
 
+function withQueuedMemberNotes(store: AdeStore, projectId: string, memberId: string, prompt: string): string {
+  const notes = consumeQueuedMemberNotes(store, projectId, memberId)
+  const rendered = renderQueuedMemberNotes(notes)
+  return rendered ? `${prompt}\n${rendered}` : prompt
+}
+
 function promptDigest(text: string): string {
   return createHash('sha256').update(text).digest('hex')
+}
+
+function briefOutcomeForTurn(
+  store: AdeStore,
+  turn: MemberWorkTurn,
+  status: Exclude<MemberWorkTurnStatus, 'queued' | 'running'>
+): WorkBriefOutcome {
+  const row = store.db
+    .prepare('SELECT completion_outcome FROM member_work_turns WHERE id = ?')
+    .get(turn.id) as { completion_outcome?: string | null } | undefined
+  if (row?.completion_outcome === 'waiting_external') return 'waiting_external'
+  if (row?.completion_outcome === 'failed') return 'failed'
+  if (row?.completion_outcome === 'succeeded') return 'succeeded'
+  return status
 }
 
 function rowToTurn(row: SqlRow): MemberWorkTurn {
@@ -501,11 +525,11 @@ function writeBriefJson(
       taskId: turn.taskId,
       projectId: turn.projectId,
       memberId: turn.memberId,
-      outcome: input.status,
+      outcome: briefOutcomeForTurn(store, turn, input.status),
       startedAt: turn.createdAt,
       finishedAt: input.finishedAt,
       closure: {
-        status: input.status,
+        status: briefOutcomeForTurn(store, turn, input.status),
         ...(input.selfReport !== undefined ? { selfReport: input.selfReport } : {}),
         ...(input.selfReportNotApplicable ? { selfReportNotApplicable: true } : {}),
         hostNote: input.hostNote ?? null,
@@ -535,7 +559,7 @@ function writeBriefJson(
         taskId: turn.taskId,
         projectId: turn.projectId,
         memberId: turn.memberId,
-        outcome: input.status,
+        outcome: briefOutcomeForTurn(store, turn, input.status),
         finishedAt: input.finishedAt
       })
     )
@@ -794,14 +818,14 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
     const project = store.getProject(projectId)
     if (!project) continue
     const task = turn.taskId ? store.getTask(turn.taskId) : null
-    const prompt = buildMemberWorkPrompt({
+    const prompt = withQueuedMemberNotes(store, projectId, turn.memberId, buildMemberWorkPrompt({
       projectName: project.name,
       kind: 'inquiry',
       title: turn.title,
       instructionText: turn.instructionText,
       expectedResult: turn.expectedResult,
       task
-    })
+    }))
     const claimed = store.db
       .prepare(`UPDATE member_work_turns SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'`)
       .run(nowIso(), turn.id)
@@ -1072,7 +1096,7 @@ export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): strin
   const briefs = recentBriefsPromptSection(store, taskId)
   // 简报之后再追加「这个任务上的评论」；没有可带的评论时同样逐字一致（V1.5 任务卡评论可达性 §2.4）
   const comments = recentCommentsPromptSection(store, turn.projectId, taskId, turn.memberId)
-  return [base, briefs, comments].filter(Boolean).join('\n')
+  return withQueuedMemberNotes(store, turn.projectId, turn.memberId, [base, briefs, comments].filter(Boolean).join('\n'))
 }
 
 export function taskStateVersionForTurn(store: AdeStore, taskId: string): number {

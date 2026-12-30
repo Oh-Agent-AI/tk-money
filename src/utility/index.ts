@@ -24,6 +24,10 @@ import {
   revokeCostAuthorization
 } from './db/cost-authorization'
 import {
+  getRuntimeFallbackChain,
+  setRuntimeFallbackChain
+} from './runtime/runtime-fallback'
+import {
   browserSourceApproveSchema,
   browserSourceCandidateSchema,
   browserSourceProjectSchema,
@@ -781,6 +785,15 @@ export function createUtilityRuntime(options?: {
           resolveProjectIdParam(params),
           typeof record.reason === 'string' ? record.reason : ''
         )
+      }
+
+      case IPC_CHANNELS.PROJECT_RUNTIME_FALLBACK_CHAIN_GET:
+        return getRuntimeFallbackChain(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.PROJECT_RUNTIME_FALLBACK_CHAIN_SET: {
+        const record = asRecord(params)
+        const chain = Array.isArray(record.chain) ? record.chain.map((item) => String(item)) : []
+        return setRuntimeFallbackChain(store, resolveProjectIdParam(params), chain)
       }
 
       case IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_LIST: {

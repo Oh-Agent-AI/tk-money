@@ -90,6 +90,91 @@ export function hashSkillContent(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex')
 }
 
+/** 目录桩：每回合注入的轻量索引，不含正文。 */
+export interface ManagementSkillDirectoryStub {
+  id: ManagementSkillId
+  name: string
+  applicability: string
+  /** 回合意图中途切换时必须读取该技能的显式触发条件。 */
+  trigger: string
+  version: string
+  contentHash: string
+}
+
+export interface ManagementSkillAssemblyRecord {
+  /** 按本回合意图推荐的技能（至多 1 篇全文候选）。 */
+  recommended: ManagementSkillId[]
+  /** 实际送进提示词的技能：目录桩为 stub，全文为 full。 */
+  sent: Array<{ id: ManagementSkillId; delivery: 'stub' | 'full' }>
+  /** 本回合通过 read_management_skill 实际读取正文的技能。 */
+  read: ManagementSkillId[]
+}
+
+const MANAGEMENT_SKILL_TRIGGERS: Record<ManagementSkillId, { applicability: string; trigger: string }> = {
+  'goal-management': {
+    applicability: '把经营诉求转成可衡量目标与关键结果，并判断是否需要新建目标。',
+    trigger: '当本回合要新建或调整目标、OKR、经营方向，或发现任务与既有目标脱节时，必须读取 goal-management。'
+  },
+  'task-decomposition': {
+    applicability: '把目标拆成可执行、可验收的任务并确定优先级。',
+    trigger: '当本回合要制定或修改计划、拆解任务、调整优先级或补验收标准时，必须读取 task-decomposition。'
+  },
+  'agent-delegation': {
+    applicability: '按真实能力与授权选择执行者，并写清输入、产出与验收契约。',
+    trigger: '当本回合要派工、改派、选择执行者或判断是否必须人工介入时，必须读取 agent-delegation。'
+  },
+  'delivery-review': {
+    applicability: '依据证据和验收标准检查交付，决定通过、返工或升级。',
+    trigger: '当本回合要验收交付、处理返工、判断能否进入下游或做阶段复盘时，必须读取 delivery-review。'
+  },
+  'autonomous-operations': {
+    applicability: '在已有授权内自主组队、处理故障并跟进到交付。',
+    trigger: '当本回合出现成员或引擎故障、需要替代方案、自主组队或持续跟进到交付时，必须读取 autonomous-operations。'
+  }
+}
+
+export function managementSkillTrigger(id: ManagementSkillId): { applicability: string; trigger: string } {
+  return MANAGEMENT_SKILL_TRIGGERS[id]
+}
+
+export function toManagementSkillDirectoryStubs(bundle: ManagementSkillBundle): ManagementSkillDirectoryStub[] {
+  return bundle.skills.map((skill) => {
+    const id = skill.id as ManagementSkillId
+    const meta = MANAGEMENT_SKILL_TRIGGERS[id]
+    const trace = bundle.traces.find((item) => item.id === id)
+    return {
+      id,
+      name: skill.name,
+      applicability: skill.description?.trim() || meta.applicability,
+      trigger: meta.trigger,
+      version: skill.version?.trim() || 'unversioned',
+      contentHash: trace?.contentHash ?? hashSkillContent(skill.content)
+    }
+  })
+}
+
+/**
+ * 按回合意图挑选至多 1 篇需要注入全文的管理技能。
+ * 普通跟进回合返回 null，只保留目录桩。
+ */
+export function selectManagementSkillForTurn(text: string): ManagementSkillId | null {
+  const value = text.toLowerCase()
+  if (/(验收|交付|返工|复盘|review_delivery|task_review_ready)/i.test(text)) return 'delivery-review'
+  if (/(目标|okr|关键结果|经营诉求|objective)/i.test(text)) return 'goal-management'
+  if (/(拆解|制定计划|修改计划|任务清单|propose_plan|优先级)/i.test(text)) return 'task-decomposition'
+  if (/(派工|委派|改派|执行者|delegate_member_work|assign_member_work)/i.test(text)) return 'agent-delegation'
+  if (/(故障|失败|引擎|组队|替代|跟进到交付|quota_exhausted|model_unavailable)/i.test(text)) {
+    return 'autonomous-operations'
+  }
+  if (/(继续跟进|当前进度|例行|跟进一下|看看进度)/i.test(text) || value.trim().length === 0) return null
+  return null
+}
+
+export function resolveManagementSkillsDir(skillsDir?: string): string {
+  const root = skillsDir ?? process.env.ADE_SKILLS_DIR ?? path.join(process.cwd(), 'skills')
+  return path.join(root, 'management')
+}
+
 function errorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }

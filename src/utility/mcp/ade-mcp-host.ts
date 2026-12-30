@@ -25,6 +25,8 @@ import {
   normalizeResearchOrigins
 } from '../../shared/browser-harness'
 import type { AdeStore } from '../db/store'
+import { markTaskWaitingExternal, recordMemberCompletion } from '../db/member-collab'
+import { listOpenMemberWorkTurnsForTask } from '../db/member-work-turns'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { listWorkOrderOverviews, getWorkOrderDetailView } from '../db/work-order-views'
 import { submitWorkOrderEvidenceAction } from '../db/work-order-evidence'
@@ -1783,6 +1785,32 @@ export class AdeMcpHost {
         })
       }
     }
+    const outcome = optionalText(args.outcome)
+    const pendingRaw = asRecord(args.pending)
+    const waitingOn = pendingRaw ? optionalText(pendingRaw.waitingOn) : null
+    if (outcome === 'waiting_external') {
+      if (!waitingOn) throw new Error('waiting_external 必须提供 pending.waitingOn')
+      const openTurn = listOpenMemberWorkTurnsForTask(this.store, taskId)[0]
+      markTaskWaitingExternal(this.store, {
+        projectId,
+        taskId,
+        turnId: openTurn?.id ?? null,
+        pending: {
+          waitingOn,
+          ...(optionalText(pendingRaw?.checkAfter) ? { checkAfter: optionalText(pendingRaw?.checkAfter)! } : {}),
+          ...(optionalText(pendingRaw?.resumeTrigger) ? { resumeTrigger: optionalText(pendingRaw?.resumeTrigger)! } : {})
+        }
+      })
+      if (!optionalText(args.filePath)) {
+        return textResult({
+          projectId,
+          taskId,
+          outcome: 'waiting_external',
+          pending: { waitingOn },
+          hostVerification: { waitingExternal: true }
+        })
+      }
+    }
     const filePath = optionalText(args.filePath)
     if (!filePath) throw new Error('filePath 必须是非空字符串')
     const root = workspaceRootOf(state, this.store)
@@ -1861,6 +1889,20 @@ export class AdeMcpHost {
         outcome: receipt.detail.summary.progress?.outcome ?? null
       }
     }
+    const completionOutcome =
+      outcome === 'succeeded' || outcome === 'failed' || outcome === 'waiting_external' ? outcome : null
+    const openTurn = listOpenMemberWorkTurnsForTask(this.store, taskId)[0]
+    if (openTurn && completionOutcome) {
+      const filesModified = Array.isArray(args.filesModified)
+        ? args.filesModified.filter((item): item is string => typeof item === 'string')
+        : []
+      recordMemberCompletion(this.store, {
+        turnId: openTurn.id,
+        outcome: completionOutcome,
+        pending: waitingOn ? { waitingOn } : null,
+        filesModified
+      })
+    }
     return textResult({
       projectId,
       asset: {
@@ -1882,7 +1924,8 @@ export class AdeMcpHost {
         contentVerified: false,
         selfReportedStatusIgnored: ['verificationStatus', 'verified', 'status'].some((key) => key in args)
       },
-      ...(evidence ? { evidence } : {})
+      ...(evidence ? { evidence } : {}),
+      ...(outcome ? { outcome } : {})
     })
   }
 }

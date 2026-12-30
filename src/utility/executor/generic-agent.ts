@@ -1,5 +1,7 @@
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { assignedTaskPromptSuffix } from '../db/member-work-turns'
+import { markTaskWaitingExternal, recordMemberCompletion } from '../db/member-collab'
+import { listOpenMemberWorkTurnsForTask } from '../db/member-work-turns'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, type Stats } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -93,7 +95,7 @@ const GENERIC_TEXT_TOOL = 'generic_text_delivery'
 // JSON Schema 侧给一个字段齐全、全部不必填的对象结构，与工作区动作 schema 共用 shared 的片段（同源）。
 export const GenericDeliverySchema = z.object({
   summary: z.string().min(1),
-  body: z.string().min(1),
+  body: z.string().optional(),
   outputs: z
     .array(
       z.object({
@@ -104,16 +106,39 @@ export const GenericDeliverySchema = z.object({
       })
     )
     .optional(),
-  brief: z.unknown().nullable().optional()
+  brief: z.unknown().nullable().optional(),
+  outcome: z.enum(['failed', 'succeeded', 'waiting_external']).optional(),
+  pending: z
+    .object({
+      waitingOn: z.string().min(1),
+      checkAfter: z.string().optional(),
+      resumeTrigger: z.string().optional()
+    })
+    .optional(),
+  filesModified: z.array(z.string()).optional(),
+  defects: z.string().optional()
 })
 
 export const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary', 'body'],
+  required: ['summary'],
   properties: {
     summary: { type: 'string' },
     body: { type: 'string' },
+    outcome: { type: 'string', enum: ['failed', 'succeeded', 'waiting_external'] },
+    pending: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['waitingOn'],
+      properties: {
+        waitingOn: { type: 'string' },
+        checkAfter: { type: 'string' },
+        resumeTrigger: { type: 'string' }
+      }
+    },
+    filesModified: { type: 'array', items: { type: 'string' } },
+    defects: { type: 'string' },
     outputs: {
       type: 'array',
       items: {
@@ -135,7 +160,17 @@ export const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
 export const GenericMultiDeliverySchema = z.object({
   summary: z.string().trim().min(1),
   deliveries: z.array(z.object({ key: z.string().min(1), body: z.string().trim().min(1) }).strict()).min(1),
-  brief: z.unknown().nullable().optional()
+  brief: z.unknown().nullable().optional(),
+  outcome: z.enum(['failed', 'succeeded', 'waiting_external']).optional(),
+  pending: z
+    .object({
+      waitingOn: z.string().min(1),
+      checkAfter: z.string().optional(),
+      resumeTrigger: z.string().optional()
+    })
+    .optional(),
+  filesModified: z.array(z.string()).optional(),
+  defects: z.string().optional()
 }).strict()
 
 export const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
@@ -153,7 +188,20 @@ export const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
         properties: { key: { type: 'string' }, body: { type: 'string' } }
       }
     },
-    brief: WORK_BRIEF_INPUT_JSON_SCHEMA
+    brief: WORK_BRIEF_INPUT_JSON_SCHEMA,
+    outcome: { type: 'string', enum: ['failed', 'succeeded', 'waiting_external'] },
+    pending: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['waitingOn'],
+      properties: {
+        waitingOn: { type: 'string' },
+        checkAfter: { type: 'string' },
+        resumeTrigger: { type: 'string' }
+      }
+    },
+    filesModified: { type: 'array', items: { type: 'string' } },
+    defects: { type: 'string' }
   }
 }
 
@@ -312,15 +360,34 @@ function parseGenericDeliveryPayload(input: {
   outputs: GenericOutput[]
   firstOutput: GenericOutput
   runWorkDir: string
-}): { summary: string; modelUsed: string | null; deliveries: ReturnType<typeof verifyDeliveries>; brief: unknown } {
+}): {
+  summary: string
+  modelUsed: string | null
+  deliveries: ReturnType<typeof verifyDeliveries>
+  brief: unknown
+  outcome: 'failed' | 'succeeded' | 'waiting_external'
+  pending: { waitingOn: string; checkAfter?: string; resumeTrigger?: string } | null
+  filesModified: string[]
+  defects: string | null
+} {
   const { multi, data, outputs, firstOutput, runWorkDir, modelUsed } = input
   if (multi) {
     const parsed = GenericMultiDeliverySchema.parse(data)
-    return { summary: parsed.summary, modelUsed, deliveries: verifyDeliveries(outputs, parsed.deliveries), brief: parsed.brief ?? null }
+    return {
+      summary: parsed.summary,
+      modelUsed,
+      deliveries: verifyDeliveries(outputs, parsed.deliveries),
+      brief: parsed.brief ?? null,
+      outcome: parsed.outcome ?? 'succeeded',
+      pending: parsed.pending ?? null,
+      filesModified: parsed.filesModified ?? [],
+      defects: parsed.defects ?? null
+    }
   }
   const parsed = GenericDeliverySchema.safeParse(data)
-  const body = parsed.success ? parsed.data.body.trim() : ''
-  if (!parsed.success || !body) {
+  const outcome = parsed.success ? parsed.data.outcome ?? 'succeeded' : 'succeeded'
+  const body = parsed.success ? (parsed.data.body ?? '').trim() : ''
+  if (!parsed.success || (!body && outcome === 'succeeded')) {
     throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
   }
   for (const output of parsed.data.outputs ?? []) {
@@ -332,8 +399,12 @@ function parseGenericDeliveryPayload(input: {
   return {
     summary: parsed.data.summary.trim(),
     modelUsed,
-    deliveries: [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries>,
-    brief: parsed.success ? parsed.data.brief ?? null : null
+    deliveries: body ? [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries> : [],
+    brief: parsed.success ? parsed.data.brief ?? null : null,
+    outcome,
+    pending: parsed.data.pending ?? null,
+    filesModified: parsed.data.filesModified ?? [],
+    defects: parsed.data.defects ?? null
   }
 }
 
@@ -368,7 +439,7 @@ export function parseMemberDeliveryLiveTestPayload(
       throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
     }
   }
-  return { summary: parsed.data.summary.trim(), body: parsed.data.body.trim() }
+  return { summary: parsed.data.summary.trim(), body: (parsed.data.body ?? '').trim() }
 }
 
 /** CLEANUP-03：一次性 structured CLI 的交付请求；multi 与单项只差这对交付 schema。 */
@@ -822,6 +893,10 @@ export async function executeGenericAgentTask(ctx: {
   let deliveries: ReturnType<typeof verifyDeliveries>
   let memberRawBrief: unknown
   let brief: unknown
+  let completionOutcome: 'failed' | 'succeeded' | 'waiting_external' = 'succeeded'
+  let completionPending: { waitingOn: string; checkAfter?: string; resumeTrigger?: string } | null = null
+  let completionFiles: string[] = []
+  let completionDefects: string | null = null
   if (workspace) {
     const readRanges = new Map<string, WorkspaceInputReadRange[]>()
     if (checkpointResume) {
@@ -1083,7 +1158,11 @@ export async function executeGenericAgentTask(ctx: {
         )
         // CLEANUP-03：与一次性 CLI 共用交付解析与收尾；native 侧差异只在数据来源（根回合文本）
         // 与 modelUsed 回退运行时绑定。
-        ;({ summary, modelUsed, deliveries, brief } = parseGenericDeliveryPayload({
+        ;({
+          summary, modelUsed, deliveries, brief,
+          outcome: completionOutcome, pending: completionPending,
+          filesModified: completionFiles, defects: completionDefects
+        } = parseGenericDeliveryPayload({
           multi,
           data: extractJsonValue(sendResult.text),
           modelUsed: sendResult.modelUsed ?? binding.modelOverride ?? null,
@@ -1096,7 +1175,11 @@ export async function executeGenericAgentTask(ctx: {
         // CLEANUP-03：multi 与单项一次性 CLI 只差交付 schema 对，调用与解析收尾共用；
         // 差异只在传输层（jsonSchema 文件 + stdout 提取由 runStructuredCli 完成）。
         const result = await runGenericDeliveryCli(cliRunner, { ...request, prompt: withMemberInstructions(prompt, readIdentity()) }, multi)
-        ;({ summary, modelUsed, deliveries, brief } = parseGenericDeliveryPayload({
+        ;({
+          summary, modelUsed, deliveries, brief,
+          outcome: completionOutcome, pending: completionPending,
+          filesModified: completionFiles, defects: completionDefects
+        } = parseGenericDeliveryPayload({
           multi,
           data: result.data,
           modelUsed: result.modelUsed,
@@ -1148,6 +1231,50 @@ export async function executeGenericAgentTask(ctx: {
     throw createAbortError('Generic run cancelled after the agent call')
   }
   artifactInputs.assertCurrent()
+
+  const openTurn = listOpenMemberWorkTurnsForTask(store, task.id)[0]
+  if (completionOutcome === 'waiting_external') {
+    const pending = completionPending?.waitingOn?.trim()
+      ? completionPending
+      : { waitingOn: summary || '外部条件' }
+    markTaskWaitingExternal(store, {
+      projectId: task.projectId,
+      taskId: task.id,
+      turnId: openTurn?.id ?? null,
+      pending
+    })
+    store.updateAgentRun(run.id, {
+      status: 'succeeded',
+      modelUsed: modelUsed ?? binding.modelOverride,
+      inputVersion,
+      summary: `等待外部条件：${pending.waitingOn}`,
+      finishedAt: nowIso()
+    })
+    return {
+      task: store.getTask(task.id)!,
+      run: store.getAgentRun(run.id)!
+    }
+  }
+  if (completionOutcome === 'failed') {
+    if (openTurn) {
+      recordMemberCompletion(store, {
+        turnId: openTurn.id,
+        outcome: 'failed',
+        filesModified: completionFiles
+      })
+    }
+    throw new Error(summary || '成员报告本轮失败')
+  }
+  if (openTurn) {
+    recordMemberCompletion(store, {
+      turnId: openTurn.id,
+      outcome: 'succeeded',
+      filesModified: completionFiles
+    })
+  }
+  if (completionDefects) {
+    summary = `${summary} 成员自报缺陷：${completionDefects}`
+  }
 
   const files = deliveries.map((delivery) => {
     const { key, kind, required, format } = delivery

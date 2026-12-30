@@ -45,6 +45,7 @@ export interface ManagerEventRecord extends ManagerEvent {
   /** 下一次允许自动领取的时间；NULL 表示随时可领取 */
   nextAttemptAt: string | null
   lastError: string | null
+  priority: 'urgent' | 'high' | 'normal'
 }
 
 /** 租约引用：提交结果、续期时必须带上领取到的版本。 */
@@ -150,8 +151,20 @@ const MANAGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'member_turn_finished',
   'task_comment_added',
   'decision_resolved',
-  'task_blocked'
+  'task_blocked',
+  'member_question',
+  'waiting_external_due'
 ])
+
+export function managerEventPriority(type: string): 'urgent' | 'high' | 'normal' {
+  if (type === 'task_comment_added' || type === 'member_question' || type === 'task_failed' || type === 'task_blocked') {
+    return 'urgent'
+  }
+  if (type === 'member_turn_finished' || type === 'task_review_ready' || type === 'waiting_external_due') {
+    return 'high'
+  }
+  return 'normal'
+}
 
 function rowToManagerEvent(row: SqlRow): ManagerEventRecord {
   return {
@@ -170,7 +183,8 @@ function rowToManagerEvent(row: SqlRow): ManagerEventRecord {
     leaseVersion: Number(row.lease_version ?? 0),
     leaseExpiresAt: row.lease_expires_at == null ? null : String(row.lease_expires_at),
     nextAttemptAt: row.next_attempt_at == null ? null : String(row.next_attempt_at),
-    lastError: row.last_error == null ? null : String(row.last_error)
+    lastError: row.last_error == null ? null : String(row.last_error),
+    priority: row.priority === 'urgent' || row.priority === 'high' ? row.priority : managerEventPriority(String(row.type))
   }
 }
 
@@ -225,8 +239,8 @@ export function enqueueManagerEvent(
       `INSERT INTO manager_events (
          event_id, project_id, type, ref, occurred_at, state_version, payload_json,
          status, turn_id, received_at, processed_at,
-         attempt_count, lease_version, lease_expires_at, next_attempt_at, last_error
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, 0, 0, NULL, NULL, NULL)`
+         attempt_count, lease_version, lease_expires_at, next_attempt_at, last_error, priority
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, 0, 0, NULL, NULL, NULL, ?)`
     )
     .run(
       event.eventId,
@@ -236,7 +250,8 @@ export function enqueueManagerEvent(
       event.occurredAt,
       event.stateVersion,
       payload === undefined ? '{}' : JSON.stringify(payload),
-      at
+      at,
+      managerEventPriority(event.type)
     )
   return { inserted: true, duplicate: false, record: getManagerEvent(store, event.eventId)! }
 }
@@ -259,7 +274,12 @@ export function listPendingManagerEvents(
     .prepare(
       `SELECT * FROM manager_events
         WHERE project_id = ? AND status = 'pending'${dueClause}
-        ORDER BY occurred_at ASC, rowid ASC
+        ORDER BY CASE COALESCE(priority, 'normal')
+                   WHEN 'urgent' THEN 0
+                   WHEN 'high' THEN 1
+                   ELSE 2
+                 END ASC,
+                 occurred_at ASC, rowid ASC
         LIMIT ?`
     )
     .all(...params, safeLimit) as SqlRow[]

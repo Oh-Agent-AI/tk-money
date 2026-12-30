@@ -10,6 +10,7 @@ import { ManagerSettingsSection } from './ManagerSettingsSection'
 import { ManagerRuntimeSection } from './ManagerRuntimeSection'
 import { ManagerEventsSection } from './ManagerEventsSection'
 import { CostAuthorizationSection } from './CostAuthorizationSection'
+import { RuntimeFallbackSection } from './RuntimeFallbackSection'
 import { BrowserSourceAuthorizationSection } from './BrowserSourceAuthorizationSection'
 import { TeamMemorySettingsSection } from './TeamMemorySettingsSection'
 import { ProjectDirectorySettingsSection } from './ProjectDirectorySettingsSection'
@@ -141,6 +142,7 @@ export function ProjectSettingsPanel() {
             onGoToProductionBudget={() => useUiShellStore.getState().setProjectBoardTab('okr')}
           />
         )}
+        <RuntimeFallbackSection projectId={selectedProjectId} />
         <BrowserSourceAuthorizationSection />
         <ProjectDirectorySettingsSection project={selectedProject} />
         <ProjectMemorySettingsSection projectId={selectedProjectId} />

@@ -97,6 +97,10 @@ const api: AdeRendererApi = {
     confirmCostAuthorization: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_CONFIRM, input),
     revokeCostAuthorization: (projectId, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_REVOKE, { projectId, reason }),
+    getRuntimeFallbackChain: (projectId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_RUNTIME_FALLBACK_CHAIN_GET, { projectId }),
+    setRuntimeFallbackChain: (projectId, chain) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_RUNTIME_FALLBACK_CHAIN_SET, { projectId, chain }),
     setProductionBudget: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET, input),
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>

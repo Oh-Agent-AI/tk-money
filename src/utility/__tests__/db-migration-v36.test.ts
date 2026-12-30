@@ -50,7 +50,7 @@ const NEW_COLUMNS: Record<string, string[]> = {
     'id', 'project_id', 'order_id', 'name', 'purpose', 'trigger_json', 'timezone', 'rule_version',
     'executor', 'required_scopes_json', 'cost_limit_usd', 'enabled', 'missed_policy', 'next_run_at',
     'last_scheduled_slot', 'last_receipt_json', 'depends_on_schedule_ids_json', 'created_at',
-    'updated_at', 'disabled_at'
+    'updated_at', 'disabled_at', 'precheck_command', 'precheck_timeout_ms', 'missed_run_grace_minutes'
   ],
   scheduler_checks: [
     'check_key', 'project_id', 'order_id', 'order_version', 'purpose', 'window_start', 'window_end',
@@ -59,7 +59,7 @@ const NEW_COLUMNS: Record<string, string[]> = {
     'lease_expires_at', 'created_at', 'updated_at', 'consumed_at'
   ],
   scheduler_occurrences: [
-    'id', 'schedule_id', 'slot_key', 'scheduled_for', 'check_key', 'missed', 'created_at'
+    'id', 'schedule_id', 'slot_key', 'scheduled_for', 'check_key', 'missed', 'created_at', 'skip_status'
   ],
   scheduler_external_receipts: [
     'id', 'project_id', 'schedule_id', 'occurrence_id', 'check_key', 'external_action_key',
@@ -138,7 +138,7 @@ function seedV36ThenDowngrade(): { dbPath: string; projectId: string; taskId: st
 
 describe('数据库迁移 v36：持久化调度与生命周期 Hooks', () => {
   it('v35 升级到 v36：备份、新表/索引/外键正确，既有 manager_events 与项目任务保留；重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(63)
+    expect(SCHEMA_VERSION).toBe(65)
     const { dbPath, projectId, taskId } = seedV36ThenDowngrade()
     const backupPath = dbPath + '.before-scheduler-hooks-v36.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -147,7 +147,7 @@ describe('数据库迁移 v36：持久化调度与生命周期 Hooks', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 63, name: 'project_execution_unification_v63' })
+      expect(rows.at(-1)).toEqual({ version: 65, name: 'member_collab_aie_match_v65' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])

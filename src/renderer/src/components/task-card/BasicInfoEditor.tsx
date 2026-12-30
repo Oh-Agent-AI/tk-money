@@ -14,7 +14,10 @@ export function BasicInfoEditor({
   onFeedback: (feedback: InlineFeedback) => void
   onChanged: () => void
 }) {
-  const { accounts, skus, updateTask, transitionTask } = useAdeStore()
+  const accounts = useAdeStore((s) => s.accounts)
+  const skus = useAdeStore((s) => s.skus)
+  const updateTask = useAdeStore((s) => s.updateTask)
+  const transitionTask = useAdeStore((s) => s.transitionTask)
 
   const [titleDraft, setTitleDraft] = useState(task.title)
   const [deliverableDraft, setDeliverableDraft] = useState(task.deliverable ?? '')

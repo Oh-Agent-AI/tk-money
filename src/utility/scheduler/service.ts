@@ -18,18 +18,23 @@ import {
   claimSchedulerChecks,
   commitSchedulerCheckBlocked,
   commitSchedulerCheckQueued,
+  getSchedule,
   getSchedulerCheck,
   getSchedulerCheckByEventId,
   insertSchedulerOccurrence,
+  insertTerminalSchedulerCheck,
   listDueSchedules,
   listSchedulerChecks,
+  listSchedulerOccurrences,
   markSchedulerCheckBlockedByKey,
   markSchedulerCheckConsumed,
+  markSchedulerCheckSkipped,
   recordScheduleReceipt,
   releaseSchedulerCheckLease,
   requestSchedulerCheck,
   setSchedulerCheckGate
 } from '../db/scheduler'
+import { runSchedulePrecheck, type SchedulePrecheckRunner } from './precheck'
 import {
   getManagerEvent,
   enqueueManagerEvent,
@@ -100,10 +105,72 @@ export function materializeDueScheduleChecks(
         )
         if (occurrences.length === 0) return { checks: [], occurrenceCount: 0, truncated: false }
         const truncated = occurrences.length >= SCHEDULER_MAX_MATERIALIZE_PER_TICK
-        const groups: ScheduleOccurrence[][] =
-          schedule.missedPolicy === 'run_each' ? occurrences.map((occurrence) => [occurrence]) : [occurrences]
+        const graceMinutes = schedule.missedRunGraceMinutes
+        const skipped: ScheduleOccurrence[] = []
+        const kept: ScheduleOccurrence[] = []
+        if (graceMinutes == null) {
+          kept.push(...occurrences)
+        } else {
+          const graceMs = graceMinutes * 60_000
+          for (const occurrence of occurrences) {
+            if (nowMs - Date.parse(occurrence.at) > graceMs) skipped.push(occurrence)
+            else kept.push(occurrence)
+          }
+        }
         const checks: SchedulerCheckRecord[] = []
         let occurrenceCount = 0
+        const order = schedule.orderId ? getWorkOrder(store, schedule.orderId) : null
+        const orderVersion = order ? order.revision : 0
+        if (skipped.length > 0) {
+          const first = skipped[0]!
+          const last = skipped[skipped.length - 1]!
+          const window = {
+            start: occurrenceWindow(schedule, first).start,
+            end: occurrenceWindow(schedule, last).end
+          }
+          const sources: SchedulerCheckSource[] = skipped.map((occurrence) => ({
+            kind: 'schedule',
+            sourceId: schedule.id,
+            at: occurrence.at,
+            slotKey: occurrence.slotKey,
+            scheduledFor: occurrence.at,
+            timezone: schedule.timezone,
+            missed: true,
+            ruleVersion: schedule.ruleVersion
+          }))
+          const skippedCheck = insertTerminalSchedulerCheck(store, {
+            projectId: schedule.projectId,
+            orderId: schedule.orderId,
+            orderVersion,
+            purpose: schedule.purpose + '#skipped_missed_grace',
+            windowStart: window.start,
+            windowEnd: window.end,
+            ruleVersion: schedule.ruleVersion,
+            scheduleId: schedule.id,
+            requiredScopes: schedule.requiredScopes,
+            missedCount: skipped.length,
+            sources,
+            at,
+            status: 'skipped_missed_grace',
+            code: 'SCHEDULER_SKIPPED_MISSED_GRACE',
+            reason: `错过槽位超出宽限 ${graceMinutes} 分钟，已截断不补跑`
+          })
+          for (const occurrence of skipped) {
+            insertSchedulerOccurrence(store, {
+              scheduleId: schedule.id,
+              slotKey: occurrence.slotKey,
+              scheduledFor: occurrence.at,
+              checkKey: skippedCheck.checkKey,
+              missed: true,
+              skipStatus: 'skipped_missed_grace',
+              createdAt: at
+            })
+            occurrenceCount += 1
+          }
+          checks.push(skippedCheck)
+        }
+        const groups: ScheduleOccurrence[][] =
+          schedule.missedPolicy === 'run_each' ? kept.map((occurrence) => [occurrence]) : kept.length > 0 ? [kept] : []
         for (const group of groups) {
           const first = group[0]!
           const last = group[group.length - 1]!
@@ -111,14 +178,14 @@ export function materializeDueScheduleChecks(
             start: occurrenceWindow(schedule, first).start,
             end: occurrenceWindow(schedule, last).end
           }
-          const order = schedule.orderId ? getWorkOrder(store, schedule.orderId) : null
-          const orderVersion = order ? order.revision : 0
           const sources: SchedulerCheckSource[] = group.map((occurrence) => ({
             kind: 'schedule',
             sourceId: schedule.id,
             at: occurrence.at,
             slotKey: occurrence.slotKey,
-            ...(schedule.missedPolicy === 'coalesce' && occurrences.length > 1 ? { missed: true } : {}),
+            scheduledFor: occurrence.at,
+            timezone: schedule.timezone,
+            ...(schedule.missedPolicy === 'coalesce' && kept.length > 1 ? { missed: true } : {}),
             ruleVersion: schedule.ruleVersion
           }))
           const requested = requestSchedulerCheck(store, {
@@ -141,7 +208,7 @@ export function materializeDueScheduleChecks(
               slotKey: occurrence.slotKey,
               scheduledFor: occurrence.at,
               checkKey: requested.check.checkKey,
-              missed: occurrences.length > 1 && schedule.missedPolicy === 'coalesce',
+              missed: kept.length > 1 && schedule.missedPolicy === 'coalesce',
               createdAt: at
             })
             occurrenceCount += 1
@@ -158,13 +225,18 @@ export function materializeDueScheduleChecks(
           lastScheduledSlot: lastOccurrence.slotKey,
           at
         })
+        const lastKeptCheck = [...checks].reverse().find((check) => check.status === 'candidate') ?? null
         recordScheduleReceipt(store, schedule.id, {
           at,
-          status: 'waiting',
-          checkKey: checks[checks.length - 1]?.checkKey ?? null,
+          status: lastKeptCheck ? 'waiting' : skipped.length > 0 ? 'skipped_missed_grace' : 'waiting',
+          checkKey: lastKeptCheck?.checkKey ?? checks[checks.length - 1]?.checkKey ?? null,
           eventId: null,
-          code: 'SCHEDULER_CHECK_MATERIALIZED',
-          reason: '到期槽位已生成候选检查，等待门禁与 Manager 事件队列',
+          code: lastKeptCheck ? 'SCHEDULER_CHECK_MATERIALIZED' : skipped.length > 0 ? 'SCHEDULER_SKIPPED_MISSED_GRACE' : 'SCHEDULER_CHECK_MATERIALIZED',
+          reason: lastKeptCheck
+            ? '到期槽位已生成候选检查，等待门禁与 Manager 事件队列'
+            : skipped.length > 0
+              ? `错过槽位超出宽限 ${graceMinutes} 分钟，已截断不补跑`
+              : '到期槽位已生成候选检查，等待门禁与 Manager 事件队列',
           missedCount: occurrences.length
         })
         store.recordAudit({
@@ -212,7 +284,7 @@ export interface DispatchSchedulerChecksResult {
 function recordReceiptsForCheck(
   store: AdeStore,
   check: SchedulerCheckRecord,
-  receipt: { status: 'enqueued' | 'consumed' | 'blocked' | 'waiting'; at: string; eventId?: string | null; code?: string | null; reason?: string | null }
+  receipt: { status: 'enqueued' | 'consumed' | 'blocked' | 'waiting' | 'skipped_precheck' | 'skipped_missed_grace'; at: string; eventId?: string | null; code?: string | null; reason?: string | null }
 ): void {
   const scheduleIds = new Set(check.sources.filter((source) => source.kind === 'schedule').map((source) => source.sourceId))
   for (const scheduleId of scheduleIds) {
@@ -228,7 +300,19 @@ function recordReceiptsForCheck(
   }
 }
 
-function schedulerEventPayload(check: SchedulerCheckRecord): Record<string, unknown> {
+function schedulerEventPayload(store: AdeStore, check: SchedulerCheckRecord): Record<string, unknown> {
+  const occurrences = listSchedulerOccurrences(store, { checkKey: check.checkKey })
+  const first = occurrences[0]
+  const scheduleId = check.sources.find((source) => source.kind === 'schedule')?.sourceId ?? check.scheduleId
+  const schedule = scheduleId ? getSchedule(store, scheduleId) : null
+  const scheduledFor =
+    first?.scheduledFor ??
+    check.sources.find((source) => typeof source.scheduledFor === 'string')?.scheduledFor ??
+    check.windowStart
+  const timezone =
+    schedule?.timezone ??
+    check.sources.find((source) => typeof source.timezone === 'string')?.timezone ??
+    null
   return {
     checkKey: check.checkKey,
     purpose: check.purpose,
@@ -238,8 +322,23 @@ function schedulerEventPayload(check: SchedulerCheckRecord): Record<string, unkn
     windowEnd: check.windowEnd,
     missedCount: check.missedCount,
     ruleVersion: check.ruleVersion,
-    sources: check.sources
+    sources: check.sources,
+    scheduledFor,
+    timezone
   }
+}
+
+function checkIsManualRun(check: SchedulerCheckRecord): boolean {
+  return check.sources.some((source) => source.manual === true)
+}
+
+function precheckForCheck(store: AdeStore, check: SchedulerCheckRecord) {
+  const scheduleIds = [...new Set(check.sources.filter((source) => source.kind === 'schedule').map((source) => source.sourceId))]
+  for (const scheduleId of scheduleIds) {
+    const schedule = getSchedule(store, scheduleId)
+    if (schedule?.precheck) return { schedule, precheck: schedule.precheck }
+  }
+  return null
 }
 
 export interface DispatchSchedulerChecksOptions {
@@ -248,6 +347,8 @@ export interface DispatchSchedulerChecksOptions {
   limit?: number
   leaseMs?: number
   projectId?: string
+  skipPrecheck?: boolean
+  precheckRunner?: SchedulePrecheckRunner
 }
 
 /**
@@ -271,8 +372,57 @@ export function dispatchSchedulerChecks(
     ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
     ...(options.projectId !== undefined ? { projectId: options.projectId } : {})
   })
+  const runPrecheck = options.precheckRunner ?? runSchedulePrecheck
   for (const claim of claims) {
     const check = claim.check
+    const manual = options.skipPrecheck === true || checkIsManualRun(check)
+    if (!manual) {
+      const configured = precheckForCheck(store, check)
+      if (configured) {
+        const outcome = runPrecheck(configured.precheck)
+        if (!outcome.ok) {
+          const skipped = markSchedulerCheckSkipped(
+            store,
+            claim,
+            'skipped_precheck',
+            outcome.timedOut ? 'SCHEDULER_PRECHECK_TIMEOUT' : 'SCHEDULER_PRECHECK_FAILED',
+            outcome.reason,
+            at
+          )
+          if (!skipped) {
+            result.staleLease.push(check.checkKey)
+            continue
+          }
+          const after = getSchedulerCheck(store, check.checkKey) ?? check
+          result.blocked.push({
+            checkKey: check.checkKey,
+            code: outcome.timedOut ? 'SCHEDULER_PRECHECK_TIMEOUT' : 'SCHEDULER_PRECHECK_FAILED',
+            reason: outcome.reason
+          })
+          recordReceiptsForCheck(store, after, {
+            status: 'skipped_precheck',
+            at,
+            code: outcome.timedOut ? 'SCHEDULER_PRECHECK_TIMEOUT' : 'SCHEDULER_PRECHECK_FAILED',
+            reason: outcome.reason
+          })
+          store.recordAudit({
+            projectId: check.projectId,
+            actor: 'scheduler',
+            action: 'scheduler.check_skipped_precheck',
+            eventType: 'scheduler',
+            decision: 'blocked',
+            reason: outcome.reason,
+            metadataJson: JSON.stringify({
+              checkKey: check.checkKey,
+              timedOut: outcome.timedOut,
+              exitCode: outcome.exitCode,
+              command: configured.precheck.command
+            })
+          })
+          continue
+        }
+      }
+    }
     const decision = evaluateSchedulerCheckGate(store, check, nowMs)
     if (decision.allowed) {
       const eventId = schedulerCheckEventId(check.checkKey)
@@ -283,7 +433,7 @@ export function dispatchSchedulerChecks(
         occurredAt: at,
         stateVersion: check.orderVersion
       }
-      const enqueue = enqueueManagerEvent(store, check.projectId, event, schedulerEventPayload(check), at)
+      const enqueue = enqueueManagerEvent(store, check.projectId, event, schedulerEventPayload(store, check), at)
       const committed = commitSchedulerCheckQueued(store, claim, eventId, at)
       if (!committed) {
         result.staleLease.push(check.checkKey)
@@ -588,6 +738,69 @@ export function admitManagerEventForDispatch(
   if (event.type === 'work_order_recheck') return admitWorkOrderRecheckEvent(store, event, nowMs)
   if (event.type === 'project_idle') return admitProjectIdleEvent(store, event, nowMs)
   return { allowed: true }
+}
+
+export interface RunScheduleNowResult {
+  check: SchedulerCheckRecord
+  dispatch: DispatchSchedulerChecksResult
+}
+
+/**
+ * 手动立即运行：生成一条 manual 候选检查并立刻派发，显式跳过 precheck。
+ * 不改 nextRunAt，也不占用原计划槽位。
+ */
+export function runScheduleNow(
+  store: AdeStore,
+  scheduleId: string,
+  now: string | number = Date.now(),
+  options: { precheckRunner?: SchedulePrecheckRunner } = {}
+): RunScheduleNowResult {
+  const at = toIso(now)
+  const schedule = getSchedule(store, scheduleId)
+  if (!schedule) throw new Error('调度不存在: ' + scheduleId)
+  if (!schedule.enabled) throw new Error('调度已停用: ' + schedule.name)
+  const order = schedule.orderId ? getWorkOrder(store, schedule.orderId) : null
+  const windowStart = at
+  const windowEnd = new Date(Date.parse(at) + 60_000).toISOString()
+  const slotKey = 'manual:' + at
+  const requested = requestSchedulerCheck(store, {
+    projectId: schedule.projectId,
+    orderId: schedule.orderId,
+    orderVersion: order ? order.revision : 0,
+    purpose: schedule.purpose + '#manual:' + at,
+    windowStart,
+    windowEnd,
+    ruleVersion: schedule.ruleVersion,
+    scheduleId: schedule.id,
+    requiredScopes: schedule.requiredScopes,
+    missedCount: 1,
+    sources: [{
+      kind: 'schedule',
+      sourceId: schedule.id,
+      at,
+      slotKey,
+      scheduledFor: at,
+      timezone: schedule.timezone,
+      manual: true,
+      ruleVersion: schedule.ruleVersion
+    }],
+    at
+  })
+  insertSchedulerOccurrence(store, {
+    scheduleId: schedule.id,
+    slotKey,
+    scheduledFor: at,
+    checkKey: requested.check.checkKey,
+    missed: false,
+    createdAt: at
+  })
+  const dispatch = dispatchSchedulerChecks(store, {
+    nowMs: Date.parse(at),
+    projectId: schedule.projectId,
+    skipPrecheck: true,
+    ...(options.precheckRunner ? { precheckRunner: options.precheckRunner } : {})
+  })
+  return { check: getSchedulerCheck(store, requested.check.checkKey)!, dispatch }
 }
 
 export type { ManagerEventRecord }
