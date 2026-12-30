@@ -22,7 +22,7 @@ function parseReceipt(run:AgentRun):ArticleStepReceipt|null {
 }
 export function articleV2Receipt(store:AdeStore,request:AgentDelegationRequest,runId:string,output:Record<string,unknown>,modelUsed:string|null):ArticleStepReceipt|null {
   const workflow=store.getWorkflowRun(request.workflowRunId)
-  if(!workflow||workflow.kitId!=='article-production'||workflow.kitVersion!=='2.0.0'||workflow.taskId!==request.taskId||
+  if(!workflow||workflow.kitId!=='article-production'||!['2.0.0','2.1.0'].includes(workflow.kitVersion)||workflow.taskId!==request.taskId||
       workflow.projectId!==request.projectId||!['draft','source-check'].includes(request.nodeId))return null
   const link=store.getAgentSessionRunLink(runId)
   if(!link||link.taskId!==request.taskId||link.projectId!==request.projectId)throw Error('文章 v2 缺少宿主会话链接')
