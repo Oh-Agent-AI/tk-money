@@ -41,6 +41,16 @@ export const DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET: ManagerTurnBudget = {
   maxCostUsd: 0
 }
 
+/**
+ * CEO 同步回复回合预算：放宽工具动作与模型调用上限（复用长程总额度 36 / 24），
+ * 让重度战略开局不被 12 次动作截断；同时保持单回合墙钟上限（240s），确保低于主进程
+ * BOT_SEND(330s) / TEAM_SEND(340s) IPC 桥超时（预留 90s 冷启动余量），避免前端先于回合报超时。
+ */
+export const DEFAULT_MANAGER_CEO_SYNC_TURN_BUDGET: ManagerTurnBudget = {
+  ...DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET,
+  maxWallClockMs: DEFAULT_MANAGER_TURN_BUDGET.maxWallClockMs
+}
+
 export type ManagerLongRunEventSource = Pick<
   ManagerEventRecord,
   'eventId' | 'type' | 'ref' | 'occurredAt' | 'stateVersion' | 'payloadJson'
