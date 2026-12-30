@@ -344,7 +344,7 @@ function resolveWorkflowDeliveries(
         problems.push(`输出「${output.key}」的资产摘要与落库候选不一致（条目 ${row.itemId}）：同键不同摘要报冲突，内容变化属于另一次运行或修订`)
         continue
       }
-      const fileReason = deliveryRejectionReason(task, asset, (id) => store.getAsset(id))
+      const fileReason = taskDeliveryRejectionReason(store, task, asset)
       if (fileReason) {
         problems.push(`输出「${output.key}」的候选文件不可用（条目 ${row.itemId}，资产 ${asset.id}）：${fileReason}`)
         continue
@@ -353,6 +353,31 @@ function resolveWorkflowDeliveries(
     }
   }
   return { assets, missing, problems, rowsBound: true, unrecorded: null }
+}
+
+/** Primitive workflow evidence must match the frozen row, not generic table JSON or caller metadata. */
+function taskDeliveryRejectionReason(store: AdeStore, task: Task, asset: Asset): string | null {
+  let verifiedBoolean: boolean | undefined
+  if (asset.kind === 'structured_data' && declaresWorkflowExecution(store, task)) {
+    const run = store.listWorkflowRuns({ taskId: task.id }).at(-1)
+    const meta = deliveryMetadata(asset)
+    if (run && meta.workflowRunId === run.id && asset.taskId === task.id &&
+        asset.projectId === task.projectId) {
+      const row = listWorkflowItemOutputs(store, run.id).find(candidate =>
+        candidate.assetId === asset.id && candidate.assetVersion === asset.versionNo &&
+        candidate.outputKey === meta.outputKey && candidate.itemId === meta.itemId &&
+        candidate.sha256 === meta.outputDigest && candidate.portSchema === 'boolean' &&
+        run.items.some(item => item.itemId === candidate.itemId))
+      if (row) {
+        if (row.valueJson !== 'true' && row.valueJson !== 'false') return 'Invalid frozen boolean output'
+        if (run.kit.acceptance.mustPass.includes(run.kit.outputs[row.outputKey]) && row.valueJson !== 'true') {
+          return 'Workflow mustPass boolean was not true'
+        }
+        verifiedBoolean = row.valueJson === 'true'
+      }
+    }
+  }
+  return deliveryRejectionReason(task, asset, (id) => store.getAsset(id), verifiedBoolean)
 }
 
 /** 闸门与验收共用的同一份解析结果。 */
@@ -520,7 +545,7 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
     }
     const reason = isReviewReportAsset(task, asset)
       ? null
-      : deliveryRejectionReason(task, asset, (id) => store.getAsset(id))
+      : taskDeliveryRejectionReason(store, task, asset)
     if (reason) throw new Error(reason)
     if (asset.kind === 'content_package' && task.accountTrackId) {
       const account = store.getAccountTrack(task.accountTrackId)
@@ -1161,7 +1186,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         if (
           asset.kind !== 'generated_video' &&
           asset.verificationStatus !== 'verified' &&
-          !deliveryRejectionReason(existing, asset, (id) => store.getAsset(id))
+          !taskDeliveryRejectionReason(store, existing, asset)
         ) {
           store.db
             .prepare("UPDATE assets SET verification_status = 'verified' WHERE id = ?")
@@ -1462,7 +1487,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
           asset.kind !== 'generated_video' &&
           (!requiresHumanArtifactReview(store, current) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
           asset.verificationStatus !== 'verified' &&
-          deliveryRejectionReason(current, asset, (id) => store.getAsset(id)) === null
+          taskDeliveryRejectionReason(store, current, asset) === null
       )
 
       // Videos keep the status their technical probe already assigned.

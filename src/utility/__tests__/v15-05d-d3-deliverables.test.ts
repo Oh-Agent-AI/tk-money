@@ -23,6 +23,8 @@ import {
   updateWorkflowItemState
 } from '../db/workflow-runs'
 import { AdeStore } from '../db/store'
+import { workflowAcceptanceRejectionReason } from '../db/task-lifecycle'
+import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import {
   cleanupWorkflowOutputStaging,
   registerWorkflowDeliverables,
@@ -439,6 +441,20 @@ describe('05D D3 · D3-2 从落库输出登记真实资产', () => {
         expect(outcome).toMatchObject({ ok: true, registered: 3 })
         expect(outcome.assets.every((asset) => asset.verificationStatus === 'pending_verification')).toBe(true)
         expect(outcome.assets.map((asset) => asset.kind)).not.toContain('content_package')
+        // Real desktop found that the generic table schema rejected the boolean proof.
+        // Verify the canonical workflow gate can review it without weakening generic validation.
+        const task = store.getTask(taskId)!
+        const proof = outcome.assets.find(asset => asset.kind === 'structured_data')!
+        expect(deliveryRejectionReason(task, proof)).toContain('结构化交付无法验收')
+        expect(workflowAcceptanceRejectionReason(store, task)).toBeNull()
+        writeFileSync(proof.filePath, 'false\n')
+        expect(workflowAcceptanceRejectionReason(store, task)).toContain('哈希')
+        writeFileSync(proof.filePath, 'true\n')
+        expect(workflowAcceptanceRejectionReason(store, task)).toBeNull()
+        store.transitionTask({ taskId, actor: 'user', toStatus: 'running' })
+        store.transitionTask({ taskId, actor: 'bot', toStatus: 'review' })
+        expect(store.getTask(taskId)?.status).toBe('review')
+
       } else {
         expect(outcome).toMatchObject({ ok: false, reason: expect.stringContaining(rejection) })
         expect(store.getTask(taskId)?.targetArtifactId).toBeNull()
