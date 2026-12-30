@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { assembleArticlePackage } from '../acceptance/assemble-article-package'
 import { AdeStore } from '../db/store'
-import { configurePublishTarget } from '../publish/publish-targets'
+import { configurePublishTarget, getPublishTarget } from '../publish/publish-targets'
 import { ApprovedPublishDispatcher } from '../publish/approved-dispatch'
 import { executeControlledPublish, reconcilePublishOperation } from '../publish/external-effect-service'
 import { createFetchPublisherHttp } from '../publish/fetch-http'
@@ -391,6 +391,23 @@ it('refuses redirects in the publishing HTTP transport', async () => {
 
 
 describe('approved host-only dispatcher', () => {
+  it('rejects stale config edits and keeps exact target identity when only enabling approved dispatch', async () => {
+    const f = await setup()
+    try {
+      const old = getPublishTarget(f.store, f.account.id)!
+      const input = { accountTrackId: old.accountTrackId, connectorId: old.connectorId,
+        siteId: old.siteId, siteUrl: old.siteUrl, categoryId: old.categoryId, apiUsername: old.apiUsername }
+      const current = configurePublishTarget(f.store, { ...input, dispatchAfterApproval: true, expectedPolicyVersion: old.policyVersion })
+      expect(current).toMatchObject({ siteId: old.siteId, siteUrl: old.siteUrl, categoryId: old.categoryId,
+        apiUsername: old.apiUsername, dispatchAfterApproval: true, autoPublishEnabled: false })
+      expect(current.policyVersion).not.toBe(old.policyVersion)
+      expect(() => configurePublishTarget(f.store, { ...input, siteUrl: 'http://127.0.0.1:65534',
+        dispatchAfterApproval: false, expectedPolicyVersion: old.policyVersion })).toThrow(/配置已变更/)
+      expect(getPublishTarget(f.store, f.account.id)).toEqual(current)
+      expect(() => configurePublishTarget(f.store, { ...input, expectedPolicyVersion: null })).toThrow(/配置已变更/)
+    } finally { f.close() }
+  })
+
   it('defaults to manual; an approval alone does not authorize host execution', async () => {
     const f = await setup()
     const http = new FakeDiscourse()

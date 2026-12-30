@@ -533,6 +533,8 @@ export interface ConfigurePublishTargetInput {
   apiUsername: string
   mode?: PublishPolicyMode
   dispatchAfterApproval?: boolean
+  /** Optimistic edit fence: null means expect no target, string means exact current policy version. */
+  expectedPolicyVersion?: string | null
 }
 
 export interface ExternalEffectOperation {

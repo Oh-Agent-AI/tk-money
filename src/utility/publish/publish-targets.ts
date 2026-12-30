@@ -63,6 +63,9 @@ export function configurePublishTarget(store: AdeStore, input: ConfigurePublishT
   const dispatch = Number(input.dispatchAfterApproval === true)
   const now = nowIso()
   const existing = getPublishTarget(store, account.id)
+  if (input.expectedPolicyVersion !== undefined && input.expectedPolicyVersion !== (existing?.policyVersion ?? null)) {
+    throw new Error('发布目标配置已变更，请刷新后重新确认')
+  }
   const credentialRef = discourseCredentialRef(account.id)
   if (existing) {
     store.db.prepare(
