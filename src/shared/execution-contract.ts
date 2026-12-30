@@ -24,6 +24,7 @@ export const EXECUTOR_IDS = [
   'video_research',
   'video_replication',
   'video_assembly',
+  'govuk_source_capture',
   'video_compliance',
   'workflow_kit'
 ] as const

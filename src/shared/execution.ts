@@ -1183,6 +1183,13 @@ export function classifyExecution(input: {
   if (execution.mode === 'human') {
     return { kind: 'human', reason: humanReason(input.agentRole), execution }
   }
+  if (execution.executorId === 'govuk_source_capture') {
+    const required = new Set(execution.expectedOutputs.filter(o => o.required && o.kind === 'text' && !o.format).map(o=>o.key))
+    if (execution.mode !== 'builtin' || execution.runtimeMode || (execution.runtimeId && execution.runtimeId !== 'local_builtin') || execution.inputArtifactIds.length || execution.artifactBindings?.length || execution.skillIds.length || execution.expectedOutputs.length !== 2 || !required.has('sourceMaterial') || !required.has('sourceEvidence')) {
+      return {kind:'blocked', execution, reason:'GOV.UK 官方来源采集仅允许 builtin/local_builtin，无输入、无模型工具，必需 sourceMaterial/sourceEvidence 两项 text 输出。'}
+    }
+    return {kind:'run',executorId:'govuk_source_capture',execution}
+  }
   if (execution.executorId === 'video_assembly') {
     const [output] = execution.expectedOutputs
     const boundPorts = execution.artifactBindings?.filter((binding) => binding.expectedKind === 'video') ?? []
@@ -1254,7 +1261,7 @@ export function executionRuntimeGapReason(
 ): string | null {
   const dispatch = classifyExecution(task)
   if (dispatch.kind !== 'run') return null
-  if (dispatch.executorId === 'video_assembly') return null
+  if (dispatch.executorId === 'video_assembly' || dispatch.executorId === 'govuk_source_capture') return null
   const requiredRuntimeId = dispatch.execution.runtimeId
   if (requiredRuntimeId && runtimeId !== requiredRuntimeId) {
     return `执行契约要求 Runtime ${requiredRuntimeId}，角色 ${task.agentRole} 当前绑定 ${runtimeId}。请更新绑定或重新规划。`
@@ -1296,6 +1303,7 @@ export function executionBadge(execution: TaskExecution | null | undefined): str
             ? '视频审片'
             : execution.executorId === 'video_assembly'
               ? '视频拼接'
+              : execution.executorId === 'govuk_source_capture' ? 'GOV.UK 官方来源采集'
               : execution.executorId === WORKFLOW_KIT_EXECUTOR_ID && execution.workflow
                 ? workflowLabel(execution.workflow)
                 : '未指定能力'

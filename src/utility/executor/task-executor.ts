@@ -28,6 +28,8 @@ import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/pl
 import type { HostFeatureVerificationDependencies } from '../verification/host-review'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
+import { executeGovukSourceTask, requireGovukTaskPolicy } from './govuk-source-task'
+import type { captureGovukSchoolSource } from './govuk-source-adapter'
 import {
   GENERIC_AGENT_TIMEOUT_MS,
   executeGenericAgentTask,
@@ -157,6 +159,8 @@ export interface RunTaskExecutorOptions {
   retryOfRunId?: string
   triggeredBy?: string
   cliRunnerOverride?: typeof runStructuredCli
+  /** Test-only host injection; not exposed via IPC. */
+  govukSourceCaptureOverride?: typeof captureGovukSchoolSource
   mmxGeneratorOverride?: typeof generateVideoWithMmx
   /** 任务可用的技能库（按 id 匹配 task.skills 后注入三个模型提示词） */
   skills?: SkillMeta[]
@@ -818,7 +822,7 @@ export async function runTaskExecutor(
 
   const { roleBinding, isVideoAssembly, taskRuntimeResolution, resolvedHighPriorityRuntime } =
     resolveTaskRuntime(store, task, dispatch)
-  const binding: RuntimeBinding = isVideoAssembly
+  const binding: RuntimeBinding = isVideoAssembly || (dispatch.kind === 'run' && dispatch.executorId === 'govuk_source_capture')
     ? { ...roleBinding, runtimeId: 'local_builtin', modelOverride: null, endpointId: null }
     : !resolvedHighPriorityRuntime
       ? roleBinding
@@ -843,6 +847,10 @@ export async function runTaskExecutor(
       retryOfRunId,
       reason: dispatch.reason
     })
+  }
+
+  if(dispatch.kind === 'run' && dispatch.executorId === 'govuk_source_capture') {
+    requireGovukTaskPolicy(store,task)
   }
 
   // 执行前复核可变条件（INT-13）：任务创建后账号或 SKU 被删除、挪到别的项目时不得启动
@@ -1376,6 +1384,9 @@ export async function runTaskExecutor(
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(parentTurnId ? { parentTurnId } : {})
       })
+    } else if (dispatch.kind === 'run' && executorId === 'govuk_source_capture') {
+      const sourceCollaboration = collaboration
+      result = await executeGovukSourceTask({store,guardrails,task,run,runWorkDir,signal:controller.signal,...(sourceCollaboration ? {assertCollaboration:()=>{assertExecutorWorkerCollaborationLeaseHeld(store,sourceCollaboration,collaborationNowMs());assertExecutorWorkerCollaborationInputVersion(store,sourceCollaboration)}}:{}),...(options.govukSourceCaptureOverride ? {captureOverride:options.govukSourceCaptureOverride}:{})})
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({
         store,

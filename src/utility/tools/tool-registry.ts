@@ -10,6 +10,7 @@ export const EXECUTOR_ENTRY_TOOLS: Readonly<Record<ExecutorId, string>> = {
   video_research: 'fast_clone_blueprint',
   video_replication: 'export_jianying_and_ffmpeg',
   video_assembly: 'assemble_local_video',
+  govuk_source_capture: 'govuk_school_source_capture',
   video_compliance: 'compliance_dedup_hash',
   workflow_kit: 'workflow_kit_run'
 }
@@ -225,6 +226,11 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'
+  },
+  {
+    name: 'govuk_school_source_capture',
+    description: 'Read the fixed CEO-approved GOV.UK source via pinned HTTPS; no arbitrary URL, credentials or publishing.',
+    riskLevel: 'read', allowedRoles: ['research'], estimatedCostUsd: 0, source: 'builtin', status: 'implemented'
   },
   {
     name: 'assemble_local_video',

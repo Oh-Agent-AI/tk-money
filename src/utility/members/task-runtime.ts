@@ -70,10 +70,11 @@ export function resolveRuntimeForTaskLike(
   const roleBinding = store.getRuntimeBinding(input.agentRole, input.projectId)
   const globalRoleBinding = store.getRuntimeBinding(input.agentRole)
   const isVideoAssembly = dispatch.kind === 'run' && dispatch.executorId === 'video_assembly'
+  const isLocalBuiltin = isVideoAssembly || (dispatch.kind === 'run' && dispatch.executorId === 'govuk_source_capture')
   const snapshot = input.runSnapshot ?? null
   const isRuntimeAvailable = input.isRuntimeAvailable
   let taskRuntimeResolution: ResolvedMemberRuntime | null = null
-  if (!isVideoAssembly && dispatch.kind !== 'human' && dispatch.kind !== 'blocked') {
+  if (!isLocalBuiltin && dispatch.kind !== 'human' && dispatch.kind !== 'blocked') {
     const explicitRuntimeId = input.execution?.runtimeId
     const taskExplicit = explicitRuntimeId
       ? {
@@ -116,11 +117,11 @@ export function resolveRuntimeForTaskLike(
     taskRuntimeResolution.runtimeId
       ? taskRuntimeResolution
       : null
-  const runtimeId = isVideoAssembly
+  const runtimeId = isLocalBuiltin
     ? 'local_builtin'
     : (resolvedHighPriorityRuntime?.runtimeId ?? roleBinding.runtimeId)
   const source = taskRuntimeResolution?.source
-    ?? (isVideoAssembly ? 'video_assembly_local_builtin' : 'role_binding')
+    ?? (isVideoAssembly ? 'video_assembly_local_builtin' : isLocalBuiltin ? 'govuk_source_capture_local_builtin' : 'role_binding')
   return {
     runtimeId,
     resolvedRuntimeId: runtimeId,

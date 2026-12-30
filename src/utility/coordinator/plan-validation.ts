@@ -478,7 +478,7 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       add(PLAN_ISSUE_CODES.OUTPUT_COMBINATION_UNSUPPORTED, 'execution.expectedOutputs', '自动执行需要至少一项带有效 key 的必需产物',
         '声明必需交付，并用 ASCII 字母、数字、下划线或短横线命名输出键。')
     } else if (
-      dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly' &&
+      dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly' && dispatch.executorId !== 'govuk_source_capture' &&
       dispatch.executorId !== WORKFLOW_KIT_EXECUTOR_ID
     ) {
       const [supported] = videoExecution(dispatch.executorId).expectedOutputs
