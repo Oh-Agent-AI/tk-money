@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dshCapabilityPatchPath, readDshCapabilityFile } from './dsh-capability-file'
 import type { RuntimeSource } from '../../shared/contracts'
 import { DSH_PROVISIONED_CREDENTIAL_KEYS } from '../../shared/dsh-credentials'
 import type { ResolvedCommand } from './cli-detector'
@@ -616,9 +617,17 @@ export function resolveDshRuntime(options: ResolveDshRuntimeOptions): DshRuntime
         }
       }
       const data = resolveBundledDshDataDirs({ env, cwd, dataDir: options.dataDir })
+      let capabilityPatch: string[] = []
+      try {
+        // A fixed managed overlay is also part of model-probe cache identity.
+        if (readDshCapabilityFile(data.dataDir)) capabilityPatch = ['--patch', dshCapabilityPatchPath(data.dataDir)]
+      } catch {
+        const message = '内置 DSH 模型配置无效，请在设置中重新保存；不会回退到外部 DSH'
+        return { ...base, preference, source: 'bundled', manifestPath, error: message, note: message }
+      }
       const command: ResolvedCommand = {
         executable: inspected.nodeExecutable,
-        prefixArgs: [inspected.entry],
+        prefixArgs: [inspected.entry, ...capabilityPatch],
         resolvedPath: inspected.entry,
         env: {
           DSH_HOME: data.home,

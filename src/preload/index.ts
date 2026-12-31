@@ -705,7 +705,7 @@ const api: AdeRendererApi = {
 
   dsh: {
     getProviderConfig: () => ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET),
-    updateProviderConfig: (input: { baseUrl: string }) =>
+    updateProviderConfig: (input: Parameters<AdeRendererApi['dsh']['updateProviderConfig']>[0]) =>
       ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE, input)
   },
 

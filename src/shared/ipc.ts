@@ -1,3 +1,4 @@
+import type { DshModelCapabilities } from './dsh-model-capabilities'
 import type { NightShiftView, NightShiftSaveInput } from './night-shift'
 import type {
   AccountStage,
@@ -466,7 +467,7 @@ export interface WindowChromeState {
   platform: string
 }
 
-export interface DshProviderConfig {
+export interface DshProviderConfig extends DshModelCapabilities {
   /** 已保存的自定义 Base URL；空字符串表示使用官方默认地址。 */
   baseUrl: string
   /** DSH 官方默认地址，供界面提示与恢复默认使用。 */
@@ -983,7 +984,7 @@ export interface AdeRendererApi {
   }
   dsh: {
     getProviderConfig(): Promise<DshProviderConfig>
-    updateProviderConfig(input: { baseUrl: string }): Promise<DshProviderConfig>
+    updateProviderConfig(input: { baseUrl: string; capabilities?: DshModelCapabilities }): Promise<DshProviderConfig>
   }
   window?: {
     minimize(): Promise<void>

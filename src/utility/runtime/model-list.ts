@@ -18,6 +18,7 @@ import type {
   RuntimeModelOption
 } from '../../shared/runtime-models'
 import { resolveCliCommand, resolveCliDshRuntime, type ResolvedCommand } from './cli-detector'
+import { dshCapabilityRevision } from './dsh-capability-file'
 import { resolveDshProvisionedCredentials } from './dsh-credentials'
 import { DshAcpSession, explainDshAcpError, type DshModelOffer } from './dsh-acp-client'
 import {
@@ -441,7 +442,10 @@ export async function computeModelListCacheContext(
       }
     }
     const rawApiKey = provisioned.DEEPSEEK_API_KEY?.trim() || env.DEEPSEEK_API_KEY?.trim() || ''
+    const patchIndex = command?.dshSource === 'bundled' ? command.prefixArgs.indexOf('--patch') : -1
+    const patchPath = patchIndex >= 0 ? command?.prefixArgs[patchIndex + 1] : undefined
     accountContext = {
+      capabilityRevision: patchPath ? dshCapabilityRevision(patchPath) : null,
       baseUrl: baseUrlValue,
       baseUrlOrigin,
       invalidBaseUrlHash,

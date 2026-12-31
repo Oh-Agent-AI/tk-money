@@ -51,6 +51,8 @@ import {
   normalizeDshBaseUrl
 } from '@shared/dsh-credentials'
 import { collectDshProvisionedCredentials } from './dsh-credentials'
+import { EMPTY_DSH_MODEL_CAPABILITIES, validateDshModelCapabilities } from '@shared/dsh-model-capabilities'
+import { readDshCapabilityFile, writeDshCapabilityFile } from '../utility/runtime/dsh-capability-file'
 import { SecretsStore } from './secrets'
 import { UtilityBridge } from './utility-bridge'
 
@@ -790,32 +792,44 @@ function registerIpcHandlers(
     return secrets.listKeys()
   })
 
-  const readDshProviderConfig = () => {
-    const raw = secrets.has('DEEPSEEK_BASE_URL')
-      ? secrets.getPlaintext('DEEPSEEK_BASE_URL') ?? ''
-      : ''
+  const dshDataDir = join(app.getPath('userData'), 'ade-data')
+  const readDshBaseUrl = () => {
+    const raw = secrets.has('DEEPSEEK_BASE_URL') ? secrets.getPlaintext('DEEPSEEK_BASE_URL') ?? '' : ''
     const normalized = normalizeDshBaseUrl(raw)
-    return {
-      baseUrl: normalized.ok ? normalized.value : '',
-      defaultBaseUrl: DEEPSEEK_DEFAULT_BASE_URL
-    }
+    if (!normalized.ok) throw new Error(normalized.error)
+    return normalized.value === DEEPSEEK_DEFAULT_BASE_URL ? '' : normalized.value
   }
-
-  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET, () => readDshProviderConfig())
-
-  handleIpc(
-    IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE,
-    (_event, payload: { baseUrl?: string }) => {
-      const normalized = normalizeDshBaseUrl(payload?.baseUrl ?? '')
-      if (!normalized.ok) throw new Error(normalized.error)
-      if (normalized.value && normalized.value !== DEEPSEEK_DEFAULT_BASE_URL) {
-        secrets.set('DEEPSEEK_BASE_URL', normalized.value)
-      } else {
-        secrets.delete('DEEPSEEK_BASE_URL')
-      }
-      return readDshProviderConfig()
+  const readDshProviderConfig = () => {
+    const baseUrl = readDshBaseUrl()
+    const saved = readDshCapabilityFile(dshDataDir)
+    if (saved?.capability.models.length && saved.baseUrl !== (baseUrl || DEEPSEEK_DEFAULT_BASE_URL)) {
+      throw new Error('模型配置与 API 地址不一致，请重新保存配置')
     }
-  )
+    return { baseUrl, defaultBaseUrl: DEEPSEEK_DEFAULT_BASE_URL,
+      ...(saved?.capability ?? EMPTY_DSH_MODEL_CAPABILITIES) }
+  }
+  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET, () => readDshProviderConfig())
+  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE, (_event, payload: { baseUrl?: string; capabilities?: unknown }) => {
+    if (typeof payload?.baseUrl !== 'string') throw new Error('必须提供 API 地址')
+    const normalized = normalizeDshBaseUrl(payload.baseUrl)
+    if (!normalized.ok) throw new Error(normalized.error)
+    const baseUrl = normalized.value === DEEPSEEK_DEFAULT_BASE_URL ? '' : normalized.value
+    const previousBaseUrl = readDshBaseUrl()
+    // Editing an endpoint cannot accidentally reuse the old endpoint's model table.
+    const capabilities = payload.capabilities !== undefined
+      ? validateDshModelCapabilities(payload.capabilities)
+      : previousBaseUrl === baseUrl
+        ? (readDshCapabilityFile(dshDataDir)?.capability ?? EMPTY_DSH_MODEL_CAPABILITIES)
+        : EMPTY_DSH_MODEL_CAPABILITIES
+    if (previousBaseUrl !== baseUrl) {
+      // Clear stale route metadata before changing the credential destination.
+      writeDshCapabilityFile(dshDataDir, '', EMPTY_DSH_MODEL_CAPABILITIES)
+      if (baseUrl) secrets.set('DEEPSEEK_BASE_URL', baseUrl)
+      else secrets.delete('DEEPSEEK_BASE_URL')
+    }
+    writeDshCapabilityFile(dshDataDir, baseUrl, capabilities)
+    return readDshProviderConfig()
+  })
 
   // 5. Main-owned frameless window controls
   handleIpc(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
@@ -851,7 +865,13 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
   if (method === DSH_CREDENTIAL_RPC_METHOD) {
     const secrets = secretsStore
     if (!secrets) throw new Error('Secrets store is not ready')
-    return collectDshProvisionedCredentials(secrets)
+    const provisioned = collectDshProvisionedCredentials(secrets)
+    const modelConfig = readDshCapabilityFile(join(app.getPath('userData'), 'ade-data'))
+    if (modelConfig?.capability.models.length &&
+        modelConfig.baseUrl !== (provisioned.DEEPSEEK_BASE_URL || DEEPSEEK_DEFAULT_BASE_URL)) {
+      throw new Error('DSH 模型配置与凭据地址不一致，请重新保存配置')
+    }
+    return provisioned
   }
   const harness = browserHarness
   if (!harness) throw new Error('Browser harness is not ready')
@@ -1186,6 +1206,13 @@ void app.whenReady().then(() => {
   installMediaProtocolHandler()
 
   secretsStore = new SecretsStore(join(dataDir, 'secrets.json'))
+  // Existing AIE launch descriptors keep a stable patch path. A fresh DSH process
+  // reads the latest managed overlay; old sessions retain their own generation.
+  try {
+    if (!readDshCapabilityFile(dataDir)) writeDshCapabilityFile(dataDir, '', EMPTY_DSH_MODEL_CAPABILITIES)
+  } catch {
+    console.warn('[dsh] Invalid managed model capability configuration; repair via Settings')
+  }
   browserHarness = new BrowserHarness({
     dataDir,
     // Explicitly isolated test environments only; never set from planner/model output.
