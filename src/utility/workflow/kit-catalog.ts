@@ -41,6 +41,9 @@ export type KitUnavailableCode =
   | 'OUTPUT_CHECK_UNKNOWN'
   /** 必需输出落在带条件的步骤上：条件不成立时输出会缺失。 */
   | 'CONDITIONAL_REQUIRED_OUTPUT'
+  | 'PACK_STATIC_ONLY'
+  | 'PACK_SKILL_UNAVAILABLE'
+  | 'PACK_TOOL_NOT_AUTHORIZED'
 
 export interface KitUnavailableReason {
   readonly code: KitUnavailableCode
