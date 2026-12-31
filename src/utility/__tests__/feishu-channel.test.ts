@@ -256,7 +256,7 @@ it('adds Feishu receipts to a v67 database and preserves canonical project data 
   const path = join(dir, 'legacy.sqlite')
   const legacy = new AdeStore(path)
   const project = legacy.createProject({ name: '旧项目', category: 'test' })
-  legacy.db.exec('DROP TABLE feishu_approval_challenges; DROP TABLE feishu_manager_results; DROP TABLE feishu_channel_receipts; DELETE FROM schema_migrations WHERE version = 68')
+  legacy.db.exec('DROP TABLE feishu_approval_challenges; DROP TABLE feishu_manager_results; DROP TABLE feishu_channel_receipts; ALTER TABLE publish_targets DROP COLUMN dispatch_after_approval; DELETE FROM schema_migrations WHERE version >= 68')
   legacy.close()
 
   const upgraded = new AdeStore(path)

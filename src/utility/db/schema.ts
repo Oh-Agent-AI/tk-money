@@ -4095,8 +4095,18 @@ export function applyMigrations(db: DatabaseSync): void {
   `)
 
   const appliedRows = db
-    .prepare('SELECT version FROM schema_migrations')
+    .prepare('SELECT version, name FROM schema_migrations')
     .all() as Array<Record<string, unknown>>
+  // The three independent pre-release v67 migrations had distinct identities.
+  // A journal row with an unexpected identity must never silently skip a table migration.
+  for (const row of appliedRows) {
+    const version = Number(row.version)
+    if (version < 67) continue
+    const expected = MIGRATIONS.find(migration => migration.version === version)
+    if (!expected || row.name !== expected.name) {
+      throw new Error('P0 迁移版本名称不匹配：v' + version + ' (' + String(row.name) + ')，拒绝静默升级')
+    }
+  }
   const appliedVersions = new Set(appliedRows.map((row) => Number(row.version)))
 
   for (const migration of MIGRATIONS) {
@@ -4151,10 +4161,38 @@ export function applyMigrations(db: DatabaseSync): void {
   }
 }
 
+/** Preserve known, unreleased branch QA DBs. No published migration <=66 is renumbered.
+ * Back up before changing only the journal identity, verify the actual prior schema first.
+ * Never guess the meaning of an unknown/conflicting journal row.
+ */
+function normalizeP0LocalV67(db:DatabaseSync,dbPath:string):void {
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get())return
+  const row=db.prepare('SELECT name FROM schema_migrations WHERE version=67').get() as {name:string}|undefined
+  if(!row||row.name==='night_shift_v67')return
+  const tables=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))
+  let canonical:{version:number;name:string}
+  if(row.name==='feishu_channel_v67'){
+    if(!['feishu_channel_receipts','feishu_manager_results','feishu_approval_challenges'].every(tables))throw new Error('本地飞书 v67 数据库结构不完整，拒绝自动重排迁移')
+    canonical={version:68,name:'feishu_channel_v68'}
+  }else if(row.name==='publish_after_approval_v67'){
+    if(!tables('publish_targets')||!db.prepare('PRAGMA table_info(publish_targets)').all().some(column=>column.name==='dispatch_after_approval'))throw new Error('本地发布 v67 数据库缺少已批准发布列，拒绝自动重排迁移')
+    canonical={version:69,name:'publish_after_approval_v69'}
+  }else throw new Error('未知的本地 v67 迁移标识，拒绝升级：'+row.name)
+  if(db.prepare('SELECT 1 FROM schema_migrations WHERE version>=68').get())throw new Error('本地 v67 迁移与集成迁移版本冲突，拒绝自动重排')
+  const backup=dbPath+'.before-p0-local-v67-lineage.sqlite'
+  if(!existsSync(backup))db.prepare('VACUUM INTO ?').run(backup)
+  db.exec('BEGIN IMMEDIATE')
+  try{
+    const changed=db.prepare('UPDATE schema_migrations SET version=?,name=? WHERE version=67 AND name=?').run(canonical.version,canonical.name,row.name)
+    if(changed.changes!==1)throw Error('本地 v67 迁移标识已发生并发变化')
+    db.exec('COMMIT')
+  }catch(err){db.exec('ROLLBACK');throw err}
+}
 export function openDatabase(dbPath: string): DatabaseSync {
   const existing = dbPath !== ':memory:' && existsSync(dbPath)
   const db = new DatabaseSync(dbPath)
   if (existing) {
+    try { normalizeP0LocalV67(db,dbPath) } catch(err) { db.close();throw err }
     const hasSchema = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
     const hasTable = (name: string): boolean => Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
