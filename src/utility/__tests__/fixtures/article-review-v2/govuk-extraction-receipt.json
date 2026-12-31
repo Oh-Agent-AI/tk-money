@@ -1,0 +1,18 @@
+{
+  "rule": {
+    "startExact": "Follow your local council’s application process to:",
+    "endExactInclusive": "Once your child has been offered a place, they will usually start school at the beginning of the following term.",
+    "includeHeading": "How to apply",
+    "includeLicenseExact": "All content is available under the Open Government Licence v3.0, except where otherwise stated",
+    "startOffset": 663,
+    "endOffsetExclusive": 3432
+  },
+  "sourceUrl": "https://www.gov.uk/schools-admissions/how-to-apply",
+  "retrievedAt": "2026-12-30T20:58:08.285Z",
+  "rawSnapshotSha256": "690919924c42e6bddfcf4890845beebe805ad57e19dbdd87589e1b0b77b484e8",
+  "rawMaterialSha256": "d7d7c3c374e585c1242b09101a1f38801f5782d43a8157c0dc4e26951ab06ab4",
+  "rawChars": 4898,
+  "derivedMaterialSha256": "51b4333176d8f383ce5f21c7d774be9b7b3d7e0773c296d1eeb4dc657b019af4",
+  "derivedEvidenceSha256": "29600197748a129b4b5237b14f5cccf2c35682b19337f302e61ead777d18068a",
+  "derivedChars": 2880
+}

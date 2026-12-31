@@ -30,6 +30,9 @@ import { fileSha256Sync } from '../acceptance/content-acceptance'
 import { builtinKitCatalog } from '../kits'
 import type { KitCatalog } from '../workflow/kit-catalog'
 import { runOutputChecks } from '../workflow/output-checks'
+import { articleDuplicateKeys, checkArticleReviewV2 } from '../workflow/article-review-v2'
+import { adaptSegmentReviewForV2 } from '../workflow/article-review-segments'
+import { checkArticleV2HostReceipt } from './article-v2-review-receipt'
 import { outputKindFor } from './workflow-kit-service'
 
 /** 一次登记的结论：ok=false 时 reason 定位到条目与输出键，资产与候选清单只在 ok 时有值。 */
@@ -143,6 +146,31 @@ function planCandidates(
   const kitChecks = lookup.status === 'ok' ? lookup.summary.outputs : {}
   const mustPass = new Set(run.kit.acceptance.mustPass)
 
+  // V2 quality gate checks all required values together before any asset is registered.
+  if (run.kitId === 'article-production' && ['2.0.0','2.1.0'].includes(run.kitVersion)) {
+    // Check only registered, same-project candidates (other tasks); rework of this task is permitted.
+    // This is lexical duplicate screening, not a semantic or cross-platform corpus check.
+    const existing=store.db.prepare(`SELECT o.value_json FROM workflow_item_outputs o JOIN workflow_runs w ON w.id=o.run_id
+      WHERE w.project_id=? AND w.task_id<>? AND o.asset_id IS NOT NULL AND o.output_key='articleCandidate'`).all(run.projectId,task.id) as {value_json:string}[]
+    const duplicateKeys=existing.flatMap(row=>{try { const keys=articleDuplicateKeys(JSON.parse(row.value_json));return keys?[keys]:[] }catch{return []}})
+    for (const itemId of coveredItems) {
+      const itemOutputs: Record<string, unknown> = {}
+      for (const row of outputs.filter(row => row.itemId === itemId)) {
+        try { itemOutputs[row.outputKey] = JSON.parse(row.valueJson) } catch { return {ok:false, reason:'article v2 output JSON invalid'} }
+      }
+      const inputs=itemInputs(run,itemId)
+      let technicalOutputs:Readonly<Record<string,unknown>>
+      try { technicalOutputs=run.kitVersion==='2.1.0'?adaptSegmentReviewForV2(inputs,itemOutputs):itemOutputs }
+      catch(error){return {ok:false,reason:'宿主段落引用核验失败：'+String(error)}}
+      const errors=checkArticleReviewV2(inputs,technicalOutputs)
+      if (errors.length) return {ok:false,reason:`文章 v2 质量门禁（${itemId}）：${errors.join('；')}`}
+      const receiptProblem=checkArticleV2HostReceipt(store,{projectId:run.projectId,taskId:task.id,workflowRunId:run.id,itemId,revision:run.revision},itemOutputs)
+      if(receiptProblem)return {ok:false,reason:receiptProblem}
+      const keys=articleDuplicateKeys(itemOutputs.articleCandidate)
+      if(!keys||duplicateKeys.some(k=>k.title===keys.title||k.body===keys.body))return {ok:false,reason:'文章 v2 与同项目已登记候选标题/正文重复，需人工去重'}
+      duplicateKeys.push(keys)
+    }
+  }
   const candidates: CandidatePlan[] = []
   for (const output of execution.expectedOutputs) {
     if (!output.required) continue

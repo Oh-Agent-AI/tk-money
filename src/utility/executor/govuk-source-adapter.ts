@@ -83,5 +83,5 @@ export async function captureGovukSchoolSource(input:{ signal:AbortSignal; reval
   const retrievedAt=new Date().toISOString(); await check()
   const sourceMaterial=deriveGovukSourceMaterial(raw)
   const rawSha256=sha(raw), materialSha256=sha(sourceMaterial)
-  return {sourceMaterial,sourceEvidence:[{sourceId:'govuk',canonicalUrl:GOVUK_SCHOOL_SOURCE_URL,retrievedAt,evidenceHash:rawSha256,permission:'public_authorized',locator:`Official HTTPS GET (DNS-pinned TLS, inert parse5 main; no browser), permission evidence ${input.permissionEvidenceRef}`}],raw,rawSha256,materialSha256,peerAddress,retrievedAt}
+  return {sourceMaterial,sourceEvidence:[{sourceId:'govuk',canonicalUrl:GOVUK_SCHOOL_SOURCE_URL,retrievedAt,evidenceHash:rawSha256,materialSha256,jurisdiction:'England',permission:'public_authorized',locator:`Official HTTPS GET (DNS-pinned TLS, inert parse5 main; no browser), permission evidence ${input.permissionEvidenceRef}`}],raw,rawSha256,materialSha256,peerAddress,retrievedAt}
 }

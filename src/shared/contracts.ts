@@ -463,6 +463,9 @@ export interface SourceEvidence {
   canonicalUrl: string
   retrievedAt: string
   evidenceHash: string
+  /** SHA-256 of the precise derived material delivered to a reviewer (v2 quality gate). */
+  materialSha256?: string
+  jurisdiction?: string
   locator?: string
   permission: SourceEvidencePermission
   freshness?: string
