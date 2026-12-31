@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
 import type { AccountTrack, Asset, TaskStatus } from '../../shared/contracts'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
-import { DEFAULT_MANAGER_TURN_BUDGET, type ManagerPlanProposal } from '../../shared/manager-contracts'
+import { DEFAULT_MANAGER_TURN_BUDGET, MANAGER_READ_TOOL_IDS, type ManagerPlanProposal } from '../../shared/manager-contracts'
 import {
   parseWorkBrief,
   type WorkBrief
@@ -61,23 +61,7 @@ import {
 // 每次调用都返回执行回执。只读工具由宿主执行并返回结构化结果；
 // propose_plan / review_delivery 只产出「提案记录」，绝不写库、不改任何业务状态。
 
-export const MANAGEMENT_TOOL_IDS = [
-  'get_project_state',
-  'query_metrics',
-  'search_resources',
-  'read_artifact',
-  'get_task_briefs',
-  'get_team',
-  'get_task_discussion',
-  'get_runtime_capabilities',
-  'read_management_skill',
-  'get_member_progress',
-  'get_feature_map',
-  'get_learning_candidates',
-  'get_project_configuration',
-  'propose_plan',
-  'review_delivery'
-] as const
+export const MANAGEMENT_TOOL_IDS = [...MANAGER_READ_TOOL_IDS, 'propose_plan', 'review_delivery'] as const
 
 export type ManagementToolId = (typeof MANAGEMENT_TOOL_IDS)[number]
 

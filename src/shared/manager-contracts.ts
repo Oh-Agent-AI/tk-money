@@ -597,6 +597,9 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   send_member_note: 'auto'
 }
 
+/** Action identity comes from the authority tier contract, not another enum. */
+export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = Object.freeze(Object.keys(MANAGER_ACTION_TIER) as ManagerActionKind[])
+
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================
 
 /** 提案阶段的局部引用：确认时在事务内映射为真实数据库 ID */
