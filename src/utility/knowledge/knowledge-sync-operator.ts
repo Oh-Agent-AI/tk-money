@@ -6,9 +6,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { AdeStore } from '../db/store'
 import { SCHEMA_VERSION } from '../db/schema'
 import { KnowledgeSyncOutbox, type KnowledgeArticleProposal, type KnowledgeRevokeProposal } from './knowledge-sync-outbox'
+import { exportLocalSnapshot, searchLocalSnapshot } from './knowledge-local-mirror'
 import { KNOWLEDGE_SYNC_PRODUCTION_URL, KNOWLEDGE_SYNC_SCOPE } from './knowledge-sync-protocol'
 
-const HELP = 'Usage: node out/knowledge-sync/operator.cjs --db <existing ADE db> <list projectId|show id|stage proposal.json|revoke proposal.json|confirm id|withdraw id|dispatch id>'
+const HELP = 'Usage: node out/knowledge-sync/operator.cjs --db <existing ADE db> <list projectId|show id|stage proposal.json|revoke proposal.json|confirm id|withdraw id|dispatch id|mirror projectId|search projectId query|export projectId newDbPath>'
 type OperatorIO = {
   write: (s:string)=>void
   prompt: (s:string)=>Promise<string>
@@ -29,7 +30,7 @@ function safeJSON(v:unknown) {
   return JSON.stringify(v,null,2).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
 }
 /** Explicit, local operator only. Never wrap in a Manager command runner or remote IPC. */
-export async function runKnowledgeOperator(out:KnowledgeSyncOutbox,command:string,value:string,io:OperatorIO) {
+export async function runKnowledgeOperator(out:KnowledgeSyncOutbox,command:string,value:string,io:OperatorIO,extra?:string) {
   const emit=(v:unknown)=>io.write(safeJSON(v))
   const existing=()=>{ const s=out.get(value);if(!s)throw Error('Unknown outbox operation');return s }
   if(command==='list'){
@@ -38,6 +39,14 @@ export async function runKnowledgeOperator(out:KnowledgeSyncOutbox,command:strin
       approvalHash:s.approvalHash,approvedAt:s.approvedAt,receipt:s.receipt,lastError:s.lastError})));return
   }
   if(command==='show'){emit(existing());return}
+  if(command==='mirror'){emit(out.localSnapshot(value));return}
+  if(command==='search'||command==='export'){
+    if(!extra)throw Error(HELP)
+    const snapshot=out.localSnapshot(value)
+    if(command==='search')emit({snapshotHash:snapshot.hash,sources:searchLocalSnapshot(snapshot,extra)})
+    else emit(exportLocalSnapshot(snapshot,extra))
+    return
+  }
   if(command==='stage'||command==='revoke'){
     const proposal=readObject(value)
     if(command==='stage'){
@@ -75,13 +84,14 @@ function requireCurrentSchema(dbPath:string) {
   }finally{db.close()}
 }
 export async function operatorMain(args:string[]){
-  if(args.length!==4||args[0]!=='--db')throw Error(HELP)
-  const [,file,command,value]=args
+  if(args[0]!=='--db')throw Error(HELP)
+  const [,file,command,value,extra]=args
+  if(args.length!==(['search','export'].includes(command)?5:4))throw Error(HELP)
   // Require an actual TTY before opening the DB for any human decision. This is a UX gate,
   // not proof of identity against arbitrary processes with the same OS account.
   const interactive=Boolean(process.stdin.isTTY&&process.stdout.isTTY)
   if(['confirm','withdraw','dispatch'].includes(command)&&!interactive)throw Error('Human terminal input required')
-  if(!['list','show','stage','revoke','confirm','withdraw','dispatch'].includes(command))throw Error(HELP)
+  if(!['list','show','stage','revoke','confirm','withdraw','dispatch','mirror','search','export'].includes(command))throw Error(HELP)
   const dbPath=resolve(file)
   requireCurrentSchema(dbPath)
   const store=new AdeStore(dbPath,undefined,{recoverInterruptedRuns:false})
@@ -96,6 +106,6 @@ export async function operatorMain(args:string[]){
       return readFileSync(path,'utf8').trim()
     }})
     await runKnowledgeOperator(out,command,value,{interactive,editor:userInfo().username,write:s=>console.log(s),
-      prompt:async s=>{rl??=createInterface({input:process.stdin,output:process.stdout});return rl.question(s)}})
+      prompt:async s=>{rl??=createInterface({input:process.stdin,output:process.stdout});return rl.question(s)}},extra)
   }finally{rl?.close();store.close()}
 }

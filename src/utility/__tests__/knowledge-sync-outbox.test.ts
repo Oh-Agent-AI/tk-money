@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash,createHmac,randomBytes } from 'node:crypto'
 import { existsSync,mkdtempSync,writeFileSync,rmSync } from 'node:fs'
@@ -8,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe,it,expect } from 'vitest'
 import { AdeStore } from '../db/store'
 import { assembleArticlePackage } from '../acceptance/assemble-article-package'
+import { exportLocalSnapshot,searchLocalSnapshot } from '../knowledge/knowledge-local-mirror'
 import { runKnowledgeOperator } from '../knowledge/knowledge-sync-operator'
 import { KnowledgeSyncOutbox,type KnowledgeArticleProposal } from '../knowledge/knowledge-sync-outbox'
 import { KNOWLEDGE_SYNC_PATH,knowledgeEndpoint,KNOWLEDGE_SYNC_PRODUCTION_URL } from '../knowledge/knowledge-sync-protocol'
@@ -230,5 +232,98 @@ describe('local knowledge-sync operator',()=>{
       expect(remote.observations.every(o=>o.verified)).toBe(true)
       expect(messages).toContainEqual(expect.objectContaining({destination:'https://aiwojia.net/api/internal/knowledge/sync'}))
     }finally{store.close();await remote.close();rmSync(f.dir,{recursive:true,force:true})}
+  },30000)
+})
+
+
+describe('project-local knowledge mirror (independent from cloud settlement)',()=>{
+  it('only returns current approved evidence, exports compatible durable FTS, and removes the latest revision on explicit revoke before cloud response',async()=>{
+    const f=await fixture(),remote=await mockReceiver()
+    let store=f.store
+    // Optional independent consumer bundle from b480f911 for cross-repo compatibility validation.
+    const receiver=process.env.KNOWLEDGE_TEST_RECEIVER_BUNDLE
+      ? createRequire(import.meta.url)(process.env.KNOWLEDGE_TEST_RECEIVER_BUNDLE) as {retrieveKnowledgeSources:(path:string,query:string)=>{id:number;revision:number}[]}
+      : null
+    try{
+      f.review()
+      const make=()=>new KnowledgeSyncOutbox(store,{enabled:true,readSecret:()=>key,localTestEndpoint:remote.endpoint})
+      let out=make()
+      const pending=out.stageApprove(f.proposal,'host')
+      expect(out.localSnapshot(f.proposal.projectId).rows).toEqual([])
+      out.confirm(pending.id,pending.approvalHash,f.proposal.approvedBy,'user')
+      const local=out.localSnapshot(f.proposal.projectId)
+      expect(local.rows[0]).toMatchObject({id:1001,revision:1,localState:'eligible',cloudState:'approved',cloudReceipt:null})
+      expect(searchLocalSnapshot(local,'council')).toHaveLength(1)
+      expect(remote.count()).toBe(0)
+      const cli=(...args:string[])=>spawnSync(process.execPath,['out/knowledge-sync/operator.cjs','--db',f.dbPath,...args],{encoding:'utf8'})
+      const fromCli=cli('mirror',f.proposal.projectId)
+      expect(fromCli.status).toBe(0);expect(JSON.parse(fromCli.stdout)).toEqual(local)
+      const searchCli=cli('search',f.proposal.projectId,'council')
+      expect(searchCli.status).toBe(0);expect(JSON.parse(searchCli.stdout).sources).toMatchObject([{id:1001,revision:1}])
+      const exportCli=join(f.dir,'operator-local.sqlite')
+      const exported=cli('export',f.proposal.projectId,exportCli)
+      expect(exported.status).toBe(0);expect(JSON.parse(exported.stdout)).toMatchObject({evidenceCount:1,hash:local.hash})
+      if(receiver)expect(receiver.retrieveKnowledgeSources(exportCli,'council')).toMatchObject([{id:1001,revision:1}])
+      const export1=join(f.dir,'local-rag-v1.sqlite')
+      expect(exportLocalSnapshot(local,export1)).toMatchObject({evidenceCount:1,hash:local.hash})
+      expect(()=>exportLocalSnapshot(local,export1)).toThrow(/new/)
+      const db=new DatabaseSync(export1,{readOnly:true})
+      expect(db.prepare('SELECT status,revision FROM latest').get()).toEqual({status:'approved',revision:1})
+      expect(db.prepare("SELECT count(*) AS n FROM search WHERE search MATCH 'council'").get()).toEqual({n:1})
+      db.close()
+      if(receiver)expect(receiver.retrieveKnowledgeSources(export1,'council')).toMatchObject([{id:1001,revision:1}])
+      const other=store.createProject({name:'other private workspace',category:'QA'})
+      expect(out.localSnapshot(other.id).rows).toEqual([])
+      remote.mode('disconnect')
+      expect((await out.dispatch(pending.id,pending.approvalHash,'host')).status).toBe('unknown')
+      store.close();store=new AdeStore(f.dbPath);out=make()
+      expect(out.localSnapshot(f.proposal.projectId).rows[0]).toMatchObject({localState:'eligible',cloudState:'unknown'})
+      expect(searchLocalSnapshot(out.localSnapshot(f.proposal.projectId),'council')).toHaveLength(1)
+      remote.mode('normal')
+      expect((await out.dispatch(pending.id,pending.approvalHash,'host')).receipt?.result).toBe('duplicate')
+      const update=out.stageApprove({...f.proposal,title:'Revised council title'},'host')
+      // Pending new revision never leaks; previous accepted remains current.
+      expect(searchLocalSnapshot(out.localSnapshot(f.proposal.projectId),'council')[0].revision).toBe(1)
+      out.confirm(update.id,update.approvalHash,f.proposal.approvedBy,'user')
+      expect(searchLocalSnapshot(out.localSnapshot(f.proposal.projectId),'council')[0].revision).toBe(2)
+      await out.dispatch(update.id,update.approvalHash,'host')
+      const rev=out.stageRevoke({projectId:f.proposal.projectId,documentId:1001,reason:'corrected evidence',approvedBy:f.proposal.approvedBy,reviewedAt:today},'host')
+      out.confirm(rev.id,rev.approvalHash,f.proposal.approvedBy,'user')
+      const revoked=out.localSnapshot(f.proposal.projectId)
+      expect(revoked.rows[0]).toMatchObject({revision:3,localState:'revoked',cloudState:'approved'})
+      expect(revoked.rows[0].evidence).toBeUndefined()
+      expect(searchLocalSnapshot(revoked,'council')).toEqual([])
+      const export2=join(f.dir,'local-rag-v3.sqlite')
+      exportLocalSnapshot(revoked,export2)
+      const reopened=new DatabaseSync(export2,{readOnly:true})
+      expect(reopened.prepare('SELECT revision,status,payload FROM latest').get()).toEqual({revision:3,status:'revoked',payload:'{}'})
+      expect(reopened.prepare('SELECT COUNT(*) AS n FROM search').get()).toEqual({n:0})
+      reopened.close()
+      if(receiver)expect(receiver.retrieveKnowledgeSources(export2,'council')).toEqual([])
+      // Cloud remains independently at revision 2 until the distinct revocation dispatch.
+      expect(remote.count()).toBe(2)
+      store.close();store=new AdeStore(f.dbPath);out=make()
+      expect(out.localSnapshot(f.proposal.projectId)).toEqual(revoked)
+    }finally{store.close();await remote.close();rmSync(f.dir,{recursive:true,force:true})}
+  },30000)
+  it('withholds locally withdrawn and stale evidence instead of falling back to an earlier revision',async()=>{
+    const f=await fixture()
+    try{
+      f.review()
+      const out=new KnowledgeSyncOutbox(f.store,{readSecret:()=>null})
+      const p=out.stageApprove(f.proposal,'host')
+      out.confirm(p.id,p.approvalHash,f.proposal.approvedBy,'user')
+      out.withdraw(p.id,p.approvalHash,'user')
+      const withdrawn=out.localSnapshot(f.proposal.projectId)
+      expect(withdrawn.rows[0]).toMatchObject({revision:1,localState:'withheld',cloudState:'invalidated'})
+      expect(withdrawn.rows[0].evidence).toBeUndefined()
+      const replacement=out.stageApprove({...f.proposal,title:'Replacement council'},'host')
+      out.confirm(replacement.id,replacement.approvalHash,f.proposal.approvedBy,'user')
+      writeFileSync(f.asset.filePath!,'tampered')
+      const stale=out.localSnapshot(f.proposal.projectId)
+      expect(stale.rows[0]).toMatchObject({revision:2,localState:'stale'})
+      expect(stale.rows[0].evidence).toBeUndefined()
+      expect(searchLocalSnapshot(stale,'council')).toEqual([])
+    }finally{f.store.close();rmSync(f.dir,{recursive:true,force:true})}
   },30000)
 })

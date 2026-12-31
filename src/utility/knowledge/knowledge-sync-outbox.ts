@@ -7,7 +7,7 @@ import { isArticlePackage, readContentPackage } from '../acceptance/content-pack
 import {
   assertDate, assertPositiveInt, assertText, evidenceHash, eventHash, knowledgeEndpoint,
   knowledgeSignature, KNOWLEDGE_SYNC_SCOPE, publicKnowledgeSource, sha256, validateKnowledgeEvent, verifyKnowledgeReceipt,
-  type KnowledgeEvent, type KnowledgeLicense, type KnowledgeReceipt
+  type EvidenceRecord, type KnowledgeEvent, type KnowledgeLicense, type KnowledgeReceipt
 } from './knowledge-sync-protocol'
 
 // Deliberately not registered as a tool, scheduler, IPC action or Discourse publish approval.
@@ -26,6 +26,17 @@ interface ArtifactBinding {
   sourcePermission: string;
 }
 type Status = 'pending' | 'approved' | 'sending' | 'unknown' | 'blocked' | 'invalidated' | 'applied'
+export interface LocalKnowledgeRow {
+  id:number; revision:number; approvalHash:string;
+  localState:'eligible'|'revoked'|'withheld'|'stale';
+  cloudState:Status; cloudReceipt:KnowledgeReceipt|null;
+  evidence?:EvidenceRecord;
+}
+export interface LocalKnowledgeSnapshot {
+  schema:'aiwojia-kb-local-snapshot-v1';projectId:string;
+  rows:LocalKnowledgeRow[];hash:string;
+}
+
 export interface KnowledgeApprovalSnapshot {
   id: string; scope: typeof KNOWLEDGE_SYNC_SCOPE; projectId: string;
   binding: ArtifactBinding; revokedOperationId: string | null;
@@ -123,6 +134,34 @@ export class KnowledgeSyncOutbox {
   }
   list(projectId:string):KnowledgeApprovalSnapshot[]{
     return (this.store.db.prepare('SELECT * FROM knowledge_sync_outbox_v1 WHERE project_id=? ORDER BY document_id,revision DESC').all(projectId) as SqlRow[]).map(parseRow)
+  }
+
+  /**
+   * Project-local read model. The durable approval journal is the source of truth; no remote
+   * availability, key, retry, publication receipt, or second writer is needed.
+   * Never expose unreviewed, obsolete, withdrawn or revoked bodies through this projection.
+   */
+  localSnapshot(projectId:string):LocalKnowledgeSnapshot{
+    return withTransaction(this.store,()=>{
+      if(!this.store.getProject(projectId))throw Error('Knowledge mirror: project not found')
+      const rows:LocalKnowledgeRow[]=[],seen=new Set<number>()
+      for(const s of this.list(projectId)){
+        if(!s.approvedAt||seen.has(s.event.record.id))continue
+        seen.add(s.event.record.id)
+        const row:LocalKnowledgeRow={id:s.event.record.id,revision:s.event.record.revision,
+          approvalHash:s.approvalHash,localState:'withheld',cloudState:s.status,cloudReceipt:s.receipt}
+        if(s.status==='invalidated'){rows.push(row);continue}
+        if(s.event.operation==='revoke'){
+          // Separate local effective revocation at human approval, not cloud settlement.
+          row.localState='revoked';rows.push(row);continue
+        }
+        try{this.assertCurrent(s);row.localState='eligible';row.evidence=s.event.record}
+        catch{row.localState='stale'}
+        rows.push(row)
+      }
+      const payload={schema:'aiwojia-kb-local-snapshot-v1' as const,projectId,rows}
+      return {...payload,hash:sha256(JSON.stringify(payload))}
+    })
   }
   private require(id:string){const s=this.get(id);if(!s)throw Error('Knowledge sync: approval not found');return s}
   private history(documentId:number):KnowledgeApprovalSnapshot[]{
