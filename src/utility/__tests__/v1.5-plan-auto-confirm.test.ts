@@ -43,12 +43,15 @@ import type { runStructuredCli } from '../runtime/cli-runner'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 
 const dirs: string[] = []
+const fileStores: AdeStore[] = []
 
 beforeEach(() => {
   dirs.push(mkdtempSync(join(tmpdir(), 'v15-plan-auto-confirm-')))
 })
 
 afterEach(() => {
+  // SQLite keeps the file open on Windows until the test-owned connection is closed.
+  for (const store of fileStores.splice(0)) store.close()
   for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 })
   }
@@ -75,6 +78,7 @@ const BINDING: RuntimeBinding = {
 /** 默认项目：Manager 与自动开关全部来自产品默认（不写 manager_settings 记录） */
 function setup(): { store: AdeStore; projectId: string } {
   const store = new AdeStore(join(currentTempDir(), 'ade.sqlite'))
+  fileStores.push(store)
   const project = store.createProject({
     name: '计划自动确认测试',
     category: 'SaaS',
