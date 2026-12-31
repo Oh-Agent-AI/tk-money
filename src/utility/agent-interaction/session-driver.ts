@@ -428,7 +428,7 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         const configured = readDshCapabilityFile(resolveBundledDshDataDirs().dataDir)?.capability.defaultModel
         if (configured) effectiveModel = 'deepseek-official/' + configured
       }
-      // AIE 0.7.9's DSH adapter has its own built-in fallback. Read the actual external
+      // AIE's DSH adapter has its own built-in fallback. Read the actual external
       // ACP default and pass it explicitly; otherwise the fallback could replace the user's choice.
       if (!effectiveModel && runtimeId === 'cli_dsh_external') {
         const catalog = await this.opts.client.runtimeModels({ runtimeId: 'cli_dsh', cwd: this.opts.workDir, ...credentialParams }, openTimeoutMs ?? 120_000)

@@ -165,10 +165,10 @@ rl.on('line', (line) => {
   return script
 }
 
-describe.skipIf(!SIDECAR_ENTRY)('AIE 0.7.9 host capabilities against the pinned sidecar', () => {
-  it('pins 0.7.9 and reports honest steer bits plus unknown quota when unreadable', async () => {
-    expect(LOCK.version).toBe('0.7.9')
-    expect(LOCK.coreVersion).toBe('0.7.9')
+describe.skipIf(!SIDECAR_ENTRY)('AIE 0.7.10 host capabilities against the pinned sidecar', () => {
+  it('pins 0.7.10 and reports honest steer bits plus unknown quota when unreadable', async () => {
+    expect(LOCK.version).toBe('0.7.10')
+    expect(LOCK.coreVersion).toBe('0.7.10')
     const dir = tempDir('aie-078-caps-')
     const host = new AgentInteractionRuntimeHost({
       processManagerOptions: {
@@ -182,8 +182,8 @@ describe.skipIf(!SIDECAR_ENTRY)('AIE 0.7.9 host capabilities against the pinned 
     try {
       const client = await host.getClient()
       const init = client.lastInitialize
-      expect(init?.coreVersion).toBe('0.7.9')
-      expect(init?.adapterVersion).toBe('0.7.9')
+      expect(init?.coreVersion).toBe('0.7.10')
+      expect(init?.adapterVersion).toBe('0.7.10')
       expect(runtimeSteerSupportedFromInitialize(init, 'cli_codex')).toBe(true)
       expect(runtimeSteerSupportedFromInitialize(init, 'cli_kimi')).toBe(false)
       expect(runtimeSteerSupportedFromInitialize(init, 'cli_dsh')).toBe(false)
