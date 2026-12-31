@@ -146,9 +146,9 @@ describe('skill-loader', () => {
 })
 
 describe('tool-registry', () => {
-  it('registers all 23 core tools with valid roles, risk levels, capabilities, and sources', () => {
+  it('registers all 24 core tools with valid roles, risk levels, capabilities, and sources', () => {
     const tools = listBuiltinTools()
-    expect(tools).toHaveLength(23)
+    expect(tools).toHaveLength(24)
 
     const expectedTools: Record<string, string> = {
       video_evidence_extract: '4a_bridge',
@@ -170,6 +170,7 @@ describe('tool-registry', () => {
       ads_budget_suggest: 'builtin',
       ads_spend_execute: 'builtin',
       generic_text_delivery: 'builtin',
+      govuk_school_source_capture: 'builtin',
       agent_capture_frame: 'builtin',
       agent_read_input: 'builtin',
       agent_write_delivery: 'builtin',
@@ -251,7 +252,8 @@ describe('tool-registry', () => {
       'compliance_dedup_hash',
       'export_jianying_and_ffmpeg',
       'fast_clone_blueprint',
-      'generic_text_delivery'
+      'generic_text_delivery',
+      'govuk_school_source_capture'
     ])
   })
 
