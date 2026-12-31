@@ -1699,6 +1699,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       runTask,
       startWorkflow,
       resumeWorkflow: resumeWorkflowAfterPause,
+      configurationHealth: id=>!workflows.get(id)?.running&&!workflows.get(id)?.planning&&!managerTurnGate.isBusy(id)&&!dispatchStopBlockReason(id)&&!store.listTasks(id).some(t=>t.status==='running'),
       resetTaskFailures: (taskId) => {
         ensureWorkflow(projectId).failureCounts.delete(taskId)
       }

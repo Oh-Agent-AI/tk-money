@@ -1,3 +1,4 @@
+import { prepareConfigurationPatch,configurationProposalDetail,sealConfigurationProposal } from './project-configuration-service'
 /**
  * Manager 管理动作的真实执行器（SPEC V1.1 §5 / §7.2）。
  *
@@ -156,6 +157,7 @@ import {
 import { runMemberDeliveryLiveTest } from '../runtime/member-delivery-live-test'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
+  'propose_configuration_patch',
   'propose_plan',
   'propose_plan_patch',
   'dispatch_task',
@@ -541,6 +543,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           const plan = getPlanConfirmation(store, action.payload.planId)
           return plan && plan.projectId === projectId ? plan.projectId : null
         }
+        case 'propose_configuration_patch':
         case 'propose_plan':
         case 'propose_work_order':
         case 'record_metrics':
@@ -601,6 +604,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         }
         case 'propose_plan_patch':
           return getPlanConfirmation(store, action.payload.planId)?.version ?? null
+        case 'propose_configuration_patch':
         case 'propose_plan':
         case 'propose_work_order':
         case 'record_metrics':
@@ -2765,6 +2769,19 @@ function performManagerAction(
       }
     }
 
+    case 'propose_configuration_patch': {
+      const p=prepareConfigurationPatch(store,projectId,envelope.actionId,action.payload)
+      const decision=createManagerDecisionCard({
+        store,projectId,taskId:null,decisionKind:'request_approval',subject:'确认项目配置：'+({night_shift:'定时经营',runtime_binding:'角色执行引擎',manager_policy:'Manager策略'}[p.patch.domain]),
+        detail:configurationProposalDetail(p),reason:'仅 CEO 确认后的宿主复核可使配置生效',managerActionId:envelope.actionId,
+        options:[
+          {key:'approve',label:'确认并应用此配置',detail:'仅应用卡片中的明确版本与范围',proposal:{kind:'configuration_patch',proposalId:p.proposalId,digest:p.digest,decision:'approve'}},
+          {key:'reject',label:'拒绝，保持原设置',proposal:{kind:'configuration_patch',proposalId:p.proposalId,digest:p.digest,decision:'reject'}}
+        ]
+      })
+      sealConfigurationProposal(store,p,decision.approval.id)
+      return {receipt:{actionId:envelope.actionId,status:'applied',reason:'配置提案已提交待 CEO 确认；没有修改真实设置',data:{kind:'configuration_proposal',approvalId:decision.approval.id,messageId:decision.message.id,proposalId:p.proposalId,digest:p.digest}},wakeWorkflow:false}
+    }
     case 'request_decision': {
       const taskId = findLastTaskId(store, projectId, envelope.targetRef)
       const decision = createManagerDecisionCard({

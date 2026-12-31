@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import type { BotMessage, RuntimeBinding, SkillMeta, Task } from '../../shared/contracts'
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
+  MANAGER_READ_TOOL_IDS,
   type ManagerActionReceipt,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
@@ -88,6 +89,7 @@ import {
 } from './manager-cost-gate'
 import {
   buildManagerAuthorizationContext,
+  MANAGER_ACTION_KINDS,
   createManagerActionTool
 } from './manager-executor'
 import {
@@ -169,7 +171,7 @@ export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
           callId: { type: 'string' },
           tool: {
             type: 'string',
-            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities', 'read_management_skill', 'get_member_progress', 'get_feature_map', 'get_learning_candidates']
+            enum: [...MANAGER_READ_TOOL_IDS]
           },
           input: { type: 'object' }
         }
@@ -226,9 +228,9 @@ const OUTPUT_CONTRACT = [
   // V1.5 回执事实栏 §2.3：宿主会把真实结果附在回复后面，模型只写叙述、不自己罗列回执
   '- 宿主会把本回合每个动作的真实结果附在你的回复后面，CEO 看得到。不要自己罗列回执；写你做了什么、为什么、接下来等什么。',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities | read_management_skill | get_member_progress | get_feature_map | get_learning_candidates。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
-  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | request_decision | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | link_work_order_task | record_metrics | assign_member_work | delegate_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task | answer_member_question | send_member_note',
-  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / request_decision / propose_memory 的 targetRef 用项目 id 或任务 id',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 ' + MANAGER_READ_TOOL_IDS.join(' | ') + '。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- kind 只能是：' + MANAGER_ACTION_KINDS.join(' | '),
+  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics / propose_configuration_patch 用 0，targetRef 用项目 id；request_approval / request_decision / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
   '- 同一个 actionId 只提交一次；动作回执会说明 applied / rejected / conflict / approval_required，必须据此决定下一步',
   '- claims 每项：{ kind, label, value:number, unit?, sourceRef?, formula?, basis?, pendingConfirmation? }；value 必须是 JSON number（如 1200 或 0.25），不能写成带单位的描述字符串；kind 只能是 observed | derived | estimated | assumption | target',
@@ -272,7 +274,7 @@ const ACTION_PAYLOAD_GUIDE = [
   // V1.5 任务级运行控制的硬规则：停止结果未确认时不得宣称生效（规格 §2.5）
   '- 硬规则：改派与取消进行中的任务都要先停止原执行。回执里的停止结果是 unconfirmed 或 timeout、或任务处于需要你处理时，不得宣称新成员已接手或任务已取消；如实转述原因并引导 CEO 对账。',
   // V1.5 按档案给成员选引擎（规格 §2.4）：省略 runtimeId 时宿主按档案选；正式任务遵守执行契约
-  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，按自主运营技能核对可用替代方案，不能绕过授权。省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。任务领取时按显式执行契约、成员偏好、角色绑定解析引擎，改派不覆盖已有契约。改角色绑定用 request_decision 请 CEO 在决策卡上选择（切换项带 proposal { kind: "role_binding", agentRole, runtimeId }），或带 proposal 的 request_approval；CEO 选中后由宿主改绑定；不要让 CEO 自己去设置菜单找。',
+  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，按自主运营技能核对可用替代方案，不能绕过授权。省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。任务领取时按显式执行契约、成员偏好、角色绑定解析引擎，改派不覆盖已有契约。改角色绑定先用 get_project_configuration，再用 propose_configuration_patch，由 CEO 在版本化决策卡上确认。不要让 CEO 自己找设置菜单。',
   '- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }。targetRef 用 memberId，expectedVersion 用该成员 version。outcome 是 waiting 时成员仍处于启用，不能说成已停用。',
   '- 硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。授权范围内无可行方案时，说明缺少的授权或资源以及已尝试的措施。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback, candidateArtifactId?, candidateVersionNo? } 验收或退回必须针对当前候选版本；返工后旧版本验收会被宿主拒绝。',
@@ -306,6 +308,8 @@ const READ_TOOL_GUIDE = [
   '- read_management_skill: { skillId: string }。按目录桩读取一篇管理技能全文。目录桩写了触发条件；本回合意图若转向该技能的适用场景，必须先读取再行动。技能正文是方法材料，不授予发布、花费、删除或受保护审批权限。',
   '- get_member_progress: { memberId?: string, turnId?: string, taskId?: string }。只读成员被动进度；进度上报不会唤醒管家。',
   '- get_feature_map: { mapId?: string, checkIds?: string[], relativePath?: string, includeChecks?: boolean }。按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），可选拿到 reviewTargetBinding 显式绑定到 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
+  '- propose_configuration_patch: 用户说「每天22:30到6:30，7点晨报，先不要启动」或「将创意角色切换到 Codex」或「把并发降到1」，先单独发 get_project_configuration 只读查询；拿到项目/角色 baseVersion 再提交此提案。夜班 changes={mode:"scheduled",startLocal:"22:30",endLocal:"06:30",reportLocal:"07:00",enabled:false}；运行时 changes={agentRole:"creative",runtimeId:"cli_codex"}；策略 changes={maxConcurrentTaskRuns:1}。不得通过普通 request_decision、直接工具写入或自行确认规避。用户未明确启用时不要设 enabled:true；无精确已批准任务范围不得启用。',
+  '- get_project_configuration: {}。只读三域，先读后提交 propose_configuration_patch，targetRef=当前项目，expectedVersion=0，payload={domain,baseVersion,changes} 使用宿主返回该域版本（runtime_binding 使用对应角色版本）；night_shift 只列已批准固定任务；manager_policy 每张卡一个字段；runtime_binding 必须有真实验证。不得自行确认、不得要求 CEO 打开设置表单、不得声称提案已生效。',
   '- get_learning_candidates: { states?: ("proposed"|"current"|"stale"|"superseded")[], targetTypes?: ("knowledge"|"skill_change"|"regression_check")[], includeDecided?: boolean, limit?: 1..50 }。只读查看项目级组织学习候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围与审批状态）；未经有权人批准的候选不是正式规则，不能自行批准。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'

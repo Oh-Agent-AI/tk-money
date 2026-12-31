@@ -1,3 +1,4 @@
+import type { ConfigurationPatch } from './project-configuration'
 /**
  * 经营型 Manager Agent 契约（SPEC V1.1 §5 / §7 / §9 / §10）。
  *
@@ -108,6 +109,7 @@ export function validateNumberClaim(claim: ManagerNumberClaim): ManagerContractR
 // ==================== §7.2 管理动作与回执 ====================
 
 export type ManagerAction =
+  | { kind: 'propose_configuration_patch'; payload: ConfigurationPatch }
   | { kind: 'propose_plan'; payload: ManagerPlanProposal }
   | { kind: 'propose_plan_patch'; payload: PlanPatch }
   | { kind: 'dispatch_task'; payload: { taskId: string } }
@@ -464,7 +466,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'read_management_skill',
   'get_member_progress',
   'get_feature_map',
-  'get_learning_candidates'
+  'get_learning_candidates',
+  'get_project_configuration'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
@@ -569,6 +572,7 @@ export type ManagerAuthorizationTier = 'auto' | 'pre_authorized' | 'ceo_confirm'
  * （开关、上限、目标状态）；发布、扣费、预算与目标变更永远不在预授权范围内。
  */
 export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorizationTier> = {
+  propose_configuration_patch: 'auto', // Only creates a sealed pending user decision; never applies configuration.
   propose_plan: 'auto',
   propose_plan_patch: 'pre_authorized',
   dispatch_task: 'pre_authorized',

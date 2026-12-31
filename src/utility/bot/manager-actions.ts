@@ -1,3 +1,4 @@
+import { configurationPatchSchema } from './project-configuration-service'
 /**
  * 强类型管理动作契约、宿主校验与回执（SPEC V1.1 §7.2）。
  *
@@ -342,6 +343,7 @@ const TeamMemberDeactivatePayloadSchema = z
 
 // 省略展示字段时由 Zod default 在输出中补齐；输入类型比 ManagerAction 宽，沿用 contract-zod 的显式断言。
 export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnion('kind', [
+  z.object({kind:z.literal('propose_configuration_patch'),payload:configurationPatchSchema}).strict(),
   z.object({ kind: z.literal('propose_plan'), payload: ManagerPlanProposalSchema }).strict(),
   z.object({ kind: z.literal('propose_plan_patch'), payload: PlanPatchSchema }).strict(),
   z.object({ kind: z.literal('dispatch_task'), payload: TaskIdPayloadSchema }).strict(),

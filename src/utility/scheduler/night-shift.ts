@@ -51,7 +51,7 @@ export function nightShiftOwnsAutomaticDispatch(store:AdeStore,projectId:string)
   const {plan}=readPlan(store,projectId)
   return plan.mode==='scheduled' && (plan.enabled || plan.holdAutomatic===true)
 }
-function pinnedDigest(store:AdeStore,task:Task):string {
+export function nightShiftTaskDigest(store:AdeStore,task:Task):string {
   const auth=getLatestTaskExecutionAuthorization(store,task.projectId,task.id)
   const confirmation=findConfirmedPlanForTask(store,task.projectId,task.id)
   return createHash('sha256').update(JSON.stringify({
@@ -69,7 +69,7 @@ function candidate(store:AdeStore,task:Task,objectiveId:string):boolean {
 function objectives(store:AdeStore,projectId:string):{id:string;title:string}[] {
   return store.db.prepare("SELECT id,title FROM objectives WHERE project_id=? AND status='active' ORDER BY created_at").all(projectId) as {id:string;title:string}[]
 }
-function validate(plan:Omit<NightShiftPlan,'revision'>):void {
+export function validateNightShiftPlan(plan:Omit<NightShiftPlan,'revision'>):void {
   if(!plan||typeof plan.enabled!=='boolean'||!['manual','scheduled'].includes(plan.mode))throw new Error('无效经营模式；持续经营尚未支持')
   if(typeof plan.timezone!=='string'||!isValidTimezone(plan.timezone))throw new Error('请输入有效 IANA 时区')
   if(!localTime(plan.startLocal)||!localTime(plan.endLocal)||!localTime(plan.reportLocal)||plan.startLocal===plan.endLocal||minutes(plan.reportLocal)<minutes(plan.endLocal)
@@ -85,7 +85,7 @@ function cycle(store:AdeStore,projectId:string,cycleId?:string):Cycle|null {
   return (cycleId?store.db.prepare('SELECT * FROM night_shift_cycles WHERE project_id=? AND cycle_id=?').get(projectId,cycleId):store.db.prepare('SELECT * FROM night_shift_cycles WHERE project_id=? ORDER BY start_at DESC LIMIT 1').get(projectId)) as Cycle|undefined ?? null
 }
 export function saveNightShiftPlan(store:AdeStore,input:NightShiftSaveInput,now=Date.now()):NightShiftView {
-  validate(input.plan)
+  validateNightShiftPlan(input.plan)
   return withTransaction(store,()=>{
     const existing=readPlan(store,input.projectId), p=input.plan
     if(existing.plan.revision!==input.expectedRevision)throw new Error('经营计划已改变，请刷新后重试')
@@ -99,7 +99,7 @@ export function saveNightShiftPlan(store:AdeStore,input:NightShiftSaveInput,now=
     const pins:Pin[]=!p.enabled?[]:p.taskIds.map(id=>{
       const task=store.getTask(id)
       if(!task||task.projectId!==input.projectId||!candidate(store,task,p.objectiveId))throw new Error('只能选择本项目已确认、非演示的工作流任务')
-      return {id,digest:pinnedDigest(store,task)}
+      return {id,digest:nightShiftTaskDigest(store,task)}
     })
     const revision=existing.plan.revision+1
     const plan:NightShiftPlan={revision,enabled:p.enabled,holdAutomatic:p.mode==='scheduled'&&(p.enabled||existing.plan.holdAutomatic===true),mode:p.mode,timezone:p.timezone,startLocal:p.startLocal,endLocal:p.endLocal,reportLocal:p.reportLocal,objectiveId:p.objectiveId,targetAcceptedTasks:p.targetAcceptedTasks,maxTasks:p.maxTasks,maxConcurrent:p.maxConcurrent,maxAttemptsPerTask:1,maxAdmissionMinutes:p.maxAdmissionMinutes,taskIds:[...p.taskIds]}
@@ -133,7 +133,7 @@ function summarize(store:AdeStore,c:Cycle,now=Date.now()):NightShiftReport {
 }
 function eligibleTasks(store:AdeStore,projectId:string,record:PlanRecord):Task[] {
   const byId=new Map(record.pins.map(p=>[p.id,p.digest]))
-  return sortByExecutionOrder(store.listTasks(projectId).filter(t=>byId.get(t.id)===pinnedDigest(store,t)&&t.status==='todo'&&candidate(store,t,record.plan.objectiveId)
+  return sortByExecutionOrder(store.listTasks(projectId).filter(t=>byId.get(t.id)===nightShiftTaskDigest(store,t)&&t.status==='todo'&&candidate(store,t,record.plan.objectiveId)
     && !isTaskExecutionPaused(store,t)&&!getTaskUnresolvedStopBlockReason(store,t)&&dependencySatisfied(store,t)
     // No automatic retry, even on a later night. A prior unknown requires user reconciliation.
     && !store.db.prepare('SELECT 1 FROM night_shift_admissions WHERE project_id=? AND task_id=?').get(projectId,t.id)
@@ -208,14 +208,14 @@ export function tickNightShift(store:AdeStore,projectId:string,host:NightShiftHo
     const task=eligibleTasks(store,projectId,record)[0]
     if(!task)return
     const leaseId=randomUUID()
-    const inserted=store.db.prepare("INSERT OR IGNORE INTO night_shift_admissions(project_id,cycle_id,task_id,lease_id,lease_until,task_digest,status,created_at)VALUES(?,?,?,?,?,?,'reserved',?)").run(projectId,w.cycleId,task.id,leaseId,iso(now+60000),pinnedDigest(store,task),at)
+    const inserted=store.db.prepare("INSERT OR IGNORE INTO night_shift_admissions(project_id,cycle_id,task_id,lease_id,lease_until,task_digest,status,created_at)VALUES(?,?,?,?,?,?,'reserved',?)").run(projectId,w.cycleId,task.id,leaseId,iso(now+60000),nightShiftTaskDigest(store,task),at)
     if(inserted.changes===1)reservation={id:leaseId,taskId:task.id,epoch:c.epoch,cycleId:c.cycle_id}
   })
   const claim=reservation as {id:string;taskId:string;epoch:number;cycleId:string}|null
   if(!claim)return getNightShiftView(store,projectId,now)
   try{
     const current=readPlan(store,projectId),c=cycle(store,projectId,claim.cycleId),task=store.getTask(claim.taskId)
-    const stillPinned=task&&task.projectId===projectId&&current.pins.some(pin=>pin.id===task.id&&pin.digest===pinnedDigest(store,task))&&candidate(store,task,p.objectiveId)
+    const stillPinned=task&&task.projectId===projectId&&current.pins.some(pin=>pin.id===task.id&&pin.digest===nightShiftTaskDigest(store,task))&&candidate(store,task,p.objectiveId)
     if(!c||c.phase!=='running'||c.epoch!==claim.epoch||!current.plan.enabled||current.plan.revision!==claim.epoch||!stillPinned||!task||task.status!=='todo'||isTaskExecutionPaused(store,task)||!dependencySatisfied(store,task)||host.health(projectId)){
       store.db.prepare("UPDATE night_shift_admissions SET status='rejected',reason='启动前计划/任务/授权/健康变化' WHERE lease_id=? AND status='reserved'").run(claim.id)
     }else{
@@ -224,7 +224,7 @@ export function tickNightShift(store:AdeStore,projectId:string,host:NightShiftHo
         const lease=store.db.prepare("SELECT lease_until,status,task_digest FROM night_shift_admissions WHERE lease_id=? AND project_id=?").get(claim.id,projectId) as {lease_until:string;status:string;task_digest:string}|undefined
         const freshTask=store.getTask(claim.taskId)
         if(!window||window.phase!=='running'||actual<Date.parse(window.start_at)||actual>=Date.parse(window.cutoff_at)||!latest.plan.enabled||latest.plan.revision!==claim.epoch||
-          !lease||lease.status!=='reserved'||actual>=Date.parse(lease.lease_until)||!freshTask||freshTask.projectId!==projectId||pinnedDigest(store,freshTask)!==lease.task_digest||
+          !lease||lease.status!=='reserved'||actual>=Date.parse(lease.lease_until)||!freshTask||freshTask.projectId!==projectId||nightShiftTaskDigest(store,freshTask)!==lease.task_digest||
           !candidate(store,freshTask,p.objectiveId)||isTaskExecutionPaused(store,freshTask)||host.health(projectId))throw new Error('夜班领取前截止/租约/计划/任务/健康复核不通过')
       }
       beforeClaim()

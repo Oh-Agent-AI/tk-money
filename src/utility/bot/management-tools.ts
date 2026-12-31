@@ -1,3 +1,4 @@
+import { readProjectConfiguration } from './project-configuration-service'
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { z } from 'zod'
@@ -73,6 +74,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'get_member_progress',
   'get_feature_map',
   'get_learning_candidates',
+  'get_project_configuration',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -1391,6 +1393,15 @@ const GET_TASK_DISCUSSION_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_PROJECT_CONFIGURATION_TOOL:ManagementToolDefinition={
+ id:'get_project_configuration',description:'本项目三类可配置字段、当前值、版本、合法候选和运行能力；仅只读，隐藏密钥/路径/跨项目日志。不产生执行授权。',risk:'read',
+ inputSchema:z.object({}).strict(),
+ execute:(_input,ctx)=>{
+  const missing=requireProject(ctx.store,ctx.projectId)
+  if(missing)return missing
+  return ok(readProjectConfiguration(ctx.store,ctx.projectId))
+ }
+}
 const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
   id: 'get_runtime_capabilities',
   description:
@@ -1645,6 +1656,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_TEAM_TOOL,
   GET_TASK_DISCUSSION_TOOL,
   GET_RUNTIME_CAPABILITIES_TOOL,
+  GET_PROJECT_CONFIGURATION_TOOL,
   READ_MANAGEMENT_SKILL_TOOL,
   GET_MEMBER_PROGRESS_TOOL,
   GET_FEATURE_MAP_TOOL,
