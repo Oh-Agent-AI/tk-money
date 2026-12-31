@@ -64,6 +64,8 @@ import { builtinKitCatalog } from '../kits'
 import { articleV2Receipt } from './article-v2-review-receipt'
 import { buildReviewSegments, resolveArticleSegmentReview } from '../workflow/article-review-segments'
 import { compactReviewIndex, resolveCompactArticleReview } from '../workflow/article-review-compact'
+import { repairModelJson, type JsonRepairResult } from '../runtime/conservative-json-repair'
+import { validateCompactReviewWire } from '../workflow/article-review-wire-schema'
 import type { RuntimeBinding } from '../../shared/contracts'
 
 /** 端口在护栏预占表里的工具名（委派不是工具，但与工具共用预占与对账账本）。 */
@@ -893,15 +895,13 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       throw new Error(message)
     }
     let parsed: unknown
+    let jsonRepairAudit: Pick<JsonRepairResult,'originalSha256'|'repairedSha256'|'edits'>|undefined
     try {
-      parsed = extractJsonValue(sendResult.text)
-      if(this.compactReviewVersion(request) && parsed && typeof parsed==='object' && !Array.isArray(parsed)) {
-        const record=parsed as Record<string,unknown>
-        if(Object.keys(record).sort().join(',')!=='articleCandidate,reviewPassed,sourceReview')throw Error('compact outer fields invalid')
-        for(const key of ['articleCandidate','sourceReview']) {
-          const v=record[key]; if(v && typeof v==='object'&&!Array.isArray(v))record[key]=JSON.stringify(v)
-        }
-      }
+      if(this.compactReviewVersion(request)) {
+        const result=repairModelJson(sendResult.text)
+        jsonRepairAudit={originalSha256:result.originalSha256,repairedSha256:result.repairedSha256,edits:result.edits}
+        parsed=validateCompactReviewWire(result.value)
+      } else parsed = extractJsonValue(sendResult.text)
     } catch (error) {
       const message = `委派返回值不是可解析的 JSON：${error instanceof Error ? error.message : String(error)}`
       this.finalizeRun(runId, 'failed', message)
@@ -933,7 +933,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       this.recordOutcomeReceipt(task,runId,runtimeId,decision,opKey,reservationId,usage)
       throw error
     }
-    const summary = receipt ? JSON.stringify(receipt) : `${request.goal.slice(0, 80)}（workflow 委派完成）`
+    const summary = receipt ? JSON.stringify(jsonRepairAudit?{...receipt,jsonRepairAudit}:receipt) : `${request.goal.slice(0, 80)}（workflow 委派完成）`
     this.store.updateAgentRun(runId, {
       status: 'succeeded',
       summary,
