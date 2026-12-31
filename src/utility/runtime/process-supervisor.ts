@@ -25,6 +25,14 @@ import type { AgentStopResult } from '../agent-session/stop-result'
 
 export type ProcessSupervisorOutcome = 'cancelled' | 'timeout' | 'unknown'
 
+/**
+ * 停止确认里的进程表枚举预算（毫秒）。
+ * Windows 上枚举靠 powershell + CIM：本机空闲实测约 1.3s，机器繁忙时 2.6~3.4s 起；
+ * 预算给不够就会把「其实已清空」判成 unknown（treeCleared=null），宿主只能阻断释放与重派。
+ * 因此与同步兜底对齐到 5s，且不再跟着「等待进程退出」的剩余窗口缩水。
+ */
+const TREE_CAPTURE_TIMEOUT_MS = 5_000
+
 export interface ProcessSupervisorVerdict {
   rootExited: boolean
   /** true = 已核实进程树清空；false = 确认仍有成员存活；null = 无法可靠核对（绝不谎报 true） */
@@ -301,9 +309,7 @@ class DefaultProcessSupervisor implements SessionProcessSupervisor {
   private async verifyTreeCleared(timeoutMs: number): Promise<boolean | null> {
     const pid = this.pid
     if (!pid) return null
-    const fresh = await captureProcessTreeAsync(pid, {
-      timeoutMs: Math.min(3_000, Math.max(1_000, timeoutMs))
-    })
+    const fresh = await captureProcessTreeAsync(pid, { timeoutMs: TREE_CAPTURE_TIMEOUT_MS })
     for (const p of this.extraPids) {
       if (!fresh.pids.includes(p)) fresh.pids.push(p)
     }
@@ -361,7 +367,7 @@ class DefaultProcessSupervisor implements SessionProcessSupervisor {
 
     if (!alreadyExited) {
       this.preSnapshot = this.pid
-        ? await captureProcessTreeAsync(this.pid, { timeoutMs: 2_000 }).catch(() => null)
+        ? await captureProcessTreeAsync(this.pid, { timeoutMs: TREE_CAPTURE_TIMEOUT_MS }).catch(() => null)
         : null
       this.endChildStdin()
       await this.signalTermStage()

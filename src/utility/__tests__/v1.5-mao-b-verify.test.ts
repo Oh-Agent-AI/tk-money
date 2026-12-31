@@ -327,7 +327,8 @@ describe('C1 成员交付实测', () => {
     expect(missing.ok).toBe(false)
     expect(missing.error).toContain('无法实测')
     expect(listRuntimeLiveTestObservations(store).cli_claude?.status).toBe('failed')
-  })
+    // 第二个调用没有注入身份，会走一次真实探测（本机装了全局 CLI 时要 10s 上下），默认 5s 不够
+  }, 30_000)
 })
 
 // ==================== B1 能力结论四档 ====================

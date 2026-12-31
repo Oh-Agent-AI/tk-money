@@ -332,7 +332,8 @@ describe('AIE-03.1 真实内置 DSH 0.3.0-rc.3 + 锁定 AIE sidecar 对照（零
               } : { agentInteraction: { runtimeBackends: { cli_dsh: 'legacy' as const } } })
             })
             try {
-              const probe = await service.verifyAdapter('cli_dsh', { timeoutMs: 25_000 })
+              // 握手时限按实测放宽：空载约 10s/次，全量并发下 25s 会被拖过线（产品默认 150s）
+              const probe = await service.verifyAdapter('cli_dsh', { timeoutMs: 90_000 })
               results.push({ label: mode, probe: probe as unknown as Record<string, unknown> })
               expect(probe).toMatchObject({
                 runtimeId: 'cli_dsh',
@@ -359,7 +360,7 @@ describe('AIE-03.1 真实内置 DSH 0.3.0-rc.3 + 锁定 AIE sidecar 对照（零
         else process.env.ADE_DSH_NODE_EXECUTABLE = prevNode
       }
     },
-    180_000
+    600_000
   )
 
   it.runIf(Boolean(SIDECAR_ENTRY) && HAS_REAL_DSH)(
@@ -414,6 +415,6 @@ describe('AIE-03.1 真实内置 DSH 0.3.0-rc.3 + 锁定 AIE sidecar 对照（零
         else process.env.ADE_DSH_NODE_EXECUTABLE = prevNode
       }
     },
-    90_000
+    240_000
   )
 })

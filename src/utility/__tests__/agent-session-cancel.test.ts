@@ -1461,7 +1461,7 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
             const timeoutMs = stopOptions.timeoutMs ?? 3_000
             stopRequested = true
             if (child.pid && child.exitCode === null && child.signalCode === null) {
-              treeSnapshot = await captureProcessTreeAsync(child.pid, { timeoutMs: 2_000 })
+              treeSnapshot = await captureProcessTreeAsync(child.pid, { timeoutMs: 10_000 })
               killProcessTree(child.pid)
             }
             closed = true
@@ -1505,7 +1505,9 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     expect(() => process.kill(pids.grandchildPid, 0)).not.toThrow()
     expect(fx.service.cancelTurn(session.id)).toBe(false)
 
-    const stop = await fx.service.stopRun(runId, { timeoutMs: 5_000, settleTimeoutMs: 3_000 })
+    // 预算给足：Windows 上拍进程树快照 + taskkill 强杀在机器繁忙时会超过 5s，
+    // 预算太小会把「已确认停止」判成 timeout/unknown（本用例断言的是停止语义，不是时限）。
+    const stop = await fx.service.stopRun(runId, { timeoutMs: 30_000, settleTimeoutMs: 15_000 })
     expect(stop).toMatchObject({
       runId,
       outcome: 'stopped',
@@ -1525,5 +1527,5 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
     expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
     expect(handles).toHaveLength(1)
-  }, 20_000)
+  }, 60_000)
 })

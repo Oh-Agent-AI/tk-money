@@ -69,16 +69,26 @@ vi.mock('../runtime/cli-detector', async (importOriginal) => {
 const dirs: string[] = []
 const stores: AdeStore[] = []
 const originalPath = process.env.PATH
+const originalAppData = process.env.APPDATA
+const originalLocalAppData = process.env.LOCALAPPDATA
 
 beforeEach(() => {
   // 探测路径指向空目录：检测不会在 PATH 上找到任何真实 CLI，测试不拉起真实程序
   process.env.PATH = tempDir('tk-capability-empty-path-')
+  // 只清空 PATH 不够：getSearchDirEntries 在 win32 上无条件追加 %APPDATA%\npm（不受 includeDefaultDirs 影响），
+  // 不指空就会去探测本机真实安装的 CLI——既慢（5s 探测超时加重试）又让结果依赖机器。
+  process.env.APPDATA = tempDir('tk-capability-empty-appdata-')
+  process.env.LOCALAPPDATA = tempDir('tk-capability-empty-localappdata-')
   cacheStub.snapshot = null
   detectProbeCalls.count = 0
 })
 
 afterEach(() => {
   process.env.PATH = originalPath
+  if (originalAppData === undefined) delete process.env.APPDATA
+  else process.env.APPDATA = originalAppData
+  if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA
+  else process.env.LOCALAPPDATA = originalLocalAppData
   resetRuntimeCliResolverForTests()
   invalidateRuntimeDetectionCache()
   for (const store of stores.splice(0)) {
@@ -104,15 +114,17 @@ function newStore(): AdeStore {
 }
 
 function writeFakeCli(path: string, version: string): string {
-  if (process.platform === 'win32' && !path.endsWith('.cjs')) path += '.cjs'
-  mkdirSync(dirname(path), { recursive: true })
+  // Windows 用 .cjs 入口（与 dev 基线一致）；没有扩展名的文本文件既不能被 shell:false 直接 spawn，
+  // 探测也不会当批处理执行。内容只在 --version 时打印版本，与 POSIX 分支语义一致。
+  const target = process.platform === 'win32' && !path.endsWith('.cjs') ? `${path}.cjs` : path
+  mkdirSync(dirname(target), { recursive: true })
   if (process.platform === 'win32') {
-    writeFileSync(path, `console.log(${JSON.stringify(version)})\n`, 'utf-8')
+    writeFileSync(target, `if (process.argv.includes('--version')) console.log(${JSON.stringify(version)})\n`, 'utf-8')
   } else {
-    writeFileSync(path, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\nexit 0\n`, 'utf-8')
+    writeFileSync(target, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\nexit 0\n`, 'utf-8')
   }
-  chmodSync(path, 0o755)
-  return path
+  chmodSync(target, 0o755)
+  return target
 }
 
 /** 探测缓存替身里的一份 RuntimeInfo（只填档案读的字段）。 */

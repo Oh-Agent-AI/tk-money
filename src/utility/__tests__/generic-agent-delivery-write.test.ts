@@ -69,7 +69,13 @@ describe('交付文件落盘：预写内容一致才登记，宿主绝不覆盖'
   it('预写路径是符号链接 → 拒绝', () => {
     const runDir = newRunDir()
     const filePath = join(runDir, 'project_intro.txt')
-    symlinkSync(join(runDir, 'elsewhere.txt'), filePath)
+    try {
+      symlinkSync(join(runDir, 'elsewhere.txt'), filePath)
+    } catch (err) {
+      // Windows 没有符号链接特权时创建会 EPERM，此时该用例的前提不成立
+      if (process.platform === 'win32' && (err as NodeJS.ErrnoException).code === 'EPERM') return
+      throw err
+    }
     expect(() => writeOrVerifyDeliveryFile(textFile(filePath, '任意'), runDir)).toThrowError(/符号链接/)
   })
 
