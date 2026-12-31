@@ -89,6 +89,8 @@ const api: AdeRendererApi = {
       }),
     settleReservation: (reservationId, amountUsd, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
+    getNightShift: projectId=>ipcRenderer.invoke(IPC_CHANNELS.PROJECT_NIGHT_SHIFT_GET,{projectId}),
+    saveNightShift: input=>ipcRenderer.invoke(IPC_CHANNELS.PROJECT_NIGHT_SHIFT_SAVE,input),
     getManagerEnabled: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET, { projectId }),
     setManagerEnabled: (projectId, enabled) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET, { projectId, enabled }),
     getOrchestratorConfig: (projectId) =>

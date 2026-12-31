@@ -1,3 +1,4 @@
+import type { NightShiftView, NightShiftSaveInput } from './night-shift'
 import type {
   AccountStage,
   ActualCostInput,
@@ -207,6 +208,8 @@ export const IPC_CHANNELS = {
   PROJECT_ORCHESTRATOR_CONFIG_GET: 'ade:project:orchestratorConfigGet',
   PROJECT_ORCHESTRATOR_CONFIG_UPDATE: 'ade:project:orchestratorConfigUpdate',
   PROJECT_ORCHESTRATOR_CONFIG_RESET: 'ade:project:orchestratorConfigReset',
+  PROJECT_NIGHT_SHIFT_GET: 'ade:projects:night-shift:get',
+  PROJECT_NIGHT_SHIFT_SAVE: 'ade:projects:night-shift:save',
   PROJECT_MANAGER_ENABLED_GET: 'ade:projects:manager:enabled:get',
   PROJECT_MANAGER_ENABLED_SET: 'ade:projects:manager:enabled:set',
   PROJECT_MANAGER_EVENTS_BLOCKED: 'ade:projects:manager:events:blocked',
@@ -519,6 +522,8 @@ export interface AdeRendererApi {
     ): Promise<ProductionReservation>
     /** 人工结算（按确认的 USD 金额入账，仅用户入口） */
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
+    getNightShift(projectId:string):Promise<NightShiftView>
+    saveNightShift(input:NightShiftSaveInput):Promise<NightShiftView>
     getManagerEnabled(projectId: string): Promise<boolean>
     setManagerEnabled(projectId: string, enabled: boolean): Promise<boolean>
     getOrchestratorConfig(projectId: string): Promise<unknown>

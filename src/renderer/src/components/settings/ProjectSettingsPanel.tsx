@@ -1,3 +1,4 @@
+import { NightShiftSection } from './NightShiftSection'
 import { useEffect, useMemo } from 'react'
 import { AlertCircle, Loader2 } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
@@ -123,6 +124,7 @@ export function ProjectSettingsPanel() {
 
         <ManagerSettingsSection paused={paused} />
         <ManagerRuntimeSection />
+        <NightShiftSection key={selectedProjectId} projectId={selectedProjectId} />
         {costView.draft && (
           <CostAuthorizationSection
             snapshot={view.costAuthorization}

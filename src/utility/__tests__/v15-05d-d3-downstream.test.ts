@@ -1,3 +1,9 @@
+import { createBotRuntime } from '../bot/runtime'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { getToolSpec } from '../tools/tool-registry'
+import { DEFAULT_NIGHT_SHIFT } from '../../shared/night-shift'
+import { getNightShiftView, saveNightShiftPlan } from '../scheduler/night-shift'
+import { createAuthorizedTaskExecutionAuthorization, taskProposalDigest } from '../db/task-execution-authorizations'
 /**
  * 05D D3 · D3-5 签收后的单上游交接（05D 规格 §5 第 6 条、§7 第 3 条头一句）＋ MW12 ＋ 端到端演示链。
  *
@@ -9,7 +15,7 @@
  * 全程假驱动，零真实调用。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { writeFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -148,7 +154,7 @@ function setup(reply: Reply = stepReply, persistentDir?:string): Fixture {
       return driver
     }
   })
-  const project = store.createProject({ name: persistentDir ? '万里邻｜QA50 合成候选验收实验（禁止发布）' : '05D D3 下游交接', category: 'SaaS' })
+  const project = store.createProject({ name: persistentDir ? (process.env.NIGHT_SHIFT_QA_PROFILE ? 'Night Shift｜合成晨报验收（禁止发布）' : '万里邻｜QA50 合成候选验收实验（禁止发布）') : '05D D3 下游交接', category: 'SaaS' })
   const deps: WorkflowHostDeps = {
     registry: new ExecutorRegistry(),
     sessions: service,
@@ -192,7 +198,7 @@ function readyRuntime(fx: Fixture): void {
 
 const LITERAL = '材料 A 第 1 页：样本组共 20 人。'
 
-function workflowTask(fx: Fixture, title: string): Task {
+function workflowTask(fx: Fixture, title: string, objectiveId?: string): Task {
   const parsed = parseProposedExecution({
     mode: 'builtin',
     executorId: 'workflow_kit',
@@ -207,7 +213,7 @@ function workflowTask(fx: Fixture, title: string): Task {
   if ('error' in parsed) throw new Error(parsed.error)
   return fx.store.createTask({
     projectId: fx.projectId,
-    title,
+    title,objectiveId,
     taskType: 'general',
     agentRole: 'research',
     execution: parsed.execution
@@ -857,4 +863,40 @@ it('workflow capacity is rechecked inside claim fence after competing start; no 
     expect(startWorkflowTask(fx.store,b.id,fx.deps).kind).toBe('workflow_accepted');await waitFor(()=>listWorkflowRuns(fx.store,{projectId:fx.projectId}).every(r=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,r.id))))
     expect(listWorkflowRuns(fx.store,{projectId:fx.projectId})).toHaveLength(3)
   }finally{release();fx.dispose()}
+},30000)
+
+it('Night Shift reuses actual BotRuntime and canonical Workflow host; synthetic candidate never accepted, no publish or duplicate',async()=>{
+  const persistentDir=process.env.NIGHT_SHIFT_QA_PROFILE
+  const fx=setup(stepReply,persistentDir)
+  try{
+    readyRuntime(fx)
+    const o=fx.store.createObjective({projectId:fx.projectId,title:'Night shift fixture; not real output',cycleStart:'2026-12-01',cycleEnd:'2027-01-01',source:'ceo'})
+    updateManagerSettings(fx.store,fx.projectId,{enabled:true,policy:{maxConcurrentTaskRuns:2}})
+    const t=workflowTask(fx,'Schedule host synthetic',o.id)
+    const held=workflowTask(fx,'Outside pinned scope',o.id)
+    createAuthorizedTaskExecutionAuthorization(fx.store,{projectId:fx.projectId,taskId:t.id,proposalHash:taskProposalDigest(t),expectedVersion:1,grantedBy:'ceo'})
+    createAuthorizedTaskExecutionAuthorization(fx.store,{projectId:fx.projectId,taskId:held.id,proposalHash:taskProposalDigest(held),expectedVersion:1,grantedBy:'ceo'})
+    const bot=createBotRuntime({store:fx.store,guardrails:new GuardrailEngine(fx.store,getToolSpec),dataDir:fx.dataDir,getSkills:()=>[],workflowHostDeps:fx.deps})
+    const clock=Date.parse('2026-12-30T14:35:00Z')
+    saveNightShiftPlan(fx.store,{projectId:fx.projectId,expectedRevision:0,plan:{...DEFAULT_NIGHT_SHIFT,enabled:true,mode:'scheduled',objectiveId:o.id,taskIds:[t.id],targetAcceptedTasks:1,maxTasks:1}},clock)
+    expect(bot.requestWorkflowScheduling(fx.projectId).accepted).toBe(false)
+    expect(bot.startWorkflowTask(held.id).kind).toBe('rejected')
+    bot.runNightShift(clock)
+    bot.runNightShift(clock+1000)
+    await waitFor(()=>fx.store.getTask(t.id)?.status==='review',12000)
+    const starts=fx.store.db.prepare('SELECT task_id,run_id,status FROM night_shift_admissions WHERE project_id=?').all(fx.projectId)
+    expect(starts).toHaveLength(1)
+    expect(starts[0]).toMatchObject({task_id:t.id,status:'registered'})
+    expect(listWorkflowRuns(fx.store,{projectId:fx.projectId})).toHaveLength(1)
+    expect(fx.store.getTask(held.id)?.status).toBe('todo')
+    expect(getNightShiftView(fx.store,fx.projectId,clock).report).toMatchObject({reserved:1,accepted:0,pending:1,published:0,measuredCostUsd:null})
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM external_effect_operations').get()).toEqual({n:0})
+    bot.runNightShift(clock+510*60000)
+    const report=getNightShiftView(fx.store,fx.projectId,clock+510*60000)
+    expect(report.report).toMatchObject({reserved:1,pending:1,accepted:0,published:0})
+    expect(report.report?.generatedAt).not.toBeNull()
+    saveNightShiftPlan(fx.store,{projectId:fx.projectId,expectedRevision:report.plan.revision,plan:{...report.plan,enabled:false}},clock+510*60000)
+    if(persistentDir)writeFileSync(join(persistentDir,'night-shift-qa-receipt.json'),JSON.stringify({synthetic:true,actualCanonicalWorkflow:true,fakeModel:true,projectId:fx.projectId,taskId:t.id,runId:starts[0]!.run_id,report:report.report,heldTaskStatus:fx.store.getTask(held.id)?.status,published:0,externalEffects:0,disabled:true},null,2))
+  }finally{fx.dispose()}
 },30000)

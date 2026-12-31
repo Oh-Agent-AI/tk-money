@@ -1,3 +1,5 @@
+import { getNightShiftView, saveNightShiftPlan } from './scheduler/night-shift'
+import type { NightShiftSaveInput } from '../shared/night-shift'
 import { modelReadiness } from './runtime/model-readiness'
 import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
@@ -614,6 +616,7 @@ export function createUtilityRuntime(options?: {
         try {
           // ADE-13：复用现有 10 分钟检查定时器物化到期调度并过门禁入队（不调用模型）。
           runSchedulerTickForAllProjects(store)
+          bot.runNightShift()
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           console.error(`[scheduler] 定时调度检查失败: ${msg}`)
@@ -761,6 +764,13 @@ export function createUtilityRuntime(options?: {
         })
       }
 
+      case IPC_CHANNELS.PROJECT_NIGHT_SHIFT_GET:
+        return getNightShiftView(store,resolveProjectIdParam(params))
+      case IPC_CHANNELS.PROJECT_NIGHT_SHIFT_SAVE: {
+        const input=unwrapSingle<NightShiftSaveInput>(params)
+        if(input.plan?.enabled&&!bot.canEnableNightShift(input.projectId))throw new Error('项目仍有原调度，请先等待结算')
+        return saveNightShiftPlan(store,input)
+      }
       case IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET:
         return getManagerSettings(store, resolveProjectIdParam(params)).enabled
 

@@ -12,7 +12,7 @@ import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 66
+export const SCHEMA_VERSION = 67
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3231,6 +3231,48 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateControlledPublishV66(db)
     }
+  },
+  {
+    version: 67,
+    name: 'night_shift_v67',
+    up: (db) => db.exec(`
+      CREATE TABLE IF NOT EXISTS night_shift_plans (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        plan_json TEXT NOT NULL,
+        pinned_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS night_shift_cycles (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        cycle_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        plan_json TEXT NOT NULL,
+        start_at TEXT NOT NULL,
+        cutoff_at TEXT NOT NULL,
+        report_at TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK(phase IN ('running','closed','stopped')),
+        reason TEXT,
+        generated_at TEXT,
+        report_json TEXT,
+        PRIMARY KEY(project_id,cycle_id)
+      );
+      CREATE TABLE IF NOT EXISTS night_shift_admissions (
+        project_id TEXT NOT NULL,
+        cycle_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        lease_id TEXT NOT NULL UNIQUE,
+        lease_until TEXT NOT NULL,
+        task_digest TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('reserved','registered','rejected','unknown')),
+        run_id TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(project_id,cycle_id,task_id),
+        FOREIGN KEY(project_id,cycle_id) REFERENCES night_shift_cycles(project_id,cycle_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_night_shift_task ON night_shift_admissions(project_id,task_id);
+    `)
   }
 ]
 
@@ -4174,7 +4216,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' },
       { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' },
       { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' },
-      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' }
+      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' },
+      { exists: hasSchema, version: 67, suffix: 'night-shift-v67' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
