@@ -51,12 +51,15 @@ import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import type { runStructuredCli } from '../runtime/cli-runner'
 
 const dirs: string[] = []
+const fileStores: AdeStore[] = []
 
 beforeEach(() => {
   dirs.push(mkdtempSync(join(tmpdir(), 'v15-manager-memory-write-')))
 })
 
 afterEach(() => {
+  // SQLite keeps the file open on Windows until the test-owned connection is closed.
+  for (const store of fileStores.splice(0)) store.close()
   for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 })
   }
@@ -79,6 +82,7 @@ const BINDING: RuntimeBinding = {
 /** 默认项目：开关与能力全部来自产品默认（不写 manager_settings 记录，规格 §2.1） */
 function setup(): { store: AdeStore; projectId: string } {
   const store = new AdeStore(join(currentTempDir(), 'ade.sqlite'))
+  fileStores.push(store)
   const project = store.createProject({
     name: '管家写记忆测试',
     category: 'SaaS',
@@ -91,6 +95,7 @@ function setup(): { store: AdeStore; projectId: string } {
 /** 带真实项目目录的默认项目：A1 还要核对记忆文件重新导出 */
 function setupWithDir(): { store: AdeStore; projectId: string; memoryPath: string } {
   const store = new AdeStore(join(currentTempDir(), 'ade-with-dir.sqlite'))
+  fileStores.push(store)
   const projectDir = join(currentTempDir(), 'project-dir')
   const project = store.createProject({
     name: '管家写记忆导出测试',
@@ -618,6 +623,7 @@ function memoryClaimAudits(store: AdeStore, projectId: string) {
 /** 跑真实 Manager 回合的项目：费用前提（免费授权）+ coordinator 绑定 */
 function setupRunner(): { store: AdeStore; projectId: string } {
   const store = new AdeStore(join(currentTempDir(), 'ade-runner.sqlite'))
+  fileStores.push(store)
   const project = store.createProject({
     name: '管家写记忆回合测试',
     category: 'SaaS',
