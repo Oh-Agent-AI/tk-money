@@ -306,7 +306,7 @@ describe('索引行的写入与文本渲染（§6.1/§6.8）', () => {
     raw.prepare('DELETE FROM schema_migrations WHERE version >= 60').run()
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const backupPath = `${dbPath}.before-context-search-index-v60.sqlite`
     const reopened = new AdeStore(dbPath)
     try {

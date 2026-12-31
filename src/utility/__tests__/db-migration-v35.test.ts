@@ -141,7 +141,7 @@ function seedV34ThenDowngrade(): { dbPath: string; projectId: string; taskId: st
 
 describe('数据库迁移 v35：Worker 独立协作表', () => {
   it('v34 升级到 v35：备份、新表/索引/外键正确，旧项目任务保留；删 v35 记录重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const { dbPath, projectId, taskId } = seedV34ThenDowngrade()
     const backupPath = dbPath + '.before-worker-collaboration-v35.sqlite'
     expect(existsSync(backupPath)).toBe(false)

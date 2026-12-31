@@ -15,7 +15,7 @@ const KNOWN_SECRETS: SecretDef[] = [
   {
     key: 'DEEPSEEK_API_KEY',
     label: 'DeepSeek API Key',
-    hint: '供 TK-Money 内置 / 外置 DSH 的 deepseek-official 路由使用；按下方 Base URL 所在源发送，不写入日志'
+    hint: '仅供 Oh Agent Work 内置 DSH 的 deepseek-official 路由使用；外置 DSH 使用用户本机配置；按下方 Base URL 所在源发送，不写入日志'
   },
   {
     key: 'OPENAI_API_KEY',

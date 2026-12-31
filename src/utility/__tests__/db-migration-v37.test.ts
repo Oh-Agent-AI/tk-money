@@ -126,7 +126,7 @@ function seedV36ThenDowngrade(): {
 
 describe('数据库迁移 v37：Run ↔ Session 显式归属', () => {
   it('v36 升级到 v37：backup、purpose 回填 interactive、链接表/索引/外键正确，旧数据保留；重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const { dbPath, projectId, taskId, runId, sessionId } = seedV36ThenDowngrade()
     const backupPath = dbPath + '.before-agent-session-links-v37.sqlite'
     expect(existsSync(backupPath)).toBe(false)

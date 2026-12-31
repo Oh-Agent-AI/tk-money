@@ -14,7 +14,7 @@ import { migrateFeishuChannel } from '../feishu/schema'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 69
+export const SCHEMA_VERSION = 70
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3287,6 +3287,32 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       addColumnIfMissing(db, 'publish_targets', 'dispatch_after_approval', 'INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_after_approval IN (0, 1))')
     }
+  },
+  {
+    version: 70,
+    name: 'dual_dsh_engine_v70',
+    up: (db) => {
+      // Old cli_dsh could mean either source. Unknown native IDs remain readable history,
+      // never automatically resume against a different DSH home.
+      addColumnIfMissing(db, 'agent_sessions', 'dsh_native_source', "TEXT CHECK (dsh_native_source IN ('bundled', 'external'))")
+      // SQLite CHECK constraints are immutable: rebuild this one leaf table, preserving every row.
+      db.exec(`
+        CREATE TABLE team_member_runtime_prefs_v70 (
+          member_id TEXT PRIMARY KEY REFERENCES team_members(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          runtime_id TEXT CHECK (runtime_id IS NULL OR runtime_id IN (
+            ${RUNTIME_PROVIDER_IDS.map(id => "'"+id+"'").join(', ')}
+          )),
+          model_override TEXT, effort TEXT, endpoint_id TEXT,
+          revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0), updated_at TEXT NOT NULL
+        );
+        INSERT INTO team_member_runtime_prefs_v70 (member_id,project_id,runtime_id,model_override,effort,endpoint_id,revision,updated_at)
+        SELECT member_id,project_id,runtime_id,model_override,effort,endpoint_id,revision,updated_at FROM team_member_runtime_prefs;
+        DROP TABLE team_member_runtime_prefs;
+        ALTER TABLE team_member_runtime_prefs_v70 RENAME TO team_member_runtime_prefs;
+        CREATE INDEX idx_team_member_runtime_prefs_project ON team_member_runtime_prefs(project_id, runtime_id);
+      `)
+    }
   }
 ]
 
@@ -4271,7 +4297,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' },
       { exists: hasSchema, version: 67, suffix: 'night-shift-v67' },
       { exists: hasSchema, version: 68, suffix: 'feishu-channel-v68' },
-      { exists: hasSchema, version: 69, suffix: 'publish-after-approval-v69' }
+      { exists: hasSchema, version: 69, suffix: 'publish-after-approval-v69' },
+      { exists: hasSchema, version: 70, suffix: 'dual-dsh-engine-v70' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

@@ -42,13 +42,13 @@ describe('数据库迁移 v65 member_collab_aie_match_v65', () => {
     expect(raw.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 64 })
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const backupPath = `${dbPath}.before-member-collab-aie-match-v65.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 69 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 65').get()).toEqual({
           version: 65,
           name: 'member_collab_aie_match_v65'

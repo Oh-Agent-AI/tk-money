@@ -186,7 +186,7 @@ function seedV33ThenDowngrade(): { dbPath: string; projectId: string; orderId: s
 
 describe('数据库迁移 v33：验收、归因与快照', () => {
   it('v32 升级到 v33：备份、新表/索引/触发器/约束正确，旧条件权重回填 1 且可写可读', () => {
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const { dbPath, projectId, orderId } = seedV33ThenDowngrade()
     const backupPath = dbPath + '.before-work-order-acceptance-v33.sqlite'
     expect(existsSync(backupPath)).toBe(false)

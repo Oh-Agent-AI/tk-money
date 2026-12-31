@@ -147,7 +147,7 @@ function seedV34ThenDowngrade(): { dbPath: string; projectId: string; orderId: s
 
 describe('数据库迁移 v34：工单阻塞与复查', () => {
   it('v33 升级到 v34：备份、新表/索引/约束正确，可写可读；删 v34 记录重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const { dbPath, projectId, orderId } = seedV34ThenDowngrade()
     const backupPath = dbPath + '.before-work-order-blockers-v34.sqlite'
     expect(existsSync(backupPath)).toBe(false)

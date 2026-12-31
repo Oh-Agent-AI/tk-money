@@ -1,3 +1,4 @@
+import { aieWireRuntimeId } from '../runtime/dsh-engine-routing'
 import { productionSidecarOptions } from './process-manager'
 import { randomUUID } from 'node:crypto'
 import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
@@ -50,7 +51,7 @@ export async function runAieAcpOnce(
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
       ...productionSidecarOptions(),
-      extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [runtimeId]: launch }) }
+      extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [aieWireRuntimeId(runtimeId)]: launch }) }
     }
   })
   let session: AgentInteractionSessionDriver | undefined

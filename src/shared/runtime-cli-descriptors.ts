@@ -150,17 +150,13 @@ export const RUNTIME_CLI_DESCRIPTORS = Object.freeze({
   },
   cli_dsh: {
     runtimeId: 'cli_dsh',
-    label: 'DeepSeek Harness (dsh)',
+    label: 'DSH · 内置（随应用提供）',
     kind: 'agent',
     driverKind: 'acp',
     binaryNames: ['dsh'],
     defaultInstallDirs: DEFAULT_INSTALL_DIRS,
     manualInstall: {
-      commands: {
-        darwin: ['npm i -g @deepseek-ai/dsh'],
-        linux: ['npm i -g @deepseek-ai/dsh'],
-        win32: ['npm i -g @deepseek-ai/dsh']
-      },
+      commands: {},
       documentationUrl: 'https://github.com/deepseek-ai/dsh'
     },
     version: { args: ['--version'], protocolArgs: ['--profile', 'acp', '--help'] },
@@ -168,6 +164,15 @@ export const RUNTIME_CLI_DESCRIPTORS = Object.freeze({
       methods: ['terminal', 'browser', 'credentials'],
       documentationUrl: 'https://github.com/deepseek-ai/dsh'
     },
+    supportsManagedRuntime: false
+  },
+  cli_dsh_external: {
+    runtimeId: 'cli_dsh_external',
+    label: 'DSH · 外置（本机安装）',
+    kind: 'agent', driverKind: 'acp', binaryNames: ['dsh'], defaultInstallDirs: DEFAULT_INSTALL_DIRS,
+    manualInstall: { commands: { darwin: ['npm i -g @deepseek-ai/dsh'], linux: ['npm i -g @deepseek-ai/dsh'], win32: ['npm i -g @deepseek-ai/dsh'] }, documentationUrl: 'https://github.com/deepseek-ai/dsh' },
+    version: { args: ['--version'], protocolArgs: ['--profile', 'acp', '--help'] },
+    auth: { methods: ['terminal', 'browser', 'credentials'], documentationUrl: 'https://github.com/deepseek-ai/dsh' },
     supportsManagedRuntime: false
   },
   cli_mcode: {

@@ -3,6 +3,7 @@ import { mkdtempSync,rmSync,readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
@@ -46,6 +47,9 @@ it.runIf(process.env.ADE_QA_GOVUK_REMOTE === '1')('real remote capture travels t
       expect(evidence.canonicalUrl).toBe(profile.url)
       console.info(JSON.stringify({ realRemoteTask: f.task.id, run: result.run.id, status: result.task.status, sourceKey, evidence, assets: assets.map(a=>({ key:JSON.parse(a.metadataJson).outputKey,sha256:a.sha256 })) }))
     } finally { f.close() }
-    await new Promise(resolve => setTimeout(resolve, 7000))
+    // Rate-limit the opted-in SSH collector between requests, never after the final one.
+    if (sourceKey !== GOVUK_SOURCE_KEYS[GOVUK_SOURCE_KEYS.length - 1]) {
+      await delay(7000, undefined, { signal: AbortSignal.timeout(8000) })
+    }
   }
 }, 90000)

@@ -71,7 +71,7 @@ const items: RunItemSpec[] = [
 
 describe('数据库迁移 v40：Workflow 运行关联与条目清单表', () => {
   it('v39 升级到 v40：备份、两张表的列与约束齐全、旧数据保留、幂等、约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(69)
+    expect(SCHEMA_VERSION).toBe(70)
     const dbPath = join(makeTempDir(), 'store.sqlite')
 
     // 先建一个 v40 库并写入既有业务数据，再降回 v39 造出「升级前」的状态

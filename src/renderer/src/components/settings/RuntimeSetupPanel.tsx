@@ -216,7 +216,7 @@ function RuntimeCard({
               {view.accountObservation?.detail && ` · ${view.accountObservation.detail}`}
             </span>
           )}
-          {view.runtimeId === 'cli_dsh' && view.binary.source && (
+          {(view.runtimeId === 'cli_dsh' || view.runtimeId === 'cli_dsh_external') && view.binary.source && (
             <span className="block text-fg-muted">
               {view.binary.source === 'bundled' ? '内置 DSH · 独立配置和凭据，不继承外部登录' : '外部 DSH · 使用外部配置和登录'}
             </span>
@@ -331,7 +331,7 @@ function RuntimeCard({
         </div>
       ) : null}
 
-      <div className="space-y-1.5 pt-1 border-t border-border">
+      {view.runtimeId !== 'cli_dsh' && <div className="space-y-1.5 pt-1 border-t border-border">
         <label className="text-[10px] text-fg-muted block" htmlFor={`binary-${view.runtimeId}`}>
           Binary Path（绝对路径或命令名）
         </label>
@@ -363,7 +363,7 @@ function RuntimeCard({
             </button>
           ) : null}
         </div>
-      </div>
+      </div>}
 
       <div className="flex items-center gap-1.5 flex-wrap">
         {view.install.available && !plan && !installBusy &&
