@@ -6,12 +6,14 @@ import type { AdeStore } from '../db/store'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { nowIso, withTransaction } from '../db/store-shared'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
-import { GOVUK_SCHOOL_POLICY_PURPOSE, GOVUK_SCHOOL_SOURCE_URL, captureGovukSchoolSource, deriveGovukSourceMaterial, isApprovedPublicAddress } from './govuk-source-adapter'
+import { captureGovukSchoolSource, deriveGovukSourceMaterial, isApprovedPublicAddress } from './govuk-source-adapter'
+
+import { govukSourceProfile, keyForGovukPurpose } from './govuk-source-profiles'
 
 const sha = (value: string|Buffer) => createHash('sha256').update(value).digest('hex')
 /** Existing explicit CEO authorization record, task-scoped, exact structured purpose (not a prose/model guess). */
 export function requireGovukTaskPolicy(store:AdeStore,task:Task) {
-  const policy=listActiveBrowserSourceAuthorizations(store,task.projectId).filter(a=>a.taskId===task.id&&a.basis==='ceo_approval'&&a.source==='ceo_grant'&&a.decidedBy==='ceo'&&a.origins.length===1&&a.origins[0]==='https://www.gov.uk'&&a.purpose===GOVUK_SCHOOL_POLICY_PURPOSE&&a.evidenceRef&&a.evidenceHash&&/^[a-f0-9]{64}$/i.test(a.evidenceHash))
+  const policy=listActiveBrowserSourceAuthorizations(store,task.projectId).filter(a=>a.taskId===task.id&&a.basis==='ceo_approval'&&a.source==='ceo_grant'&&a.decidedBy==='ceo'&&a.origins.length===1&&a.origins[0]==='https://www.gov.uk'&&keyForGovukPurpose(a.purpose??'')!==undefined&&a.evidenceRef&&a.evidenceHash&&/^[a-f0-9]{64}$/i.test(a.evidenceHash))
   if(policy.length!==1)throw Error('GOVUK_SOURCE_EXPLICIT_TASK_POLICY_REQUIRED')
   return policy[0]
 }
@@ -22,6 +24,8 @@ export async function executeGovukSourceTask(input:{store:AdeStore;guardrails:Gu
   const allowed=guardrails.check({projectId:task.projectId,taskId:task.id,accountTrackId:null,skuId:null,agentRole:'research',toolName:'govuk_school_source_capture',forecastOnly:true,estimatedCostUsd:0})
   if(!allowed.allowed)throw Error(allowed.reason)
   const policy=requireGovukTaskPolicy(store,task)
+  const sourceKey=keyForGovukPurpose(policy.purpose??'')!
+  const sourceProfile=govukSourceProfile(sourceKey)
   const revalidate=async()=>{
     if(signal.aborted)throw Error('GOVUK_SOURCE_CANCELLED')
     input.assertCollaboration?.()
@@ -31,11 +35,11 @@ export async function executeGovukSourceTask(input:{store:AdeStore;guardrails:Gu
     if(currentPolicy.id!==policy.id||currentPolicy.revision!==policy.revision||currentPolicy.evidenceHash!==policy.evidenceHash) throw Error('GOVUK_SOURCE_POLICY_CHANGED')
   }
   await revalidate()
-  const result=await (input.captureOverride??captureGovukSchoolSource)({signal,revalidate,permissionEvidenceRef:policy.evidenceRef!})
+  const result=await (input.captureOverride??captureGovukSchoolSource)({signal,revalidate,permissionEvidenceRef:policy.evidenceRef!,sourceKey})
   await revalidate()
   if(result.rawSha256!==sha(result.raw)||result.materialSha256!==sha(result.sourceMaterial)||deriveGovukSourceMaterial(result.raw)!==result.sourceMaterial||!isApprovedPublicAddress(result.peerAddress)||!Number.isFinite(Date.parse(result.retrievedAt))||Date.parse(result.retrievedAt)>Date.now()||Date.parse(result.retrievedAt)>=Date.parse(policy.expiresAt)||result.sourceEvidence.length!==1)throw Error('GOVUK_SOURCE_RECEIPT_INVALID')
   const evidence=result.sourceEvidence[0]
-  if(evidence.sourceId!=='govuk'||evidence.canonicalUrl!==GOVUK_SCHOOL_SOURCE_URL||evidence.evidenceHash!==result.rawSha256||evidence.retrievedAt!==result.retrievedAt||evidence.permission!=='public_authorized')throw Error('GOVUK_SOURCE_EVIDENCE_INVALID')
+  if(evidence.sourceId!=='govuk'||evidence.canonicalUrl!==sourceProfile.url||evidence.evidenceHash!==result.rawSha256||evidence.retrievedAt!==result.retrievedAt||evidence.permission!=='public_authorized')throw Error('GOVUK_SOURCE_EVIDENCE_INVALID')
   const staging=join(runWorkDir,'official-source');await mkdir(staging,{mode:0o700})
   const rawPath=join(staging,'source-response.html'), materialPath=join(staging,'sourceMaterial.txt'),evidencePath=join(staging,'sourceEvidence.json')
   const evidenceBytes=JSON.stringify(result.sourceEvidence)
@@ -47,8 +51,8 @@ export async function executeGovukSourceTask(input:{store:AdeStore;guardrails:Gu
     input.assertCollaboration?.()
     const current=store.getTask(task.id),currentRun=store.getAgentRun(run.id),latest=requireGovukTaskPolicy(store,task)
     if(signal.aborted||current?.status!=='running'||JSON.stringify(current.execution)!==JSON.stringify(task.execution)||currentRun?.status!=='running'||latest.id!==policy.id||latest.revision!==policy.revision)throw Error('GOVUK_SOURCE_COMMIT_GATE_CHANGED')
-    const inputHash=sha(JSON.stringify({policyId:policy.id,revision:policy.revision,url:GOVUK_SCHOOL_SOURCE_URL,rawSha256:result.rawSha256,retrievedAt:result.retrievedAt}))
-    const assets=[{key:'sourceMaterial',path:materialPath,sha256:result.materialSha256},{key:'sourceEvidence',path:evidencePath,sha256:sha(evidenceBytes)}].map(file=>store.createAsset({projectId:task.projectId,taskId:task.id,runId:run.id,skuId:null,kind:'text',filePath:file.path,sha256:file.sha256,durationMs:null,versionNo:store.getNextAssetVersion(task.id),inputHash,outputLabel:file.key,verificationStatus:'verified',metadataJson:JSON.stringify({outputKey:file.key,outputKind:'text',executorId:'govuk_source_capture',url:GOVUK_SCHOOL_SOURCE_URL,policyId:policy.id,policyRevision:policy.revision,rawPath,rawSha256:result.rawSha256,retrievedAt:result.retrievedAt,peerAddress:result.peerAddress,source:'pinned_https_official_source',transport:result.transport??'local_https'})}))
+    const inputHash=sha(JSON.stringify({policyId:policy.id,revision:policy.revision,url:sourceProfile.url,rawSha256:result.rawSha256,retrievedAt:result.retrievedAt}))
+    const assets=[{key:'sourceMaterial',path:materialPath,sha256:result.materialSha256},{key:'sourceEvidence',path:evidencePath,sha256:sha(evidenceBytes)}].map(file=>store.createAsset({projectId:task.projectId,taskId:task.id,runId:run.id,skuId:null,kind:'text',filePath:file.path,sha256:file.sha256,durationMs:null,versionNo:store.getNextAssetVersion(task.id),inputHash,outputLabel:file.key,verificationStatus:'verified',metadataJson:JSON.stringify({outputKey:file.key,outputKind:'text',executorId:'govuk_source_capture',url:sourceProfile.url,policyId:policy.id,policyRevision:policy.revision,rawPath,rawSha256:result.rawSha256,retrievedAt:result.retrievedAt,peerAddress:result.peerAddress,source:'pinned_https_official_source',transport:result.transport??'local_https'})}))
     store.updateTask({taskId:task.id,targetArtifactId:assets[0].id,blockedReason:null,actor:'research'})
     const summary='GOV.UK 官方只读源采集已核验，两个产物等待人工验收；非浏览器自动化，未发布。'
     const finalRun=store.updateAgentRun(run.id,{status:'succeeded',artifactIds:assets.map(a=>a.id),inputVersion:inputHash,summary,finishedAt:nowIso()})

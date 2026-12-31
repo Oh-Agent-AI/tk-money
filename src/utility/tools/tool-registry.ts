@@ -229,7 +229,7 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'govuk_school_source_capture',
-    description: 'Read the fixed CEO-approved GOV.UK source via pinned HTTPS; no arbitrary URL, credentials or publishing.',
+    description: 'Read a task-scoped CEO-approved exact GOV.UK source from the fixed registry through pinned HTTPS or the operator-configured pinned SSH collector; no arbitrary URL, credentials or publishing.',
     riskLevel: 'read', allowedRoles: ['research'], estimatedCostUsd: 0, source: 'builtin', status: 'implemented'
   },
   {

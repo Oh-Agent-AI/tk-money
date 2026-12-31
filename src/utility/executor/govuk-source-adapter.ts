@@ -7,8 +7,9 @@ import type { SourceEvidence } from '../../shared/contracts'
 import { readRemoteSourceConfig, fetchRemoteSchoolSource, validateRemoteSchoolReceipt } from './govuk-remote-transport'
 
 /** Deliberately fixed public, official source. No user/model URL, redirect, login, proxy or arbitrary HTTP tool. */
-export const GOVUK_SCHOOL_SOURCE_URL = 'https://www.gov.uk/schools-admissions/how-to-apply'
-export const GOVUK_SCHOOL_POLICY_PURPOSE = `official_source_capture:v1 ${GOVUK_SCHOOL_SOURCE_URL} permission=public_authorized OGL-v3`
+import { govukSourceProfile, govukPolicyPurpose, type GovukSourceKey } from './govuk-source-profiles'
+export const GOVUK_SCHOOL_SOURCE_URL = govukSourceProfile('school').url
+export const GOVUK_SCHOOL_POLICY_PURPOSE = govukPolicyPurpose('school')
 const HOST = 'www.gov.uk'
 const MAX_BYTES = 1024 * 1024
 const MAX_MAIN_CHARS = 12000
@@ -49,18 +50,19 @@ export function deriveGovukSourceMaterial(body: Buffer): string {
 }
 
 /** Revalidate active scoped approval before DNS, before connecting, and after byte capture. */
-export async function captureGovukSchoolSource(input:{ signal:AbortSignal; revalidate:()=>Promise<void>; permissionEvidenceRef:string }):Promise<{sourceMaterial:string;sourceEvidence:SourceEvidence[];raw:Buffer;rawSha256:string;materialSha256:string;peerAddress:string;retrievedAt:string;transport?:'local_https'|'remote_ssh'}> {
+export async function captureGovukSchoolSource(input:{ signal:AbortSignal; revalidate:()=>Promise<void>; permissionEvidenceRef:string; sourceKey?:GovukSourceKey }):Promise<{sourceMaterial:string;sourceEvidence:SourceEvidence[];raw:Buffer;rawSha256:string;materialSha256:string;peerAddress:string;retrievedAt:string;transport?:'local_https'|'remote_ssh'}> {
+  const profile = govukSourceProfile(input.sourceKey)
   const check=async()=>{if(input.signal.aborted)throw Error('GOVUK_SOURCE_CANCELLED'); await input.revalidate(); if(input.signal.aborted)throw Error('GOVUK_SOURCE_CANCELLED')}
   if (!input.permissionEvidenceRef) throw Error('GOVUK_SOURCE_POLICY_REQUIRED')
   await check()
   const remote = readRemoteSourceConfig(process.env, isApprovedPublicAddress)
   if (remote) {
     await check()
-    const receipt = validateRemoteSchoolReceipt(await fetchRemoteSchoolSource(remote, input.signal), isApprovedPublicAddress)
+    const receipt = validateRemoteSchoolReceipt(await fetchRemoteSchoolSource(remote, input.signal, input.sourceKey), isApprovedPublicAddress, Date.now(), input.sourceKey)
     await check()
     const sourceMaterial = deriveGovukSourceMaterial(receipt.raw)
     const rawSha256 = sha(receipt.raw), materialSha256 = sha(sourceMaterial)
-    return { ...receipt, transport: 'remote_ssh', sourceMaterial, rawSha256, materialSha256, sourceEvidence: [{ sourceId: 'govuk', canonicalUrl: GOVUK_SCHOOL_SOURCE_URL, retrievedAt: receipt.retrievedAt, evidenceHash: rawSha256, materialSha256, jurisdiction: 'England', permission: 'public_authorized', locator: `Official HTTPS GET (pinned SSH collector and DNS-pinned TLS, inert local parse5 main; no browser), permission evidence ${input.permissionEvidenceRef}` }] }
+    return { ...receipt, transport: 'remote_ssh', sourceMaterial, rawSha256, materialSha256, sourceEvidence: [{ sourceId: 'govuk', canonicalUrl: profile.url, retrievedAt: receipt.retrievedAt, evidenceHash: rawSha256, materialSha256, jurisdiction: profile.jurisdiction, permission: 'public_authorized', locator: `Official HTTPS GET (pinned SSH collector and DNS-pinned TLS, inert local parse5 main; no browser), permission evidence ${input.permissionEvidenceRef}` }] }
   }
   const start=Date.now()
   let deadline:ReturnType<typeof setTimeout>|undefined
@@ -77,7 +79,7 @@ export async function captureGovukSchoolSource(input:{ signal:AbortSignal; reval
     let settled=false
     let timer:ReturnType<typeof setTimeout>|undefined
     const finish=(error:Error|null,bytes?:Buffer)=>{if(settled)return;settled=true;if(timer)clearTimeout(timer);input.signal.removeEventListener('abort',abort);if(error)reject(error);else resolve(bytes!)}
-    const req=request(GOVUK_SCHOOL_SOURCE_URL,{method:'GET',agent:false, family:4, servername:HOST, rejectUnauthorized:true,
+    const req=request(profile.url,{method:'GET',agent:false, family:4, servername:HOST, rejectUnauthorized:true,
       lookup:(hostname,_options,cb)=>{if(hostname!==HOST){cb(Error('GOVUK_SOURCE_LOOKUP_HOST') as NodeJS.ErrnoException,'',4);return};cb(null,peerAddress,4)},
       headers:{'Accept':'text/html','Accept-Encoding':'identity','User-Agent':'Oh-Agent-Work official source reader'}},res=>{
       if(res.socket.remoteAddress!==peerAddress||res.statusCode!==200||!/^text\/html(?:\s*;|$)/i.test(String(res.headers['content-type']??''))||!['','identity'].includes(String(res.headers['content-encoding']??''))){res.destroy();req.destroy();finish(Error('GOVUK_SOURCE_RESPONSE_REJECTED'));return}
@@ -93,5 +95,5 @@ export async function captureGovukSchoolSource(input:{ signal:AbortSignal; reval
   const retrievedAt=new Date().toISOString(); await check()
   const sourceMaterial=deriveGovukSourceMaterial(raw)
   const rawSha256=sha(raw), materialSha256=sha(sourceMaterial)
-  return {sourceMaterial,sourceEvidence:[{sourceId:'govuk',canonicalUrl:GOVUK_SCHOOL_SOURCE_URL,retrievedAt,evidenceHash:rawSha256,materialSha256,jurisdiction:'England',permission:'public_authorized',locator:`Official HTTPS GET (DNS-pinned TLS, inert parse5 main; no browser), permission evidence ${input.permissionEvidenceRef}`}],raw,rawSha256,materialSha256,peerAddress,retrievedAt,transport:'local_https'}
+  return {sourceMaterial,sourceEvidence:[{sourceId:'govuk',canonicalUrl:profile.url,retrievedAt,evidenceHash:rawSha256,materialSha256,jurisdiction:profile.jurisdiction,permission:'public_authorized',locator:`Official HTTPS GET (DNS-pinned TLS, inert parse5 main; no browser), permission evidence ${input.permissionEvidenceRef}`}],raw,rawSha256,materialSha256,peerAddress,retrievedAt,transport:'local_https'}
 }

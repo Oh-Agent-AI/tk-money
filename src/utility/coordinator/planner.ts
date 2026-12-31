@@ -1,4 +1,5 @@
 import { getManagerAuthorityBotProfile } from '../members/identity'
+import { GOVUK_SOURCE_PROFILES } from '../executor/govuk-source-profiles'
 import { resolveRuntimeForTaskLike } from '../members/task-runtime'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -267,7 +268,7 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
             '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
             'image 仅允许在 workspace 内从显式声明的视频素材取帧，structured_data 可设 format=csv'
           ]
-        : executorId === 'govuk_source_capture' ? ['固定官方来源 https://www.gov.uk/schools-admissions/how-to-apply；builtin/local_builtin，必须先由 CEO 对具体任务授权该 URL 和 OGL 事实用途，不接受任意 URL 或输入/浏览器/模型。']
+        : executorId === 'govuk_source_capture' ? ['固定 GOV.UK 来源目录（仅允许已由 CEO 对具体任务授权的准确 URL 与 OGL 事实用途）；builtin/local_builtin，不接受任意 URL 或输入/浏览器/模型。', ...Object.values(GOVUK_SOURCE_PROFILES).map(source => source.url)]
         : executorId === 'video_assembly' ? ['使用 builtin 模式和 local_builtin，按播放顺序引用项目视频']
           : executorId === WORKFLOW_KIT_EXECUTOR_ID
             ? [

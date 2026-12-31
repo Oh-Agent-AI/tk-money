@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path'
 
 export const REMOTE_MAX_RAW = 1024 * 1024
 const MAX_RESPONSE = Math.ceil(REMOTE_MAX_RAW * 4 / 3) + 8192
-const PROVIDER_PATH = 'https://www.gov.uk/schools-admissions/how-to-apply'
+import { govukSourceProfile, type GovukSourceKey } from './govuk-source-profiles'
 export type RemoteSourceConfig = { host: string; identityFile: string; knownHostsFile: string }
 
 /** Operator-owned device environment only. The model, task and renderer cannot supply transport parameters. */
@@ -21,13 +21,13 @@ export function readRemoteSourceConfig(env: NodeJS.ProcessEnv, publicIp: (value:
 }
 
 /** Treat remote output as untrusted data, despite the pinned SSH server identity. */
-export function validateRemoteSchoolReceipt(input: string, publicIp: (value: string) => boolean, now = Date.now()) {
+export function validateRemoteSchoolReceipt(input: string, publicIp: (value: string) => boolean, now = Date.now(), sourceKey: GovukSourceKey = 'school') {
   if (Buffer.byteLength(input) > MAX_RESPONSE) throw Error('GOVUK_REMOTE_RESPONSE_SIZE')
   const x: unknown = JSON.parse(input)
   if (!x || typeof x !== 'object' || Array.isArray(x)) throw Error('GOVUK_REMOTE_RECEIPT_INVALID')
   const r = x as Record<string, unknown>
   const retrievedAt = typeof r.retrievedAt === 'string' ? Date.parse(r.retrievedAt) : NaN
-  if (r.version !== 1 || r.url !== PROVIDER_PATH || r.status !== 200 ||
+  if (r.version !== 1 || r.url !== govukSourceProfile(sourceKey).url || r.status !== 200 ||
       typeof r.contentType !== 'string' || !/^text\/html(?:\s*;|$)/i.test(r.contentType) ||
       typeof r.peerAddress !== 'string' || isIP(r.peerAddress) !== 4 || !publicIp(r.peerAddress) ||
       !Array.isArray(r.dnsAnswers) || !r.dnsAnswers.length || r.dnsAnswers.length > 32 ||
@@ -43,15 +43,16 @@ export function validateRemoteSchoolReceipt(input: string, publicIp: (value: str
 }
 
 /** One fixed, forced-command SSH request. No root credential, shell, port forwarding, or arbitrary URL. */
-export function fetchRemoteSchoolSource(config: RemoteSourceConfig, signal: AbortSignal): Promise<string> {
+export function fetchRemoteSchoolSource(config: RemoteSourceConfig, signal: AbortSignal, sourceKey: GovukSourceKey = 'school'): Promise<string> {
   if (signal.aborted) return Promise.reject(Error('GOVUK_SOURCE_CANCELLED'))
+  const command = govukSourceProfile(sourceKey).command
   const binary = process.platform === 'win32' ? 'C:\\Windows\\System32\\OpenSSH\\ssh.exe' : '/usr/bin/ssh'
   return new Promise((resolve, reject) => {
     const child = spawn(binary, ['-F', 'none', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
       '-o', 'StrictHostKeyChecking=yes', '-o', 'GlobalKnownHostsFile=none', '-o', 'HostKeyAlgorithms=ssh-ed25519',
       '-o', 'UserKnownHostsFile=' + config.knownHostsFile, '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
       '-o', 'ServerAliveCountMax=2', '-o', 'ClearAllForwardings=yes', '-o', 'PasswordAuthentication=no',
-      '-o', 'KbdInteractiveAuthentication=no', '-i', config.identityFile, 'wl-source@' + config.host, 'capture-school'],
+      '-o', 'KbdInteractiveAuthentication=no', '-i', config.identityFile, 'wl-source@' + config.host, command],
     { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let done = false, bytes = 0
     const chunks: Buffer[] = []

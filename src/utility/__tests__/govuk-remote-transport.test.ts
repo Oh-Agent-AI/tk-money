@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { isApprovedPublicAddress } from '../executor/govuk-source-adapter'
 import { readRemoteSourceConfig, validateRemoteSchoolReceipt } from '../executor/govuk-remote-transport'
 
+import { govukPolicyPurpose, keyForGovukPurpose, govukSourceProfile } from '../executor/govuk-source-profiles'
 const raw = Buffer.from('<main>official school admissions guidance</main>')
 const now = Date.now()
 const valid = {
@@ -16,6 +17,12 @@ describe('fixed SSH source receipt', () => {
     expect(readRemoteSourceConfig({}, isApprovedPublicAddress)).toBeNull()
     expect(() => readRemoteSourceConfig({ ADE_GOVUK_REMOTE_SSH_HOST: '66.63.162.50' }, isApprovedPublicAddress)).toThrow('GOVUK_REMOTE_CONFIG_INVALID')
     expect(() => readRemoteSourceConfig({ ADE_GOVUK_REMOTE_SSH_HOST: '127.0.0.1', ADE_GOVUK_REMOTE_SSH_IDENTITY: '/tmp/key', ADE_GOVUK_REMOTE_SSH_KNOWN_HOSTS: '/tmp/known' }, isApprovedPublicAddress)).toThrow('GOVUK_REMOTE_CONFIG_INVALID')
+  })
+  it('selects only exact registered purpose and rejects cross-source receipts', () => {
+    expect(keyForGovukPurpose(govukPolicyPurpose('childcare'))).toBe('childcare')
+    expect(keyForGovukPurpose('official_source_capture:v1 https://evil.invalid/ permission=public_authorized OGL-v3')).toBeUndefined()
+    expect(() => validateRemoteSchoolReceipt(JSON.stringify(valid), isApprovedPublicAddress, now, 'childcare')).toThrow()
+    expect(validateRemoteSchoolReceipt(JSON.stringify({...valid,url:govukSourceProfile('childcare').url}),isApprovedPublicAddress,now,'childcare').raw).toEqual(raw)
   })
   it('verifies exact URL, status, public peers, timestamp, bytes and hash', () => {
     expect(validateRemoteSchoolReceipt(JSON.stringify(valid), isApprovedPublicAddress, now).raw).toEqual(raw)
