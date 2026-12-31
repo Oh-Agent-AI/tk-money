@@ -464,6 +464,7 @@ describe('B 边界与回退', () => {
       stage: 'selling'
     })
     const drift = new PreviewThenDriftStore(join(currentTempDir(), 'ade.sqlite'))
+    fileStores.push(drift)
     drift.driftAccountPaused = true
     let wakes = 0
     const tool = autoConfirmTool(drift, projectId, { startWorkflow: () => { wakes += 1 } })
@@ -488,7 +489,6 @@ describe('B 边界与回退', () => {
     expect(receipt.reason).toContain('；确认时按当前状态做了调整，见计划卡片')
     expect((receipt.data as { skippedCount: number }).skippedCount).toBe(1)
     expect(wakes).toBe(1)
-    drift.close()
   })
 
   it('B5 没有创建任务：不唤醒调度，回执如实说没有创建', async () => {
@@ -501,6 +501,7 @@ describe('B 边界与回退', () => {
       stage: 'selling'
     })
     const drift = new PreviewThenDriftStore(join(currentTempDir(), 'ade.sqlite'))
+    fileStores.push(drift)
     drift.driftAccountPaused = true
     let wakes = 0
     const tool = autoConfirmTool(drift, projectId, { startWorkflow: () => { wakes += 1 } })
@@ -525,7 +526,6 @@ describe('B 边界与回退', () => {
       outcome: 'empty'
     })
     expect(wakes).toBe(0)
-    drift.close()
   })
 
   it('B6 旧令牌清理：新提案自动确认后旧预览被替代，待确认令牌为空', async () => {
@@ -949,6 +949,7 @@ describe('F 计划类宣称的宿主核对', () => {
     const { store, projectId } = setup()
     const sku = store.createSku({ projectId, code: 'SKU-F2', name: 'F2 商品', tier: 'S' })
     const drift = new PreviewThenDriftStore(join(currentTempDir(), 'ade.sqlite'))
+    fileStores.push(drift)
     drift.driftSkuGone = true
     const runner = createManagerTurnRunner({
       store: drift,
@@ -977,7 +978,6 @@ describe('F 计划类宣称的宿主核对', () => {
     expect(planClaimAudits(drift, projectId)).toHaveLength(1)
     const metadata = JSON.parse(planClaimAudits(drift, projectId)[0]!.metadataJson ?? '{}')
     expect(metadata.blockedBys).toEqual(['confirm_rejected'])
-    drift.close()
   })
 
   it('F3 自动确认成功且宣称已开始：不追加、无审计', async () => {
