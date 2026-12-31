@@ -592,8 +592,26 @@ function appliedButAwaitingCeo(receipt: ManagerActionReceipt, kind: string | und
  * 等在跑的回合结束才生效的停用（data.outcome === 'waiting'）。kind 是按 actionId 回查到的提案种类，
  * 查不到提案时为 undefined。
  */
+function isConfigurationProposalReceipt(receipt:ManagerActionReceipt):boolean {
+  const data=receipt.data as {kind?:unknown;approvalId?:unknown;proposalId?:unknown;digest?:unknown}|undefined
+  return receipt.status==='applied'&&data?.kind==='configuration_proposal'&&typeof data.approvalId==='string'&&!!data.approvalId&&
+    typeof data.proposalId==='string'&&!!data.proposalId&&typeof data.digest==='string'&&/^[a-f0-9]{64}$/i.test(data.digest)
+}
+
+function isConfigurationReceipt(receipt:ManagerActionReceipt,kind?:string):boolean {
+  return kind==='propose_configuration_patch'||(receipt.data as {kind?:unknown}|undefined)?.kind==='configuration_proposal'
+}
+
 function receiptFactsStatusWord(receipt: ManagerActionReceipt, kind?: string): string {
   if (receiptOutcomeUnknown(receipt)) return '结果待核实'
+  // An applied configuration action is a sealed proposal/card, NOT the subsequent CEO decision.
+  // Its historical receipt remains a proposal even if the CEO confirms later on another path.
+  if(isConfigurationReceipt(receipt,kind)){
+    if(receipt.status==='applied')return isConfigurationProposalReceipt(receipt)
+      ? '已提交配置提案（提交时待你确认；本次提案未修改真实设置）'
+      : '配置提案结果待核实（缺少有效登记回执）'
+    if(receipt.status==='approval_required')return '尚未提交配置提案，需要授权'
+  }
   switch (receipt.status) {
     case 'applied': {
       if (appliedButAwaitingCeo(receipt, kind)) return AWAITING_CEO_WORD
@@ -680,8 +698,42 @@ function receiptOutcomeUnknown(receipt: ManagerActionReceipt): boolean {
 const COMPLETION_CLAIM = /(?:全部|都|均|全数).{0,8}(?:完成|结束|收尾|收工)|(?:任务|计划|工作流|项目).{0,12}(?:已完成|完成了|已结束)|(?:已完成|完成了).{0,10}(?:任务|计划|工作流|项目)|(?:all|fully)\s+(?:\w+\s+){0,3}(?:complete|done|finished)|(?:tasks?|plan|workflow|project)\s+(?:is |are )?(?:complete|done|finished)\b/i
 const APPROVAL_CLAIM = /已.{0,3}签收|签收(?:通过|成功|完成)|验收(?:已?通过|成功|完成)|(?:通过|完成|已)验收|已(?:获)?批准|审批(?:已?通过|完成)|\b(?:accepted|approved|signed off)\b/i
 
+/** Configuration statements are tied to this turn's real proposal receipt, not wording.
+ * Current-state read answers without a new action are not equated with newly applied changes.
+ * Only contradictory submission/effect claims are replaced, keeping legitimate draft wording. */
+const CONFIG_SUBMISSION_CLAIM=/(?:已(?:经)?(?:提交|创建|发出|登记).{0,12}(?:配置提案|配置决策卡|夜班提案|夜班配置草稿|角色绑定提案|策略配置提案)|(?:配置提案|配置决策卡|夜班提案|夜班配置草稿|角色绑定提案|策略配置提案).{0,12}已(?:经)?(?:提交|创建|发出|登记))/u
+const CONFIG_EFFECT_CLAIM=/(?:已(?:经)?(?:生效|启用|启动|应用|修改|更新|调整|切换|设置|保存设置|改好|获?批准)|审批(?:已)?通过|CEO\s*已确认|(?:设置|调整|启用|启动|切换|修改|应用)(?:已)?(?:完成|成功|生效))/u
+const CONFIG_CONTEXT=/(?:配置|夜班|定时经营|角色绑定|执行引擎|Manager.{0,3}策略|并发|运行时)/iu
+
+function configurationNarrativeCorrection(visible:string,result:ManagerTurnResult):string|null {
+  const labels=managerActionLabelsByActionId(result.steps)
+  const attempted=[...labels.entries()].filter(([,p])=>p.kind==='propose_configuration_patch').map(([id])=>id)
+  const receipts=[...result.receipts,...result.steps.flatMap(step=>step.receipts)]
+    .filter(r=>isConfigurationReceipt(r,labels.get(r.actionId)?.kind))
+  const backed=new Set(receipts.filter(isConfigurationProposalReceipt).map(r=>r.actionId))
+  const allAttemptedBacked=backed.size>0&&attempted.every(id=>backed.has(id))&&receipts.every(isConfigurationProposalReceipt)
+  const submissionClaim=CONFIG_SUBMISSION_CLAIM.test(visible)
+  // Only scrutinize effect language in a configuration-action context; a read-only query
+  // about current enabled/disabled settings is not a new action claim.
+  const configurationRead=[...result.readReceipts,...result.steps.flatMap(step=>step.readReceipts)]
+    .some(receipt=>receipt.tool==='get_project_configuration'&&receipt.status==='ok')
+  const explicitEffect=visible.split(/[。；;！？!?\n]/u).some(sentence=>
+    CONFIG_CONTEXT.test(sentence)&&CONFIG_EFFECT_CLAIM.test(sentence)&&
+    (attempted.length>0||receipts.length>0||!configurationRead||/(?:我|本回合|刚才|本次).{0,12}已(?:经)?/u.test(sentence)))
+  if(explicitEffect){
+    return allAttemptedBacked
+      ? '本回合回执仅证明已提交配置提案，本次提案未修改真实设置；实际变更以单独 CEO 确认回执为准。'
+      : '本回合没有配置已生效的宿主回执，请以以下真实结果为准。'
+  }
+  if(submissionClaim&&!allAttemptedBacked)return '本回合没有相应的配置提案登记成功回执，请以以下真实结果为准。'
+  if(attempted.some(id=>!receipts.some(r=>r.actionId===id)))return '配置提案尚无宿主回执，提交结果待核实。'
+  return null
+}
+
 function renderTurnMessage(store: AdeStore, projectId: string, result: ManagerTurnResult): string {
-  const visible = stripMachineReceiptText(result.reply?.trim() || '')
+  const originalVisible=stripMachineReceiptText(result.reply?.trim() || '')
+  const configurationCorrection=configurationNarrativeCorrection(originalVisible,result)
+  const visible=configurationCorrection??originalVisible
   const loginRequired = result.error?.reason.includes(CODEX_AUTH_REQUIRED)
   const reviewAttempt = result.steps.some((step) =>
     step.turn.actions?.some((proposal) => proposal.action.kind === 'review_delivery')
@@ -690,7 +742,7 @@ function renderTurnMessage(store: AdeStore, projectId: string, result: ManagerTu
   // 生命周期结论只展示宿主事实。回执原因包含已执行的验收和候选版本，也包含实际拒绝原因。
   const approvalClaim = APPROVAL_CLAIM.test(visible)
   const hostStatusOnly = reviewAttempt || unknown || COMPLETION_CLAIM.test(visible) || approvalClaim
-  const lines: string[] = hostStatusOnly
+  const lines: string[] = configurationCorrection ? [configurationCorrection] : hostStatusOnly
     ? [formatProjectTaskProgress(projectTaskProgress(store, projectId))]
     : [visible || (loginRequired ? '本次请求已暂停。' : userFacingFallback(result))]
   if (approvalClaim && !result.receipts.some((receipt) =>

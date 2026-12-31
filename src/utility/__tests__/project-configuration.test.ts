@@ -6,6 +6,9 @@ import {tmpdir} from 'node:os'
 import {AdeStore} from '../db/store'
 import {getManagerSettings,updateManagerSettings} from '../db/manager-policy'
 import {createManagerActionTool} from '../bot/manager-executor'
+import {createManagerTurnRunner,renderTurnActionFactsSection} from '../bot/manager-runtime'
+import type {ManagerTurnStep} from '../bot/manager-turn'
+import {validateNumberClaim,type ManagerActionProposal,type ManagerActionReceipt} from '../../shared/manager-contracts'
 import {readProjectConfiguration,configurationPatchSchema} from '../bot/project-configuration-service'
 import {executeManagerReadCall} from '../bot/manager-read-tools'
 import {respondManagerDecision,createManagerDecisionCard} from '../bot/manager-decisions'
@@ -238,4 +241,99 @@ it('configuration domain update and receipt transaction roll back together on au
   await choose(store,p.id,c,'approve')
   expect(getNightShiftView(store,p.id).plan.revision).toBe(1)
  }finally{store.close()}
+})
+// Real Manager runner + synthetic model reply: no provider call, no production configuration.
+it.each(['pending-valid','pending-false-effect','stale','no-receipt','no-receipt-effect'] as const)('configuration final message fact guard: %s',async(mode)=>{
+ const {store,p}=setup()
+ try{
+  store.setRuntimeBinding({projectId:p.id,agentRole:'coordinator',runtimeId:'cli_codex'})
+  allowFreeManagerRuntime(store,p.id,'cli_codex')
+  updateManagerSettings(store,p.id,{enabled:true})
+  const before=getNightShiftView(store,p.id).plan
+  const payload=patch(store,p.id,{enabled:false,mode:'scheduled',startLocal:'22:45'})
+  if(mode==='stale')payload.baseVersion='0'.repeat(64)
+  const a:ManagerActionProposal={actionId:'config-final-message',targetRef:p.id,expectedVersion:0,reason:'草稿',action:{kind:'propose_configuration_patch',payload}}
+  const finalReply=mode==='pending-false-effect'?'夜班配置已经生效，已启动夜班。':mode==='no-receipt-effect'?'我已修改夜班配置。':'已提交配置提案，等你确认；本次草稿不启用。'
+  const script:ManagerTurn[]=mode.startsWith('no-receipt')?[{reply:finalReply,actions:[]}]:[{reply:null,actions:[a]},{reply:finalReply,actions:[]}]
+  let calls=0
+  const fake=(async()=>({data:script[Math.min(calls++,script.length-1)],modelUsed:'FAKE-QA'})) as unknown as typeof runStructuredCli
+  const runner=createManagerTurnRunner({store,dataDir:tmp,cliRunnerOverride:fake})
+  const {message,result}=await runner.run({projectId:p.id,text:'只提交夜班配置草稿，先不启用',binding:store.getRuntimeBinding('coordinator',p.id)})
+  expect(getNightShiftView(store,p.id).plan).toEqual(before)
+  if(mode==='pending-valid'||mode==='pending-false-effect'){
+   expect(result.receipts[0]?.status).toBe('applied')
+   expect(message.text).toContain('已提交配置提案')
+   expect(message.text).toContain('本次提案未修改真实设置')
+   expect(message.text).not.toContain('：已生效')
+   const data=result.receipts[0]?.data as {approvalId:string;messageId:string;proposalId:string;digest:string}
+   const approval=store.getApproval(data.approvalId)!,card=store.listBotMessages(p.id).find(m=>m.id===data.messageId)!
+   expect(approval.status).toBe('pending')
+   if(mode==='pending-valid')expect(message.text).toContain(finalReply)
+   else expect(message.text).not.toContain(finalReply)
+   // Actual CEO decision publishes a distinct, auditable configuration effect.
+   const submitted={receipt:result.receipts[0]!,approval,message:card,data}
+   await choose(store,p.id,submitted,'approve')
+   expect(getNightShiftView(store,p.id).plan).toMatchObject({mode:'scheduled',enabled:false,startLocal:'22:45',revision:1})
+   expect(store.listBotMessages(p.id).some(m=>m.text.includes('配置已按确认版本生效；未立即启动任何任务。'))).toBe(true)
+   const replay=await createManagerActionTool({store,projectId:p.id,policy:getManagerSettings(store,p.id).policy}).execute({...a,projectId:p.id})
+   expect(replay).toEqual(result.receipts[0])
+   const duplicateConflict=await createManagerActionTool({store,projectId:p.id,policy:getManagerSettings(store,p.id).policy}).execute({...a,projectId:p.id,reason:'different request'})
+   expect(duplicateConflict.status).toBe('conflict')
+
+   // Replay is the original proposal receipt, not a second configuration application.
+   const step:ManagerTurnStep={iteration:1,turn:{reply:null,actions:[a]},receipts:[replay],readReceipts:[],budgetState:{modelCalls:1,toolActions:1,costUsd:0,startedAtMs:0}}
+   expect(renderTurnActionFactsSection([replay], [step])).toContain('已提交配置提案（提交时待你确认；本次提案未修改真实设置）')
+   expect(store.db.prepare("SELECT COUNT(*) n FROM audit_logs WHERE action='manager.configuration_resolved'").get()).toEqual({n:1})
+  }else{
+   expect(message.text).not.toContain(finalReply)
+   expect(message.text).toContain(mode==='no-receipt-effect'?'没有配置已生效的宿主回执':'没有相应的配置提案登记成功回执')
+   expect(store.listBotMessages(p.id).filter(m=>m.kind==='needs_you'&&m.text.includes('确认项目配置'))).toHaveLength(0)
+   if(mode==='stale')expect(result.receipts[0]?.status).not.toBe('applied')
+   if(mode.startsWith('no-receipt'))expect(result.receipts).toHaveLength(0)
+  }
+ }finally{store.close()}
+})
+
+it('configuration receipt status words distinguish proposal/authorization/conflict and malformed applied',()=>{
+ const {store,p}=setup()
+ try{
+  const a:ManagerActionProposal={actionId:'configuration-status',targetRef:p.id,expectedVersion:0,reason:'草稿',action:{kind:'propose_configuration_patch',payload:patch(store,p.id)}}
+  const step:ManagerTurnStep={iteration:1,turn:{reply:null,actions:[a]},receipts:[],readReceipts:[],budgetState:{modelCalls:1,toolActions:1,costUsd:0,startedAtMs:0}}
+  const cases:[ManagerActionReceipt,string][]=[
+   [{actionId:a.actionId,status:'approval_required',reason:'policy'},'尚未提交配置提案，需要授权'],
+   [{actionId:a.actionId,status:'rejected'},'未执行'],
+   [{actionId:a.actionId,status:'conflict'},'未执行（版本已变）'],
+   [{actionId:a.actionId,status:'applied',data:{kind:'configuration_proposal'}},'配置提案结果待核实（缺少有效登记回执）']
+  ]
+  for(const [receipt,expected] of cases)expect(renderTurnActionFactsSection([receipt],[step])).toContain(expected)
+ }finally{store.close()}
+})
+
+it('post-CEO readonly current configuration answer is not mistaken for a new applied action',async()=>{
+ const {store,p}=setup()
+ try{
+  store.setRuntimeBinding({projectId:p.id,agentRole:'coordinator',runtimeId:'cli_codex'})
+  allowFreeManagerRuntime(store,p.id,'cli_codex')
+  updateManagerSettings(store,p.id,{enabled:true})
+  const c=await submit(store,p.id,patch(store,p.id,{enabled:false,mode:'scheduled',startLocal:'22:45'}),'current-read')
+  await choose(store,p.id,c,'approve')
+  const reply='当前夜班配置已生效；仍未启用。'
+  const script:ManagerTurn[]=[{reply:null,reads:[{callId:'config-read-current',tool:'get_project_configuration',input:{}}]},{reply,actions:[]}]
+  let calls=0
+  const fake=(async()=>({data:script[Math.min(calls++,1)],modelUsed:'FAKE-QA'})) as unknown as typeof runStructuredCli
+  const runner=createManagerTurnRunner({store,dataDir:tmp,cliRunnerOverride:fake})
+  const {message,result}=await runner.run({projectId:p.id,text:'现在的夜班配置状态？',binding:store.getRuntimeBinding('coordinator',p.id)})
+  expect(result.readReceipts.some(r=>r.tool==='get_project_configuration'&&r.status==='ok')).toBe(true)
+  expect(result.receipts).toHaveLength(0)
+  expect(message.text).toContain(reply)
+  expect(getNightShiftView(store,p.id).plan).toMatchObject({mode:'scheduled',enabled:false,revision:1})
+ }finally{store.close()}
+})
+
+it('documents current numeric claim validation shape, not semantic reclassification',()=>{
+ // Live probe used observed with a sourceRef and formula for a computed 8h duration.
+ // Existing generic validator checks shape, not whether the number was observed vs derived.
+ const computed={kind:'observed' as const,label:'夜班窗口时长',value:8,sourceRef:'get_project_configuration.nightShift.current',formula:'1.5+6.5=8'}
+ expect(validateNumberClaim(computed)).toEqual({ok:true})
+ expect(validateNumberClaim({...computed,kind:'derived'})).toEqual({ok:true})
 })
