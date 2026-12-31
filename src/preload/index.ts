@@ -368,6 +368,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId, ...(modelOverride ? { modelOverride } : {}) }),
     refreshSetup: (input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REFRESH, input),
+    checkEnvReadiness: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CHECK_ENV_READINESS),
     setBinaryPath: (input: { runtimeId: RuntimeProviderId; binaryPath: string | null }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_SET_BINARY_PATH, input),
     prepareInstall: (runtimeId: RuntimeProviderId) =>
@@ -462,6 +464,20 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_INBOX, { projectId }),
     markInboxRead: (input: CeoInboxMarkReadRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_INBOX_MARK_READ, input)
+  },
+
+  needsYou: {
+    getState: () => ipcRenderer.invoke(IPC_CHANNELS.NEEDS_YOU_STATE_GET),
+    markRead: (itemKeys: string[]) => ipcRenderer.invoke(IPC_CHANNELS.NEEDS_YOU_MARK_READ, { itemKeys }),
+    setProjectMute: (projectId: string, muted: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.NEEDS_YOU_SET_PROJECT_MUTE, { projectId, muted })
+  },
+
+  memoryUpkeep: {
+    preview: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPKEEP_PREVIEW, { projectId }),
+    apply: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPKEEP_APPLY, { projectId }),
+    undo: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPKEEP_UNDO, { projectId }),
+    lookAround: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_LOOK_AROUND, { projectId })
   },
 
   approvals: {

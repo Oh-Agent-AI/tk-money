@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   Bell,
+  BellOff,
+  CheckCheck,
   CheckCircle2,
   Clock,
   Inbox,
@@ -286,6 +288,9 @@ export function NeedsYouDrawer() {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [notice, setNotice] = useState<InlineFeedback | null>(null)
+  const [readMap, setReadMap] = useState<Record<string, string>>({})
+  const [mutedProjectIds, setMutedProjectIds] = useState<string[]>([])
+  const [showMuted, setShowMuted] = useState(false)
 
   useEffect(() => {
     if (!needsYouOpen) return
@@ -302,6 +307,14 @@ export function NeedsYouDrawer() {
     if (!needsYouOpen) return
     void useGlobalPortfolioStore.getState().refreshAll(projects)
     void refreshWorkbench()
+    void window.ade.needsYou
+      ?.getState()
+      .then((prefs) => {
+        if (!prefs) return
+        setReadMap(prefs.readMap ?? {})
+        setMutedProjectIds(prefs.mutedProjectIds ?? [])
+      })
+      .catch(() => undefined)
   }, [needsYouOpen, projects, refreshWorkbench])
 
   const allEntries = useMemo<CrossProjectEntry[]>(() => {
@@ -397,12 +410,41 @@ export function NeedsYouDrawer() {
     [allEntries, selectedProjectId]
   )
 
+  const mutedSet = useMemo(() => new Set(mutedProjectIds), [mutedProjectIds])
+
   const filteredEntries = useMemo(() => {
-    if (scopeFilter === 'current' && selectedProjectId) {
-      return allEntries.filter((e) => e.project.id === selectedProjectId)
-    }
-    return allEntries
-  }, [allEntries, scopeFilter, selectedProjectId])
+    const scoped =
+      scopeFilter === 'current' && selectedProjectId
+        ? allEntries.filter((e) => e.project.id === selectedProjectId)
+        : allEntries
+    if (showMuted) return scoped
+    return scoped.filter((e) => !mutedSet.has(e.project.id))
+  }, [allEntries, scopeFilter, selectedProjectId, showMuted, mutedSet])
+
+  const unreadCount = useMemo(
+    () => filteredEntries.filter((e) => !readMap[`${e.project.id}:${e.item.id}`]).length,
+    [filteredEntries, readMap]
+  )
+
+  const handleMarkAllRead = () => {
+    const keys = filteredEntries.map((e) => `${e.project.id}:${e.item.id}`)
+    void window.ade.needsYou
+      ?.markRead(keys)
+      .then((prefs) => {
+        if (prefs) setReadMap(prefs.readMap)
+      })
+      .catch(() => undefined)
+  }
+
+  const handleToggleProjectMute = (projectId: string) => {
+    const nextMuted = !mutedSet.has(projectId)
+    void window.ade.needsYou
+      ?.setProjectMute(projectId, nextMuted)
+      .then((prefs) => {
+        if (prefs) setMutedProjectIds(prefs.mutedProjectIds)
+      })
+      .catch(() => undefined)
+  }
 
   const { urgentEntries, normalEntries } = useMemo(() => {
     const entryByCompositeId = new Map<string, CrossProjectEntry>()
@@ -432,6 +474,12 @@ export function NeedsYouDrawer() {
         ? drafts[entryKey]
         : undefined
     setBusyKey(actionKey)
+    void window.ade.needsYou
+      ?.markRead([entryKey])
+      .then((prefs) => {
+        if (prefs) setReadMap(prefs.readMap)
+      })
+      .catch(() => undefined)
     void Promise.resolve()
       .then(() => action.act(payload))
       .then((result) => {
@@ -510,6 +558,32 @@ export function NeedsYouDrawer() {
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              onClick={handleMarkAllRead}
+              title="全部标为已读"
+              aria-label="全部标为已读"
+              data-testid="needs-you-mark-all-read"
+              className="p-1.5 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
+            >
+              <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+            {selectedProjectId && (
+              <button
+                type="button"
+                onClick={() => handleToggleProjectMute(selectedProjectId)}
+                title={mutedSet.has(selectedProjectId) ? '取消当前项目静音' : '静音当前项目待办'}
+                aria-label={mutedSet.has(selectedProjectId) ? '取消当前项目静音' : '静音当前项目待办'}
+                data-testid="needs-you-toggle-project-mute"
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                  mutedSet.has(selectedProjectId)
+                    ? 'text-warning-fg bg-warning-surface'
+                    : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                }`}
+              >
+                <BellOff className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
               onClick={handleRefresh}
               disabled={portfolioLoading}
               title="刷新全部项目待办"
@@ -561,11 +635,27 @@ export function NeedsYouDrawer() {
             </button>
           </div>
 
-          {urgentEntries.length > 0 && (
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-danger-surface text-danger-fg border border-border">
-              紧急 {urgentEntries.length}
-            </span>
-          )}
+          <div className="flex items-center gap-1.5">
+            {unreadCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-info-surface text-info-fg border border-border">
+                未读 {unreadCount}
+              </span>
+            )}
+            {mutedProjectIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowMuted((v) => !v)}
+                className="px-2 py-0.5 rounded-full text-[11px] text-fg-muted hover:text-foreground border border-border bg-background cursor-pointer"
+              >
+                {showMuted ? '隐藏已静音' : `已静音 ${mutedProjectIds.length}`}
+              </button>
+            )}
+            {urgentEntries.length > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-danger-surface text-danger-fg border border-border">
+                紧急 {urgentEntries.length}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Scrollable Body */}

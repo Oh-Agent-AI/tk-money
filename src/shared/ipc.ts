@@ -314,6 +314,7 @@ export const IPC_CHANNELS = {
   RUNTIMES_SETUP_LIST: 'ade:runtimes:setup:list',
   RUNTIMES_SETUP_GET: 'ade:runtimes:setup:get',
   RUNTIMES_SETUP_REFRESH: 'ade:runtimes:setup:refresh',
+  RUNTIMES_CHECK_ENV_READINESS: 'ade:runtimes:checkEnvReadiness',
   RUNTIMES_SETUP_SET_BINARY_PATH: 'ade:runtimes:setup:setBinaryPath',
   RUNTIMES_SETUP_PREPARE_INSTALL: 'ade:runtimes:setup:prepareInstall',
   RUNTIMES_SETUP_START_INSTALL: 'ade:runtimes:setup:startInstall',
@@ -357,6 +358,13 @@ export const IPC_CHANNELS = {
   WORK_ORDERS_LINK_TASK: 'ade:workOrders:linkTask',
   WORK_ORDERS_INBOX: 'ade:workOrders:inbox',
   WORK_ORDERS_INBOX_MARK_READ: 'ade:workOrders:inboxMarkRead',
+  NEEDS_YOU_STATE_GET: 'ade:needsYou:stateGet',
+  NEEDS_YOU_MARK_READ: 'ade:needsYou:markRead',
+  NEEDS_YOU_SET_PROJECT_MUTE: 'ade:needsYou:setProjectMute',
+  MEMORY_UPKEEP_PREVIEW: 'ade:memory:upkeepPreview',
+  MEMORY_UPKEEP_APPLY: 'ade:memory:upkeepApply',
+  MEMORY_UPKEEP_UNDO: 'ade:memory:upkeepUndo',
+  PROJECT_LOOK_AROUND: 'ade:projects:lookAround',
   APPROVALS_LIST: 'ade:approvals:list',
   APPROVALS_RESOLVE: 'ade:approvals:resolve',
   GUARDRAILS_CHECK: 'ade:guardrails:check',
@@ -773,6 +781,7 @@ export interface AdeRendererApi {
     skipOnboarding(projectId: string): Promise<RuntimeOnboardingState>
     resumeOnboarding(projectId: string): Promise<RuntimeOnboardingState>
     completeOnboarding(input: { projectId: string; runtimeId: RuntimeProviderId }): Promise<RuntimeOnboardingState>
+    checkEnvReadiness(): Promise<import('./env-readiness').EnvReadinessReport>
   }
   sprints: {
     list(projectId: string): Promise<Sprint[]>
@@ -825,6 +834,17 @@ export interface AdeRendererApi {
     inbox(projectId: string): Promise<CeoInboxView>
     /** R4 M6-C：只写 app_settings 的已读时间，不改变 unresolved。 */
     markInboxRead(input: CeoInboxMarkReadRequest): Promise<CeoInboxView>
+  }
+  needsYou: {
+    getState(): Promise<{ readMap: Record<string, string>; mutedProjectIds: string[] }>
+    markRead(itemKeys: string[]): Promise<{ readMap: Record<string, string>; mutedProjectIds: string[] }>
+    setProjectMute(projectId: string, muted: boolean): Promise<{ readMap: Record<string, string>; mutedProjectIds: string[] }>
+  }
+  memoryUpkeep: {
+    preview(projectId: string): Promise<unknown>
+    apply(projectId: string): Promise<unknown>
+    undo(projectId: string): Promise<unknown>
+    lookAround(projectId: string): Promise<unknown>
   }
   approvals: {
     list(projectId?: string): Promise<Approval[]>

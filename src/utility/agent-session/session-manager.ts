@@ -26,17 +26,68 @@ export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60_000
  * 空闲超过 idleTimeoutMs 就关闭并移出表；下次 acquire 重新建会话。
  * 这里不做持久化：native session id 的落库由上层负责。
  */
+export interface IdleReclaimGateInput {
+  busy: boolean
+  visibleInUi: boolean
+  hasUnsettledWork: boolean
+  hasActiveSubagents: boolean
+  /** 仅在开启实验性激进休眠时检查可恢复性；常规 30 分钟空闲回收保持原有行为 */
+  resumable?: boolean
+  experimentalHibernateEnabled?: boolean
+}
+
+export type IdleReclaimDecision =
+  | { allowed: true; reason: null }
+  | {
+      allowed: false
+      reason:
+        | 'busy'
+        | 'visible_in_ui'
+        | 'unsettled_work'
+        | 'active_subagents'
+        | 'not_resumable'
+    }
+
+/**
+ * OPT-4A：空闲会话回收安全门禁。
+ * 任一不安全条件命中（回合忙碌、前端当前可见、存在未结算任务/停止对账、存在活跃子任务/待答问题、
+ * 或实验休眠模式下不可恢复）时一律禁止回收，刷新计时器等待下一周期。
+ */
+export function evaluateIdleReclaimGate(input: IdleReclaimGateInput): IdleReclaimDecision {
+  if (input.busy) return { allowed: false, reason: 'busy' }
+  if (input.visibleInUi) return { allowed: false, reason: 'visible_in_ui' }
+  if (input.hasUnsettledWork) return { allowed: false, reason: 'unsettled_work' }
+  if (input.hasActiveSubagents) return { allowed: false, reason: 'active_subagents' }
+  if (input.experimentalHibernateEnabled === true && input.resumable === false) {
+    return { allowed: false, reason: 'not_resumable' }
+  }
+  return { allowed: true, reason: null }
+}
+
+export interface DshSessionManagerOptions {
+  /** 可选细粒度回收门禁；返回 allowed=false 时跳过本次回收并刷新计时器 */
+  canReclaim?: (key: string) => IdleReclaimDecision
+  /** 实验性激进休眠默认关闭 */
+  experimentalHibernateEnabled?: boolean
+}
+
 export class DshSessionManager {
   private readonly entries = new Map<string, Entry>()
   /** 正在创建中的会话：同一个 key 并发 acquire 共用这一次创建，不会建出两个进程 */
   private readonly creating = new Map<string, Promise<AgentSessionHandle>>()
+  private readonly canReclaim?: (key: string) => IdleReclaimDecision
+  readonly experimentalHibernateEnabled: boolean
 
   constructor(
     private readonly idleTimeoutMs = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
     private readonly now: () => number = Date.now,
     /** 返回 true 的 key 不闲收（2026-12-14 审查 P1）：回合进行中、等审批、起名旁路中的会话不能被收走 */
-    private readonly isBusy: (key: string) => boolean = () => false
-  ) {}
+    private readonly isBusy: (key: string) => boolean = () => false,
+    options?: DshSessionManagerOptions
+  ) {
+    this.canReclaim = options?.canReclaim
+    this.experimentalHibernateEnabled = options?.experimentalHibernateEnabled === true
+  }
 
   /**
    * 取已有会话；没有则用 create 建一个（create 负责 start）。
@@ -120,8 +171,12 @@ export class DshSessionManager {
     const timer = setTimeout(() => {
       const entry = this.entries.get(key)
       if (!entry) return
-      // 忙的会话（回合进行中、等审批、旁路中）不收：刷新计时器，等下一个周期再看
+      // 忙的会话或安全门禁未通过的会话不收：刷新计时器，等下一个周期再看
       if (this.isBusy(key)) {
+        entry.timer.refresh()
+        return
+      }
+      if (this.canReclaim && !this.canReclaim(key).allowed) {
         entry.timer.refresh()
         return
       }

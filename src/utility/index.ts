@@ -204,6 +204,18 @@ import {
 } from './db/work-order-actions'
 import { getCeoInbox, markCeoInboxRead } from './db/work-order-inbox'
 import {
+  getNeedsYouPreferences,
+  markNeedsYouItemsRead,
+  setNeedsYouProjectMuted
+} from './db/needs-you-state'
+import { checkEnvReadiness } from './runtime/env-readiness'
+import {
+  applyMemoryUpkeep,
+  previewMemoryUpkeep,
+  undoMemoryUpkeep
+} from './memory/memory-upkeep'
+import { runReadOnlyLookAround } from './bot/look-around'
+import {
   getWorkOrderAcceptanceView,
   submitWorkOrderEvidenceAction
 } from './db/work-order-evidence'
@@ -1731,6 +1743,9 @@ export function createUtilityRuntime(options?: {
         return { ...view, modelReadiness: modelReadiness(store, { runtimeId, modelOverride: input.modelOverride }) }
       }
 
+      case IPC_CHANNELS.RUNTIMES_CHECK_ENV_READINESS:
+        return checkEnvReadiness()
+
       case IPC_CHANNELS.RUNTIMES_SETUP_REFRESH: {
         const input = asRecord(Array.isArray(params) ? params[0] : params)
         const runtimeId = input.runtimeId != null ? resolveRuntimeIdParam(input) : undefined
@@ -2311,6 +2326,40 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.WORK_ORDERS_INBOX_MARK_READ:
         return markCeoInboxRead(store, params)
+
+      case IPC_CHANNELS.NEEDS_YOU_STATE_GET:
+        return getNeedsYouPreferences(store)
+
+      case IPC_CHANNELS.NEEDS_YOU_MARK_READ: {
+        const rec = asRecord(params)
+        const keys = Array.isArray(rec.itemKeys) ? rec.itemKeys.map(String) : []
+        return markNeedsYouItemsRead(store, keys)
+      }
+
+      case IPC_CHANNELS.NEEDS_YOU_SET_PROJECT_MUTE: {
+        const rec = asRecord(params)
+        return setNeedsYouProjectMuted(store, String(rec.projectId ?? ''), Boolean(rec.muted))
+      }
+
+      case IPC_CHANNELS.MEMORY_UPKEEP_PREVIEW: {
+        const rec = asRecord(params)
+        return previewMemoryUpkeep(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
+      }
+
+      case IPC_CHANNELS.MEMORY_UPKEEP_APPLY: {
+        const rec = asRecord(params)
+        return applyMemoryUpkeep(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
+      }
+
+      case IPC_CHANNELS.MEMORY_UPKEEP_UNDO: {
+        const rec = asRecord(params)
+        return undoMemoryUpkeep(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
+      }
+
+      case IPC_CHANNELS.PROJECT_LOOK_AROUND: {
+        const rec = asRecord(params)
+        return runReadOnlyLookAround(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
+      }
 
       case IPC_CHANNELS.APPROVALS_LIST: {
         if (params == null) return store.listApprovals()

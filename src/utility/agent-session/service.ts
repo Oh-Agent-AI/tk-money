@@ -171,7 +171,11 @@ import type {
   TeamWorkCandidate
 } from '../../shared/team-context-contracts'
 import type { RuntimeProviderId } from '../../shared/runtime-descriptors'
-import { DEFAULT_SESSION_IDLE_TIMEOUT_MS, DshSessionManager } from './session-manager'
+import {
+  DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+  DshSessionManager,
+  evaluateIdleReclaimGate
+} from './session-manager'
 import type {
   AgentPromptOptions,
   AgentPromptResult,
@@ -544,6 +548,7 @@ export class AgentSessionService {
   private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
   private readonly dshHostPromises = new Map<'cli_dsh' | 'cli_dsh_external', Promise<AgentInteractionRuntimeHost>>()
   private agentInteractionHostPromise: Promise<AgentInteractionRuntimeHost> | null = null
+  private readonly visibleUiSessions = new Set<string>()
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -561,7 +566,20 @@ export class AgentSessionService {
         this.hasActiveUserTurn(sessionId) ||
         this.hasPendingPermission(sessionId) ||
         this.stopBlockedSessions.has(sessionId) ||
-        this.hasActiveRun(sessionId)
+        this.hasActiveRun(sessionId),
+      {
+        canReclaim: (sessionId) =>
+          evaluateIdleReclaimGate({
+            busy:
+              this.hasActiveUserTurn(sessionId) ||
+              this.hasPendingPermission(sessionId) ||
+              this.stopBlockedSessions.has(sessionId) ||
+              this.hasActiveRun(sessionId),
+            visibleInUi: this.visibleUiSessions.has(sessionId),
+            hasUnsettledWork: this.hasUnsettledMemberWork(sessionId),
+            hasActiveSubagents: this.hasOpenMemberQuestions(sessionId)
+          })
+      }
     )
     this.now = options.now ?? Date.now
     this.autoNameTimeoutMs = options.autoNameTimeoutMs ?? AUTO_NAME_TIMEOUT_MS
@@ -1810,6 +1828,48 @@ export class AgentSessionService {
       if (run && (run.status === 'running' || run.status === 'queued')) return true
     }
     return false
+  }
+
+  /** OPT-4A：标记会话当前是否在前端可见页签打开（可见时不闲收） */
+  setSessionVisibleInUi(sessionId: string, visible: boolean): void {
+    if (visible) this.visibleUiSessions.add(sessionId)
+    else this.visibleUiSessions.delete(sessionId)
+  }
+
+  /** OPT-4A：会话关联成员仍有未结算工作回合（queued / running）时不闲收 */
+  private hasUnsettledMemberWork(sessionId: string): boolean {
+    try {
+      const session = this.store.getAgentSession(sessionId)
+      if (!session || !session.projectId || !session.memberId) return false
+      const row = this.store.db
+        .prepare(
+          `SELECT 1 AS ok FROM member_work_turns
+            WHERE project_id = ? AND member_id = ? AND status IN ('queued', 'running')
+            LIMIT 1`
+        )
+        .get(session.projectId, session.memberId) as { ok?: number } | undefined
+      return Boolean(row?.ok)
+    } catch {
+      return false
+    }
+  }
+
+  /** OPT-4A：会话关联成员仍有未关闭的阻塞提问（open member_questions）时不闲收 */
+  private hasOpenMemberQuestions(sessionId: string): boolean {
+    try {
+      const session = this.store.getAgentSession(sessionId)
+      if (!session || !session.projectId || !session.memberId) return false
+      const row = this.store.db
+        .prepare(
+          `SELECT 1 AS ok FROM member_questions
+            WHERE project_id = ? AND member_id = ? AND status = 'open'
+            LIMIT 1`
+        )
+        .get(session.projectId, session.memberId) as { ok?: number } | undefined
+      return Boolean(row?.ok)
+    } catch {
+      return false
+    }
   }
 
   private incrementPendingUserTurns(sessionId: string): void {

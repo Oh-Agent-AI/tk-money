@@ -11,6 +11,7 @@ import {
   Terminal,
   X
 } from 'lucide-react'
+import type { EnvReadinessReport } from '@shared/env-readiness'
 import type { RuntimeProviderId } from '@shared/runtime-descriptors'
 import type {
   RuntimeInstallLogs,
@@ -509,6 +510,8 @@ export function RuntimeSetupPanel({
 }) {
   const { views, loading, refreshing, error, setError, load, refresh, prepareInstall } = useRuntimeSetupStore()
   const [plans, setPlans] = useState<Record<string, RuntimeInstallPlan>>({})
+  const [envReport, setEnvReport] = useState<EnvReadinessReport | null>(null)
+  const [envChecking, setEnvChecking] = useState(false)
   const attempted = useRef(false)
 
   useEffect(() => {
@@ -545,17 +548,85 @@ export function RuntimeSetupPanel({
             分别核对安装、登录、协议和真实调用；安装与登录不会自动发送模型请求。
           </p>
         </div>
-        <button
-          type="button"
-          className={button}
-          disabled={refreshing}
-          data-testid="runtime-cli-refresh"
-          onClick={() => void refresh({ forceShell: true })}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          {refreshing ? '正在刷新…' : '刷新 CLI 与 PATH'}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            className={button}
+            disabled={envChecking}
+            data-testid="runtime-env-readiness-check"
+            onClick={() => {
+              setEnvChecking(true)
+              void window.ade.runtimes
+                .checkEnvReadiness()
+                .then((report) => setEnvReport(report))
+                .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                .finally(() => setEnvChecking(false))
+            }}
+          >
+            {envChecking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+            {envChecking ? '正在体检…' : '凭据与环境体检'}
+          </button>
+          <button
+            type="button"
+            className={button}
+            disabled={refreshing}
+            data-testid="runtime-cli-refresh"
+            onClick={() => void refresh({ forceShell: true })}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            {refreshing ? '正在刷新…' : '刷新 CLI 与 PATH'}
+          </button>
+        </div>
       </div>
+
+      {envReport ? (
+        <div
+          data-testid="runtime-env-readiness-report"
+          className="rounded-xl border border-border bg-panel/60 p-3 space-y-2 text-[11px]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">
+              环境与凭据体检（{envReport.host} · 就绪 {envReport.readyCount} / 缺失 {envReport.missingCount} / 异常 {envReport.failedCount}）
+            </span>
+            <button
+              type="button"
+              className="text-fg-muted hover:text-foreground cursor-pointer"
+              onClick={() => setEnvReport(null)}
+              aria-label="收起体检结果"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {envReport.items.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5"
+              >
+                <span className="truncate font-medium text-foreground">{item.label}</span>
+                <span
+                  className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded border ${
+                    item.status === 'ready'
+                      ? 'bg-success-surface text-success-fg border-success-fg/30'
+                      : item.status === 'missing'
+                        ? 'bg-surface text-fg-subtle border-border'
+                        : 'bg-danger-surface text-danger-fg border-danger-fg/30'
+                  }`}
+                  title={item.detail ?? undefined}
+                >
+                  {item.status === 'ready'
+                    ? '就绪'
+                    : item.status === 'missing'
+                      ? '未配置'
+                      : item.status === 'timeout'
+                        ? '超时'
+                        : '失败'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {error ? (
         <div role="alert" className="rounded-lg border border-danger-fg/30 bg-danger-surface px-3 py-2 text-[11px] text-danger-fg flex justify-between gap-2">
