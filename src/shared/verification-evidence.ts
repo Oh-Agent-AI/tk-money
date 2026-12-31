@@ -65,6 +65,29 @@ export interface VerificationEvidenceEnvironment {
   reason?: string
 }
 
+export interface StaticHtmlHostBinding {
+  projectId: string
+  reviewTaskId: string
+  runId: string
+  instanceId: string
+  targetTaskId: string
+  targetRunId: string | null
+  candidateArtifactId: string
+  candidateVersionNo: number
+  candidateSha256: string
+  candidateArtifactsSha256: string
+  provisioningId: string
+  provisioner: 'single_html_artifact'
+  origin: string
+  javascriptEnabled: false
+}
+
+export interface VerificationOutputBinding {
+  artifactId: string
+  versionNo: number
+  sha256: string
+}
+
 export interface VerificationEvidenceManifest {
   schema: typeof VERIFICATION_EVIDENCE_SCHEMA
   generatedAt: string
@@ -75,6 +98,7 @@ export interface VerificationEvidenceManifest {
   candidateRef: string | null
   commitSha: string | null
   targetKind?: VerificationTargetKind
+  staticHostBinding?: StaticHtmlHostBinding
   environment: VerificationEvidenceEnvironment
   checks: VerificationCheckObservation[]
   artifacts: VerificationEvidenceArtifact[]
@@ -97,6 +121,8 @@ export interface HostVerificationRunnerReceipt {
   candidateArtifactsSha256: string
   /** Host reservation for the running artifact bundle, with no inferred Git revision. */
   candidateProvisioningId?: string
+  staticHostBinding?: StaticHtmlHostBinding
+  outputBindings?: { manifest: VerificationOutputBinding; report: VerificationOutputBinding }
   commitSha: string | null
   targetKind: VerificationTargetKind
   executionMode: VerificationExecutionMode

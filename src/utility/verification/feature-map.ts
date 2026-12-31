@@ -173,6 +173,7 @@ const ProjectFeatureMapDocumentSchema = z
     title: nonEmptyTrimmed(300),
     description: nonEmptyTrimmed(2000).optional(),
     appType: z.enum(['web', 'desktop', 'api', 'workflow', 'general']).optional(),
+    candidateProvisioning: z.object({ kind: z.literal('single_html_artifact') }).strict().optional(),
     checks: z.array(FeatureMapCheckSchema).min(1).max(FEATURE_MAP_LIMITS.maxChecksPerMap)
   })
   .strict()
@@ -332,6 +333,15 @@ export function validateFeatureMapPayload(
     }
   }
   const doc: ProjectFeatureMapDocument = parsed.data
+  if (doc.candidateProvisioning && (doc.appType !== 'web' ||
+      doc.checks.some(check => check.runner !== 'playwright_loopback' ||
+        (check.entry.route !== '/' || check.steps.some(step =>
+          !['navigate', 'observe', 'reload', 'wait'].includes(step.action) ||
+          (step.action === 'navigate' && step.target !== '/')) ||
+          !check.evidenceRequirements.some(req => req.kind === 'screenshot' && req.required))))) {
+    return { ok: false, diagnostic: { code: 'FEATURE_MAP_SCHEMA_INVALID', severity: 'error',
+      sourcePath: options.sourcePath, message: '静态 HTML 宿主供给仅支持 web 根路径只读检查和必需截图，不运行脚本或提交表单' } }
+  }
   const seenCheckIds = new Set<string>()
   for (const check of doc.checks) {
     if (seenCheckIds.has(check.id)) {
@@ -818,6 +828,7 @@ export function summarizeFeatureMap(map: LoadedProjectFeatureMap): ProjectFeatur
     title: map.title,
     ...(map.description ? { description: map.description } : {}),
     ...(map.appType ? { appType: map.appType } : {}),
+    ...(map.candidateProvisioning ? { candidateProvisioning: map.candidateProvisioning } : {}),
     sourcePath: map.sourcePath,
     sourceFormat: map.sourceFormat,
     definitionHash: map.definitionHash,
