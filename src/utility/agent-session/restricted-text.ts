@@ -34,6 +34,22 @@ export interface ApprovedTextRoute {
 }
 
 const count = z.number().int().nonnegative().safe()
+const metric = z.number().finite().nonnegative()
+// Strata's documented llama.cpp-compatible timing envelope is transport metadata only.
+// Do not pass any of these values (or reasoning text) into the output or receipt.
+const timings = z.object({
+  cache_n: count,
+  prompt_n: count,
+  prompt_ms: metric,
+  prompt_per_token_ms: metric.nullable(),
+  prompt_per_second: metric.nullable(),
+  predicted_n: count,
+  predicted_ms: metric.nullable(),
+  predicted_per_token_ms: metric.nullable(),
+  predicted_per_second: metric.nullable(),
+  draft_n: count.optional(),
+  draft_n_accepted: count.optional()
+}).strict()
 const reply = z.object({
   id: z.string().min(1),
   object: z.literal('chat.completion'),
@@ -41,6 +57,7 @@ const reply = z.object({
   model: z.string(),
   system_fingerprint: z.string().nullable().optional(),
   service_tier: z.string().nullable().optional(),
+  timings: timings.optional(),
   choices: z.tuple([z.object({
     index: z.literal(0),
     finish_reason: z.literal('stop'),
@@ -48,6 +65,7 @@ const reply = z.object({
     message: z.object({
       role: z.literal('assistant'),
       content: z.string().min(1),
+      reasoning_content: z.string().max(MAX_BYTES).optional(),
       refusal: z.null().optional()
     }).strict()
   }).strict()]),
@@ -171,7 +189,9 @@ export class RestrictedTextSessions {
       const parsed = reply.safeParse(parsePackJson(bytes))
       if (!parsed.success) throw Error('PACK_TEXT_REPLY_INVALID')
       const { model, choices, usage } = parsed.data
-      if (key && choices[0].message.content.includes(key)) throw Error('PACK_TEXT_REPLY_INVALID')
+      if (key && (choices[0].message.content.includes(key) || choices[0].message.reasoning_content?.includes(key))) {
+        throw Error('PACK_TEXT_REPLY_INVALID')
+      }
       if (model !== route.model) throw Error('PACK_TEXT_MODEL_MISMATCH')
       return {
         stopReason: 'end_turn', text: choices[0].message.content, modelUsed: model,

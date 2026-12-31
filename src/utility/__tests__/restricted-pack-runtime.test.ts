@@ -216,6 +216,13 @@ function response(model: string, content: string) {
     choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }],
     usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }
 }
+const strataTimings = {
+  cache_n: 4, prompt_n: 6, prompt_ms: 12.5, prompt_per_token_ms: 2, prompt_per_second: 480,
+  predicted_n: 5, predicted_ms: 20, predicted_per_token_ms: 4, predicted_per_second: 250,
+  draft_n: 4, draft_n_accepted: 2
+}
+const discardedReasoning = 'synthetic reasoning must not enter outputs or receipts'
+
 
 async function body(req: IncomingMessage) {
   const chunks: Buffer[] = []
@@ -234,7 +241,10 @@ describe('R3.1 loopback transport through the utility host', () => {
       const output = prompt.startsWith('Extract') ? { facts: 'Synthetic source facts' }
         : prompt.startsWith('Draft') ? { draft: author.outputs.articleCandidate }
         : { candidate: author.outputs.articleCandidate, report: JSON.stringify(author.review) }
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(response(payload.model, JSON.stringify(output))))
+      const compatible = response(payload.model, JSON.stringify(output))
+      Object.assign(compatible, { timings: strataTimings })
+      Object.assign(compatible.choices[0]!.message, { reasoning_content: discardedReasoning })
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(compatible))
     })
     const ctx = fixture(url)
     const result = await ctx.result(ctx.start())
@@ -260,11 +270,15 @@ describe('R3.1 loopback transport through the utility host', () => {
     })
     expect(review.receipt.evidence?.session).not.toMatchObject({ sessionId: writerSession.sessionId })
     expect(review.receipt.evidence?.session).not.toMatchObject({ routeHash: writerSession.routeHash })
+    expect(JSON.stringify([draft, review, result.outputs])).not.toContain(discardedReasoning)
+    expect(JSON.stringify([draft, review, result.outputs])).not.toContain('prompt_per_second')
     expect(ctx.unrestricted).not.toHaveBeenCalled()
   })
 
   it.each(['redirect', 'tool_calls', 'function_call', 'unknown_shape', 'wrong_role', 'wrong_model', 'malformed_json',
-    'overflow', 'timeout', 'cancel', 'revoked_install', 'revoked_route', 'revoked_capability'] as const)(
+    'overflow', 'timeout', 'cancel', 'revoked_install', 'revoked_route', 'revoked_capability',
+    'reasoning_non_string', 'reasoning_credential_echo', 'timing_unknown', 'timing_negative',
+    'strata_mcp', 'strata_rejected_tool_calls', 'strata_unread_tool_markup', 'truncated'] as const)(
     'rejects %s without fallback', async (scenario) => {
       let calls = 0
       let received!: () => void
@@ -282,6 +296,13 @@ describe('R3.1 loopback transport through the utility host', () => {
           Object.assign(message, { [scenario]: {} })
         }
         if (scenario === 'wrong_role') message.role = 'user'
+        if (scenario === 'reasoning_non_string') Object.assign(message, { reasoning_content: { unknown: true } })
+        if (scenario === 'reasoning_credential_echo') Object.assign(message, { reasoning_content: token })
+        if (scenario === 'timing_unknown') Object.assign(value, { timings: { ...strataTimings, arbitrary: 1 } })
+        if (scenario === 'timing_negative') Object.assign(value, { timings: { ...strataTimings, prompt_ms: -1 } })
+        if (scenario === 'strata_mcp') Object.assign(message, { strata_mcp: [] })
+        if (scenario === 'strata_rejected_tool_calls' || scenario === 'strata_unread_tool_markup') Object.assign(value, { [scenario]: [] })
+        if (scenario === 'truncated') value.choices[0]!.finish_reason = 'length'
         respond = () => {
           if (scenario === 'redirect') res.writeHead(307, { Location: '/must-not-follow' }).end()
           else res.writeHead(200, { 'Content-Type': 'application/json' }).end(scenario === 'overflow' ? 'x'.repeat(300_000)
