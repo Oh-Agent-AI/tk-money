@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import type { RuntimeProviderId, RuntimeTestResult, SkillMeta, Task, TaskStatus } from '../../shared/contracts'
 import {
   MANAGER_ACTION_TIER,
+  MANAGER_ACTION_KINDS,
   MANAGER_ERROR_CODES,
   type CancelTaskPayload,
   type ManagerActionEnvelope,
@@ -156,31 +157,7 @@ import {
 } from './manager-cost-gate'
 import { runMemberDeliveryLiveTest } from '../runtime/member-delivery-live-test'
 
-export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
-  'propose_configuration_patch',
-  'propose_plan',
-  'propose_plan_patch',
-  'dispatch_task',
-  'review_delivery',
-  'resolve_blocker',
-  'request_approval',
-  'request_decision',
-  'propose_memory',
-  'team_member_invite',
-  'team_member_deactivate',
-  'propose_work_order',
-  'link_work_order_task',
-  'record_metrics',
-  'assign_member_work',
-  'delegate_member_work',
-  'pause_member_work',
-  'start_member_work',
-  'continue_member_work',
-  'reassign_task',
-  'cancel_task',
-  'answer_member_question',
-  'send_member_note'
-]
+export { MANAGER_ACTION_KINDS } from '../../shared/manager-contracts'
 
 export interface ManagerLiveAuthorization {
   policy: ManagerPolicy

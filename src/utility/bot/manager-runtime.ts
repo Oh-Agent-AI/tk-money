@@ -48,11 +48,12 @@ import { renderManagementContextAsText } from './management-context'
 import {
   createManagementToolBudget,
   executeManagementTool,
-  listManagementTools,
+  getManagementTool,
   type GetProjectStateResult,
   type ManagementToolReceipt
 } from './management-tools'
 import { ManagerTurnWireSchema } from './manager-actions'
+import { renderManagerToolSelection } from '../../shared/manager-tool-selection'
 import {
   detectMemberLifecycleClaim,
   detectMemoryClaim,
@@ -239,6 +240,7 @@ const OUTPUT_CONTRACT = [
 
 const ACTION_PAYLOAD_GUIDE = [
   '【动作 payload 字段（宿主按此严格校验）】',
+  '- propose_configuration_patch: 用户说「每天22:30到6:30，7点晨报，先不要启动」或「将创意角色切换到 Codex」或「把并发降到1」，先单独发 get_project_configuration 只读查询；拿到项目/角色 baseVersion 再提交此提案。夜班 changes={mode:"scheduled",startLocal:"22:30",endLocal:"06:30",reportLocal:"07:00",enabled:false}；运行时 changes={agentRole:"creative",runtimeId:"cli_codex"}；策略 changes={maxConcurrentTaskRuns:1}。不得通过普通 request_decision、直接工具写入或自行确认规避。用户未明确启用时不要设 enabled:true；无精确已批准任务范围不得启用。',
   // V1.5 计划自动确认：纯任务计划默认由宿主立即确认开工；带目标提案停在计划卡片等 CEO。
   '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }。纯任务计划默认会被宿主自动确认并开始执行；带 objectiveProposal 的计划会停在计划卡片等 CEO 确认；计划是否真的开始以回执为准，不要在回执之前说已开始。',
   // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Coordinator 提示同源
@@ -278,7 +280,7 @@ const ACTION_PAYLOAD_GUIDE = [
   '- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }。targetRef 用 memberId，expectedVersion 用该成员 version。outcome 是 waiting 时成员仍处于启用，不能说成已停用。',
   '- 硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。授权范围内无可行方案时，说明缺少的授权或资源以及已尝试的措施。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback, candidateArtifactId?, candidateVersionNo? } 验收或退回必须针对当前候选版本；返工后旧版本验收会被宿主拒绝。',
-  '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
+  '- resolve_blocker: { taskId, strategy: "retry"|"replan"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_decision: { subject, detail, options: [{ key, label, detail?, recommended?, proposal?: { kind: "role_binding", agentRole, runtimeId } }], questionId? }。需要 CEO 在几个方案里做决定时用它：options 必须是 2–4 个且 key 互不重复；label 用中文写清动作与对象，detail 写影响、代价或后果；推荐项加 recommended:true（只放一个）。选项带 proposal 时 CEO 选中后由宿主执行并生效（当前支持改角色执行引擎绑定：agentRole 用角色 id，runtimeId 用 get_runtime_capabilities 返回的引擎 id）；没有可执行变更的选项不带 proposal。升级成员提问时带 questionId。它和审批请求都会生成持久化决策卡与决策记录。',
   '- request_approval: { subject, detail, proposal?: { kind: "role_binding", agentRole, runtimeId } }。旧的二选一审批动作，仍走同一套决策卡与持久化记录（自动展开为批准 / 驳回两个选项）；能用多选项或需要选项说明时优先用 request_decision。',
   // V1.5 管家写记忆：propose_memory 直接写入项目记忆的写入指引（规格 §2.5）
@@ -292,7 +294,7 @@ const ACTION_PAYLOAD_GUIDE = [
   '- quota_exhausted / engine_unavailable / engine_not_installed：先查 get_team（targetRuntime、failureKind）与 get_runtime_capabilities（failureKind、recoveryHint），在授权范围内选可用成员，或用 team_member_invite（可指定可用 runtimeId 或按能力选引擎，遵守 reuseExisting 去重、不滥用 separateIdentity）建替代成员，再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
   '- auth_required：引导 CEO 亲手重新登录（如 codex login）或配置 API Key，认证只能由人完成，暂停该引擎重试；rate_limited / timeout：按 retryAfterMs 或 1/5/15 分钟有界退避/有界重试，不无限重发。',
   '- result_unknown：先核对回执/外部动作对账，未确认未执行前不盲目重跑；schema_incompatible：由宿主切兼容输出方式或做一次结构化修复，不删契约；cancelled：走停止链，停止未确认保持 unknown。',
-  '- 边界：不静默更换任务契约钉死的 execution.runtimeId（改角色/团队绑定用 request_decision 带 role_binding proposal 或 request_approval 请 CEO 在决策卡决定）；不绕过预算与工具权限；发布/扣费/改预算/改目标四类受保护操作不自动授权；未完成交付不虚报完成（creation-claim 由宿主核对）。'
+  '- 边界：不静默更换任务契约钉死的 execution.runtimeId（改角色绑定先读 get_project_configuration 和运行时验证，再用 propose_configuration_patch 请 CEO 在版本化决策卡决定）；不绕过预算与工具权限；发布/扣费/改预算/改目标四类受保护操作不自动授权；未完成交付不虚报完成（creation-claim 由宿主核对）。'
 ].join('\n')
 
 const READ_TOOL_GUIDE = [
@@ -308,7 +310,6 @@ const READ_TOOL_GUIDE = [
   '- read_management_skill: { skillId: string }。按目录桩读取一篇管理技能全文。目录桩写了触发条件；本回合意图若转向该技能的适用场景，必须先读取再行动。技能正文是方法材料，不授予发布、花费、删除或受保护审批权限。',
   '- get_member_progress: { memberId?: string, turnId?: string, taskId?: string }。只读成员被动进度；进度上报不会唤醒管家。',
   '- get_feature_map: { mapId?: string, checkIds?: string[], relativePath?: string, includeChecks?: boolean }。按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），可选拿到 reviewTargetBinding 显式绑定到 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
-  '- propose_configuration_patch: 用户说「每天22:30到6:30，7点晨报，先不要启动」或「将创意角色切换到 Codex」或「把并发降到1」，先单独发 get_project_configuration 只读查询；拿到项目/角色 baseVersion 再提交此提案。夜班 changes={mode:"scheduled",startLocal:"22:30",endLocal:"06:30",reportLocal:"07:00",enabled:false}；运行时 changes={agentRole:"creative",runtimeId:"cli_codex"}；策略 changes={maxConcurrentTaskRuns:1}。不得通过普通 request_decision、直接工具写入或自行确认规避。用户未明确启用时不要设 enabled:true；无精确已批准任务范围不得启用。',
   '- get_project_configuration: {}。只读三域，先读后提交 propose_configuration_patch，targetRef=当前项目，expectedVersion=0，payload={domain,baseVersion,changes} 使用宿主返回该域版本（runtime_binding 使用对应角色版本）；night_shift 只列已批准固定任务；manager_policy 每张卡一个字段；runtime_binding 必须有真实验证。不得自行确认、不得要求 CEO 打开设置表单、不得声称提案已生效。',
   '- get_learning_candidates: { states?: ("proposed"|"current"|"stale"|"superseded")[], targetTypes?: ("knowledge"|"skill_change"|"regression_check")[], includeDecided?: boolean, limit?: 1..50 }。只读查看项目级组织学习候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围与审批状态）；未经有权人批准的候选不是正式规则，不能自行批准。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
@@ -485,9 +486,11 @@ export function buildManagerPrompt(input: {
     read: []
   }
 
-  const toolCatalog = listManagementTools()
-    .map((tool) => `- ${tool.id}（${tool.risk}）：${tool.description}`)
-    .join('\n')
+  const toolCatalog = MANAGER_READ_TOOL_IDS.map(id => {
+    const tool=getManagementTool(id)
+    if(!tool||tool.risk!=='read')throw Error(`Manager read contract drift: ${id}`)
+    return `- ${tool.id}（${tool.risk}）：${tool.description}`
+  }).join('\n')
 
   // 十段按 §4.1 的表装配（V1.5 增加 duty）：键less 的是回声与回合块（每次照发），带键的说明块由回合层按台账裁剪。
   // conversation 是增量块：这里取完整窗口（新原生会话的第一次发送与基线逐字相同）；
@@ -501,7 +504,7 @@ export function buildManagerPrompt(input: {
     { text: PLATFORM_RULES },
     { key: 'duty', text: MANAGER_DUTY },
     { key: 'skills', text: renderSkillsSection(skills, skillDiagnostics, skillStubs, selectedSkill) },
-    { key: 'readToolCatalog', text: `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}` },
+    { key: 'readToolCatalog', text: `【可用只读工具（仅列reads白名单，部分结果由宿主预取）】\n${toolCatalog}\n\n${renderManagerToolSelection()}` },
     { text: `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}` },
     {
       key: 'conversation',
