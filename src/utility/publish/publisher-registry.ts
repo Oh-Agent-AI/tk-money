@@ -31,6 +31,9 @@ export interface PublisherReceipt {
   authorUsername?: string
   categoryId?: string
   visible?: boolean
+  /** Authenticated exact title/body/author/category and IDs verified; public read failed. */
+  authenticatedVerified?: boolean
+  visibility?: 'public' | 'restricted_or_unavailable'
   transportRef?: string
   verifiedAt?: string
   detail?: string

@@ -14,7 +14,7 @@ import { migrateFeishuChannel } from '../feishu/schema'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 68
+export const SCHEMA_VERSION = 69
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3280,6 +3280,13 @@ const MIGRATIONS: MigrationSpec[] = [
     version: 68,
     name: 'feishu_channel_v68',
     up: migrateFeishuChannel
+  },
+  {
+    version: 69,
+    name: 'publish_after_approval_v69',
+    up: (db) => {
+      addColumnIfMissing(db, 'publish_targets', 'dispatch_after_approval', 'INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_after_approval IN (0, 1))')
+    }
   }
 ]
 
@@ -4225,7 +4232,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' },
       { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' },
       { exists: hasSchema, version: 67, suffix: 'night-shift-v67' },
-      { exists: hasSchema, version: 68, suffix: 'feishu-channel-v68' }
+      { exists: hasSchema, version: 68, suffix: 'feishu-channel-v68' },
+      { exists: hasSchema, version: 69, suffix: 'publish-after-approval-v69' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

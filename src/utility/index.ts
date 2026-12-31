@@ -70,6 +70,7 @@ import {
   listExternalEffectOperations,
   reconcilePublishOperation
 } from './publish/external-effect-service'
+import { ApprovedPublishDispatcher } from './publish/approved-dispatch'
 import { ScopeInputQueue } from './chat/input-queue'
 import { listRuntimeModels } from './runtime/model-list'
 import { randomUUID } from 'node:crypto'
@@ -572,6 +573,11 @@ export function createUtilityRuntime(options?: {
     if (task?.status === 'done') bot.requestWorkflowScheduling(task.projectId)
   }
 
+  const approvedPublishDispatcher = new ApprovedPublishDispatcher(store, { dataDir }, scheduleAfterTaskCompletion)
+  const wakeApprovedPublish = (projectId?: string) => {
+    void approvedPublishDispatcher.wake(projectId).catch(() => undefined)
+  }
+
   /**
    * 05D D2：手动启动工作流任务与 Project Loop 走同一条路由（规格 §4.2）。声明了工作流执行的任务经启动路径
    * 登记后立即返回——不是 {task, run}，不伪造 AgentRun；被拒的原因与处理办法原样抛给调用方。
@@ -623,6 +629,7 @@ export function createUtilityRuntime(options?: {
           console.error(`[scheduler] 定时调度检查失败: ${msg}`)
         }
         await bot.processManagerEventsForAllProjects()
+        wakeApprovedPublish()
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err)
@@ -2334,11 +2341,13 @@ export function createUtilityRuntime(options?: {
           if (target?.kind === 'manager_decision') {
             throw new Error('管家决策必须指定选项（action），不能直接改审批状态')
           }
-          return store.resolveApproval(
+          const resolved = store.resolveApproval(
             String(params[0]),
             resolveStatus,
             params[2] as string | undefined
           )
+          if (resolved.kind === 'publish_confirm' && resolved.status === 'approved') wakeApprovedPublish(resolved.projectId)
+          return resolved
         }
         const rec = asRecord(params)
         // 05D D4 复审修正 D4-01：工作流审批卡（kind = workflow_decision）裁决后立刻把人的决定应用到运行；
@@ -2353,6 +2362,7 @@ export function createUtilityRuntime(options?: {
             ...(typeof rec.action === 'string' && rec.action.trim() ? { action: rec.action.trim() } : {})
           }
         )
+        if (resolved.kind === 'publish_confirm' && resolved.status === 'approved') wakeApprovedPublish(resolved.projectId)
         if (resolved.kind === 'manager_decision') {
           try {
             const parsed = JSON.parse(resolved.payloadJson) as { response?: { effect?: { kind?: string } } }

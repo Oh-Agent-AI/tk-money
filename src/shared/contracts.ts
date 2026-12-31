@@ -518,6 +518,8 @@ export interface PublishTargetConfig {
   credentialRef: string
   mode: PublishPolicyMode
   autoPublishEnabled: boolean
+  /** User opted in to dispatch after exact publish approval; not preauthorization. */
+  dispatchAfterApproval: boolean
   targetReviewCapability: 'unavailable' | 'verified'
   policyVersion: string
   createdAt: string
@@ -533,6 +535,9 @@ export interface ConfigurePublishTargetInput {
   categoryId: string
   apiUsername: string
   mode?: PublishPolicyMode
+  dispatchAfterApproval?: boolean
+  /** Optimistic edit fence: null means expect no target, string means exact current policy version. */
+  expectedPolicyVersion?: string | null
 }
 
 export interface ExternalEffectOperation {

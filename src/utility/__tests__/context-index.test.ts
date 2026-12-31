@@ -306,14 +306,14 @@ describe('索引行的写入与文本渲染（§6.1/§6.8）', () => {
     raw.prepare('DELETE FROM schema_migrations WHERE version >= 60').run()
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(68)
+    expect(SCHEMA_VERSION).toBe(69)
     const backupPath = `${dbPath}.before-context-search-index-v60.sqlite`
     const reopened = new AdeStore(dbPath)
     try {
       const last = reopened.db
         .prepare('SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1')
         .get() as Record<string, unknown>
-      expect(last).toEqual({ version: 68, name: 'feishu_channel_v68' })
+      expect(last).toEqual({ version: 69, name: 'publish_after_approval_v69' })
       expect(existsSync(backupPath)).toBe(true)
 
       // 源表逐字节不变

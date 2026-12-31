@@ -702,7 +702,7 @@ describe('E 不变量', () => {
   })
 
   it('E3 本包不升 schema、不写迁移：59 之后只有检索层升上来的第 60 号迁移', () => {
-    expect(SCHEMA_VERSION).toBe(68)
+    expect(SCHEMA_VERSION).toBe(69)
     const store = new AdeStore(':memory:')
     try {
       expect(
@@ -717,7 +717,8 @@ describe('E 不变量', () => {
         { version: 65, name: 'member_collab_aie_match_v65' },
         { version: 66, name: 'controlled_publish_v66' },
         { version: 67, name: 'night_shift_v67' },
-        { version: 68, name: 'feishu_channel_v68' }
+        { version: 68, name: 'feishu_channel_v68' },
+        { version: 69, name: 'publish_after_approval_v69' }
       ])
     } finally {
       store.close()
