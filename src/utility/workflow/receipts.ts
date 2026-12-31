@@ -47,6 +47,7 @@ export interface CallReceipt {
   readonly operationKey: string
   /** 调用结果；图内状态只保存本回执的引用（operationKey），值由宿主持有。 */
   readonly output: unknown
+  readonly evidence?: Readonly<Record<string, unknown>>
   /** 费用未知保持未知；模拟层统一记录为未知，不虚构数字。 */
   readonly costUnknown: boolean
   /** 经 ADE 执行端口委派时的执行引用；图内与回执里都只保存引用，不复制执行细节。 */

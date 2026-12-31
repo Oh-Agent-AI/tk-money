@@ -60,6 +60,7 @@ import type {
 } from '../workflow/ade-execution-port'
 import { DelegationRefusedError } from '../workflow/ade-execution-port'
 import { digestOf } from '../workflow/canonical'
+import { matchesReviewerRoute } from '../workflow/reviewer-policy'
 import { builtinKitCatalog } from '../kits'
 import { articleV2Receipt } from './article-v2-review-receipt'
 import { buildReviewSegments, resolveArticleSegmentReview } from '../workflow/article-review-segments'
@@ -617,8 +618,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     try {
       if (digestOf(this.requireReviewerBinding(request)) !== digestOf(binding)) return '审稿角色配置已变化'
     } catch (error) { return String(error) }
-    if (session.agentRole !== 'compliance' || session.runtimeId !== binding.runtimeId ||
-        session.modelOverride !== binding.modelOverride || (session.endpointId ?? null) !== (binding.endpointId ?? null)) {
+    if (!matchesReviewerRoute('compliance', binding, session)) {
       return '实际审稿会话与项目指定角色/运行时/模型/端点不一致'
     }
     return null

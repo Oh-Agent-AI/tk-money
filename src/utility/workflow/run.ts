@@ -32,6 +32,8 @@
 import { Command, MemorySaver, interrupt } from '@langchain/langgraph'
 import type { ArtifactRef, ExecutorDescriptor, KitIssue, WorkflowKit } from '../../shared/workflow/kit-contract'
 import { KitValidationError } from '../../shared/workflow/kit-contract'
+import type { PackRef } from '../../shared/workflow/pack-contract'
+import { bindPackTools, PackExecutionError, type PackExecutionDeps } from './pack-execution'
 import type { ExecutorLookup } from '../../shared/workflow/executor-registry'
 import { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
 import type { AdeStore } from '../db/store'
@@ -184,6 +186,7 @@ function assertRequestId(requestId: string): void {
 }
 
 export interface StartRunOptions {
+  readonly pack?: PackRef
   readonly projectId: string
   readonly requestId: string
   readonly kit: WorkflowKit
@@ -355,6 +358,9 @@ interface RunRecord {
   readonly kit: WorkflowKit
   readonly plan: CompiledPlan
   readonly confirmed: ConfirmedPlan
+  readonly pack?: PackRef
+  readonly packTools?: ReturnType<typeof bindPackTools>
+  readonly packAttempts: Map<string, { attempts: number; failure?: PackExecutionError }>
   readonly items: readonly RunItemSpec[]
   readonly modelConfig: unknown
   readonly budget: unknown
@@ -373,6 +379,7 @@ interface RunRecord {
 }
 
 export interface CoordinatorOptions {
+  readonly packExecution?: PackExecutionDeps
   readonly registry: WorkflowExecutorRegistry
   readonly grant: AuthorityGrant
   readonly port: AdeExecutionPort
@@ -445,7 +452,9 @@ export class WorkflowRunCoordinator {
       }
       taskId = task.id
     }
+    const pack = options.pack ? frozenCopy(options.pack) : undefined
     const requestDigest = runRequestDigest({
+      pack,
       kit: options.kit,
       items: options.items,
       modelConfig: options.modelConfig,
@@ -481,7 +490,12 @@ export class WorkflowRunCoordinator {
       if (unresolved.length > 0) throw new UnresolvedCallsError(parent.runId, unresolved)
     }
     const kit = frozenCopy(options.kit)
-    const outcome = compileKit(kit, this.options.registry)
+    const packDeps = this.options.packExecution
+    if (pack && (!packDeps || packDeps.projectId !== options.projectId)) {
+      throw new PackExecutionError('PACK_PROJECT_UNAVAILABLE')
+    }
+    const packTools = pack && packDeps ? bindPackTools(packDeps, pack, kit) : undefined
+    const outcome = packTools ? { ok: true as const, plan: packTools.plan } : compileKit(kit, this.options.registry)
     if (!outcome.ok) throw new KitValidationError(outcome.issues as KitIssue[])
     const items = frozenCopy(options.items) as RunItemSpec[]
     const modelConfig = frozenCopy(options.modelConfig ?? null)
@@ -489,7 +503,7 @@ export class WorkflowRunCoordinator {
     const goal = options.goal ?? ''
     const rework = options.rework ? frozenCopy(options.rework) : undefined
     // 启动前按当前状态重算试算并逐段核对确认摘要（AT06）
-    const trial = planRun({ plan: outcome.plan, items, modelConfig, budget, goal })
+    const trial = planRun({ plan: outcome.plan, items, modelConfig, budget, goal, pack })
     const verification = verifyPlanHash(options.confirmed, trial)
     if (!verification.ok) throw new PlanHashMismatchError(verification)
     // 运行标识由（项目、Kit、请求、父运行）决定，不用进程内序号：重启后用同一个请求重新启动
@@ -498,6 +512,7 @@ export class WorkflowRunCoordinator {
       requestId: options.requestId,
       parent: options.parent ?? null
     }).slice(0, 16)}`
+    const confirmed = pack ? confirmPlan(trial) : options.confirmed
     const run: RunRecord = {
       runId,
       projectId: options.projectId,
@@ -507,7 +522,10 @@ export class WorkflowRunCoordinator {
       owningTaskId: taskId,
       kit,
       plan: outcome.plan,
-      confirmed: options.confirmed,
+      confirmed,
+      pack,
+      packTools,
+      packAttempts: new Map(),
       items,
       modelConfig,
       budget,
@@ -539,7 +557,7 @@ export class WorkflowRunCoordinator {
       items,
       modelConfig,
       budget,
-      confirmed: options.confirmed,
+      confirmed,
       goal
     })
     if (!registered.ok) {
@@ -574,6 +592,7 @@ export class WorkflowRunCoordinator {
       // 派生的修订挂在父运行同一个归属 Task 下（父运行没有挂载 Task 时派生后同样没有）
       ...(parent.owningTaskId !== null ? { taskId: parent.owningTaskId } : {}),
       kit: parent.kit,
+      pack: parent.pack,
       confirmed: parent.confirmed,
       items: parent.items,
       modelConfig: parent.modelConfig,
@@ -1210,6 +1229,21 @@ export class WorkflowRunCoordinator {
     assertAuthorized()
     this.assertNotCancelled(run)
     this.assertNotPaused(run)
+    const packTools = run.packTools
+    if (packTools) {
+      const check = () => {
+        this.assertNotCancelled(run)
+        this.assertNotPaused(run)
+        assertAuthorized()
+        const capability = this.options.grant.allowsCapability('tool.run.isolated')
+        if (!capability.allowed) throw capability.denial
+        packTools.assertApproved()
+      }
+      check()
+      const requestDigest = requestDigestOf({ pack: run.pack, stepId: step.id, executorKey: ref, input })
+      return this.runMetered(run, item, step.id, ref, requestDigest, `isolated:${ref}`, check,
+        () => packTools.invoke(step, input, run.abort.signal, check), true)
+    }
     if (!step.metered) {
       return this.options.registry.invoke(ref, input, undefined).then((output) => ({ output }))
     }
@@ -1237,7 +1271,9 @@ export class WorkflowRunCoordinator {
       readonly output: unknown
       readonly executionRef?: string
       readonly usage?: AgentDelegationUsage
-    }>
+      readonly evidence?: Readonly<Record<string, unknown>>
+    }>,
+    isolated = false
   ): Promise<ToolOutcome> {
     const key = operationKey({
       projectId: run.projectId,
@@ -1250,7 +1286,7 @@ export class WorkflowRunCoordinator {
       return { output: existing.receipt.output, receiptKey: key }
     }
     if (existing.status === 'intent_only') {
-      if (!run.reconciler) throw new OutcomeUnknownError(existing.intent)
+      if (isolated || !run.reconciler) throw new OutcomeUnknownError(existing.intent)
       const verdict = await run.reconciler(existing.intent)
       if (verdict.executed) {
         if (!verdict.receipt) throw new OutcomeUnknownError(existing.intent)
@@ -1274,6 +1310,12 @@ export class WorkflowRunCoordinator {
     this.assertNotCancelled(run)
     this.assertNotPaused(run)
     assertAuthorized()
+    const attempt = isolated ? (run.packAttempts.get(key) ?? { attempts: 0 }) : undefined
+    if (attempt) {
+      if (attempt.failure && (!attempt.failure.retryable || attempt.attempts >= 2)) throw attempt.failure
+      attempt.attempts++
+      run.packAttempts.set(key, attempt)
+    }
     const intent: CallIntent = {
       operationKey: key,
       projectId: run.projectId,
@@ -1292,6 +1334,12 @@ export class WorkflowRunCoordinator {
     } catch (error) {
       // 执行端口明确声明「调用发出之前被拒」：外部什么都没发生，这笔意图当场有了结论，
       // 不再占着费用风险。调用发出之后的失败不走这里——结果未知，意图保持待对账
+      if (attempt && (!(error instanceof PackExecutionError) || error.code !== 'PACK_STOP_UNCONFIRMED')) {
+        const failure = error instanceof PackExecutionError ? error : new PackExecutionError('PACK_DISPATCH_BLOCKED')
+        if (this.isPauseStop(error)) attempt.attempts--
+        else attempt.failure = failure
+        this.receiptStore.resolveIntent(key, { note: failure.code, resolvedAt: Date.now() })
+      }
       if (error instanceof DelegationRefusedError) {
         this.receiptStore.resolveIntent(key, {
           note: `调用发出之前被拒 [${error.code}]：${error.message}`,
@@ -1305,7 +1353,8 @@ export class WorkflowRunCoordinator {
       output: result.output,
       ...(result.executionRef ? { executionRef: result.executionRef } : {}),
       // 端口如实带出费用可知性；不带用量信息的端口（模拟端口、计量工具）保持未知
-      costUnknown: result.usage ? result.usage.costStatus !== 'known' : true,
+      costUnknown: isolated ? false : result.usage ? result.usage.costStatus !== 'known' : true,
+      ...(result.evidence ? { evidence: result.evidence } : {}),
       ...(result.usage ? { usage: result.usage } : {}),
       recordedAt: Date.now()
     })

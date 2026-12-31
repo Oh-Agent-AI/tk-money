@@ -1,3 +1,4 @@
+import type { PackRef } from '../../shared/workflow/pack-contract'
 /**
  * 试算与确认摘要 planHash（Workflow Kit V0.1 §5.2「试算」、§5.3「确认」）。
  *
@@ -93,6 +94,7 @@ export interface PlanSections {
 export type PlanSectionName = keyof PlanSections
 
 export interface TrialPlan {
+  readonly pack?: PackRef
   readonly kitId: string
   readonly kitVersion: string
   readonly planHash: string
@@ -113,6 +115,7 @@ export interface TrialPlan {
 }
 
 export interface ConfirmedPlan {
+  readonly pack?: PackRef
   readonly kitId: string
   readonly kitVersion: string
   readonly planHash: string
@@ -120,6 +123,7 @@ export interface ConfirmedPlan {
 }
 
 export interface PlanRunOptions {
+  readonly pack?: PackRef
   readonly plan: CompiledPlan
   readonly items: readonly RunItemSpec[]
   readonly modelConfig?: unknown
@@ -153,6 +157,7 @@ function contentSections(
  */
 export function runRequestDigest(input: {
   readonly kit: WorkflowKit
+  readonly pack?: PackRef
   readonly items: readonly RunItemSpec[]
   readonly modelConfig?: unknown
   readonly budget?: unknown
@@ -163,11 +168,12 @@ export function runRequestDigest(input: {
   /** 返工上下文；首次执行省略或为 null。 */
   readonly rework?: AgentReworkContext | null
 }): string {
-  const { kit, items, modelConfig, budget, goal, parent, taskId, rework } = input
+  const { kit, items, modelConfig, budget, goal, parent, taskId, rework, pack } = input
   return digestOf({
     ...contentSections(kit, items, modelConfig, budget, goal ?? ''),
     parent: parent ? { runId: parent.runId, revision: parent.revision } : null,
     task: taskId ?? null,
+    ...(pack ? { pack } : {}),
     ...(rework ? { rework } : {})
   })
 }
@@ -178,11 +184,15 @@ export function planRun(options: PlanRunOptions): TrialPlan {
   assertValidItems(items)
   const sections: PlanSections = {
     ...contentSections(plan.kit, items, modelConfig, budget, goal ?? ''),
-    dependencies: digestOf({ executors: [...plan.executorKeys].sort(), capabilities: [...plan.requiredCapabilities].sort() })
+    dependencies: digestOf({
+      executors: [...plan.executorKeys].sort(), capabilities: [...plan.requiredCapabilities].sort(),
+      ...(options.pack ? { pack: options.pack } : {})
+    })
   }
   const delegations = plan.steps.filter((step) => step.type === 'agent').map((step) => step.id)
   const meteredOps = [...plan.meteredStepIds, ...delegations]
   return {
+    ...(options.pack ? { pack: Object.freeze({ ...options.pack }) } : {}),
     kitId: plan.kit.id,
     kitVersion: plan.kit.version,
     planHash: digestOf(sections),
@@ -207,6 +217,7 @@ export function planRun(options: PlanRunOptions): TrialPlan {
 /** 冻结试算结果为可启动的确认快照；快照不可变。 */
 export function confirmPlan(trial: TrialPlan): ConfirmedPlan {
   return Object.freeze({
+    ...(trial.pack ? { pack: Object.freeze({ ...trial.pack }) } : {}),
     kitId: trial.kitId,
     kitVersion: trial.kitVersion,
     planHash: trial.planHash,

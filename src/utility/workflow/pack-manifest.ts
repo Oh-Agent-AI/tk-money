@@ -22,6 +22,20 @@ const path = z.string().max(160).refine((value) =>
 const kitPath = path.refine((value) => value.startsWith('kits/') && value.endsWith('.json'))
 const skillPath = path.refine((value) => value.startsWith('skills/') && value.endsWith('/SKILL.md'))
 const schemaPath = path.refine((value) => value.startsWith('schemas/') && value.endsWith('.schema.json'))
+const schemaId = z.string().max(96).regex(/^[a-z][a-z0-9.-]*(@[1-9][0-9]*)?$/)
+const toolSchema = identity.extend({
+  kind: z.enum(['tool', 'validator']),
+  path: path.refine((value) => value.startsWith('tools/')),
+  runtime: id,
+  runtimeHash: sha256,
+  argv: z.array(z.string().max(1024).refine((value) => !value.includes('\0'))).max(32),
+  artifacts: z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/), schemaId).optional(),
+  subject: z.string().max(64).optional(),
+  outputSchema: schemaId,
+  timeoutMs: z.number().int().min(1).max(60_000)
+}).strict().refine((tool) => tool.kind === 'validator'
+  ? !!tool.subject && Object.hasOwn(tool.artifacts ?? {}, tool.subject)
+  : tool.subject === undefined)
 const manifestSchema = identity.extend({
   manifestVersion: z.literal(1),
   hostApi: z.literal('1'),
@@ -29,6 +43,7 @@ const manifestSchema = identity.extend({
   kits: z.array(kitPath).min(1).max(MAX_FILES),
   skills: z.array(z.object({ id: z.string().max(96).regex(/^[a-z][a-z0-9.-]*$/), version, path: skillPath }).strict()).max(MAX_FILES).optional(),
   schemas: z.array(z.object({ id: z.string().max(96).regex(/^[a-z][a-z0-9.-]*(@[1-9][0-9]*)?$/), path: schemaPath }).strict()).max(MAX_FILES).optional(),
+  tools: z.array(toolSchema).max(MAX_FILES).optional(),
   lock: z.literal('lock.json')
 }).strict()
 const lockSchema = z.object({
@@ -45,8 +60,21 @@ function decode(bytes: Buffer): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
 }
 
-function parseJson(bytes: Buffer): unknown {
-  const parsed: unknown = JSON.parse(decode(bytes))
+export function parsePackJson(bytes: Buffer): unknown {
+  const text = decode(bytes)
+  const parsed: unknown = JSON.parse(text)
+  // JSON.parse validates syntax but silently replaces duplicate keys. Check decoded
+  // keys independently so a repeated verdict or evidence field cannot win by order.
+  const scopes: Set<string>[] = []
+  for (const [token, key] of text.matchAll(/("(?:[^"\\]|\\.)*")\s*(?=:)|"(?:[^"\\]|\\.)*"|[{}]/g)) {
+    if (key) {
+      const names = scopes.at(-1)!
+      const name = JSON.parse(key) as string
+      if (names.has(name)) fail('Pack JSON contains a duplicate property')
+      names.add(name)
+    } else if (token === '{') scopes.push(new Set())
+    else if (token === '}') scopes.pop()
+  }
   const pending: Array<[unknown, number]> = [[parsed, 0]]
   while (pending.length) {
     const [value, depth] = pending.pop()!
@@ -62,7 +90,7 @@ function parseJson(bytes: Buffer): unknown {
   return parsed
 }
 
-function hash(bytes: Buffer): string {
+export function packBytesHash(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
@@ -116,6 +144,7 @@ function readPackFile(root: string, parts: readonly string[]): Buffer {
 export interface PackInspection {
   readonly snapshot: PackSnapshot
   readonly kits: readonly WorkflowKit[]
+  readonly readAsset: (path: string) => Buffer
 }
 
 /** Static preview for a host-selected pack. No file discovery or loading executable code. */
@@ -130,37 +159,44 @@ export function inspectProjectPack(
   const directory = ['.oaw', 'packs', `${id}@${version}`]
   const read = (file: string): Buffer => readPackFile(root, [...directory, ...file.split('/')])
   const manifestBytes = read('pack.json')
-  const manifest = manifestSchema.parse(parseJson(manifestBytes))
+  const manifest = manifestSchema.parse(parsePackJson(manifestBytes))
   if (manifest.id !== id || manifest.version !== version) fail('Pack directory and manifest identities differ')
 
   const lockBytes = read(manifest.lock)
-  const manifestHash = hash(manifestBytes)
-  const lockHash = hash(lockBytes)
+  const manifestHash = packBytesHash(manifestBytes)
+  const lockHash = packBytesHash(lockBytes)
   const ref = { id, version, manifestHash, contentHash: digestOf({ manifestHash, lockHash }) }
   if (approved && (approved.id !== id || approved.version !== version ||
       approved.manifestHash !== manifestHash || approved.contentHash !== ref.contentHash)) {
     fail('Pack bytes differ from the approved snapshot')
   }
-  const lock = lockSchema.parse(parseJson(lockBytes))
+  const lock = lockSchema.parse(parsePackJson(lockBytes))
   const skills = manifest.skills ?? []
   const schemas = manifest.schemas ?? []
-  const declared = [...manifest.kits, ...skills.map((skill) => skill.path), ...schemas.map((schema) => schema.path)]
+  const tools = manifest.tools ?? []
+  const schemaIds = new Set(schemas.map(({ id }) => id))
+  const declared = [...manifest.kits, ...skills.map((skill) => skill.path), ...schemas.map((schema) => schema.path), ...tools.map((tool) => tool.path)]
   const paths = new Set(declared)
   const hashes = new Map(lock.files.map((file) => [file.path, file.sha256]))
   if (paths.size !== declared.length || hashes.size !== lock.files.length ||
       hashes.size !== paths.size || declared.some((file) => !hashes.has(file)) ||
       new Set(skills.map((skill) => `${skill.id}@${skill.version}`)).size !== skills.length ||
-      new Set(schemas.map((schema) => schema.id)).size !== schemas.length) {
+      schemaIds.size !== schemas.length ||
+      new Set(tools.map((tool) => `${tool.id}@${tool.version}`)).size !== tools.length ||
+      tools.some((tool) => !schemaIds.has(tool.outputSchema) ||
+        Object.values(tool.artifacts ?? {}).some((schema) => !schemaIds.has(schema)))) {
     fail('Pack lock must cover each declared file exactly once with unique asset identities')
   }
 
+  const assets = new Map<string, Buffer>()
   const readLocked = (file: string): Buffer => {
     const bytes = read(file)
-    if (hash(bytes) !== hashes.get(file)) fail(`Pack lock hash mismatch for ${file}`)
+    if (packBytesHash(bytes) !== hashes.get(file)) fail(`Pack lock hash mismatch for ${file}`)
+    assets.set(file, bytes)
     return bytes
   }
   const kits = manifest.kits.map((file) => {
-    const kit = parseJson(readLocked(file))
+    const kit = parsePackJson(readLocked(file))
     identity.parse(kit)
     const issue = validateKit(kit)[0]
     if (issue) fail(`Pack Kit ${file} failed validation at ${issue.path || 'root'} (${issue.code})`)
@@ -168,9 +204,18 @@ export function inspectProjectPack(
   })
   for (const skill of skills) decode(readLocked(skill.path))
   for (const schema of schemas) {
-    const value = parseJson(readLocked(schema.path))
+    const value = parsePackJson(readLocked(schema.path))
     if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('Pack schema must be a JSON object')
   }
 
-  return { snapshot: { ref, lockHash, manifest, files: lock.files }, kits }
+  for (const tool of tools) readLocked(tool.path)
+  return {
+    snapshot: { ref, lockHash, manifest, files: lock.files },
+    kits,
+    readAsset(file) {
+      const bytes = assets.get(file)
+      if (!bytes) fail('Pack asset is not locked')
+      return Buffer.from(bytes)
+    }
+  }
 }

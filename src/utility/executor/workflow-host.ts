@@ -22,6 +22,7 @@ import {
   type AuthorityDeniedError,
   type AuthorityGrantEntries
 } from '../workflow/authority'
+import type { PackExecutionDeps } from '../workflow/pack-execution'
 import { ReceiptStore } from '../workflow/receipts'
 import type {
   DecisionOutcome,
@@ -51,6 +52,7 @@ export type {
 }
 
 export interface WorkflowHostDeps {
+  readonly packExecutionFor?: (projectId: string) => PackExecutionDeps | undefined
   /** 执行器注册表：宿主装配点注入；测试注入夹具注册表。 */
   readonly registry: WorkflowExecutorRegistry
   /** 真实委派端口经它打开会话（AgentSessionService 或结构兼容的替身）。 */
@@ -170,6 +172,7 @@ export function getProjectWorkflowHost(
   const receiptStore = new ReceiptStore()
   const coordinator = new WorkflowRunCoordinator({
     registry: deps.registry,
+    packExecution: deps.packExecutionFor?.(projectId),
     grant,
     port,
     store,

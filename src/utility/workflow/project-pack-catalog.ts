@@ -22,6 +22,12 @@ function freezeSnapshot(snapshot: PackSnapshot): PackSnapshot {
   for (const asset of [...(snapshot.manifest.skills ?? []), ...(snapshot.manifest.schemas ?? []), ...snapshot.files]) {
     Object.freeze(asset)
   }
+  for (const tool of snapshot.manifest.tools ?? []) {
+    Object.freeze(tool.argv)
+    Object.freeze(tool.artifacts)
+    Object.freeze(tool)
+  }
+  Object.freeze(snapshot.manifest.tools)
   Object.freeze(snapshot.manifest.skills)
   Object.freeze(snapshot.manifest.schemas)
   Object.freeze(snapshot.manifest)
