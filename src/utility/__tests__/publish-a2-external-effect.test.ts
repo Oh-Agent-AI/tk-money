@@ -79,7 +79,7 @@ class FakeDiscourse implements PublisherHttp {
           slug: 'synthetic',
           category_id: Number(topic.category),
           visible: true,
-          post_stream: { posts: [{ id: Number(topic.postId), username: topic.username, raw: this.changedBody ? topic.raw + '追加的未经批准文字' : topic.raw, cooked: topic.title }] }
+          post_stream: { posts: [{ id: Number(topic.postId), username: topic.username, raw: input.headers['Api-Key'] && url.searchParams.get('include_raw') !== 'true' ? undefined : (this.changedBody ? topic.raw + '追加的未经批准文字' : topic.raw), cooked: topic.title }] }
         })
       }
     }
