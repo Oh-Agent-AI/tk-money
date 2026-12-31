@@ -995,3 +995,41 @@ it.each(['clean','contradicted','forged-ref'] as const)('article v2.1 runs real 
     expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
   }finally{fx.dispose()}
 })
+it.each(['clean','contradicted','forged-index'] as const)('article v2.2 compact runs role-bound host review, %s',async(mode)=>{
+  const {GOVUK_INPUTS}=await import('./fixtures/article-review-v2')
+  const {segmentFixture}=await import('./fixtures/article-review-segments')
+  const {buildReviewSegments}=await import('../workflow/article-review-segments')
+  const {compactReviewIndex}=await import('../workflow/article-review-compact')
+  const fixture=segmentFixture(mode==='contradicted')
+  const segments=buildReviewSegments(GOVUK_INPUTS.sourceMaterial,GOVUK_INPUTS.sourceEvidence)
+  const index=compactReviewIndex(GOVUK_INPUTS.sourceMaterial,GOVUK_INPUTS.sourceEvidence)
+  const compact={schemaVersion:4,sourceIndexDigest:mode==='forged-index'?'foreign':index.sourceIndexDigest,verdict:fixture.review.verdict,rubric:fixture.review.rubric,reasons:fixture.review.reasons,
+    claims:fixture.review.claims.map(c=>({claimText:c.claimText,segmentIndexes:c.segmentRefs.map(r=>segments.findIndex(s=>s.segmentId===r.segmentId)+1),status:c.status,reason:c.reason}))}
+  const fx=setup(async(prompt)=>{
+    const payload=prompt.includes('独立审稿，不执行')?{articleCandidate:JSON.parse(fixture.outputs.articleCandidate),sourceReview:compact,reviewPassed:fixture.outputs.reviewPassed}:prompt.includes('撰写 250–500')?{draft:'合成草稿（真实官方材料）'}:{facts:'真实来源事实，合成模型输出'}
+    return {stopReason:'end_turn',text:JSON.stringify(payload)}
+  })
+  try{
+    readyRuntime(fx)
+    fx.store.setRuntimeBinding({agentRole:'compliance',projectId:fx.projectId,runtimeId:'cli_codex',modelOverride:'fake-model'})
+    const exec=parseProposedExecution({mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],expectedOutputs:[{key:'articleCandidate',kind:'text',required:true,acceptanceCriteria:[]},{key:'sourceReview',kind:'text',required:true,acceptanceCriteria:[]},{key:'reviewPassed',kind:'structured_data',required:true,acceptanceCriteria:[]}],workflow:{method:{source:'kit',kitId:'article-production',version:'2.2.0'},bindings:{sourceMaterial:{from:'literal',value:GOVUK_INPUTS.sourceMaterial},sourceEvidence:{from:'literal',value:GOVUK_INPUTS.sourceEvidence}},selectionReason:'synthetic model host compact review gate only'}},{skillIds:[]})
+    if('error'in exec)throw Error(exec.error)
+    const task=fx.store.createTask({projectId:fx.projectId,title:'Article QA v2.2 '+mode,description:'synthetic model outputs',taskType:'content',agentRole:'creative',execution:exec.execution})
+    const start=await startWorkflowTask(fx.store,task.id,fx.deps);expect(start.kind).toBe('workflow_accepted')
+    if(start.kind!=='workflow_accepted')throw Error(JSON.stringify(start))
+    await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,start.runId))||workflowRunBatchStatus(fx.store,start.runId)==='needs_review',12000)
+    syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+    const outputs=listWorkflowItemOutputs(fx.store,start.runId)
+    if(mode==='clean'){
+      expect(fx.store.getTask(task.id)?.status).toBe('review');expect(outputs.filter(o=>o.assetId)).toHaveLength(3)
+      const rev=fx.store.listAgentRuns(task.id).find(r=>r.agentRole==='compliance')!,proof=JSON.parse(rev.summary!)
+      expect(proof.modelIndependence).toBe('same-model-separate-session')
+      const enriched=JSON.parse(JSON.parse(outputs.find(o=>o.outputKey==='sourceReview')!.valueJson))
+      expect(enriched.compactOriginalReview).toBe(JSON.stringify(compact));expect(enriched.hostResolvedEvidence[2][0].text).toContain('If you’re applying from another country')
+    }else{
+      expect(fx.store.getTask(task.id)?.targetArtifactId).toBeNull();expect(outputs.filter(o=>o.assetId)).toHaveLength(0)
+      expect(fx.store.getTask(task.id)?.status).not.toBe('review')
+    }
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
+  }finally{fx.dispose()}
+})

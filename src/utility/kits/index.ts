@@ -9,6 +9,7 @@
 import articleProductionKit from './article-production.json'
 import articleProductionV2Kit from './article-production-v2.json'
 import articleProductionV21Kit from './article-production-v21.json'
+import articleProductionV22Kit from './article-production-v22.json'
 import researchReportKit from './research-report.json'
 import { buildKitCatalog, type KitCatalog } from '../workflow/kit-catalog'
 
@@ -29,7 +30,8 @@ export const BUILTIN_KIT_ENTRIES = [
     checks: { sourceReview: ['quotes.in_inputs'] }
   },
   { kit: articleProductionV2Kit as unknown, source: 'builtin', checks: { sourceReview: ['text.non_empty'] } },
-  { kit: articleProductionV21Kit as unknown, source: 'builtin', checks: { sourceReview: ['text.non_empty'] } }
+  { kit: articleProductionV21Kit as unknown, source: 'builtin', checks: { sourceReview: ['text.non_empty'] } },
+  { kit: articleProductionV22Kit as unknown, source: 'builtin', checks: { sourceReview: ['text.non_empty'] } }
 ] as const
 
 let cached: KitCatalog | null = null
