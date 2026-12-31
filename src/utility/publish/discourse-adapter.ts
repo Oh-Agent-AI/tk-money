@@ -45,7 +45,7 @@ async function readTopic(
   const site = normalizePublishSiteUrl(intent.target.siteUrl)
   const response = await http.request({
     method: 'GET',
-    url: `${site}/t/${encodeURIComponent(topicId)}.json`,
+    url: `${site}/t/${encodeURIComponent(topicId)}.json?include_raw=true`,
     headers: discourseHeaders(intent.target.apiUsername, credential),
     timeoutMs: 15_000
   })
@@ -65,20 +65,9 @@ async function readTopic(
   const visible = json.visible !== false && json.deleted_at == null
   const slug = typeof json.slug === 'string' && json.slug ? encodeURIComponent(json.slug) : 'topic'
   const canonicalUrl = `${site}/t/${slug}/${topicId}`
-  let raw = typeof first?.raw === 'string' ? first.raw : ''
+  // Use the native topics:read scope and include_raw; do not require global read/posts#show.
+  const raw = typeof first?.raw === 'string' ? first.raw : ''
   const topicTitle = typeof json.title === 'string' ? json.title : ''
-  if (!raw && postId) {
-    const postResponse = await http.request({
-      method: 'GET',
-      url: `${site}/posts/${encodeURIComponent(postId)}.json`,
-      headers: discourseHeaders(intent.target.apiUsername, credential),
-      timeoutMs: 15_000
-    })
-    if (!postResponse.timedOut && postResponse.status === 200) {
-      const postJson = parseJson(postResponse.body)
-      if (typeof postJson?.raw === 'string') raw = postJson.raw
-    }
-  }
   const expectedRaw = articleWithMarker(intent)
   const bodyOk = topicTitle === intent.title &&
     raw.replace(/\r\n/g, '\n').trim() === expectedRaw.replace(/\r\n/g, '\n')
@@ -141,8 +130,10 @@ async function readTopic(
   if (!publicTopic || String(publicTopic.id) !== topicId || publicTopic.visible === false ||
       publicTopic.deleted_at != null || String(publicTopic.category_id) !== categoryId ||
       !Array.isArray(publicStream?.posts) || String(publicStream.posts[0]?.id) !== postId) {
-    return { outcome: 'submitted', externalId: topicId, postId, canonicalUrl, visible: false,
-      detail: '尚未验证匿名访客可读取主题，须对账' }
+    return { outcome: 'submitted', externalId: topicId, postId, canonicalUrl,
+      authorUsername: username, categoryId, visible: false, authenticatedVerified: true,
+      visibility: 'restricted_or_unavailable', verifiedAt: new Date().toISOString(),
+      detail: '已认证读取并核对内容；匿名访问未验证（受限或不可用），不能记为公开发布' }
   }
   return {
     outcome: 'published',
@@ -152,6 +143,8 @@ async function readTopic(
     authorUsername: username,
     categoryId,
     visible: true,
+    authenticatedVerified: true,
+    visibility: 'public',
     verifiedAt: new Date().toISOString()
   }
 }

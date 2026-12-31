@@ -57,6 +57,7 @@ import {
 import { windowsCodexExecutable } from '../agent-interaction/windows-codex'
 import { receiptWriter } from '../agent-interaction/receipts'
 import { AgentInteractionRuntimeHost } from '../agent-interaction/runtime-host'
+import { assertDshNativeSource } from '../db/agent-sessions'
 import { AIE_SESSION_DRIVER_ADAPTER_VERSION } from '../agent-interaction/session-driver'
 import {
   LazyAgentInteractionSessionHandle,
@@ -66,6 +67,7 @@ import {
 import {
   buildAieZcodeRuntimeLaunch,
   buildDefaultAieAcpLaunches,
+  buildAieAcpRuntimeLaunch,
   type AieAcpLaunchSpec
 } from '../agent-interaction/acp-launch'
 import { supportsAieAcpUsageReporting } from '../agent-interaction/session-driver'
@@ -540,6 +542,7 @@ export class AgentSessionService {
   private readonly workflowToolsRegistered: () => boolean
   private readonly rejectedModels = new Map<string, { until: number; failure: EngineFailure }>()
   private agentInteractionRuntimeHost: AgentInteractionRuntimeHost | null = null
+  private readonly dshHostPromises = new Map<'cli_dsh' | 'cli_dsh_external', Promise<AgentInteractionRuntimeHost>>()
   private agentInteractionHostPromise: Promise<AgentInteractionRuntimeHost> | null = null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
@@ -973,7 +976,8 @@ export class AgentSessionService {
     if (!task) {
       throw new Error(`Task not found for agent run: ${run.taskId}`)
     }
-    const memberId = input.memberId?.trim() || resolveTaskAgentMember(this.store, task)?.id
+    const roleDistinctReview = run.triggeredBy === 'workflow_delegation' && run.agentRole === 'compliance' && task.agentRole !== run.agentRole
+    const memberId = input.memberId?.trim() || (roleDistinctReview ? undefined : resolveTaskAgentMember(this.store, task)?.id)
     const contextKey = memberId ? normalizeTeamContextKey(input.contextKey ?? (input.memberId ? undefined : `task:${task.id}`)) : null
     if (memberId) {
       this.assertMemberActiveInProject(run.projectId, memberId)
@@ -3263,6 +3267,7 @@ export class AgentSessionService {
         throw new Error('会话正在被删除，不能继续发送')
       }
       const current = this.store.getAgentSession(record.id) ?? record
+      assertDshNativeSource(this.store, current)
       const logDir = join(this.options.dataDir, 'agent-sessions', current.id)
       mkdirSync(logDir, { recursive: true })
       const logPath = join(logDir, 'session.log')
@@ -3573,6 +3578,9 @@ export class AgentSessionService {
   }
 
   private async stopAgentInteractionHost(): Promise<void> {
+    const dshHosts = [...this.dshHostPromises.values()]
+    this.dshHostPromises.clear()
+    await Promise.all(dshHosts.map(p => p.then(host => host.stop()).catch(() => undefined)))
     const current = this.agentInteractionRuntimeHost
     const pending = this.agentInteractionHostPromise
     this.agentInteractionRuntimeHost = null
@@ -3585,6 +3593,34 @@ export class AgentSessionService {
       const host = await pending.catch(() => null)
       await host?.stop().catch(() => undefined)
     }
+  }
+
+  private getDshInteractionHost(runtimeId: 'cli_dsh' | 'cli_dsh_external'): Promise<AgentInteractionRuntimeHost> {
+    const cached = this.dshHostPromises.get(runtimeId)
+    if (cached) return cached
+    const creating = this.createDshInteractionHost(runtimeId)
+    this.dshHostPromises.set(runtimeId, creating)
+    creating.catch(() => { if (this.dshHostPromises.get(runtimeId) === creating) this.dshHostPromises.delete(runtimeId) })
+    return creating
+  }
+
+  private async createDshInteractionHost(runtimeId: 'cli_dsh' | 'cli_dsh_external'): Promise<AgentInteractionRuntimeHost> {
+    const options = this.options.agentInteraction?.processManagerOptions ?? {}
+    // The trusted host setup may supply an explicit launch (e.g. acceptance fixture).
+    // Never reuse the built-in entry for external and never allow sidecar autodetection.
+    let explicitLaunch: AieAcpLaunchSpec | undefined
+    try { explicitLaunch = JSON.parse(options.extraEnv?.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON ?? '{}')[runtimeId] }
+    catch { throw new Error('无效的 DSH 宿主启动描述') }
+    const launch = explicitLaunch ?? await buildAieAcpRuntimeLaunch(runtimeId, { dataDir: this.options.dataDir })
+    if (!launch) throw new Error(runtimeId === 'cli_dsh' ? '内置 DSH 不可用；不会回退至外置' : '外置 DSH 不可用，请安装或配置外置 Binary Path；不会回退至内置')
+    const extraEnv = { ...options.extraEnv,
+      AGENT_INTERACTION_JOURNAL_DB: join(this.options.dataDir, 'agent-interaction', 'journal', runtimeId === 'cli_dsh' ? 'bundled-dsh.sqlite' : 'external-dsh.sqlite'),
+      AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ cli_dsh: launch }) }
+    return new AgentInteractionRuntimeHost({
+      persistDurableEvent: receiptWriter(this.store.db),
+      processManagerOptions: { ...options, extraEnv },
+      onMcpHandshake: (mcpSessionId) => this.adeMcp.readClientHandshake(mcpSessionId)
+    })
   }
 
   private async createAgentInteractionHost(isCodex: boolean): Promise<AgentInteractionRuntimeHost> {
@@ -3628,16 +3664,19 @@ export class AgentSessionService {
     // ACP runtime 的受信 launch 统一由 buildDefaultAieAcpLaunches 组装（内置 DSH 的 DSH_HOME/envPolicy、
     // toSpawnableCommand 与 legacy 同源），调用方显式给定的 launch 仍优先。
     const defaultLaunches: Record<string, AieAcpLaunchSpec> = await buildDefaultAieAcpLaunches({ dataDir: this.options.dataDir })
+    delete defaultLaunches.cli_dsh
     const zcodeLaunch = await buildAieZcodeRuntimeLaunch({
       dataDir: this.options.dataDir,
       selection: this.zcodeDefaultModelSelection()
     })
     if (zcodeLaunch) defaultLaunches.cli_zcode = zcodeLaunch
-    if (Object.keys(defaultLaunches).length > 0) {
+    if (Object.keys(defaultLaunches).length > 0 || extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
       let callerLaunches: Record<string, unknown> = {}
       if (extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) {
         try { callerLaunches = JSON.parse(extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON) as Record<string, unknown> } catch { callerLaunches = {} }
       }
+      delete callerLaunches.cli_dsh
+      delete callerLaunches.cli_dsh_external
       extraEnv.AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON = JSON.stringify({ ...defaultLaunches, ...callerLaunches })
     }
 
@@ -3690,7 +3729,7 @@ export class AgentSessionService {
     // 普通交互对话默认 requireHostMcpReady=false 走 §8.4 对话信封回退；
     // 声明必须依赖宿主 MCP 工具的任务调用方应显式传 requireHostMcpReady: true 和 expectedTools。
     const requireHostMcpReady = driverOptions.requireHostMcpReady === true
-    const hostPromise = this.getAgentInteractionHost(isCodex).then((host) => host.createDriver({
+    const hostPromise = ((input.runtimeId === 'cli_dsh' || input.runtimeId === 'cli_dsh_external') ? this.getDshInteractionHost(input.runtimeId) : this.getAgentInteractionHost(isCodex)).then((host) => host.createDriver({
       hostSessionId: protocolSessionId,
       generation: `g_${randomUUID().slice(0, 8)}`,
       workDir: input.workDir,

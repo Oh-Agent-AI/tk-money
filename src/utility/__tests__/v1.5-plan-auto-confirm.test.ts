@@ -43,12 +43,15 @@ import type { runStructuredCli } from '../runtime/cli-runner'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 
 const dirs: string[] = []
+const fileStores: AdeStore[] = []
 
 beforeEach(() => {
   dirs.push(mkdtempSync(join(tmpdir(), 'v15-plan-auto-confirm-')))
 })
 
 afterEach(() => {
+  // SQLite keeps the file open on Windows until the test-owned connection is closed.
+  for (const store of fileStores.splice(0)) store.close()
   for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 })
   }
@@ -75,6 +78,7 @@ const BINDING: RuntimeBinding = {
 /** 默认项目：Manager 与自动开关全部来自产品默认（不写 manager_settings 记录） */
 function setup(): { store: AdeStore; projectId: string } {
   const store = new AdeStore(join(currentTempDir(), 'ade.sqlite'))
+  fileStores.push(store)
   const project = store.createProject({
     name: '计划自动确认测试',
     category: 'SaaS',
@@ -460,6 +464,7 @@ describe('B 边界与回退', () => {
       stage: 'selling'
     })
     const drift = new PreviewThenDriftStore(join(currentTempDir(), 'ade.sqlite'))
+    fileStores.push(drift)
     drift.driftAccountPaused = true
     let wakes = 0
     const tool = autoConfirmTool(drift, projectId, { startWorkflow: () => { wakes += 1 } })
@@ -484,7 +489,6 @@ describe('B 边界与回退', () => {
     expect(receipt.reason).toContain('；确认时按当前状态做了调整，见计划卡片')
     expect((receipt.data as { skippedCount: number }).skippedCount).toBe(1)
     expect(wakes).toBe(1)
-    drift.close()
   })
 
   it('B5 没有创建任务：不唤醒调度，回执如实说没有创建', async () => {
@@ -497,6 +501,7 @@ describe('B 边界与回退', () => {
       stage: 'selling'
     })
     const drift = new PreviewThenDriftStore(join(currentTempDir(), 'ade.sqlite'))
+    fileStores.push(drift)
     drift.driftAccountPaused = true
     let wakes = 0
     const tool = autoConfirmTool(drift, projectId, { startWorkflow: () => { wakes += 1 } })
@@ -521,7 +526,6 @@ describe('B 边界与回退', () => {
       outcome: 'empty'
     })
     expect(wakes).toBe(0)
-    drift.close()
   })
 
   it('B6 旧令牌清理：新提案自动确认后旧预览被替代，待确认令牌为空', async () => {
@@ -945,6 +949,7 @@ describe('F 计划类宣称的宿主核对', () => {
     const { store, projectId } = setup()
     const sku = store.createSku({ projectId, code: 'SKU-F2', name: 'F2 商品', tier: 'S' })
     const drift = new PreviewThenDriftStore(join(currentTempDir(), 'ade.sqlite'))
+    fileStores.push(drift)
     drift.driftSkuGone = true
     const runner = createManagerTurnRunner({
       store: drift,
@@ -968,12 +973,13 @@ describe('F 计划类宣称的宿主核对', () => {
     const planReceipt = result.receipts.find((receipt) => receipt.data !== undefined)
     expect(planReceipt?.data).toMatchObject({ autoConfirmed: false, blockedBy: 'confirm_rejected' })
     // 回执事实栏（V1.5 回执事实栏 §5）：自动确认被拒的回执仍按 applied 记，事实行写「已生效」加宿主原因
-    expect(message.text.startsWith(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（计划未能自动确认（SKU 超出所选范围）`)).toBe(true)
+    expect(message.text).toContain(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（计划未能自动确认（`)
+    expect(message.text).toContain('SKU 超出所选范围')
+    expect(planReceipt?.reason).toContain('没有创建任务，也没有派工')
     expect(message.text.endsWith(`等待 CEO 处理；可修正后重新提交计划）\n\n${PLAN_CLAIM_HOST_NOTE}`)).toBe(true)
     expect(planClaimAudits(drift, projectId)).toHaveLength(1)
     const metadata = JSON.parse(planClaimAudits(drift, projectId)[0]!.metadataJson ?? '{}')
     expect(metadata.blockedBys).toEqual(['confirm_rejected'])
-    drift.close()
   })
 
   it('F3 自动确认成功且宣称已开始：不追加、无审计', async () => {

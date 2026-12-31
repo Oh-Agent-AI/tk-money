@@ -122,7 +122,7 @@ describe('OPT-1A 调度 precheck 与错过宽限', () => {
       trigger: DAILY_09_UTC,
       timezone: 'UTC',
       actor: 'reviewed_project_config',
-      precheck: { command: `${process.execPath} -e "setTimeout(() => {}, 5000)"`, timeoutMs: 200 },
+      precheck: { command: `"${process.execPath}" -e "setTimeout(() => {}, 5000)"`, timeoutMs: 200 },
       now: '2026-03-01T00:00:00.000Z'
     })
     const started = Date.now()

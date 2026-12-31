@@ -480,10 +480,12 @@ export async function executeControlledPublish(
   }
 
   const ctx = loadPublishContext(store, input.taskId)
+  if (input.actor === 'host' && !ctx.target.dispatchAfterApproval) throw new Error('审批后宿主自动执行未开启')
   const adapter = requirePublisher(ctx.target.connectorId, ctx.target.connectorVersion)
   const validation = await adapter.validateTarget(ctx.target)
   if (!validation.ok) throw new Error(validation.reason ?? '目标校验失败')
   assertContextUnchanged(store, ctx)
+  if (input.actor === 'host' && !getPublishTarget(store, ctx.account.id)?.dispatchAfterApproval) throw new Error('审批后宿主自动执行已关闭')
   const operationKey = buildOperationKey({
     projectId: ctx.task.projectId,
     taskId: ctx.task.id,
@@ -545,6 +547,7 @@ export async function reconcilePublishOperation(
 
   const ctx = loadPublishContext(store, operation.taskId)
   assertOperationMatches(ctx, operation)
+  if (input.actor === 'host' && !ctx.target.dispatchAfterApproval) throw new Error('审批后宿主自动执行未开启')
   const adapter = requirePublisher(ctx.target.connectorId, ctx.target.connectorVersion)
   const credential = (deps.readCredential ?? ((ref: string) => readPublishCredential(deps.dataDir, ref)))(ctx.target.credentialRef)
   if (!credential) throw new Error('缺少服务端发布凭据，无法对账')

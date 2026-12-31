@@ -31,6 +31,8 @@ import {
 } from '../bot/creation-claim'
 import { buildManagerPrompt, createManagerTurnRunner, renderTurnActionFactsSection } from '../bot/manager-runtime'
 import type { ManagerTurnResult, ManagerTurnStep } from '../bot/manager-turn'
+import { buildWorkflowReport } from '../bot/report'
+import { managerTaskStateVersion } from '../bot/manager-versions'
 import { AdeStore } from '../db/store'
 import { updateManagerSettings } from '../db/manager-policy'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
@@ -279,6 +281,49 @@ describe('A 渲染（纯函数 renderTurnActionFactsSection）', () => {
 })
 
 describe('A 渲染（回合级 renderTurnMessage）', () => {
+  it('reports pending review even when the scheduler has no runnable tasks', () => {
+    const { store, projectId } = setup()
+    const task = store.createTask({ projectId, title: 'Research report', taskType: 'general', agentRole: 'research' })
+    store.transitionTask({ taskId: task.id, toStatus: 'review' })
+    const report = buildWorkflowReport(store, projectId, { completedCount: 0, humanItems: [], waitingOnTasks: [] })
+    expect(report.text).toContain('待验收 1')
+    expect(report.text).not.toContain('计划已全部完成')
+  })
+
+  it('uses the rejected host review and task state instead of the model sign-off', async () => {
+    const { store, projectId, dir } = setup()
+    const task = store.createTask({ projectId, title: 'Draft', taskType: 'general', agentRole: 'creative' })
+    store.transitionTask({ taskId: task.id, toStatus: 'review' })
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: dir,
+      cliRunnerOverride: cliSequence([
+        { reply: '', actions: [{
+          actionId: 'review-stale',
+          targetRef: task.id,
+          expectedVersion: managerTaskStateVersion(store.getTask(task.id)!) + 1,
+          reason: '验收候选',
+          action: { kind: 'review_delivery', payload: { taskId: task.id, decision: 'accept', feedback: '通过' } }
+        }] },
+        { reply: '待验收候选已签收，验收通过。本轮计划已全部完成。' }
+      ])
+    })
+    const { message, result } = await runner.run({ projectId, text: '检查交付进度', binding: BINDING })
+    expect(result.receipts[0]?.status).not.toBe('applied')
+    expect(message.text).toContain('待验收 1')
+    expect(message.text).toContain('本回合没有已提交的交付验收回执')
+    expect(message.text).not.toMatch(/已签收|验收通过|计划已全部完成/)
+    expect(store.getTask(task.id)?.status).toBe('review')
+  })
+
+  it('renders an unresolved action receipt as pending reconciliation', () => {
+    const text = renderTurnActionFactsSection([
+      receipt('unknown', 'rejected', { data: { outcome: 'unknown' } })
+    ], [])
+    expect(text).toContain('结果待核实')
+    expect(text).not.toContain('已生效')
+  })
+
   it('A1 一个生效回执：消息里有【本回合宿主记录】与「kind → targetRef：已生效（原因）」', async () => {
     const { store, projectId, dir } = setup()
     const runner = createManagerTurnRunner({
@@ -512,6 +557,6 @@ describe('C 不变量', () => {
   })
 
   it('C3 SCHEMA_VERSION 仍是 59（本包不升 schema、不写迁移）', () => {
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(70)
   })
 })

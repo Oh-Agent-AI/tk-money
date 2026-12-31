@@ -213,6 +213,8 @@ function errorCodeFrom(error: unknown): string {
 const SNAPSHOT_SCRIPT = `(() => {
   const clean = (value) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim()
   const bodyText = document.body ? String(document.body.innerText || '') : ''
+  const main = document.querySelector('main, [role=main], article')
+  const mainText = main ? String(main.innerText || '') : ''
   const links = []
   for (const a of Array.from(document.querySelectorAll('a[href]')).slice(0, 200)) {
     const href = String(a.href || '')
@@ -228,6 +230,8 @@ const SNAPSHOT_SCRIPT = `(() => {
     url: String(location.href || ''),
     text: bodyText.slice(0, ${MAX_SNAPSHOT_TEXT}),
     textTruncated: bodyText.length > ${MAX_SNAPSHOT_TEXT},
+    mainText: mainText.slice(0, ${MAX_SNAPSHOT_TEXT}),
+    mainTextTruncated: mainText.length > ${MAX_SNAPSHOT_TEXT},
     links,
     headings
   }
@@ -238,6 +242,8 @@ interface ExtractedDom {
   url?: unknown
   text?: unknown
   textTruncated?: unknown
+  mainText?: unknown
+  mainTextTruncated?: unknown
   links?: unknown
   headings?: unknown
 }
@@ -247,6 +253,8 @@ function normalizeExtractedDom(raw: unknown): {
   url: string
   text: string
   textTruncated: boolean
+  mainText: string
+  mainTextTruncated: boolean
   links: Array<{ text: string; href: string }>
   headings: Array<{ level: number; text: string }>
 } {
@@ -269,6 +277,8 @@ function normalizeExtractedDom(raw: unknown): {
     url: String(record.url ?? '').slice(0, 4000),
     text: typeof record.text === 'string' ? record.text : String(record.text ?? ''),
     textTruncated: record.textTruncated === true,
+    mainText: typeof record.mainText === 'string' ? record.mainText : '',
+    mainTextTruncated: record.mainTextTruncated === true,
     links,
     headings
   }
@@ -1539,6 +1549,7 @@ export class BrowserHarness {
       links: extracted.links,
       headings: extracted.headings,
       source: 'host_dom',
+      ...(offset === 0 && extracted.mainText ? { mainText: extracted.mainText.slice(0, maxChars), mainTextTruncated: extracted.mainTextTruncated || extracted.mainText.length > maxChars } : {}),
       ...(semantic ? { semantic } : {}),
       ...(semanticError ? { semanticError } : {})
     }
@@ -2035,13 +2046,21 @@ export class BrowserHarness {
     const image = await record.view.webContents.capturePage()
     this.assertLeaseStillActive(leaseId, record, controlEpoch)
     const png = image.toPNG()
+    const size = typeof image.getSize === 'function' ? image.getSize() : { width: 0, height: 0 }
+    if (png.length === 0 || !Number.isFinite(size.width) || !Number.isFinite(size.height) ||
+      size.width <= 0 || size.height <= 0) {
+      throw new BrowserHarnessError(
+        'BROWSER_SCREENSHOT_EMPTY',
+        '浏览器截图为空或尺寸无效，未生成证据回执',
+        '检查桌面渲染状态后重试截图；不要将空文件当作页面证据'
+      )
+    }
     const screenshotId = this.id('bshot')
     const capturedAt = iso(this.now())
     const dir = join(this.dataDir, 'browser-evidence', record.sessionId)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const filePath = join(dir, `${screenshotId}.png`)
     writeFileSync(filePath, png, { flag: 'wx', mode: 0o600 })
-    const size = typeof image.getSize === 'function' ? image.getSize() : { width: 0, height: 0 }
     const receipt: BrowserScreenshotReceipt = {
       screenshotId,
       leaseId,
@@ -2056,8 +2075,8 @@ export class BrowserHarness {
       capturedAt,
       path: filePath,
       sha256: sha256(png),
-      width: Number(size.width) || 0,
-      height: Number(size.height) || 0,
+      width: size.width,
+      height: size.height,
       bytes: png.length,
       source: 'host_capture'
     }

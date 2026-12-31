@@ -1,3 +1,4 @@
+import { nativeCodexFixture } from './native-codex-fixture'
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -14,7 +15,7 @@ export async function sidecarCodex(workDir: string, script: string) {
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
       entryPath, enforceHashForEntryPath: true, allowEnvOverride: false,
-      codexExecutable: script, extraEnv: { CODEX_HOME: join(workDir, 'codex-home') }
+      codexExecutable: nativeCodexFixture(script), extraEnv: { CODEX_HOME: join(workDir, 'codex-home') }
     }
   })
   try {

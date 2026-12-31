@@ -18,6 +18,8 @@ import type {
   RuntimeModelOption
 } from '../../shared/runtime-models'
 import { resolveCliCommand, resolveCliDshRuntime, type ResolvedCommand } from './cli-detector'
+import { externalDshCredentials } from './dsh-engine-routing'
+import { dshCapabilityRevision } from './dsh-capability-file'
 import { resolveDshProvisionedCredentials } from './dsh-credentials'
 import { DshAcpSession, explainDshAcpError, type DshModelOffer } from './dsh-acp-client'
 import {
@@ -135,7 +137,7 @@ function toRuntimeModelOption(
  * 列表为空视为探测失败（抛错），由调用方带 error 回退静态目录。
  */
 export async function probeDshModelList(
-  options: RuntimeModelListOptions = {}
+  options: RuntimeModelListOptions = {}, runtimeId: 'cli_dsh' | 'cli_dsh_external' = 'cli_dsh'
 ): Promise<RuntimeModelOption[]> {
   const timeoutMs = Math.min(
     Math.max(1, options.timeoutMs ?? DSH_MODEL_PROBE_DEFAULT_TIMEOUT_MS),
@@ -145,7 +147,7 @@ export async function probeDshModelList(
   const logDir = process.env.ADE_DATA_DIR?.trim() || tmpdir()
   const logPath = options.logPath ?? join(logDir, 'dsh-model-probe.log')
   const session = new DshAcpSession({
-    runtimeId: 'cli_dsh',
+    runtimeId,
     workDir,
     logPath,
     modelOverride: null,
@@ -172,7 +174,7 @@ export async function probeDshModelList(
     if (offers.length === 0) {
       throw new Error('DSH 会话没有宣告任何可选模型（session/new 未返回 model 配置项或选项）')
     }
-    const catalog = new Map(getAgentModelChoices('cli_dsh').map((choice) => [choice.id, choice]))
+    const catalog = new Map(getAgentModelChoices(runtimeId).map((choice) => [choice.id, choice]))
     return offers.map((offer) => toRuntimeModelOption(offer, catalog))
   } finally {
     if (timer) clearTimeout(timer)
@@ -392,7 +394,7 @@ function resolveEffectiveCommand(
 ): ResolvedCommand | null {
   if (override) return override
   try {
-    if (runtimeId === 'cli_dsh') return resolveCliDshRuntime().command
+    if (runtimeId === 'cli_dsh') return resolveCliDshRuntime({ preference: 'bundled' }).command
     return resolveCliCommand(runtimeId)
   } catch {
     return null
@@ -441,7 +443,10 @@ export async function computeModelListCacheContext(
       }
     }
     const rawApiKey = provisioned.DEEPSEEK_API_KEY?.trim() || env.DEEPSEEK_API_KEY?.trim() || ''
+    const patchIndex = command?.dshSource === 'bundled' ? command.prefixArgs.indexOf('--patch') : -1
+    const patchPath = patchIndex >= 0 ? command?.prefixArgs[patchIndex + 1] : undefined
     accountContext = {
+      capabilityRevision: patchPath ? dshCapabilityRevision(patchPath) : null,
       baseUrl: baseUrlValue,
       baseUrlOrigin,
       invalidBaseUrlHash,
@@ -454,6 +459,13 @@ export async function computeModelListCacheContext(
       dshSourcePref: env.TK_MONEY_DSH_SOURCE ?? null,
       dshBundledDir: env.ADE_DSH_RUNTIME_DIR ?? null
     }
+  } else if (runtimeId === 'cli_dsh_external') {
+    const credentials = externalDshCredentials(env)
+    const home = env.DSH_HOME || join(homedir(), '.dsh')
+    accountContext = { home, agentsHome: env.DSH_AGENTS_HOME ?? null,
+      credentialHash: sha256Hex(canonicalJson(credentials)),
+      homePatchHash: dshCapabilityRevision(join(home, 'cordis.patch.yml')),
+      profilePatchHash: dshCapabilityRevision(join(home, 'profiles', 'acp', 'cordis.patch.yml')) }
   } else {
     accountContext = {
       env: sanitizedEnvSubset(env, CONTEXT_ENV_KEYS[runtimeId] ?? []),
@@ -535,6 +547,7 @@ export function classifyRuntimeModelListError(error: unknown): RuntimeModelListE
 
 const PROBEABLE_RUNTIMES: ReadonlySet<RuntimeProviderId> = new Set([
   'cli_dsh',
+  'cli_dsh_external',
   'cli_codex',
   'cli_zcode',
   'cli_claude',
@@ -544,7 +557,8 @@ const PROBEABLE_RUNTIMES: ReadonlySet<RuntimeProviderId> = new Set([
 ])
 
 const PROBE_ERROR_LABELS: Record<string, string> = {
-  cli_dsh: 'DSH',
+  cli_dsh: 'DSH · 内置',
+  cli_dsh_external: 'DSH · 外置',
   cli_codex: 'Codex',
   cli_zcode: 'ZCode',
   cli_claude: 'Claude',
@@ -561,7 +575,7 @@ function toAieRuntimeModelOptions(
   const sessionEffortOptions = runtimeId === 'cli_kimi' ? [] : result.effortOptions
   return result.models.map((model) => {
     const known = catalog.get(model.id)
-    const label = runtimeId === 'cli_dsh'
+    const label = runtimeId === 'cli_dsh' || runtimeId === 'cli_dsh_external'
       ? toRuntimeModelOption({
           id: model.id, name: model.label, wireValue: model.id,
           provider: model.provider ?? null, providerName: null
@@ -602,7 +616,8 @@ async function runRuntimeModelProbe(
 ): Promise<RuntimeModelOption[]> {
   switch (runtimeId) {
     case 'cli_dsh':
-      return probeAcpWithAieFallback('cli_dsh', options, () => probeDshModelList(options))
+    case 'cli_dsh_external':
+      return probeAcpWithAieFallback(runtimeId, options, () => probeDshModelList(options, runtimeId))
     case 'cli_zcode':
     case 'cli_codex': {
       if (!options.probeRunner && !options.commandOverride &&
@@ -712,7 +727,7 @@ export async function listRuntimeModels(
       const detail = error instanceof Error ? error.message : String(error)
       const label = PROBE_ERROR_LABELS[runtimeId] ?? runtimeId
       const message =
-        runtimeId === 'cli_dsh'
+        runtimeId === 'cli_dsh' || runtimeId === 'cli_dsh_external'
           ? `DSH 模型列表探测失败：${explainDshAcpError(detail)}`
           : `${label} 模型列表探测失败：${detail}`
       const view: RuntimeModelListView = {

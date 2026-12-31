@@ -1709,12 +1709,12 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
 
   describe('detectInstalledRuntimes & testRuntimeConnectivity', () => {
     it(
-      'returns all 10 runtime entries with accurate capability flags and local_builtin available',
+      'returns all 11 runtime entries with accurate capability flags and local_builtin available',
       async () => {
         expect(resolveCliCommand('local_builtin')).toBeNull()
 
         const runtimes = await detectInstalledRuntimes()
-        expect(runtimes).toHaveLength(10)
+        expect(runtimes).toHaveLength(11)
 
         const byId = new Map(runtimes.map((r) => [r.id, r]))
         expect(Array.from(byId.keys())).toEqual([
@@ -1726,6 +1726,7 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
           'cli_zcode',
           'cli_kimi',
           'cli_dsh',
+          'cli_dsh_external',
           'cli_mmx',
           'local_builtin'
         ])

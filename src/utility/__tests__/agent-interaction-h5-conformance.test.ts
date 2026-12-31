@@ -1,3 +1,4 @@
+import { nativeCodexFixture } from './helpers/native-codex-fixture'
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
@@ -113,7 +114,7 @@ async function createHarness(init: HarnessInit = {}): Promise<SessionHarness> {
   const pm = new AgentInteractionProcessManager({
     entryPath: LOCKED_SIDECAR_ENTRY,
     enforceHashForEntryPath: true,
-    codexExecutable: scriptPath,
+    codexExecutable: nativeCodexFixture(scriptPath),
     allowEnvOverride: false,
     env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
     startupTimeoutMs: 15_000,

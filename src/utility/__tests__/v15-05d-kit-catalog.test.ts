@@ -88,7 +88,7 @@ function toolKit(use: string): Record<string, unknown> {
 describe('05D D1 · 内置 Kit 目录', () => {
   it('内置 research-report 1.0.0 可用：通过 validateKit 与 compileKit，摘要列出版本、输入、输出、能力、依赖与审批点', () => {
     const catalog = builtinKitCatalog()
-    expect(catalog.available.map(({ id, version }) => `${id}@${version}`)).toEqual(['research-report@1.0.0'])
+    expect(catalog.available.map(({ id, version }) => `${id}@${version}`)).toEqual(['article-production@1.0.0','article-production@2.0.0','article-production@2.1.0','article-production@2.2.0','research-report@1.0.0'])
     const lookup = catalog.lookup('research-report', '1.0.0')
     if (lookup.status !== 'ok') throw new Error(lookup.reason)
     expect(validateKit(lookup.kit)).toEqual([])

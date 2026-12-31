@@ -248,7 +248,10 @@ describe('Manager 管理动作真实执行器', () => {
         { actionId: 'review-accept', targetRef: doneTask.id, expectedVersion: managerTaskStateVersion(acceptedTask) }
       )
     )
-    expect(accept.status).toBe('applied')
+    expect(accept).toMatchObject({
+      status: 'applied',
+      data: { kind: 'delivery_accepted', taskId: doneTask.id, taskStatus: 'done' }
+    })
     expect(store.getTask(doneTask.id)?.status).toBe('done')
 
     let restarts = 0

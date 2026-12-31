@@ -6,6 +6,8 @@ import type { EngineFailureKind } from '../../shared/engine-failure'
 import type { ModelReadiness } from '../../shared/model-readiness'
 import { parseRateLimitObservation, type RateLimitObservation } from '../../shared/aie-host-observation'
 import type { AdeStore } from '../db/store'
+import { dshCapabilityPatchPath, dshCapabilityRevision } from './dsh-capability-file'
+import { resolveBundledDshDataDirs } from './dsh-runtime'
 import { currentEngineIdentityForRuntime } from './runtime-engine-identity'
 import { dshCredentialRevision, resolveDshProvisionedCredentials } from './dsh-credentials'
 
@@ -41,8 +43,14 @@ export function modelScope(target: ModelTarget) {
     ? [home, fileVersion(join(home, 'auth.json')), fileVersion(join(home, 'config.toml')),
         process.env.OPENAI_API_KEY, process.env.OPENAI_BASE_URL, process.env.OPENAI_API_BASE]
     : id === 'cli_dsh'
-      ? [dshCredentialRevision(), process.env.DSH_HOME, process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_BASE_URL]
-      : []
+      ? [dshCredentialRevision(), process.env.DSH_HOME, process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_BASE_URL,
+          dshCapabilityRevision(dshCapabilityPatchPath(resolveBundledDshDataDirs().dataDir))]
+      : id === 'cli_dsh_external'
+        ? [process.env.DSH_HOME || join(homedir(), '.dsh'), process.env.DSH_AGENTS_HOME,
+            process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_BASE_URL,
+            dshCapabilityRevision(join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'cordis.patch.yml')),
+            dshCapabilityRevision(join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles','acp','cordis.patch.yml'))]
+        : []
   return createHash('sha256').update(JSON.stringify([id, target.modelOverride?.trim() || null,
     target.endpointId || null, binary.identityKey, provider])).digest('hex')
 }

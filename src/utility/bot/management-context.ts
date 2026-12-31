@@ -68,8 +68,10 @@ import {
 } from '../acceptance/accepted-artifact'
 import { plannerExecutionCapabilities, type PlannerExecutionCapability } from '../coordinator/planner'
 import { workflowKitCatalogListing, type WorkflowKitListing } from '../executor/workflow-kit-service'
+import { workflowCapacity } from '../executor/workflow-capacity'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { countMemoryChars, selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
+import { isLearningPromotionCurrent } from '../memory/organization-learning'
 import { contextQueryTerms, tokenize } from '../search/tokenize'
 import { scoreKeyResults } from '../okr/scoring'
 import { listBuiltinTools } from '../tools/tool-registry'
@@ -412,7 +414,22 @@ export interface ManagementRuntimeCapabilityVerdict {
   reasons: string[]
 }
 
+/** Read-only host admission snapshot. Never a grant, GPU semaphore or cross-project context leak. */
+export interface ManagementWorkflowCapacitySummary {
+  scope:'single_utility_db_workflow_only'
+  projectLimit:number
+  projectOccupied:number
+  storeLimit:number
+  storeOccupied:number
+  availableStartSlots:number
+  projectReasons:Record<string,number>
+  pausedRetainsSlot:true
+  unknownRetainsSlot:true
+  ordinaryNativeIncluded:false
+}
+
 export interface ResourceLayer extends ManagementLayerBase {
+  workflowStartCapacity?: ManagementWorkflowCapacitySummary
   capabilities: PlannerExecutionCapability[]
   /** 工作流 Kit 目录（05D D1）：宿主开关关闭时 enabled=false 且不列 Kit */
   workflowKits: {
@@ -1239,7 +1256,14 @@ export function buildManagementContext(
     scope: binding.scope,
     capability: capabilityFor(binding.runtimeId)
   }))
+  // Noodle-like deterministic capacity snapshot, scoped to project; cross-project occupancy is aggregate only.
+  const workflowAdmission = workflowCapacity(store,projectId)
+  const projectReasons:Record<string,number> = {}
+  for(const occupant of workflowAdmission.occupants) {
+    if(occupant.projectId===projectId)projectReasons[occupant.reason]=(projectReasons[occupant.reason]??0)+1
+  }
   const resource: ResourceLayer = {
+    workflowStartCapacity:{scope:'single_utility_db_workflow_only',projectLimit:workflowAdmission.projectLimit,projectOccupied:workflowAdmission.projectOccupied,storeLimit:workflowAdmission.deviceLimit,storeOccupied:workflowAdmission.deviceOccupied,availableStartSlots:Math.max(0,Math.min(workflowAdmission.projectLimit-workflowAdmission.projectOccupied,workflowAdmission.deviceLimit-workflowAdmission.deviceOccupied)),projectReasons,pausedRetainsSlot:true,unknownRetainsSlot:true,ordinaryNativeIncluded:false},
     truncated: false,
     truncationNote: null,
     capabilities: plannerExecutionCapabilities(),
@@ -1347,7 +1371,11 @@ export function buildManagementContext(
     selectMemoryForPrompt(store.listProjectMemory(projectId))
   )
   const approvedMemories = promptMemories
-    .filter((entry) => entry.source === 'ceo' || (entry.source === 'retro' && entry.approvedRetro))
+    .filter(
+      (entry) =>
+        entry.source === 'ceo' ||
+        (entry.source === 'retro' && entry.approvedRetro && isLearningPromotionCurrent(store, projectId, entry))
+    )
     .map((entry): ManagementMemorySummary => ({
       id: entry.id,
       kind: entry.source === 'ceo' ? 'ceo_instruction' : 'approved_retro',
@@ -1662,6 +1690,11 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
 
   // 4. resource
   lines.push('【资源】')
+  const workflowCapacityFacts=ctx.resource.workflowStartCapacity
+  if(workflowCapacityFacts){
+    lines.push(`工作流启动容量（只读，本Utility库，仅workflow，不含普通/native Agent）：项目 ${workflowCapacityFacts.projectOccupied}/${workflowCapacityFacts.projectLimit}，共享库 ${workflowCapacityFacts.storeOccupied}/${workflowCapacityFacts.storeLimit}，当前可新增 ${workflowCapacityFacts.availableStartSlots} 个；暂停/待处理及停止未核实仍占位。其他项目只显示总数。`)
+    lines.push('占位原因：'+(Object.entries(workflowCapacityFacts.projectReasons).map(([reason,count])=>reason+'='+count).join('、')||'无')+'。容量不是授权；为0时保留就绪任务排队，不能扩大并发或换执行路径绕过。')
+  }
   lines.push('执行能力：')
   if (ctx.resource.capabilities.length > 0) {
     for (const capability of ctx.resource.capabilities) {

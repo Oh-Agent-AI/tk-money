@@ -89,6 +89,7 @@ const mockState = vi.hoisted(() => {
     headings: [{ level: 1, text: 'Example' }]
   }
 
+  let capturePayload: { png: Buffer; width: number; height: number } = { png: Buffer.from('fake-png-bytes'), width: 640, height: 480 }
   class MockWC extends Emitter {
     readonly session: MockSession
     url = ''
@@ -96,8 +97,8 @@ const mockState = vi.hoisted(() => {
     destroyed = false
     executeJavaScript = vi.fn(async () => snapshotPayload)
     capturePage = vi.fn(async () => ({
-      toPNG: () => Buffer.from('fake-png-bytes'),
-      getSize: () => ({ width: 640, height: 480 })
+      toPNG: () => capturePayload.png,
+      getSize: () => ({ width: capturePayload.width, height: capturePayload.height })
     }))
     stop = vi.fn()
     close = vi.fn(() => {
@@ -148,7 +149,11 @@ const mockState = vi.hoisted(() => {
     setSnapshotPayload(payload: unknown) {
       snapshotPayload = payload
     },
+    setCapturePayload(png: Buffer, width: number, height: number) {
+      capturePayload = { png, width, height }
+    },
     reset() {
+      capturePayload = { png: Buffer.from('fake-png-bytes'), width: 640, height: 480 }
       sessions.clear()
       loadImpl = null
       snapshotPayload = {
@@ -169,6 +174,8 @@ vi.mock('electron', () => ({
 }))
 
 import { BrowserHarness, BrowserHarnessError } from '../browser/browser-harness'
+import { captureApprovedPublicSource, type ApprovedSourcePolicy, type ApprovedSourceCapturePort } from '../browser/approved-source-capture'
+import { createHash } from 'node:crypto'
 
 let dataDir = ''
 
@@ -296,6 +303,26 @@ describe('BrowserHarness grants', () => {
 })
 
 describe('BrowserHarness navigation receipts and observation', () => {
+  it.each([
+    { png: Buffer.alloc(0), width: 640, height: 480 },
+    { png: Buffer.from('nonempty'), width: 0, height: 480 },
+    { png: Buffer.from('nonempty'), width: 640, height: 0 },
+    { png: Buffer.from('nonempty'), width: NaN, height: 480 }
+  ])('rejects an empty or invalid screenshot without writing a receipt file (%j)', async ({ png, width, height }) => {
+    const harness = makeHarness()
+    try {
+      const grant = makeGrant(harness)
+      const lease = await harness.open(grant.id)
+      const nav = await harness.navigate(lease.leaseId, 'https://example.com/page')
+      expect(nav.status).toBe('loaded')
+      mockState.setCapturePayload(png, width, height)
+      await expect(harness.screenshot(lease.leaseId, nav.pageRevision)).rejects.toMatchObject({
+        code: 'BROWSER_SCREENSHOT_EMPTY'
+      })
+      expect(existsSync(join(dataDir, 'browser-evidence'))).toBe(false)
+    } finally { harness.dispose() }
+  })
+
   it('returns loaded only after loadURL resolves and binds snapshots/screenshots to a page revision', async () => {
     const harness = makeHarness()
     try {
@@ -833,5 +860,60 @@ describe('BrowserHarness navigation receipts and observation', () => {
     } finally {
       harness.dispose()
     }
+  })
+})
+
+describe('Host approved deterministic source capture (synthetic Electron, no network)', () => {
+  const policy = (): ApprovedSourcePolicy => ({ authorizationId: 'auth-1', revision: 2, projectId: 'p', taskId: 't', runId: 'r', exactUrl: 'https://www.gov.uk/schools-admissions/how-to-apply', sourceId: 'govuk', permission: 'public_authorized', permissionEvidenceRef: 'ceo-approved-ogl', expiresAt: new Date(Date.now() + 60_000).toISOString() })
+  function fixture(harness: BrowserHarness): ApprovedSourceCapturePort {
+    return {
+      revalidate: vi.fn(async () => {}),
+      // Synthetic test uses no sockets; this is not a production networking attestation.
+      assertPublicEgress: vi.fn(async () => {}),
+      createGrant: vi.fn(async p => harness.createResearchGrant({ projectId: p.projectId, taskId: p.taskId, runId: p.runId, allowedOrigins: [new URL(p.exactUrl).origin], allowedCapabilities: ['open','navigate','observe','close'], ttlMs: 5000 })),
+      open: id => harness.open(id), navigate: (id, url) => harness.navigate(id, url), snapshot: (id, o) => harness.snapshot(id, o),
+      revoke: vi.fn(async id => harness.revokeGrant(id))
+    }
+  }
+  it('captures actual host snapshot fixture and derives matching evidence, releases grant', async () => {
+    const harness = makeHarness()
+    try {
+      const p = policy(), port = fixture(harness)
+      mockState.setSnapshotPayload({ title: 'School admissions', url: p.exactUrl, text: 'nav\nMain content\nfooter', mainText: 'Main content', mainTextTruncated: false })
+      const result = await captureApprovedPublicSource(p, port, new AbortController().signal)
+      expect(result.sourceMaterial).toBe('Main content')
+      expect(result.rawSnapshotSha256).toBe(createHash('sha256').update(result.rawSnapshot).digest('hex'))
+      expect(result.sourceEvidence[0]).toMatchObject({ canonicalUrl: p.exactUrl, evidenceHash: result.rawSnapshotSha256, permission: 'public_authorized' })
+      expect(port.revoke).toHaveBeenCalledTimes(1)
+      expect(() => harness.requireGrant(harness.listGrants()[0].id)).toThrow()
+    } finally { harness.dispose() }
+  })
+  it.each(['http://www.gov.uk/test', 'https://127.0.0.1/test', 'https://8.8.8.8/test', 'https://user@www.gov.uk/test', 'https://www.gov.uk/test?token=secret', 'https://www.gov.uk/test#frag'])('rejects invalid public canonical URL before grant: %s', async exactUrl => {
+    const harness = makeHarness()
+    try { const p = {...policy(), exactUrl}, port = fixture(harness); await expect(captureApprovedPublicSource(p, port, new AbortController().signal)).rejects.toThrow(); expect(port.createGrant).not.toHaveBeenCalled() } finally { harness.dispose() }
+  })
+  it('fails closed when egress guard is unavailable before making grant', async () => {
+    const harness = makeHarness()
+    try { const port = fixture(harness); port.assertPublicEgress = async () => {throw Error('public egress unavailable')}; await expect(captureApprovedPublicSource(policy(), port, new AbortController().signal)).rejects.toThrow('public egress unavailable'); expect(port.createGrant).not.toHaveBeenCalled() } finally { harness.dispose() }
+  })
+  it('rejects missing main text and revokes grant', async () => {
+    const harness = makeHarness()
+    try { const p = policy(), port = fixture(harness); mockState.setSnapshotPayload({title:'fake',url:p.exactUrl,text:'body only'}); await expect(captureApprovedPublicSource(p,port,new AbortController().signal)).rejects.toThrow('SOURCE_CAPTURE_SNAPSHOT_INVALID'); expect(port.revoke).toHaveBeenCalledTimes(1) } finally { harness.dispose() }
+  })
+  it('rejects same-origin redirect unless exact URL remains approved', async () => {
+    const harness = makeHarness()
+    try { const p = policy(), port = fixture(harness); mockState.setLoadImpl(async (_url,wc) => { wc.url='https://www.gov.uk/other'; wc.title='Other' }); await expect(captureApprovedPublicSource(p,port,new AbortController().signal)).rejects.toThrow('SOURCE_CAPTURE_NAVIGATION_NOT_EXACT'); expect(port.revoke).toHaveBeenCalledTimes(1) } finally { harness.dispose() }
+  })
+  it('revokes when authorization changes after snapshot and does not return bytes', async () => {
+    const harness = makeHarness()
+    try { const p = policy(), port = fixture(harness); mockState.setSnapshotPayload({title:'Page',url:p.exactUrl,text:'main',mainText:'main'}); let checks=0; port.revalidate=async()=>{if(++checks>=6)throw Error('authorization revoked')}; await expect(captureApprovedPublicSource(p,port,new AbortController().signal)).rejects.toThrow('authorization revoked'); expect(port.revoke).toHaveBeenCalledTimes(1) } finally { harness.dispose() }
+  })
+  it('aborts during navigate, revokes grant exactly once, returns no material', async () => {
+    const harness = makeHarness()
+    try { const p = policy(), port = fixture(harness), controller = new AbortController(); const navigate=port.navigate; port.navigate=async(id,url)=>{controller.abort(); return navigate(id,url)}; await expect(captureApprovedPublicSource(p,port,controller.signal)).rejects.toThrow(); expect(port.revoke).toHaveBeenCalledTimes(1) } finally { harness.dispose() }
+  })
+  it('fails even after a valid snapshot if revoke is not confirmed', async () => {
+    const harness = makeHarness()
+    try { const p = policy(), port = fixture(harness); mockState.setSnapshotPayload({title:'Page',url:p.exactUrl,text:'main',mainText:'main'}); const revoke=port.revoke; port.revoke=async(id,reason)=>{const r=await revoke(id,reason);return {...r,revoked:false}}; await expect(captureApprovedPublicSource(p,port,new AbortController().signal)).rejects.toThrow('SOURCE_CAPTURE_REVOKE_UNCONFIRMED') } finally { harness.dispose() }
   })
 })

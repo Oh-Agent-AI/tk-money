@@ -43,13 +43,13 @@ describe('数据库迁移 v64 scheduler_precheck_grace_v64', () => {
     expect(raw.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 63 })
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(70)
     const backupPath = `${dbPath}.before-scheduler-precheck-grace-v64.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 66 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 64').get()).toEqual({
           version: 64,
           name: 'scheduler_precheck_grace_v64'

@@ -1,3 +1,9 @@
+// This historical suite isolates decision-card replay/rendering from the now-stricter runtime verification gate.
+// Production denies unverified bindings; dedicated project-configuration tests use the real unmocked gate.
+vi.mock('../bot/project-configuration-service',async(importOriginal)=>{
+  const actual=await importOriginal<typeof import('../bot/project-configuration-service')>()
+  return {...actual,runtimeConfigurationEligible:()=>true}
+})
 /**
  * ZCode 式管家决策卡回归：
  * - request_decision（多选项）与 request_approval（兼容二选一）都生成一条 approvals 持久化决策记录
@@ -9,7 +15,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Approval, BotMessage } from '../../shared/contracts'
 import { IPC_CHANNELS } from '../../shared/ipc'
 import {
@@ -567,6 +573,7 @@ describe('两条真实入口共用同一裁决函数', () => {
       })) as { ok: boolean; error?: string }
       expect(again.ok).toBe(false)
       expect(String(again.error)).toContain('已执行过')
+      util.store.close() // Release the isolated SQLite file before Windows fixture cleanup.
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 })
     }
@@ -582,7 +589,7 @@ describe('提示词与事件类型', () => {
     expect(kindLine).toContain('request_approval')
     expect(prompt).toContain('- request_decision: { subject, detail, options: [{ key, label, detail?, recommended?, proposal?:')
     expect(prompt).toContain('options 必须是 2–4 个且 key 互不重复')
-    expect(prompt).toContain('改角色绑定用 request_decision 请 CEO 在决策卡上选择')
+    expect(prompt).toContain('改角色绑定先用 get_project_configuration，再用 propose_configuration_patch')
   })
 
   it('decision_resolved 事件类型可入队，未知类型仍被拒', () => {

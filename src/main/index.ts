@@ -1,3 +1,4 @@
+import { FEISHU_SECRET_RPC, feishuSecretKey, readFeishuConfig } from '../utility/feishu/config'
 import { isAbsolute, join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import type {
@@ -50,6 +51,8 @@ import {
   normalizeDshBaseUrl
 } from '@shared/dsh-credentials'
 import { collectDshProvisionedCredentials } from './dsh-credentials'
+import { EMPTY_DSH_MODEL_CAPABILITIES, validateDshModelCapabilities } from '@shared/dsh-model-capabilities'
+import { readDshCapabilityFile, writeDshCapabilityFile } from '../utility/runtime/dsh-capability-file'
 import { SecretsStore } from './secrets'
 import { UtilityBridge } from './utility-bridge'
 
@@ -316,6 +319,8 @@ function registerIpcHandlers(
     IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_GET,
     IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_UPDATE,
     IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_RESET,
+    IPC_CHANNELS.PROJECT_NIGHT_SHIFT_GET,
+    IPC_CHANNELS.PROJECT_NIGHT_SHIFT_SAVE,
     IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET,
     IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET,
     IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED,
@@ -338,6 +343,7 @@ function registerIpcHandlers(
     IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET,
     IPC_CHANNELS.PROJECTS_CREATE,
     IPC_CHANNELS.PROJECTS_SET_DIRECTORY,
+    IPC_CHANNELS.PROJECTS_GET_FEATURE_MAP,
     IPC_CHANNELS.SKUS_LIST,
     IPC_CHANNELS.SKUS_CREATE,
     IPC_CHANNELS.ACCOUNTS_UPDATE_STAGE,
@@ -492,6 +498,12 @@ function registerIpcHandlers(
     IPC_CHANNELS.MEMORY_UPDATE,
     IPC_CHANNELS.MEMORY_REMOVE,
     IPC_CHANNELS.MEMORY_RECONFIRM,
+    IPC_CHANNELS.MEMORY_LEARNING_LIST,
+    IPC_CHANNELS.MEMORY_LEARNING_COLLECT,
+    IPC_CHANNELS.MEMORY_LEARNING_APPROVE,
+    IPC_CHANNELS.MEMORY_LEARNING_REJECT,
+    IPC_CHANNELS.MEMORY_LEARNING_REVOKE,
+    IPC_CHANNELS.MEMORY_LEARNING_POLICY_SET,
     IPC_CHANNELS.SETTINGS_GET,
     IPC_CHANNELS.SETTINGS_UPDATE,
     IPC_CHANNELS.OKR_OVERVIEW,
@@ -754,7 +766,17 @@ function registerIpcHandlers(
   handleIpc(
     IPC_CHANNELS.SECRETS_SET,
     (_event, payload: { key: string; plaintext: string }) => {
-      secrets.set(payload.key, payload.plaintext)
+      const key = payload.key.trim()
+      if (key.startsWith('FEISHU_APP_SECRET:')) {
+        const config = readFeishuConfig(join(app.getPath('userData'), 'ade-data'))
+        if (!config || key !== feishuSecretKey(config.appId) ||
+          typeof payload.plaintext !== 'string' || !/^[!-~]{1,512}$/.test(payload.plaintext)) {
+          throw new Error('飞书 App ID 或密钥与当前本地配置不匹配')
+        }
+        secrets.set(key, payload.plaintext, true)
+        return
+      }
+      secrets.set(key, payload.plaintext)
     }
   )
 
@@ -770,32 +792,44 @@ function registerIpcHandlers(
     return secrets.listKeys()
   })
 
-  const readDshProviderConfig = () => {
-    const raw = secrets.has('DEEPSEEK_BASE_URL')
-      ? secrets.getPlaintext('DEEPSEEK_BASE_URL') ?? ''
-      : ''
+  const dshDataDir = join(app.getPath('userData'), 'ade-data')
+  const readDshBaseUrl = () => {
+    const raw = secrets.has('DEEPSEEK_BASE_URL') ? secrets.getPlaintext('DEEPSEEK_BASE_URL') ?? '' : ''
     const normalized = normalizeDshBaseUrl(raw)
-    return {
-      baseUrl: normalized.ok ? normalized.value : '',
-      defaultBaseUrl: DEEPSEEK_DEFAULT_BASE_URL
-    }
+    if (!normalized.ok) throw new Error(normalized.error)
+    return normalized.value === DEEPSEEK_DEFAULT_BASE_URL ? '' : normalized.value
   }
-
-  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET, () => readDshProviderConfig())
-
-  handleIpc(
-    IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE,
-    (_event, payload: { baseUrl?: string }) => {
-      const normalized = normalizeDshBaseUrl(payload?.baseUrl ?? '')
-      if (!normalized.ok) throw new Error(normalized.error)
-      if (normalized.value && normalized.value !== DEEPSEEK_DEFAULT_BASE_URL) {
-        secrets.set('DEEPSEEK_BASE_URL', normalized.value)
-      } else {
-        secrets.delete('DEEPSEEK_BASE_URL')
-      }
-      return readDshProviderConfig()
+  const readDshProviderConfig = () => {
+    const baseUrl = readDshBaseUrl()
+    const saved = readDshCapabilityFile(dshDataDir)
+    if (saved?.capability.models.length && saved.baseUrl !== (baseUrl || DEEPSEEK_DEFAULT_BASE_URL)) {
+      throw new Error('模型配置与 API 地址不一致，请重新保存配置')
     }
-  )
+    return { baseUrl, defaultBaseUrl: DEEPSEEK_DEFAULT_BASE_URL,
+      ...(saved?.capability ?? EMPTY_DSH_MODEL_CAPABILITIES) }
+  }
+  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET, () => readDshProviderConfig())
+  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE, (_event, payload: { baseUrl?: string; capabilities?: unknown }) => {
+    if (typeof payload?.baseUrl !== 'string') throw new Error('必须提供 API 地址')
+    const normalized = normalizeDshBaseUrl(payload.baseUrl)
+    if (!normalized.ok) throw new Error(normalized.error)
+    const baseUrl = normalized.value === DEEPSEEK_DEFAULT_BASE_URL ? '' : normalized.value
+    const previousBaseUrl = readDshBaseUrl()
+    // Editing an endpoint cannot accidentally reuse the old endpoint's model table.
+    const capabilities = payload.capabilities !== undefined
+      ? validateDshModelCapabilities(payload.capabilities)
+      : previousBaseUrl === baseUrl
+        ? (readDshCapabilityFile(dshDataDir)?.capability ?? EMPTY_DSH_MODEL_CAPABILITIES)
+        : EMPTY_DSH_MODEL_CAPABILITIES
+    if (previousBaseUrl !== baseUrl) {
+      // Clear stale route metadata before changing the credential destination.
+      writeDshCapabilityFile(dshDataDir, '', EMPTY_DSH_MODEL_CAPABILITIES)
+      if (baseUrl) secrets.set('DEEPSEEK_BASE_URL', baseUrl)
+      else secrets.delete('DEEPSEEK_BASE_URL')
+    }
+    writeDshCapabilityFile(dshDataDir, baseUrl, capabilities)
+    return readDshProviderConfig()
+  })
 
   // 5. Main-owned frameless window controls
   handleIpc(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
@@ -831,7 +865,13 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
   if (method === DSH_CREDENTIAL_RPC_METHOD) {
     const secrets = secretsStore
     if (!secrets) throw new Error('Secrets store is not ready')
-    return collectDshProvisionedCredentials(secrets)
+    const provisioned = collectDshProvisionedCredentials(secrets)
+    const modelConfig = readDshCapabilityFile(join(app.getPath('userData'), 'ade-data'))
+    if (modelConfig?.capability.models.length &&
+        modelConfig.baseUrl !== (provisioned.DEEPSEEK_BASE_URL || DEEPSEEK_DEFAULT_BASE_URL)) {
+      throw new Error('DSH 模型配置与凭据地址不一致，请重新保存配置')
+    }
+    return provisioned
   }
   const harness = browserHarness
   if (!harness) throw new Error('Browser harness is not ready')
@@ -907,6 +947,7 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
         projectId: task.projectId,
         taskId: task.id,
         runId: run.id,
+        ...(task.reviewTarget?.featureMap && task.accountTrackId ? { accountTrackId: task.accountTrackId } : {}),
         allowedOrigins: contractOrigins,
         ...(request.allowedCapabilities ? { allowedCapabilities: request.allowedCapabilities } : {}),
         ...(typeof request.ttlMs === 'number' ? { ttlMs: request.ttlMs } : {}),
@@ -922,6 +963,8 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
     }
     case BROWSER_MAIN_RPC_METHODS.LIST_GRANTS:
       return harness.listGrants()
+    case BROWSER_MAIN_RPC_METHODS.REQUIRE_GRANT:
+      return harness.requireGrant(String(rec.grantId ?? ''))
     case BROWSER_MAIN_RPC_METHODS.WORKER_ENDED: {
       const workerScopeId = String(rec.workerScopeId ?? '').trim()
       let released = 0
@@ -1163,6 +1206,13 @@ void app.whenReady().then(() => {
   installMediaProtocolHandler()
 
   secretsStore = new SecretsStore(join(dataDir, 'secrets.json'))
+  // Existing AIE launch descriptors keep a stable patch path. A fresh DSH process
+  // reads the latest managed overlay; old sessions retain their own generation.
+  try {
+    if (!readDshCapabilityFile(dataDir)) writeDshCapabilityFile(dataDir, '', EMPTY_DSH_MODEL_CAPABILITIES)
+  } catch {
+    console.warn('[dsh] Invalid managed model capability configuration; repair via Settings')
+  }
   browserHarness = new BrowserHarness({
     dataDir,
     // Explicitly isolated test environments only; never set from planner/model output.
@@ -1208,7 +1258,15 @@ void app.whenReady().then(() => {
     onTeamChanged: (hint) => {
       sendTeamChanged(hint)
     },
-    onMainRpc: (method, params) => handleBrowserMainRpc(method, params)
+    onMainRpc: (method, params) => {
+      if (method === FEISHU_SECRET_RPC) {
+        const config = readFeishuConfig(dataDir)
+        if (!config || !params || typeof params !== 'object' || !('appId' in params) ||
+          params.appId !== config.appId) return null
+        return secretsStore?.getEncryptedPlaintext(feishuSecretKey(config.appId)) ?? null
+      }
+      return handleBrowserMainRpc(method, params)
+    }
   })
 
   registerIpcHandlers(utilityBridge, browserManager, secretsStore)

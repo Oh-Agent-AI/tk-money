@@ -279,6 +279,8 @@ describe('INT-12 执行契约同源生成', () => {
         executorId === 'generic_agent'
           ? { mode: 'agent', executorId, inputArtifactIds: [],
               expectedOutputs: [{ key: 'delivery', kind: 'document', required: true, acceptanceCriteria: [] }] }
+          : executorId === 'govuk_source_capture'
+            ? {mode:'builtin',executorId,inputArtifactIds:[],expectedOutputs:['sourceMaterial','sourceEvidence'].map(key=>({key,kind:'text',required:true,acceptanceCriteria:[]}))}
           : executorId === 'video_assembly'
             ? { mode: 'builtin', executorId, inputArtifactIds: ['clip-1'],
                 expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }] }
@@ -302,11 +304,12 @@ describe('INT-12 执行契约同源生成', () => {
           action: { kind: 'propose_plan', payload: { summary: 's', items: [managerItem(canonical, {})] } } }]
       })
       expect(manager.ok, `${executorId}: ${manager.ok ? '' : manager.reason}`).toBe(true)
-      const parsed = parseProposedExecution(canonical, { skillIds: ['s1'] })
+      const skillIds=executorId==='govuk_source_capture'?[]:['s1']
+      const parsed = parseProposedExecution(canonical, { skillIds })
       expect('execution' in parsed, executorId).toBe(true)
       if ('execution' in parsed) {
         expect(parsed.execution.executorId).toBe(executorId)
-        expect(parsed.execution.skillIds).toEqual(['s1'])
+        expect(parsed.execution.skillIds).toEqual(skillIds)
         expect(parsed.execution.runtimeBindingId).toBeNull()
       }
     }

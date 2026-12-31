@@ -135,6 +135,9 @@ export interface BrowserSnapshot {
   links: BrowserSnapshotLink[]
   headings: BrowserSnapshotHeading[]
   source: 'host_dom'
+  /** Fixed host selector (main, role=main, article), never model-supplied. Only offset=0. */
+  mainText?: string
+  mainTextTruncated?: boolean
   /**
    * Playwright ARIA observation, when the optional semantic adapter is
    * available. Legacy text/link fields above remain the compatibility contract.
@@ -319,6 +322,7 @@ export const BROWSER_MAIN_RPC_METHODS = {
   REVOKE_GRANT: 'browser.harness.revokeGrant',
   TOOL: 'browser.harness.tool',
   LIST_GRANTS: 'browser.harness.listGrants',
+  REQUIRE_GRANT: 'browser.harness.requireGrant',
   WORKER_ENDED: 'browser.harness.workerEnded',
   CLOSE_CONTEXT: 'browser.harness.closeContext'
 } as const

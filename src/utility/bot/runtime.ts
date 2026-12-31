@@ -1,3 +1,5 @@
+import { nightShiftOwnsAutomaticDispatch, tickNightShift, tickNightShiftAll } from '../scheduler/night-shift'
+import { recordFeishuManagerResult } from '../feishu/manager-result'
 import { enqueueDueInquiryFollowups } from './inquiry-followup'
 import type {
   BotAction,
@@ -119,7 +121,7 @@ import {
   type ManagerEventDrainResult
 } from './manager-events'
 import { reviewUpstreamCancelledAfterEvents } from './upstream-cancelled'
-import { createManagerTurnRunner } from './manager-runtime'
+import { createManagerTurnRunner, stripMachineReceiptText } from './manager-runtime'
 import {
   detectMemberLifecycleClaim,
   MEMBER_CLAIM_HOST_NOTE,
@@ -310,6 +312,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     } catch (err) {
       console.error(`[workflow] 运行停靠后的状态回写失败：${err instanceof Error ? err.message : String(err)}`)
     }
+    try {
+      if (nightShiftOwnsAutomaticDispatch(store, projectId)) {
+        tickNightShift(store,projectId,nightShiftHost)
+        return
+      }
+    } catch { return }
     // 后台运行停靠只回写结果；是否重新派工统一经过暂停/取消/重扫门禁。
     requestWorkflowScheduling(projectId)
   }
@@ -347,7 +355,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
    * 05D D2：工作流任务的启动入口——Project Loop、手动启动（IPC）与管家都走这一条路由。运行停靠之后
    * 回写状态并唤醒循环。宿主没有装配 Workflow 依赖时如实拒绝，不降级给通用执行器。
    */
-  function startWorkflowOnHost(taskId: string): WorkflowStartOutcome {
+  function startWorkflowOnHost(taskId: string, fromNightShift = false, beforeClaim?:()=>void): WorkflowStartOutcome {
     if (!workflowHostDeps) {
       return {
         kind: 'rejected',
@@ -366,6 +374,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         resolution: '刷新任务列表后重试'
       }
     }
+    if (nightShiftOwnsAutomaticDispatch(store, projectId) && !fromNightShift) return { kind: 'rejected', code: 'WORKFLOW_NOT_READY', reason: '定时经营接管自动调度；请在经营设置调整模式', resolution: '等待本周期或明确恢复手动经营' }
     const dispatchBlock = dispatchStopBlockReason(projectId)
     if (dispatchBlock) {
       return {
@@ -376,11 +385,18 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       }
     }
     return startWorkflowTask(store, taskId, workflowHostDeps, {
+      ...(beforeClaim?{beforeClaim}:{}),
       onSettled: () => wakeWorkflow(projectId)
     })
   }
 
+  const nightShiftHost = {
+    start: (taskId:string,beforeClaim?:()=>void) => startWorkflowOnHost(taskId,true,beforeClaim),
+    clock:()=>Date.now(),
+    health: (projectId:string) => !workflowHostDeps ? '宿主未装配工作流' : (workflows.get(projectId)?.running||workflows.get(projectId)?.planning||managerTurnGate.isBusy(projectId)) ? '项目原调度或 Manager 回合仍在运行' : dispatchStopBlockReason(projectId)
+  }
   function requestWorkflowScheduling(projectId: string): WorkflowScheduleReceipt {
+    if (nightShiftOwnsAutomaticDispatch(store, projectId)) return { accepted:false, alreadyRunning:false, blockedReason:'定时经营接管自动调度，等待周期唤醒' }
     const wf = ensureWorkflow(projectId)
     if (store.getBotState(projectId)?.paused) {
       return { accepted: false, alreadyRunning: wf.running, blockedReason: '项目已暂停，退回意见已保存；恢复执行后再调度' }
@@ -411,6 +427,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   }
 
   function startWorkflow(projectId: string): void {
+    if (nightShiftOwnsAutomaticDispatch(store, projectId)) return
     const wf = ensureWorkflow(projectId)
     if (wf.running) return
     // 最终启动入口再次复核暂停与未核实停止阻断：只能回写既成结果，不能新建运行。
@@ -637,6 +654,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     if (!getManagerSettings(store, projectId).enabled) {
       return { status: 'empty', eventIds: [], remainingPending: 0, error: 'Manager 未开启' }
     }
+    if (nightShiftOwnsAutomaticDispatch(store,projectId)) return {status:'empty',eventIds:[],remainingPending:managerEventDispatcher.pendingCount(projectId),error:'定时经营期间 Manager 自动事件暂存，避免绕过派发上限'}
     replayUnconfirmedMemberWorkTurns(store, projectId)
     if (store.getBotState(projectId)?.paused) {
       return {
@@ -1282,7 +1300,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           }
         })
         // 领取后立即续期，覆盖排队等待和执行。不要改成进闸门后才领取。
-        const { message, result } = await holdManagerEventLeases(
+        const { message, result, directReply } = await holdManagerEventLeases(
           store,
           projectId,
           [claim],
@@ -1314,6 +1332,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         )
         const outcome = managerTurnOutcome(result)
         if (outcome.kind === 'completed') {
+          if (directReply) recordFeishuManagerResult(store, planOptions?.teamSourceMessageId, message, directReply)
           completeManagerEvents(store, projectId, [claim])
           // V1.5 §5.6 写入点第 2 条：只有 completed 收尾才写 replied_at 与状态；失败 / 重试不写
           try {
@@ -1420,7 +1439,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       }
     }
 
-    created.push(...handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions))
+    const replies = handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions)
+    if (interpreted.intent === 'chat' && interpreted.reply && replies.length === 1) {
+      recordFeishuManagerResult(store, planOptions?.teamSourceMessageId, replies[0], stripMachineReceiptText(replies[0].text))
+    }
+    created.push(...replies)
     return created
   }
 
@@ -1682,6 +1705,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       runTask,
       startWorkflow,
       resumeWorkflow: resumeWorkflowAfterPause,
+      configurationHealth: id=>!workflows.get(id)?.running&&!workflows.get(id)?.planning&&!managerTurnGate.isBusy(id)&&!dispatchStopBlockReason(id)&&!store.listTasks(id).some(t=>t.status==='running'),
       resetTaskFailures: (taskId) => {
         ensureWorkflow(projectId).failureCounts.delete(taskId)
       }
@@ -1794,7 +1818,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     /** 管家级工具的宿主执行器（spec 管家动作化 §6.1）；由组装点登记进会话服务 */
     toolHandlers,
     /** 05D D2：手动启动一项工作流任务——与 Project Loop 同一条启动路径（05D 规格 §4.2） */
-    startWorkflowTask: startWorkflowOnHost,
+    startWorkflowTask: (taskId:string) => startWorkflowOnHost(taskId),
+    runNightShift: (now?:number) => tickNightShiftAll(store,now===undefined?nightShiftHost:{...nightShiftHost,clock:()=>now},now??Date.now()),
+    canEnableNightShift: (projectId:string) => !workflows.get(projectId)?.running&&!workflows.get(projectId)?.planning&&!managerTurnGate.isBusy(projectId),
     /** 退回返工只在项目循环明确接收后报告排队；不直接发起模型调用。 */
     requestWorkflowScheduling
   }

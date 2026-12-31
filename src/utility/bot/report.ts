@@ -1,4 +1,5 @@
 import type { BotMessage, Task } from '../../shared/contracts'
+import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
 import { rowToAgentRun } from '../db/rows'
 import type { AdeStore } from '../db/store'
 import { appendBotMessage } from './messages'
@@ -98,6 +99,34 @@ export function buildStatusReport(store: AdeStore, projectId: string): BotMessag
   return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n'), audience: 'control' })
 }
 
+export function projectTaskProgress(store: AdeStore, projectId: string) {
+  const tasks = store.listTasks(projectId)
+  const count = (status: Task['status']): number => tasks.filter((task) => task.status === status).length
+  const blocked = tasks.filter((task) => Boolean(task.blockedReason)).length
+  const unconfirmed = Boolean(store.db.prepare(
+    `SELECT 1 FROM external_effect_operations
+      WHERE project_id = ? AND status IN ('claimed', 'publishing', 'submitted', 'unknown') LIMIT 1`
+  ).get(projectId)) || tasks.some((task) => Boolean(getTaskUnresolvedStopBlockReason(store, task)))
+  return {
+    total: tasks.length,
+    done: count('done'),
+    cancelled: count('cancelled'),
+    todo: count('todo'),
+    running: count('running'),
+    review: count('review'),
+    needsYou: count('needs_you'),
+    failed: count('failed'),
+    blocked,
+    unconfirmed
+  }
+}
+
+export function formatProjectTaskProgress(progress: ReturnType<typeof projectTaskProgress>): string {
+  const { total, done, cancelled, todo, running, review, needsYou, failed, blocked, unconfirmed } = progress
+  const counts = `任务共 ${total} 项 · 已完成 ${done} · 待开始 ${todo} · 进行中 ${running} · 待验收 ${review} · 待你处理 ${needsYou} · 失败 ${failed} · 已取消 ${cancelled} · 有阻塞 ${blocked}`
+  return unconfirmed ? `${counts}。有执行结果待核实，请先对账。` : counts
+}
+
 export interface WorkflowReportSummary {
   completedCount: number
   humanItems: string[]
@@ -110,10 +139,7 @@ export function buildWorkflowReport(
   projectId: string,
   summary: WorkflowReportSummary
 ): BotMessage {
-  const tasks = store.listTasks(projectId)
-  const count = (status: string): number => tasks.filter((t) => t.status === status).length
-  const cancelledCount = count('cancelled')
-  const openCount = count('todo') + count('running')
+  const progress = projectTaskProgress(store, projectId)
   // 标题只说本轮；计划整体状态（含往轮已取消的任务）放到收尾那一行
   const lines: string[] = [`【执行报告】本轮完成 ${summary.completedCount} 项任务`]
   if (summary.completedCount === 0) {
@@ -134,17 +160,10 @@ export function buildWorkflowReport(
       lines.push(`  - ${item}`)
     }
   }
-  if (summary.humanItems.length === 0 && summary.waitingOnTasks.length === 0) {
-    // 按任务的真实状态收尾：被跳过的不能说成已完成
-    if (openCount > 0) {
-      lines.push(`- 还有 ${openCount} 项任务未执行，可在看板查看。`)
-    } else if (cancelledCount > 0) {
-      lines.push(
-        `- 计划已结束：${count('done')} 项完成，${cancelledCount} 项已取消。已取消的部分不会继续推进，需要时重新下达目标。`
-      )
-    } else {
-      lines.push('- 本轮计划已全部完成，没有需要你处理的事项。')
-    }
+  lines.push(`- ${formatProjectTaskProgress(progress)}`)
+  if (!summary.stoppedEarlyReason && !progress.unconfirmed && progress.blocked === 0 &&
+      progress.total > 0 && progress.done === progress.total) {
+    lines.push('- 本轮计划已全部完成。')
   }
 
   return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n') })

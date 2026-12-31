@@ -104,9 +104,10 @@ function newStore(): AdeStore {
 }
 
 function writeFakeCli(path: string, version: string): string {
+  if (process.platform === 'win32' && !path.endsWith('.cjs')) path += '.cjs'
   mkdirSync(dirname(path), { recursive: true })
   if (process.platform === 'win32') {
-    writeFileSync(path, `echo fake ${version}\n`, 'utf-8')
+    writeFileSync(path, `console.log(${JSON.stringify(version)})\n`, 'utf-8')
   } else {
     writeFileSync(path, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\nexit 0\n`, 'utf-8')
   }
@@ -496,7 +497,7 @@ describe('E 不变量', () => {
   })
 
   it('E2 SCHEMA_VERSION 仍是 59，没有新迁移（实测记录存 app_settings）', () => {
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(70)
     const store = newStore()
     const tables = store.db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%live_test%'")

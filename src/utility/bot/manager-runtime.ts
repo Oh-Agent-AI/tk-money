@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import type { BotMessage, RuntimeBinding, SkillMeta, Task } from '../../shared/contracts'
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
+  MANAGER_READ_TOOL_IDS,
   type ManagerActionReceipt,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
@@ -47,11 +48,12 @@ import { renderManagementContextAsText } from './management-context'
 import {
   createManagementToolBudget,
   executeManagementTool,
-  listManagementTools,
+  getManagementTool,
   type GetProjectStateResult,
   type ManagementToolReceipt
 } from './management-tools'
 import { ManagerTurnWireSchema } from './manager-actions'
+import { renderManagerToolSelection } from '../../shared/manager-tool-selection'
 import {
   detectMemberLifecycleClaim,
   detectMemoryClaim,
@@ -88,6 +90,7 @@ import {
 } from './manager-cost-gate'
 import {
   buildManagerAuthorizationContext,
+  MANAGER_ACTION_KINDS,
   createManagerActionTool
 } from './manager-executor'
 import {
@@ -97,6 +100,7 @@ import {
   type ManagerTurnResult,
   type ManagerTurnStep
 } from './manager-turn'
+import { formatProjectTaskProgress, projectTaskProgress } from './report'
 import { appendBotMessage, openTaskAction } from './messages'
 import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
 import { auditStaleManagerTurnLease, managerTurnLeaseHeld } from './manager-events'
@@ -168,7 +172,7 @@ export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
           callId: { type: 'string' },
           tool: {
             type: 'string',
-            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact', 'get_task_briefs', 'get_team', 'get_task_discussion', 'get_runtime_capabilities', 'read_management_skill', 'get_member_progress']
+            enum: [...MANAGER_READ_TOOL_IDS]
           },
           input: { type: 'object' }
         }
@@ -225,9 +229,9 @@ const OUTPUT_CONTRACT = [
   // V1.5 回执事实栏 §2.3：宿主会把真实结果附在回复后面，模型只写叙述、不自己罗列回执
   '- 宿主会把本回合每个动作的真实结果附在你的回复后面，CEO 看得到。不要自己罗列回执；写你做了什么、为什么、接下来等什么。',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
-  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact | get_task_briefs | get_team | get_task_discussion | get_runtime_capabilities | read_management_skill | get_member_progress。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
-  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | request_decision | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | link_work_order_task | record_metrics | assign_member_work | delegate_member_work | pause_member_work | start_member_work | continue_member_work | reassign_task | cancel_task | answer_member_question | send_member_note',
-  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / request_decision / propose_memory 的 targetRef 用项目 id 或任务 id',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 ' + MANAGER_READ_TOOL_IDS.join(' | ') + '。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
+  '- kind 只能是：' + MANAGER_ACTION_KINDS.join(' | '),
+  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics / propose_configuration_patch 用 0，targetRef 用项目 id；request_approval / request_decision / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
   '- 同一个 actionId 只提交一次；动作回执会说明 applied / rejected / conflict / approval_required，必须据此决定下一步',
   '- claims 每项：{ kind, label, value:number, unit?, sourceRef?, formula?, basis?, pendingConfirmation? }；value 必须是 JSON number（如 1200 或 0.25），不能写成带单位的描述字符串；kind 只能是 observed | derived | estimated | assumption | target',
@@ -236,9 +240,11 @@ const OUTPUT_CONTRACT = [
 
 const ACTION_PAYLOAD_GUIDE = [
   '【动作 payload 字段（宿主按此严格校验）】',
+  '- propose_configuration_patch: 用户说「每天22:30到6:30，7点晨报，先不要启动」或「将创意角色切换到 Codex」或「把并发降到1」，先单独发 get_project_configuration 只读查询；拿到项目/角色 baseVersion 再提交此提案。夜班 changes={mode:"scheduled",startLocal:"22:30",endLocal:"06:30",reportLocal:"07:00",enabled:false}；运行时 changes={agentRole:"creative",runtimeId:"cli_codex"}；策略 changes={maxConcurrentTaskRuns:1}。不得通过普通 request_decision、直接工具写入或自行确认规避。用户未明确启用时不要设 enabled:true；无精确已批准任务范围不得启用。',
   // V1.5 计划自动确认：纯任务计划默认由宿主立即确认开工；带目标提案停在计划卡片等 CEO。
   '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }。纯任务计划默认会被宿主自动确认并开始执行；带 objectiveProposal 的计划会停在计划卡片等 CEO 确认；计划是否真的开始以回执为准，不要在回执之前说已开始。',
   // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Coordinator 提示同源
+  '  accountTrackId、skuId、dependsOnKey、humanConfirmNote 无对应值时可省略（等同 null）。涉及账号或 SKU 时填真实 ID；发布任务仍须绑定目标账号并经过审批。多上游用 dependsOnKeys。',
   '  每个新任务必须提供 execution（必填），不能省略；可选择 human 明确交由人工处理。',
   `  execution = ${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
   '  execution 说明：executorId 填已登记执行器或 null；inputArtifactIds 与 expectedOutputs 必填（可为空列表）；runtimeId、runtimeMode、工作区预算与 browserResearch 可省略。不要写契约里没有的字段。',
@@ -246,9 +252,10 @@ const ACTION_PAYLOAD_GUIDE = [
   '  验收要求只来自 expectedOutputs[].acceptanceCriteria；不要按角色自动附带商品外观或剪映草稿标准。',
   '  本地视频拼接：builtin + video_assembly，inputArtifactIds 按播放顺序填项目视频素材，expectedOutputs 只声明一项必需的 video 输出（key 为 video）。',
   '  工作流 Kit 任务（仅当【资源】的工作流 Kit 目录已启用时）：builtin + executorId="workflow_kit" + workflow = { method: { source: "kit", kitId, version }, bindings: { <Kit 输入端口名>: { from: "literal", value }、{ from: "asset", artifactId, version } 或计划期 { from: "task", taskKey, outputKey } }, selectionReason }。version 必须是目录里的精确版本（如 1.0.0）；每个 Kit 输入都要有绑定；expectedOutputs 只声明 Kit 的必需输出（string 端口用 kind="text"）；inputArtifactIds 填空列表，宿主按 asset 绑定派生；不写 runtimeId、runtimeMode、工作区预算与 browserResearch。宿主只对无任务输入的项做静态试算，from=task 不生成试算回执；任务确认后保持待办，不会改交其他执行器。',
+  '  article-production@2.1.0 优先用于新文章（2.2.0 为明确指定时才启用的紧凑审稿试验版本，不能自动取代默认版本）：明确项目 compliance 审稿绑定，逐条证据必须通过硬门禁；1.0.0 只作旧运行兼容。输出待人工验收的文章交接数据与审稿记录。装配独立文章包时由操作人按来源 ID 从原证据填回来源及许可，并明确填写栏目和署名。文章包和发布按各自门禁处理。',
   '  用户明确指定 Kit 时优先按 Kit 规划；Kit 不可用或目录未启用就如实说明原因并请用户决定，不要自行改成普通任务。用户明确要求普通任务时不要选 Kit。不要提交 workflowTrial 这类宿主摘要（试算结果由宿主计算）；executorSupported 与账号展示字段由宿主重算。',
   '  结构化数据需要 CSV 时在输出项写 format="csv"；人工任务 executorId 填 null，expectedOutputs 可为空。',
-  '  ManagerPlanItem = { key, assigneeMemberId?: string（指定执行成员时使用 get_team 返回的本项目活跃 Agent ID）, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"channel_discourse"|"growth_analyst", accountTrackId: string|null, accountName?: string|null, accountStage?: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode?: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, dependsOnKeys?: string[], reviewTarget?: { taskKey, required: boolean, independentReviewer: boolean, checkDefinitionId?: string, checkIds?: string[], candidateRef?: string }, artifactBindings?: { [port]: { from: "task", taskKey, outputKey } }, workOrderLink?: { orderId, purpose: "direct"|"support"|"exploration", criterionIds?: string[], supportsKeys?: string[], purposeNote?: string, question?: string|null, stopCondition?: string|null, reviewAt?: string|null, resourceLimit?: string|null }, executorSupported?: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
+  '  ManagerPlanItem = { key, assigneeMemberId?: string（指定执行成员时使用 get_team 返回的本项目活跃 Agent ID）, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"channel_discourse"|"growth_analyst", accountTrackId: string|null, accountName?: string|null, accountStage?: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode?: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, dependsOnKeys?: string[], reviewTarget?: { taskKey, required: boolean, independentReviewer: boolean, checkDefinitionId?: string, checkIds?: string[], featureMap?: { mapId, version, definitionHash, sourcePath? }, candidateRef?: string }, artifactBindings?: { [port]: { from: "task", taskKey, outputKey } }, workOrderLink?: { orderId, purpose: "direct"|"support"|"exploration", criterionIds?: string[], supportsKeys?: string[], purposeNote?: string, question?: string|null, stopCondition?: string|null, reviewAt?: string|null, resourceLimit?: string|null }, executorSupported?: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
   '  依赖与正式交接规则：dependsOnKeys 按首次出现去重，可引用计划内任意前后位置的任务；与非空 dependsOnKey 同传时，去重后必须恰为同一项。显式依赖与所有 from=task 输入绑定合并，端口各自保留；禁止重复 key、缺失/跨计划引用、自环与多跳环。普通任务用 artifactBindings 按端口声明上游输出（与 execution.inputArtifactIds 不能同时声明），Workflow 任务使用 execution.workflow.bindings 且不能再写 artifactBindings；端口顺序按声明持久化，执行交接按签收的确切版本快照解析。重要：使用 artifactBindings 的上下游任务必须同属一个已确认（state=active）的工单基线（可在计划项填 workOrderLink，或在工单确认后调用 link_work_order_task 关联并触发共享授权），否则正式交接会因 INPUT_SHARE_DENIED 阻塞。',
   '  质检规则：仅在质量风险需要独立验证时添加普通 Task + reviewTarget；required=false 为建议性抽检，true 表示当前候选必需通过。reviewTarget 只让 Q 读取目标待验收候选，绝不能再给 Q 添加等待目标 done 的显式/输入依赖。预排时不得传 candidateRef；目标已有候选时，从对应 task_review_ready 事件复制 candidateRef，旧引用或目标已签收会被宿主拒绝。检查报告使用 review-report/v1，pass / changes_required / inconclusive 分开；Q 交付不等于目标质量通过。已确认的必需检查不能由 Manager 删除、取消或降级，自动返工与追加任务仍受原预算、恢复次数和 maxAdditionalTasks 限制。',
   '  事件决策指引：先核对目标、当前版本、已签收交付、现有待办与阻塞原因。task_review_ready 先读候选证据再决定验收/退回/请求人工；task_failed 先核对失败原因、授权和预算；task_accepted 后可复盘剩余工作并继续调度，但下游启动不依赖异步回合；project_idle 只在目标未被 KR 证据证明达成且确实无进展时提出缺口或请求人工，不得把目标虚报为完成。task_blocked 表示有任务因为上游被取消而在等待，宿主不会自动取消它：先看上游为什么取消，再决定用 propose_plan_patch 的 update_dependencies 改依赖、add_task 补一个替代任务并把下游接上去，或 cancel_pending_task 明确取消下游；超出授权、预算或需要 CEO 决定时用 resolve_blocker（strategy=escalate）或 request_approval 升级；不要放着不管。任何管理动作先看宿主回执，只有应用成功才能宣称生效；异步回合不得阻塞普通 Project Loop。',
@@ -269,11 +276,11 @@ const ACTION_PAYLOAD_GUIDE = [
   // V1.5 任务级运行控制的硬规则：停止结果未确认时不得宣称生效（规格 §2.5）
   '- 硬规则：改派与取消进行中的任务都要先停止原执行。回执里的停止结果是 unconfirmed 或 timeout、或任务处于需要你处理时，不得宣称新成员已接手或任务已取消；如实转述原因并引导 CEO 对账。',
   // V1.5 按档案给成员选引擎（规格 §2.4）：省略 runtimeId 时宿主按档案选；正式任务遵守执行契约
-  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，按自主运营技能核对可用替代方案，不能绕过授权。省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。任务领取时按显式执行契约、成员偏好、角色绑定解析引擎，改派不覆盖已有契约。改角色绑定用 request_decision 请 CEO 在决策卡上选择（切换项带 proposal { kind: "role_binding", agentRole, runtimeId }），或带 proposal 的 request_approval；CEO 选中后由宿主改绑定；不要让 CEO 自己去设置菜单找。',
+  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，按自主运营技能核对可用替代方案，不能绕过授权。省略 runtimeId 时宿主按能力档案选引擎：角色绑定的引擎对成员可用就用它，否则选一个成员结论为可用的引擎，回执里写明。建成员之前先用 get_runtime_capabilities 看结论。任务领取时按显式执行契约、成员偏好、角色绑定解析引擎，改派不覆盖已有契约。改角色绑定先用 get_project_configuration，再用 propose_configuration_patch，由 CEO 在版本化决策卡上确认。不要让 CEO 自己找设置菜单。',
   '- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }。targetRef 用 memberId，expectedVersion 用该成员 version。outcome 是 waiting 时成员仍处于启用，不能说成已停用。',
   '- 硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。授权范围内无可行方案时，说明缺少的授权或资源以及已尝试的措施。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback, candidateArtifactId?, candidateVersionNo? } 验收或退回必须针对当前候选版本；返工后旧版本验收会被宿主拒绝。',
-  '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
+  '- resolve_blocker: { taskId, strategy: "retry"|"replan"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_decision: { subject, detail, options: [{ key, label, detail?, recommended?, proposal?: { kind: "role_binding", agentRole, runtimeId } }], questionId? }。需要 CEO 在几个方案里做决定时用它：options 必须是 2–4 个且 key 互不重复；label 用中文写清动作与对象，detail 写影响、代价或后果；推荐项加 recommended:true（只放一个）。选项带 proposal 时 CEO 选中后由宿主执行并生效（当前支持改角色执行引擎绑定：agentRole 用角色 id，runtimeId 用 get_runtime_capabilities 返回的引擎 id）；没有可执行变更的选项不带 proposal。升级成员提问时带 questionId。它和审批请求都会生成持久化决策卡与决策记录。',
   '- request_approval: { subject, detail, proposal?: { kind: "role_binding", agentRole, runtimeId } }。旧的二选一审批动作，仍走同一套决策卡与持久化记录（自动展开为批准 / 驳回两个选项）；能用多选项或需要选项说明时优先用 request_decision。',
   // V1.5 管家写记忆：propose_memory 直接写入项目记忆的写入指引（规格 §2.5）
@@ -287,7 +294,7 @@ const ACTION_PAYLOAD_GUIDE = [
   '- quota_exhausted / engine_unavailable / engine_not_installed：先查 get_team（targetRuntime、failureKind）与 get_runtime_capabilities（failureKind、recoveryHint），在授权范围内选可用成员，或用 team_member_invite（可指定可用 runtimeId 或按能力选引擎，遵守 reuseExisting 去重、不滥用 separateIdentity）建替代成员，再用 delegate_member_work（带原 sourceMessageId、接手失败回合带 retryOfTurnId）在项目群真实 @ 派工。',
   '- auth_required：引导 CEO 亲手重新登录（如 codex login）或配置 API Key，认证只能由人完成，暂停该引擎重试；rate_limited / timeout：按 retryAfterMs 或 1/5/15 分钟有界退避/有界重试，不无限重发。',
   '- result_unknown：先核对回执/外部动作对账，未确认未执行前不盲目重跑；schema_incompatible：由宿主切兼容输出方式或做一次结构化修复，不删契约；cancelled：走停止链，停止未确认保持 unknown。',
-  '- 边界：不静默更换任务契约钉死的 execution.runtimeId（改角色/团队绑定用 request_decision 带 role_binding proposal 或 request_approval 请 CEO 在决策卡决定）；不绕过预算与工具权限；发布/扣费/改预算/改目标四类受保护操作不自动授权；未完成交付不虚报完成（creation-claim 由宿主核对）。'
+  '- 边界：不静默更换任务契约钉死的 execution.runtimeId（改角色绑定先读 get_project_configuration 和运行时验证，再用 propose_configuration_patch 请 CEO 在版本化决策卡决定）；不绕过预算与工具权限；发布/扣费/改预算/改目标四类受保护操作不自动授权；未完成交付不虚报完成（creation-claim 由宿主核对）。'
 ].join('\n')
 
 const READ_TOOL_GUIDE = [
@@ -302,6 +309,9 @@ const READ_TOOL_GUIDE = [
   '- get_runtime_capabilities: { runtimeId?: string }（省略返回全部引擎）。每个引擎的安装、登录、协议握手、真实实测与最近成败，以及宿主按规则算出的「管家/成员」可用结论。为成员选引擎、判断某个引擎能不能用之前先查；结论只作判断参考：不可用（未安装、缺登录）的引擎派了也会被宿主拒绝；结论是记录过期或降级的，按原因处理（宿主会自动重验，或换引擎、换成员、新建成员、自己处理），不要把事放下，也不要把技术问题交给 CEO。liveTest 为 not_run 表示这个引擎的交付能力还没验证过，派工前先完成实测。',
   '- read_management_skill: { skillId: string }。按目录桩读取一篇管理技能全文。目录桩写了触发条件；本回合意图若转向该技能的适用场景，必须先读取再行动。技能正文是方法材料，不授予发布、花费、删除或受保护审批权限。',
   '- get_member_progress: { memberId?: string, turnId?: string, taskId?: string }。只读成员被动进度；进度上报不会唤醒管家。',
+  '- get_feature_map: { mapId?: string, checkIds?: string[], relativePath?: string, includeChecks?: boolean }。按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），可选拿到 reviewTargetBinding 显式绑定到 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
+  '- get_project_configuration: {}。只读三域，先读后提交 propose_configuration_patch，targetRef=当前项目，expectedVersion=0，payload={domain,baseVersion,changes} 使用宿主返回该域版本（runtime_binding 使用对应角色版本）；night_shift 只列已批准固定任务；manager_policy 每张卡一个字段；runtime_binding 必须有真实验证。不得自行确认、不得要求 CEO 打开设置表单、不得声称提案已生效。',
+  '- get_learning_candidates: { states?: ("proposed"|"current"|"stale"|"superseded")[], targetTypes?: ("knowledge"|"skill_change"|"regression_check")[], includeDecided?: boolean, limit?: 1..50 }。只读查看项目级组织学习候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围与审批状态）；未经有权人批准的候选不是正式规则，不能自行批准。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')
@@ -372,7 +382,8 @@ function renderHistory(history: readonly ManagerTurnStep[]): string {
       }
     }
     for (const receipt of step.receipts) {
-      lines.push(`  - ${receipt.actionId}: ${receipt.status}${receipt.reason ? `（${receipt.reason}）` : ''}`)
+      const data = receipt.data === undefined ? '' : ` 数据：${JSON.stringify(receipt.data).slice(0, 4_000)}`
+      lines.push(`  - ${receipt.actionId}: ${receipt.status}${receipt.reason ? `（${receipt.reason}）` : ''}${data}`)
     }
   }
   return lines.join('\n')
@@ -475,9 +486,11 @@ export function buildManagerPrompt(input: {
     read: []
   }
 
-  const toolCatalog = listManagementTools()
-    .map((tool) => `- ${tool.id}（${tool.risk}）：${tool.description}`)
-    .join('\n')
+  const toolCatalog = MANAGER_READ_TOOL_IDS.map(id => {
+    const tool=getManagementTool(id)
+    if(!tool||tool.risk!=='read')throw Error(`Manager read contract drift: ${id}`)
+    return `- ${tool.id}（${tool.risk}）：${tool.description}`
+  }).join('\n')
 
   // 十段按 §4.1 的表装配（V1.5 增加 duty）：键less 的是回声与回合块（每次照发），带键的说明块由回合层按台账裁剪。
   // conversation 是增量块：这里取完整窗口（新原生会话的第一次发送与基线逐字相同）；
@@ -491,7 +504,7 @@ export function buildManagerPrompt(input: {
     { text: PLATFORM_RULES },
     { key: 'duty', text: MANAGER_DUTY },
     { key: 'skills', text: renderSkillsSection(skills, skillDiagnostics, skillStubs, selectedSkill) },
-    { key: 'readToolCatalog', text: `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}` },
+    { key: 'readToolCatalog', text: `【可用只读工具（仅列reads白名单，部分结果由宿主预取）】\n${toolCatalog}\n\n${renderManagerToolSelection()}` },
     { text: `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}` },
     {
       key: 'conversation',
@@ -508,13 +521,13 @@ export function buildManagerPrompt(input: {
   return { prompt, segments, skillTraces, skillDiagnostics, skillAssembly, toolReceipts: receipts }
 }
 
-function stripMachineReceiptText(text: string): string {
+export function stripMachineReceiptText(text: string): string {
   const lines = text.split(/\r?\n/)
   const kept: string[] = []
   let inReceipts = false
   for (const line of lines) {
     const trimmed = line.trim()
-    if (trimmed === '【管理动作回执】') {
+    if (trimmed === '【管理动作回执】' || trimmed === MANAGER_TURN_FACTS_HEADER) {
       inReceipts = true
       continue
     }
@@ -528,9 +541,7 @@ function stripMachineReceiptText(text: string): string {
 }
 
 function userFacingFallback(result: ManagerTurnResult): string {
-  const applied = result.receipts.filter((receipt) => receipt.status === 'applied')
-  if (applied.length > 0) return '已按你的要求处理。'
-  if (result.receipts.length > 0) return '这一步没有做成。'
+  if (result.receipts.length > 0) return '本回合处理结果见宿主记录。'
   return '（本回合没有产出结论）'
 }
 
@@ -581,7 +592,26 @@ function appliedButAwaitingCeo(receipt: ManagerActionReceipt, kind: string | und
  * 等在跑的回合结束才生效的停用（data.outcome === 'waiting'）。kind 是按 actionId 回查到的提案种类，
  * 查不到提案时为 undefined。
  */
+function isConfigurationProposalReceipt(receipt:ManagerActionReceipt):boolean {
+  const data=receipt.data as {kind?:unknown;approvalId?:unknown;proposalId?:unknown;digest?:unknown}|undefined
+  return receipt.status==='applied'&&data?.kind==='configuration_proposal'&&typeof data.approvalId==='string'&&!!data.approvalId&&
+    typeof data.proposalId==='string'&&!!data.proposalId&&typeof data.digest==='string'&&/^[a-f0-9]{64}$/i.test(data.digest)
+}
+
+function isConfigurationReceipt(receipt:ManagerActionReceipt,kind?:string):boolean {
+  return kind==='propose_configuration_patch'||(receipt.data as {kind?:unknown}|undefined)?.kind==='configuration_proposal'
+}
+
 function receiptFactsStatusWord(receipt: ManagerActionReceipt, kind?: string): string {
+  if (receiptOutcomeUnknown(receipt)) return '结果待核实'
+  // An applied configuration action is a sealed proposal/card, NOT the subsequent CEO decision.
+  // Its historical receipt remains a proposal even if the CEO confirms later on another path.
+  if(isConfigurationReceipt(receipt,kind)){
+    if(receipt.status==='applied')return isConfigurationProposalReceipt(receipt)
+      ? '已提交配置提案（提交时待你确认；本次提案未修改真实设置）'
+      : '配置提案结果待核实（缺少有效登记回执）'
+    if(receipt.status==='approval_required')return '尚未提交配置提案，需要授权'
+  }
   switch (receipt.status) {
     case 'applied': {
       if (appliedButAwaitingCeo(receipt, kind)) return AWAITING_CEO_WORD
@@ -660,10 +690,68 @@ export function renderTurnActionFactsSection(
   return [MANAGER_TURN_FACTS_HEADER, ...rendered].join('\n')
 }
 
-function renderTurnMessage(result: ManagerTurnResult): string {
-  const visible = stripMachineReceiptText(result.reply?.trim() || '')
+function receiptOutcomeUnknown(receipt: ManagerActionReceipt): boolean {
+  const outcome = (receipt.data as { outcome?: unknown } | undefined)?.outcome
+  return outcome === 'unknown' || outcome === 'result_unknown' || outcome === 'uncertain'
+}
+
+const COMPLETION_CLAIM = /(?:全部|都|均|全数).{0,8}(?:完成|结束|收尾|收工)|(?:任务|计划|工作流|项目).{0,12}(?:已完成|完成了|已结束)|(?:已完成|完成了).{0,10}(?:任务|计划|工作流|项目)|(?:all|fully)\s+(?:\w+\s+){0,3}(?:complete|done|finished)|(?:tasks?|plan|workflow|project)\s+(?:is |are )?(?:complete|done|finished)\b/i
+const APPROVAL_CLAIM = /已.{0,3}签收|签收(?:通过|成功|完成)|验收(?:已?通过|成功|完成)|(?:通过|完成|已)验收|已(?:获)?批准|审批(?:已?通过|完成)|\b(?:accepted|approved|signed off)\b/i
+
+/** Configuration statements are tied to this turn's real proposal receipt, not wording.
+ * Current-state read answers without a new action are not equated with newly applied changes.
+ * Only contradictory submission/effect claims are replaced, keeping legitimate draft wording. */
+const CONFIG_SUBMISSION_CLAIM=/(?:已(?:经)?(?:提交|创建|发出|登记).{0,12}(?:配置提案|配置决策卡|夜班提案|夜班配置草稿|角色绑定提案|策略配置提案)|(?:配置提案|配置决策卡|夜班提案|夜班配置草稿|角色绑定提案|策略配置提案).{0,12}已(?:经)?(?:提交|创建|发出|登记))/u
+const CONFIG_EFFECT_CLAIM=/(?:已(?:经)?(?:生效|启用|启动|应用|修改|更新|调整|切换|设置|保存设置|改好|获?批准)|审批(?:已)?通过|CEO\s*已确认|(?:设置|调整|启用|启动|切换|修改|应用)(?:已)?(?:完成|成功|生效))/u
+const CONFIG_CONTEXT=/(?:配置|夜班|定时经营|角色绑定|执行引擎|Manager.{0,3}策略|并发|运行时)/iu
+
+function configurationNarrativeCorrection(visible:string,result:ManagerTurnResult):string|null {
+  const labels=managerActionLabelsByActionId(result.steps)
+  const attempted=[...labels.entries()].filter(([,p])=>p.kind==='propose_configuration_patch').map(([id])=>id)
+  const receipts=[...result.receipts,...result.steps.flatMap(step=>step.receipts)]
+    .filter(r=>isConfigurationReceipt(r,labels.get(r.actionId)?.kind))
+  const backed=new Set(receipts.filter(isConfigurationProposalReceipt).map(r=>r.actionId))
+  const allAttemptedBacked=backed.size>0&&attempted.every(id=>backed.has(id))&&receipts.every(isConfigurationProposalReceipt)
+  const submissionClaim=CONFIG_SUBMISSION_CLAIM.test(visible)
+  // Only scrutinize effect language in a configuration-action context; a read-only query
+  // about current enabled/disabled settings is not a new action claim.
+  const configurationRead=[...result.readReceipts,...result.steps.flatMap(step=>step.readReceipts)]
+    .some(receipt=>receipt.tool==='get_project_configuration'&&receipt.status==='ok')
+  const explicitEffect=visible.split(/[。；;！？!?\n]/u).some(sentence=>
+    CONFIG_CONTEXT.test(sentence)&&CONFIG_EFFECT_CLAIM.test(sentence)&&
+    (attempted.length>0||receipts.length>0||!configurationRead||/(?:我|本回合|刚才|本次).{0,12}已(?:经)?/u.test(sentence)))
+  if(explicitEffect){
+    return allAttemptedBacked
+      ? '本回合回执仅证明已提交配置提案，本次提案未修改真实设置；实际变更以单独 CEO 确认回执为准。'
+      : '本回合没有配置已生效的宿主回执，请以以下真实结果为准。'
+  }
+  if(submissionClaim&&!allAttemptedBacked)return '本回合没有相应的配置提案登记成功回执，请以以下真实结果为准。'
+  if(attempted.some(id=>!receipts.some(r=>r.actionId===id)))return '配置提案尚无宿主回执，提交结果待核实。'
+  return null
+}
+
+function renderTurnMessage(store: AdeStore, projectId: string, result: ManagerTurnResult): string {
+  const originalVisible=stripMachineReceiptText(result.reply?.trim() || '')
+  const configurationCorrection=configurationNarrativeCorrection(originalVisible,result)
+  const visible=configurationCorrection??originalVisible
   const loginRequired = result.error?.reason.includes(CODEX_AUTH_REQUIRED)
-  const lines: string[] = [visible || (loginRequired ? '本次请求已暂停。' : userFacingFallback(result))]
+  const reviewAttempt = result.steps.some((step) =>
+    step.turn.actions?.some((proposal) => proposal.action.kind === 'review_delivery')
+  )
+  const unknown = result.receipts.some(receiptOutcomeUnknown)
+  // 生命周期结论只展示宿主事实。回执原因包含已执行的验收和候选版本，也包含实际拒绝原因。
+  const approvalClaim = APPROVAL_CLAIM.test(visible)
+  const hostStatusOnly = reviewAttempt || unknown || COMPLETION_CLAIM.test(visible) || approvalClaim
+  const lines: string[] = configurationCorrection ? [configurationCorrection] : hostStatusOnly
+    ? [formatProjectTaskProgress(projectTaskProgress(store, projectId))]
+    : [visible || (loginRequired ? '本次请求已暂停。' : userFacingFallback(result))]
+  if (approvalClaim && !result.receipts.some((receipt) =>
+    receipt.status === 'applied' &&
+    (receipt.data as { kind?: unknown } | undefined)?.kind === 'delivery_accepted' &&
+    (receipt.data as { taskStatus?: unknown }).taskStatus === 'done'
+  )) {
+    lines.push('本回合没有已提交的交付验收回执。')
+  }
   const factsSection = renderTurnActionFactsSection(result.receipts, result.steps)
   if (factsSection !== '') {
     lines.push('', factsSection)
@@ -775,7 +863,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     beforeModelDispatch?: () => void
     /** cliRunner 确认子进程未启动且本回合此前未触达模型时触发，用于回退派发标记 */
     onModelNotStarted?: () => void
-  }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
+  }): Promise<{ result: ManagerTurnResult; message: BotMessage; directReply: string | null }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
   const effectiveDataDir = options.dataDir ?? options.store.dataDir ?? join(tmpdir(), 'tk-money-manager')
@@ -1027,8 +1115,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           const repairSchemaHint = topLevelKeys.length > 0
             ? `必须输出单个 JSON 对象，顶层字段只能使用：${topLevelKeys.join('、')}；不要输出 Markdown 代码块或 JSON 之外的说明文字。`
             : '必须输出单个 JSON 对象；不要输出 Markdown 代码块或 JSON 之外的说明文字。'
+          const managerActionRepairHint =
+            '若返回 propose_plan，注意 actions 数组的元素是动作信封（内嵌 action 对象及 payload 对象）。' +
+            'items 数组结束后，必须依次关闭 payload、action、动作信封，再关闭 actions 数组和顶层对象。' +
+            '只有这一项顶层 actions 时其正确尾部为 ]}}}]}。不要改变动作内容、IDs 或依赖关系。'
           const repairText = sessionPort
-            ? [repairBaseText, repairSchemaHint].join('\n')
+            ? [repairBaseText, repairSchemaHint, managerActionRepairHint].join('\n')
             : repairBaseText
           const sessionRepair = sessionPort
             ? (info: BotTurnSegmentsInfo) => sessionRepairSegments(info, repairText)
@@ -1148,16 +1240,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         result,
         input.relatedTaskIds
       )
+      const rendered = renderTurnMessage(options.store, input.projectId, result)
+      const guarded = guardMemberClaimReply(options.store, input.projectId, result, rendered, input.turnId ?? null)
       const message = appendBotMessage(options.store, {
         projectId: input.projectId,
         kind: 'text',
-        text: guardMemberClaimReply(
-          options.store,
-          input.projectId,
-          result,
-          renderTurnMessage(result),
-          input.turnId ?? null
-        ),
+        text: guarded,
         ...(linkedTasks.length === 1 ? { taskId: linkedTasks[0]!.id } : {}),
         ...(linkedTasks.length > 0
           ? { actions: linkedTasks.map((task) => openTaskAction(task.id, task.title)) }
@@ -1165,7 +1253,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         generatedBy: runtimeDisplayName(input.binding.runtimeId, input.binding.modelOverride)
       })
 
-      return { result, message }
+      const visible = stripMachineReceiptText(result.reply?.trim() || '')
+      const hasControl = result.questions.length > 0 || result.receipts.some(receipt => receipt.status === 'approval_required' || (receipt.data as {kind?:string}|undefined)?.kind === 'configuration_proposal')
+      const directReply = visible && !result.rejectedClaims.length && !result.error &&
+        (message.audience === 'private' || !hasControl)
+        ? visible + guarded.slice(rendered.length) : null
+      return { result, message, directReply }
     }
   }
 }

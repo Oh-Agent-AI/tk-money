@@ -501,7 +501,7 @@ describe('propose_plan 契约包含目标确认字段', () => {
     }
   })
 
-  it('HC-05 省略可选展示字段与显式 null 等价，核心引用字段仍需保留', () => {
+  it('HC-05 可空引用与展示字段省略等于 null，类型及必填任务字段仍严格校验', () => {
     const base = {
       key: 'copy',
       title: '商品法语文案',
@@ -543,9 +543,14 @@ describe('propose_plan 契约包含目标确认字段', () => {
     }
     const missingCore = parseManagerAction({
       kind: 'propose_plan',
-      payload: { summary: '缺核心引用', items: [{ ...base, accountTrackId: undefined }] }
+      payload: { summary: '无账号无 SKU 无前置任务', items: [{ ...base, accountTrackId: undefined, skuId: undefined, dependsOnKey: undefined }] }
     })
-    expect(missingCore.ok).toBe(false)
+    expect(missingCore.ok).toBe(true)
+    if (missingCore.ok && missingCore.value.kind === 'propose_plan') {
+      expect(missingCore.value.payload.items[0]).toMatchObject({ accountTrackId: null, skuId: null, dependsOnKey: null })
+    }
+    expect(parseManagerAction({ kind: 'propose_plan', payload: { summary: '错误引用类型', items: [{ ...base, accountTrackId: 1 }] } }).ok).toBe(false)
+    expect(parseManagerAction({ kind: 'propose_plan', payload: { summary: '缺任务标题', items: [{ ...base, title: undefined }] } }).ok).toBe(false)
   })
 })
 

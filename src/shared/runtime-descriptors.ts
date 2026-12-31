@@ -61,6 +61,7 @@ export const RUNTIME_DESCRIPTORS = Object.freeze({
   cli_claude: { sessionAttachment: 'none', driverKind: 'structured_cli', toolChannel: 'none' },
   cli_gemini: { sessionAttachment: 'none', driverKind: 'structured_cli', toolChannel: 'none' },
   cli_dsh: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 1, toolChannel: 'session' },
+  cli_dsh_external: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 1.5, toolChannel: 'session' },
   cli_mcode: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 2, toolChannel: 'session' },
   cli_zcode: {
     sessionAttachment: 'persistent',
@@ -87,7 +88,8 @@ export const RUNTIME_PROVIDER_LABELS: Record<RuntimeProviderId, string> = {
   cli_codex: 'Codex CLI',
   cli_claude: 'Claude Code',
   cli_gemini: 'Gemini CLI',
-  cli_dsh: 'DeepSeek Harness',
+  cli_dsh: 'DSH · 内置',
+  cli_dsh_external: 'DSH · 外置',
   cli_mcode: 'MiniMax Code',
   cli_zcode: 'ZCode CLI',
   cli_kimi: 'Kimi Code CLI',

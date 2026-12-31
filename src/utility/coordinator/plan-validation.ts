@@ -182,7 +182,7 @@ export interface PlanItemValidation {
 }
 
 /** 把问题列表拼成一行说明：任务「键」[错误码] · 字段路径：原因 → 修复建议。 */
-export function formatPlanIssues(issues: readonly PlanIssue[], limit = 5): string {
+export function formatPlanIssues(issues: readonly Pick<PlanIssue, 'code' | 'taskKey' | 'field' | 'reason' | 'resolution'>[], limit = 5): string {
   return issues
     .slice(0, limit)
     .map(({ code, taskKey, field, reason, resolution }) =>
@@ -478,7 +478,7 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       add(PLAN_ISSUE_CODES.OUTPUT_COMBINATION_UNSUPPORTED, 'execution.expectedOutputs', '自动执行需要至少一项带有效 key 的必需产物',
         '声明必需交付，并用 ASCII 字母、数字、下划线或短横线命名输出键。')
     } else if (
-      dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly' &&
+      dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly' && dispatch.executorId !== 'govuk_source_capture' &&
       dispatch.executorId !== WORKFLOW_KIT_EXECUTOR_ID
     ) {
       const [supported] = videoExecution(dispatch.executorId).expectedOutputs

@@ -70,7 +70,9 @@ export function fileSha256Sync(filePath: string): string {
 export function deliveryRejectionReason(
   task: Pick<Task, 'projectId'>,
   asset: Asset,
-  resolveAsset?: (id: string) => Asset | null
+  resolveAsset?: (id: string) => Asset | null,
+  // Only the workflow acceptance gate may supply a boolean proven by its frozen output row.
+  verifiedWorkflowBoolean?: boolean
 ): string | null {
   if (asset.projectId !== task.projectId) {
     return `产物 ${asset.id} 属于其他项目，不能验收或发布`
@@ -111,7 +113,11 @@ export function deliveryRejectionReason(
   if (asset.kind === 'structured_data') {
     try {
       const metadata = JSON.parse(asset.metadataJson) as { structuredOutputFormat?: string }
-      if (metadata.structuredOutputFormat === 'csv') {
+      if (verifiedWorkflowBoolean !== undefined) {
+        if (stat.size > 32 || JSON.parse(readFileSync(asset.filePath, 'utf8')) !== verifiedWorkflowBoolean) {
+          return 'Workflow boolean delivery does not match its frozen output'
+        }
+      } else if (metadata.structuredOutputFormat === 'csv') {
         if (stat.size > 1024 * 1024) return 'CSV 交付超过 1 MiB'
         assertStructuredCsv(readFileSync(asset.filePath, 'utf8'))
       } else {

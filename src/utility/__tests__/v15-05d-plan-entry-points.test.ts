@@ -849,7 +849,13 @@ describe('MW03 · 用户明确指定 Kit 或普通任务：各走各的，不无
     expect(capability.runtimeConstraints.join('\n')).toContain('不要自行换成普通任务')
     expect(capability.workflowKits).toMatchObject({
       enabled: true,
-      kits: [{ id: 'research-report', version: '1.0.0', inputs: { source: 'string' }, requiredOutputs: ['report'], available: true }]
+      kits: [
+        ...['1.0.0', '2.0.0', '2.1.0', '2.2.0'].map((version) => ({
+          id: 'article-production', version, inputs: { sourceMaterial: 'string', sourceEvidence: 'string' },
+          requiredOutputs: ['articleCandidate', 'sourceReview', 'reviewPassed'], available: true
+        })),
+        { id: 'research-report', version: '1.0.0', inputs: { source: 'string' }, requiredOutputs: ['report'], available: true }
+      ]
     })
 
     process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'

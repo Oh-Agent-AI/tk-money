@@ -45,6 +45,13 @@ import {
 } from './team-memory'
 import { getTeamMemorySettings, isTeamMemoryPaused, readTeamMemoryAppJson, writeTeamMemoryAppJson } from './team-memory-settings'
 import { buildMemberWorkSummaryFromFacts, buildTeamContext, resolveTeamWorkTarget, runRefVersion, taskRefVersion } from './team-work-context'
+import {
+  bindModelLearningAuthorization,
+  collectLearningCandidates,
+  getProjectLearningPolicyVersion,
+  isModelLearningAuthorizationBound,
+  registerModelLearningCandidateMeta
+} from '../memory/organization-learning'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -603,6 +610,25 @@ export function syncTeamMemoryTrigger(store: AdeStore, input: TeamMemorySyncTrig
     }
   }
 
+  if ((input.trigger === 'task_end' || input.trigger === 'run_end') && input.taskId) {
+    try {
+      collectLearningCandidates(
+        store,
+        {
+          projectId: input.projectId,
+          taskId: input.taskId
+        },
+        {
+          triggerSource: 'task_closure',
+          authorizationVersion,
+          now
+        }
+      )
+    } catch (err) {
+      summaryFailures.push(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   let briefCacheKey: string | null = null
   try {
     const viewer = {
@@ -897,9 +923,11 @@ export async function runTeamMemoryExtraction(
 
   if (batch.sourceRefs.length === 0) return skipped('NO_NEW_FACTS')
   const planVersion = batch.planVersion
-  const inputHash = computeTeamDigestInputHash({
-    sourceRefs: batch.sourceRefs,
+  const sourceRefs = batch.sourceRefs
+  const computeInputHash = (governancePolicyVersion?: string) => computeTeamDigestInputHash({
+    sourceRefs,
     policyVersion: DEFAULT_POLICY_VERSION,
+    governancePolicyVersion,
     extractionTemplateVersion: DEFAULT_TEMPLATE_VERSION,
     planVersion
   })
@@ -932,7 +960,11 @@ export async function runTeamMemoryExtraction(
     if (unknown) {
       return { status: 'pending_reconciliation', reason: 'RECEIPT_UNKNOWN', intentId: unknown.intentId, digestId: null, modelCalled: false, modelCalls: 0, coveredSeq: null }
     }
-    if (state.lastInputHash[streamKey] === inputHash) {
+
+    const governancePolicyVersion = kind === 'memory_candidate'
+      ? getProjectLearningPolicyVersion(store, input.projectId)
+      : undefined
+    if (state.lastInputHash[streamKey] === computeInputHash(governancePolicyVersion)) {
       return { status: 'duplicate', reason: 'SAME_INPUT', intentId: null, digestId: null, modelCalled: false, modelCalls: 0, coveredSeq: { from: batch.frozenFrom, through: batch.frozenThrough } }
     }
   }
@@ -962,6 +994,10 @@ export async function runTeamMemoryExtraction(
     if (unknown) {
       return { status: 'pending_reconciliation', reason: 'RECEIPT_UNKNOWN', intentId: unknown.intentId, digestId: null, modelCalled: false, modelCalls: 0, coveredSeq: null }
     }
+    const governancePolicyVersion = kind === 'memory_candidate'
+      ? getProjectLearningPolicyVersion(store, input.projectId)
+      : undefined
+    const inputHash = computeInputHash(governancePolicyVersion)
     if (state.lastInputHash[streamKey] === inputHash) {
       return { status: 'duplicate', reason: 'SAME_INPUT', intentId: null, digestId: null, modelCalled: false, modelCalls: 0, coveredSeq: { from: batch!.frozenFrom, through: batch!.frozenThrough } }
     }
@@ -1012,7 +1048,10 @@ export async function runTeamMemoryExtraction(
       frozenFrom: batch!.frozenFrom,
       frozenThrough: batch!.frozenThrough,
       planVersion,
-      authorizationVersion,
+      authorizationVersion: governancePolicyVersion === undefined
+        ? authorizationVersion
+        : bindModelLearningAuthorization(governancePolicyVersion, authorizationVersion),
+      ...(governancePolicyVersion !== undefined ? { governancePolicyVersion } : {}),
       policyVersion: DEFAULT_POLICY_VERSION,
       extractionTemplateVersion: DEFAULT_TEMPLATE_VERSION,
       runtimeId,
@@ -1064,7 +1103,7 @@ export async function runTeamMemoryExtraction(
     projectId: input.projectId,
     streamKey: intent.streamKey,
     purpose,
-    inputHash,
+    inputHash: intent.inputHash,
     sourceRefs: intent.sourceRefs.map((r) => ({ ...r })),
     prompt,
     runtimeId,
@@ -1202,29 +1241,63 @@ function commitModelResult(
       return { status: 'expired', reason: 'SOURCE_CHANGED_OR_REVOKED', intentId, digestId: null, modelCalled: !options.fromReconciliation, modelCalls: 0, coveredSeq: null }
     }
 
+    const governancePolicyVersion = intent.governancePolicyVersion
+    if (intent.kind === 'memory_candidate' && (
+      governancePolicyVersion === undefined ||
+      governancePolicyVersion !== getProjectLearningPolicyVersion(store, projectId) ||
+      !isModelLearningAuthorizationBound(governancePolicyVersion, intent.authorizationVersion) ||
+      intent.inputHash !== computeTeamDigestInputHash({
+        sourceRefs: intent.sourceRefs,
+        policyVersion: intent.policyVersion,
+        governancePolicyVersion,
+        extractionTemplateVersion: intent.extractionTemplateVersion,
+        planVersion: intent.planVersion
+      })
+    )) {
+      intent.commitBlockedReason = 'LEARNING_POLICY_CHANGED'
+      intent.status = costKnown ? 'settled' : 'unknown'
+      state.metrics.expiredResultCount += 1
+      saveJobState(store, projectId, state, now)
+      return { status: 'expired', reason: 'LEARNING_POLICY_CHANGED', intentId, digestId: null, modelCalled: !options.fromReconciliation, modelCalls: 0, coveredSeq: null }
+    }
+
     // 4) 严格校验并写入（model 固定 proposed，不直接成为正式决定）
-    let saved: ReturnType<typeof saveTeamDigest> | null = null
+    let saved: ReturnType<typeof saveTeamDigest>
+    let registeringCandidate = false
     try {
       const payload = parseModelPayload(result)
-      saved = saveTeamDigest(store, {
-        projectId,
-        kind: intent.kind,
-        subjectMemberId: intent.subjectMemberId,
-        contextKey: intent.contextKey,
-        audienceRef: intent.audienceRef,
-        audienceMemberIds: intent.audienceMemberIds,
-        topic: intent.topic,
-        sourceRefs: intent.sourceRefs,
-        payload,
-        origin: 'model',
-        state: 'proposed',
-        policyVersion: intent.policyVersion,
-        extractionTemplateVersion: intent.extractionTemplateVersion,
-        planVersion: intent.planVersion,
-        coveredSeq: { from: intent.frozenFrom, through: intent.frozenThrough },
-        authorizationVersion: intent.authorizationVersion,
-        rejectStale: true
-      }, { now })
+      saved = withTransaction(store, () => {
+        const result = saveTeamDigest(store, {
+          projectId,
+          kind: intent.kind,
+          subjectMemberId: intent.subjectMemberId,
+          contextKey: intent.contextKey,
+          audienceRef: intent.audienceRef,
+          audienceMemberIds: intent.audienceMemberIds,
+          topic: intent.topic,
+          sourceRefs: intent.sourceRefs,
+          payload,
+          origin: 'model',
+          state: 'proposed',
+          policyVersion: intent.policyVersion,
+          extractionTemplateVersion: intent.extractionTemplateVersion,
+          planVersion: intent.planVersion,
+          coveredSeq: { from: intent.frozenFrom, through: intent.frozenThrough },
+          authorizationVersion: intent.authorizationVersion,
+          rejectStale: true
+        }, { now, governancePolicyVersion })
+        if (intent.kind === 'memory_candidate' && !result.ignoredStale && result.record.digest.state !== 'forgotten') {
+          registeringCandidate = true
+          if (
+            result.record.digest.inputHash !== intent.inputHash ||
+            !governancePolicyVersion ||
+            !registerModelLearningCandidateMeta(store, { projectId, record: result.record, governancePolicyVersion, now })
+          ) {
+            throw new Error('LEARNING_METADATA_REGISTRATION_FAILED')
+          }
+        }
+        return result
+      })
     } catch (err) {
       if (err instanceof TeamMemoryError && err.code === 'TEAM_DIGEST_FORGOTTEN') {
         intent.commitBlockedReason = 'FORGOTTEN'
@@ -1233,12 +1306,12 @@ function commitModelResult(
         saveJobState(store, projectId, state, now)
         return { status: 'forgotten_blocked', reason: 'FORGOTTEN', intentId, digestId: null, modelCalled: !options.fromReconciliation, modelCalls: 0, coveredSeq: null }
       }
-      // 返回格式/伪造引用被拒：游标不推进，费用已知则记已知费用，未知保持 unknown
+      // 草稿和治理元数据已一并回滚，游标不推进，费用按原回执结算。
       intent.status = costKnown ? 'failed' : 'unknown'
       intent.lastError = (err instanceof Error ? err.message : String(err)).slice(0, 300)
       state.metrics.modelFailed += 1
       saveJobState(store, projectId, state, now)
-      return { status: costKnown ? 'failed' : 'pending_reconciliation', reason: 'INVALID_MODEL_PAYLOAD', intentId, digestId: null, modelCalled: !options.fromReconciliation, modelCalls: 0, coveredSeq: null }
+      return { status: costKnown ? 'failed' : 'pending_reconciliation', reason: registeringCandidate ? 'LEARNING_METADATA_REGISTRATION_FAILED' : 'INVALID_MODEL_PAYLOAD', intentId, digestId: null, modelCalled: !options.fromReconciliation, modelCalls: 0, coveredSeq: null }
     }
 
     if (saved.replayed && saved.record.digest.state === 'forgotten') {

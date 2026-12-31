@@ -31,6 +31,7 @@ export interface BotActionContext {
   /** 恢复执行：区分已启动 / 等待停止确认 / 停止结果未核实仍然阻塞。 */
   resumeWorkflow?: (projectId: string) => 'started' | 'pending' | 'blocked'
   resetTaskFailures: (taskId: string) => void
+  configurationHealth?: (projectId:string)=>boolean
 }
 
 export interface BotActionRequest {
@@ -505,7 +506,8 @@ export async function applyBotAction(
         approvalId,
         optionKey,
         note,
-        actor: 'ceo'
+        actor: 'ceo',
+        configurationContext:{projectId,messageId:message.id,health:()=>ctx.configurationHealth?.(projectId)===true}
       })
       const effectText = formatDecisionEffectText(result.response.effect)
       const trimmedNote = note?.trim() ?? ''

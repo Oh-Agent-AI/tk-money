@@ -38,6 +38,7 @@ export interface CompiledStep {
   readonly goal?: string
   readonly requires?: readonly string[]
   readonly runtime?: KitAgentRuntime
+  readonly reviewerRole?: 'compliance'
   readonly skills?: readonly string[]
   readonly budget?: number
   readonly timeoutMs?: number
@@ -144,6 +145,7 @@ function buildStep(
       goal: step.goal,
       requires: step.requires,
       runtime: step.runtime,
+      ...(step.reviewerRole ? { reviewerRole: step.reviewerRole } : {}),
       skills: step.skills,
       budget: step.budget,
       timeoutMs: step.timeoutMs,

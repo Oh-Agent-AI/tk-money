@@ -1,4 +1,5 @@
 import { getManagerAuthorityBotProfile } from '../members/identity'
+import { GOVUK_SOURCE_PROFILES } from '../executor/govuk-source-profiles'
 import { resolveRuntimeForTaskLike } from '../members/task-runtime'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -63,7 +64,8 @@ import {
 } from '../db/plan-previews'
 import { getCostAuthorization } from '../db/cost-authorization'
 import { recordPlanConfirmationDecisionAudit } from '../db/plan-change-history'
-import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
+import { hostRuntimeAdapterCapabilityOptions, latestRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
+import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
 import { usesEcommerceBaseline } from '../business/profile'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
 import { workflowKitCatalogListing, type WorkflowKitListing } from '../executor/workflow-kit-service'
@@ -123,6 +125,7 @@ import {
 import { PlanValidationError, assertSelectionClosed, validatePlanGraph } from './plan-graph'
 import {
   CONFIRM_SKIPPABLE_ISSUE_CODES,
+  PLAN_ISSUE_CODES,
   type PlanIssue,
   type PlanValidationScope,
   validateArtifactTaskBindings,
@@ -246,6 +249,7 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
             kinds: [...GENERIC_DELIVERABLE_KINDS],
             note: `可声明多项输出，至少一项为必需；每项 key 为 1-${OUTPUT_KEY_MAX_LENGTH} 个 ASCII 字母、数字、下划线或短横线，大小写不敏感唯一，禁止 schema/output/stage/turn-*/.host 与 Windows 设备名`
           }]
+        : executorId === 'govuk_source_capture' ? [{key:'sourceMaterial',kind:'text',required:true},{key:'sourceEvidence',kind:'text',required:true}]
         : executorId === 'video_assembly' ? [{ key: 'video', kind: 'video', required: true }]
           : executorId === WORKFLOW_KIT_EXECUTOR_ID
             ? [{ note: '输出键、必需性与种类必须与所选 Kit 的必需输出一致：string 端口对应 text，不声明 Kit 没有的输出' }]
@@ -264,6 +268,7 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
             '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
             'image 仅允许在 workspace 内从显式声明的视频素材取帧，structured_data 可设 format=csv'
           ]
+        : executorId === 'govuk_source_capture' ? ['固定 GOV.UK 来源目录（仅允许已由 CEO 对具体任务授权的准确 URL 与 OGL 事实用途）；builtin/local_builtin，不接受任意 URL 或输入/浏览器/模型。', ...Object.values(GOVUK_SOURCE_PROFILES).map(source => source.url)]
         : executorId === 'video_assembly' ? ['使用 builtin 模式和 local_builtin，按播放顺序引用项目视频']
           : executorId === WORKFLOW_KIT_EXECUTOR_ID
             ? [
@@ -1959,6 +1964,16 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanHostOptions): Con
   const rejected: PlanIssue[] = []
   const skippedIssues = new Map<string, PlanIssue[]>()
   for (const item of candidateItems) {
+    // native_session is a host-only stamp. The hash-verified persisted preview
+    // already passed the strict model parser at proposal time. Reconstruct its
+    // model-facing lane here, then re-run the host selection against CURRENT
+    // passport, browser source authorization and policy. Never allow a model
+    // proposal or a legacy cache-only preview to supply native_session directly.
+    const hostNativeStamp = Boolean(stored?.contentHashValid &&
+      item.execution?.runtimeMode === 'native_session')
+    const confirmExecution = hostNativeStamp && item.execution
+      ? { ...item.execution, runtimeMode: 'inference' as const }
+      : item.execution ?? executionForPlanItem(item, ecommerceProject)
     const validated = validatePlanItem(
       { store, projectId: input.projectId, stage: 'confirm', scope: confirmScope, allowTaskBindings: true },
       {
@@ -1973,10 +1988,41 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanHostOptions): Con
         estimatedCostUsd: item.estimatedCostUsd,
         requiresHumanConfirm: item.requiresHumanConfirm,
         ...(item.artifactBindings ? { artifactBindings: item.artifactBindings } : {}),
-        // Historical and manual previews may still need the original fallback.
-        execution: item.execution ?? executionForPlanItem(item, ecommerceProject)
+        execution: confirmExecution
       }
     )
+    if (hostNativeStamp && validated.item) {
+      const runtime = resolveRuntimeForTaskLike(store, {
+        projectId: input.projectId,
+        agentRole: item.agentRole,
+        execution: validated.item.execution,
+        assigneeMemberId: item.assigneeMemberId
+      })
+      const observation = latestRuntimeAdapterObservation(
+        store, runtime.runtimeId, HOST_SESSION_ADAPTER_VERIFICATION_SOURCE
+      )
+      const createdAt = Date.parse(stored!.createdAt)
+      // A fresh verification can be valid for a new plan, not an older
+      // confirmed preview. Legacy previews have no separate passport hash;
+      // conservatively require the current observation to predate the preview.
+      const sameObservedAuthority = observation?.result === 'verified' &&
+        Number.isFinite(createdAt) &&
+        Date.parse(observation.recordedAt ?? '') <= createdAt &&
+        Date.parse(observation.verifiedAt) <= createdAt &&
+        (item.execution?.runtimeId !== undefined ||
+          Date.parse(runtime.roleBinding.updatedAt) <= createdAt)
+      if (validated.item.execution?.runtimeMode !== 'native_session' || !sameObservedAuthority) {
+        rejected.push({
+          code: PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE,
+          severity: 'block',
+          field: 'execution.runtimeMode',
+          taskKey: item.key,
+          reason: '已冻结的宿主原生会话执行方式或适配器观测已变化/无法重新验证；拒绝降级或沿用旧授权。',
+          resolution: '重新核验 Runtime 能力和来源授权，基于原需求重新规划。',
+          retryable: true
+        })
+      }
+    }
     const blocking = validated.issues.filter((issue) => !CONFIRM_SKIPPABLE_ISSUE_CODES.has(issue.code))
     const skippable = validated.issues.filter((issue) => CONFIRM_SKIPPABLE_ISSUE_CODES.has(issue.code))
     rejected.push(...blocking)

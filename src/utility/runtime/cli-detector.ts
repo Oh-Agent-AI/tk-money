@@ -65,6 +65,7 @@ const CLI_BINARY_NAMES: Record<Exclude<RuntimeProviderId, 'local_builtin'>, stri
   cli_claude: 'claude',
   cli_gemini: 'gemini',
   cli_dsh: 'dsh',
+  cli_dsh_external: 'dsh',
   cli_mcode: 'mcode',
   cli_zcode: 'zcode',
   cli_kimi: 'kimi',
@@ -99,8 +100,15 @@ let includeDefaultSearchDirs = defaultDirsEnabledByRuntime
 let resolverHomeDir = homedir()
 let resolverGeneration = 0
 
+function normalizeDshBinaryOverrides(input: Partial<Record<RuntimeCliId, string>>) {
+  const result = { ...input }
+  if (result.cli_dsh && !result.cli_dsh_external) result.cli_dsh_external = result.cli_dsh
+  delete result.cli_dsh
+  return result
+}
+
 export function configureRuntimeCliResolver(config: RuntimeCliResolverConfig = {}): void {
-  runtimeCliOverrides = { ...(config.overrides ?? {}) }
+  runtimeCliOverrides = normalizeDshBinaryOverrides(config.overrides ?? {})
   includeDefaultSearchDirs = config.includeDefaultDirs ?? defaultDirsEnabledByRuntime
   resolverHomeDir = config.homeDir ?? homedir()
   resolverGeneration += 1
@@ -110,7 +118,7 @@ export function configureRuntimeCliResolver(config: RuntimeCliResolverConfig = {
 export function updateRuntimeCliOverrides(
   overrides: Partial<Record<RuntimeCliId, string>>
 ): void {
-  runtimeCliOverrides = { ...overrides }
+  runtimeCliOverrides = normalizeDshBinaryOverrides(overrides)
   resolverGeneration += 1
   invalidateRuntimeDetectionCache()
 }
@@ -697,16 +705,16 @@ export function resolveRuntimeCliDetailed(id: RuntimeProviderId): RuntimeCliReso
     return { runtimeId: id, command: null, source: 'none', error: null }
   }
 
-  const override = runtimeCliOverrides[id]
+  const override = id === 'cli_dsh' ? undefined : runtimeCliOverrides[id]
   if (override) {
     const explicit = resolveExplicitBinary(override)
     if (explicit) {
-      return { runtimeId: id, command: explicit, source: 'override', error: null }
+      return { runtimeId: id, command: id === 'cli_dsh_external' ? { ...explicit, dshSource: 'external' } : explicit, source: 'override', error: null }
     }
     if (!override.includes('/') && !override.includes('\\') && !isAbsolute(override)) {
       const bare = resolveBareBinary(override.trim(), getSearchDirEntries(id))
       if (bare) {
-        return { runtimeId: id, command: bare.command, source: 'override', error: null }
+        return { runtimeId: id, command: id === 'cli_dsh_external' ? { ...bare.command, dshSource: 'external' } : bare.command, source: 'override', error: null }
       }
     }
     return {
@@ -717,8 +725,8 @@ export function resolveRuntimeCliDetailed(id: RuntimeProviderId): RuntimeCliReso
     }
   }
 
-  if (id === 'cli_dsh') {
-    const resolution = resolveCliDshRuntime()
+  if (id === 'cli_dsh' || id === 'cli_dsh_external') {
+    const resolution = resolveCliDshRuntime({ preference: id === 'cli_dsh' ? 'bundled' : 'external' })
     return {
       runtimeId: id,
       command: resolution.command,
@@ -1042,14 +1050,19 @@ const CLI_RUNTIME_META: readonly RuntimeStaticMeta[] = [
   },
   {
     id: 'cli_dsh',
-    label: 'DeepSeek Harness (dsh)',
+    label: 'DSH · 内置',
     category: 'brain',
     supportsNativeVideo: false,
     supportsStructuredSchema: false,
     supportsMediaGen: false,
     supportsCancel: true,
     readyNote: '通过 ACP（dsh --profile acp）对话；模型与推理强度按会话下发，结构化结果由底座 Zod 校验',
-    missingNote: '未检测到 dsh CLI（安装 DeepSeek Harness 桌面版，或 npm i -g @deepseek-ai/dsh）'
+    missingNote: '内置 DSH 未打包或校验失败；请更新或修复 Oh Agent Work 安装包。外置 DSH 请单独选择。'
+  },
+  {
+    id: 'cli_dsh_external', label: 'DSH · 外置', category: 'brain',
+    supportsNativeVideo: false, supportsStructuredSchema: false, supportsMediaGen: false, supportsCancel: true,
+    readyNote: '使用用户本机安装的 DSH 与原生配置', missingNote: '未检测到本机外置 DSH；请安装或设置外置 Binary Path'
   },
   {
     id: 'cli_mmx',
@@ -1079,10 +1092,12 @@ function normalizeDshVersionLine(line: string | null): string | null {
  * DSH 的探测单独走来源解析：bundled 必须 manifest 固定版本与 --version 实际输出一致；
  * 外部来源保持原有语义，但 note 会标明这是 external（auto 回退时也说明未暂存内置）。
  */
-export async function probeDshRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
-  let resolution = resolveCliDshRuntime()
-  if (getConfiguredRuntimeCliOverride('cli_dsh')) {
-    const detailed = resolveRuntimeCliDetailed('cli_dsh')
+export async function probeDshRuntime(meta: RuntimeStaticMeta, explicit = false): Promise<RuntimeInfo> {
+  const external = meta.id === 'cli_dsh_external'
+  let resolution = resolveCliDshRuntime(explicit || external ? { preference: external ? 'external' : 'bundled' } : {})
+  const overrideId = external ? 'cli_dsh_external' : 'cli_dsh'
+  if ((external || !explicit) && getConfiguredRuntimeCliOverride(overrideId)) {
+    const detailed = resolveRuntimeCliDetailed(overrideId)
     resolution = {
       ...resolution,
       preference: null,
@@ -1205,8 +1220,8 @@ export async function probeDshRuntime(meta: RuntimeStaticMeta): Promise<RuntimeI
 }
 
 async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
-  if (meta.id === 'cli_dsh') {
-    return probeDshRuntime(meta)
+  if (meta.id === 'cli_dsh' || meta.id === 'cli_dsh_external') {
+    return probeDshRuntime(meta, true)
   }
   const resolution = resolveRuntimeCliDetailed(meta.id)
   const resolved = await toSpawnableCommand(resolution.command)
@@ -1534,8 +1549,8 @@ export async function testRuntimeConnectivity(
 
   const resolved = (options.resolveOverride ?? resolveCliCommand)(id)
   if (!resolved) {
-    if (id === 'cli_dsh' && !options.resolveOverride) {
-      const reason = resolveCliDshRuntime().error ?? '未找到可用的 DSH'
+    if ((id === 'cli_dsh' || id === 'cli_dsh_external') && !options.resolveOverride) {
+      const reason = resolveRuntimeCliDetailed(id).error ?? '未找到可用的 DSH'
       return {
         runtimeId: id,
         ok: false,

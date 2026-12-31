@@ -11,9 +11,15 @@ export const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
 }> = [
   {
     id: 'cli_dsh',
-    label: 'DSH',
+    label: 'DSH · 内置',
     mode: '常驻',
     hint: 'DSH 常驻进程；留空用 API Key 路由默认模型，可在密钥设置里配置 Base URL'
+  },
+  {
+    id: 'cli_dsh_external',
+    label: 'DSH · 外置',
+    mode: '常驻',
+    hint: '使用本机安装的 DSH；模型、登录和参数由用户自己的 DSH 配置管理'
   },
   {
     id: 'cli_codex',
@@ -74,11 +80,13 @@ export function resolveSessionModel(
     if (sentinel?.doNotPassAsFlag) return null
     return typed
   }
+  if (runtimeId === 'cli_dsh' || runtimeId === 'cli_dsh_external') return null
   return defaultAgentModelId(runtimeId)
 }
 
 /** 选择器里模型栏下面的一句说明：这里的「留空」是目录默认模型，和 Bot 设置里「交给 CLI 默认」不是一回事 */
 export function sessionModelHint(runtimeId: RuntimeProviderId): string {
+  if (runtimeId === 'cli_dsh' || runtimeId === 'cli_dsh_external') return '留空使用所选 DSH 自己的默认模型；也可选择实时探测的模型。'
   const fallback = getAgentModelChoices(runtimeId).find((choice) => choice.isDefault)
   if (!fallback) return '留空用这个 Agent 自己的默认模型；也可以手填 provider/model。'
   return `留空用默认模型「${fallback.label}」${fallback.description ? `：${fallback.description}` : ''}。也可以手填 provider/model。`

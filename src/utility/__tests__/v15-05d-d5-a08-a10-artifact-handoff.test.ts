@@ -35,6 +35,8 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import type { runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
 import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
+import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
+import { GOVUK_SCHOOL_POLICY_PURPOSE,GOVUK_SCHOOL_SOURCE_URL,deriveGovukSourceMaterial } from '../executor/govuk-source-adapter'
 
 const dirs: string[] = []
 const stores: AdeStore[] = []
@@ -1611,4 +1613,30 @@ describe('D5 A2 · A10 上游换版时间点', () => {
     expect(evaluateDependency(fx.store, revision).satisfied).toBe(true)
     expect(fx.store.getTask(join.id)?.status).toBe('done')
   })
+})
+
+it('real source Task/Run through host executor binds both exact outputs into confirmed article-production from:task (synthetic HTTPS fixture)', async()=>{
+  const {store,projectId,dir}=setup()
+  const previousPlanning=process.env[WORKFLOW_KIT_PLANNING_ENV],previousStart=process.env[WORKFLOW_KIT_START_ENV]
+  process.env[WORKFLOW_KIT_PLANNING_ENV]='1';process.env[WORKFLOW_KIT_START_ENV]='1'
+  try{
+    const outs=(keys:string[])=>keys.map(key=>({key,kind:'text',required:true,acceptanceCriteria:[]}))
+    const preview=buildPreview(store,projectId,[planItem('source',{taskType:'research',agentRole:'research',execution:{mode:'builtin',executorId:'govuk_source_capture',inputArtifactIds:[],expectedOutputs:outs(['sourceMaterial','sourceEvidence'])}}),planItem('article',{taskType:'content',agentRole:'creative',dependsOnKey:'source',execution:{mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],expectedOutputs:[...outs(['articleCandidate','sourceReview']),{key:'reviewPassed',kind:'structured_data',required:true,acceptanceCriteria:[]}],workflow:{method:{source:'kit',kitId:'article-production',version:'1.0.0'},bindings:{sourceMaterial:{from:'task',taskKey:'source',outputKey:'sourceMaterial'},sourceEvidence:{from:'task',taskKey:'source',outputKey:'sourceEvidence'}},selectionReason:'explicit source task'}}})])
+    confirmPlan(store,{previewToken:preview.previewToken,projectId})
+    const tasks=tasksByTitle(store,projectId),source=tasks.get('source')!,article=tasks.get('article')!
+    linkTasksToOrder(store,projectId,dir,[source,article])
+    expect(evaluateDependency(store,article).satisfied).toBe(false)
+    const sha=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex')
+    grantBrowserSourceAuthorization(store,{projectId,taskId:source.id,origins:['https://www.gov.uk'],purpose:GOVUK_SCHOOL_POLICY_PURPOSE,evidenceRef:'synthetic explicit CEO approval',evidenceHash:sha('synthetic approval only')})
+    const run=await runTaskExecutor({store,guardrails:new GuardrailEngine(store,getToolSpec),dataDir:dir,taskId:source.id,govukSourceCaptureOverride:async i=>{await i.revalidate();const raw=Buffer.from(`<main><h1>School admission</h1><p>${'Read the official guide before applying. '.repeat(5)}</p></main>`),sourceMaterial=deriveGovukSourceMaterial(raw),retrievedAt=new Date().toISOString(),rawSha256=sha(raw);return{raw,rawSha256,sourceMaterial,materialSha256:sha(sourceMaterial),retrievedAt,peerAddress:'8.8.8.8',sourceEvidence:[{sourceId:'govuk',canonicalUrl:GOVUK_SCHOOL_SOURCE_URL,retrievedAt,evidenceHash:rawSha256,permission:'public_authorized'}]}}})
+    expect(run.run.status).toBe('succeeded');expect(run.task.status).toBe('review');expect(evaluateDependency(store,article).satisfied).toBe(false)
+    store.reviewTask({taskId:source.id,decision:'approve',actor:'user',feedback:'synthetic QA source reviewed; no publishing'})
+    const updated=store.getTask(article.id)!
+    expect(evaluateDependency(store,updated),JSON.stringify({gate:evaluateDependency(store,updated),execution:updated.execution})).toMatchObject({satisfied:true})
+    const bindings=updated.execution?.artifactBindings??[]
+    expect(bindings).toHaveLength(2)
+    for(const binding of bindings){const asset=store.getAsset(binding.approvedArtifactId!)!;expect(asset.runId).toBe(run.run.id);expect(binding.approvedVersion).toBe(asset.versionNo);expect(JSON.parse(asset.metadataJson).outputKey).toBe(binding.outputKey);expect(sha(readFileSync(asset.filePath))).toBe(asset.sha256)}
+    // Real workflow start gate sees exact resolved from:task inputs. No model/runtime in this fixture.
+    const started=startWorkflowTask(store,article.id,{} as WorkflowHostDeps);expect(started.kind).toBe('rejected');if(started.kind==='rejected')expect(started.code).toBe('WORKFLOW_NOT_READY')
+  }finally{if(previousPlanning===undefined)delete process.env[WORKFLOW_KIT_PLANNING_ENV];else process.env[WORKFLOW_KIT_PLANNING_ENV]=previousPlanning;if(previousStart===undefined)delete process.env[WORKFLOW_KIT_START_ENV];else process.env[WORKFLOW_KIT_START_ENV]=previousStart}
 })

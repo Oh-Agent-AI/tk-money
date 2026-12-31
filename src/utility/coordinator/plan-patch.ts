@@ -29,6 +29,7 @@ import {
 import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
 import { linkTask } from '../db/work-orders'
 import { bindTaskReviewCandidates, reviewCandidateReference } from '../db/task-quality'
+import { resolvePinnedFeatureMap } from '../verification/feature-map'
 import { nowIso } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
@@ -666,6 +667,12 @@ export function applyPlanPatch(
         }
         if (target.status === 'cancelled') {
           reject('REVIEW_TARGET_INVALID', `质检目标「${target.title}」已取消`)
+        }
+        if (review.featureMap) {
+          const pinned = resolvePinnedFeatureMap(store, projectId, review.featureMap, review.checkIds)
+          if (!pinned.ok) {
+            reject('REVIEW_TARGET_STALE', pinned.reason)
+          }
         }
         if (target.status === 'review' || target.status === 'done') {
           const currentRef = reviewCandidateReference(store, target.id)

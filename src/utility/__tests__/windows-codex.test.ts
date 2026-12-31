@@ -62,7 +62,7 @@ describe('Windows Codex launch for the pinned single-executable sidecar', () => 
       writeFileSync(wrongReal, 'MZ-WRONG')
 
       const found = windowsCodexExecutable(caseCmd, 'x64', realExists)
-      expect(toReal(found)).toBe(nativeReal)
+      expect(toReal(found)).toBe(toReal(nativeReal))
     }
     expect(win32.join('vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe')).toBe('vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe')
   })

@@ -25,8 +25,11 @@ import { BROWSER_MAIN_RPC_METHODS } from '../../shared/browser-harness'
 import { callMainRpc, isMainRpcAvailable } from '../browser/main-rpc'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/plan-validation'
+import type { HostFeatureVerificationDependencies } from '../verification/host-review'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
+import { executeGovukSourceTask, requireGovukTaskPolicy } from './govuk-source-task'
+import type { captureGovukSchoolSource } from './govuk-source-adapter'
 import {
   GENERIC_AGENT_TIMEOUT_MS,
   executeGenericAgentTask,
@@ -156,6 +159,8 @@ export interface RunTaskExecutorOptions {
   retryOfRunId?: string
   triggeredBy?: string
   cliRunnerOverride?: typeof runStructuredCli
+  /** Test-only host injection; not exposed via IPC. */
+  govukSourceCaptureOverride?: typeof captureGovukSchoolSource
   mmxGeneratorOverride?: typeof generateVideoWithMmx
   /** 任务可用的技能库（按 id 匹配 task.skills 后注入三个模型提示词） */
   skills?: SkillMeta[]
@@ -168,6 +173,8 @@ export interface RunTaskExecutorOptions {
   collaboration?: RunTaskExecutorCollaborationOptions
   /** runtimeMode=native_session 的根会话入口；不提供时该模式在创建 Run 前拒绝，不会退回一次性 CLI */
   agentSessions?: NativeAgentSessionPort
+  /** Host-only access to an existing running candidate reservation. */
+  featureVerification?: HostFeatureVerificationDependencies
   /** 同步竞争测试钩子：在最终原子领取前执行，不得返回 Promise。 */
   beforeClaim?: () => void
   /** 阶段 D：宿主声明的父子归属，二选一；模型不能自报 */
@@ -815,7 +822,7 @@ export async function runTaskExecutor(
 
   const { roleBinding, isVideoAssembly, taskRuntimeResolution, resolvedHighPriorityRuntime } =
     resolveTaskRuntime(store, task, dispatch)
-  const binding: RuntimeBinding = isVideoAssembly
+  const binding: RuntimeBinding = isVideoAssembly || (dispatch.kind === 'run' && dispatch.executorId === 'govuk_source_capture')
     ? { ...roleBinding, runtimeId: 'local_builtin', modelOverride: null, endpointId: null }
     : !resolvedHighPriorityRuntime
       ? roleBinding
@@ -840,6 +847,10 @@ export async function runTaskExecutor(
       retryOfRunId,
       reason: dispatch.reason
     })
+  }
+
+  if(dispatch.kind === 'run' && dispatch.executorId === 'govuk_source_capture') {
+    requireGovukTaskPolicy(store,task)
   }
 
   // 执行前复核可变条件（INT-13）：任务创建后账号或 SKU 被删除、挪到别的项目时不得启动
@@ -1368,10 +1379,14 @@ export async function runTaskExecutor(
         ...(collaborationGuard ? { collaborationGuard } : {}),
         ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {}),
         ...(options.agentSessions ? { agentSessions: options.agentSessions } : {}),
+        ...(options.featureVerification ? { featureVerification: options.featureVerification } : {}),
         ...(childContext ? { childContextText: childContext.promptText } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         ...(parentTurnId ? { parentTurnId } : {})
       })
+    } else if (dispatch.kind === 'run' && executorId === 'govuk_source_capture') {
+      const sourceCollaboration = collaboration
+      result = await executeGovukSourceTask({store,guardrails,task,run,runWorkDir,signal:controller.signal,...(sourceCollaboration ? {assertCollaboration:()=>{assertExecutorWorkerCollaborationLeaseHeld(store,sourceCollaboration,collaborationNowMs());assertExecutorWorkerCollaborationInputVersion(store,sourceCollaboration)}}:{}),...(options.govukSourceCaptureOverride ? {captureOverride:options.govukSourceCaptureOverride}:{})})
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({
         store,

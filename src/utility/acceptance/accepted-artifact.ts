@@ -112,7 +112,7 @@ export function acceptedArtifactRejectionReason(
     ).get(asset.id, producer.id, producer.id) as { ok?: number } | undefined
     return linked?.ok ? null : ACCEPTED_ARTIFACT_REJECTION.notCurrentTarget
   }
-  if (!execution || execution.executorId !== 'generic_agent' || execution.expectedOutputs.length <= 1) {
+  if (!execution || !['generic_agent','govuk_source_capture'].includes(execution.executorId ?? '') || execution.expectedOutputs.length <= 1) {
     return ACCEPTED_ARTIFACT_REJECTION.notCurrentTarget
   }
 

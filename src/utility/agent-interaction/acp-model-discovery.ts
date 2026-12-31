@@ -8,6 +8,7 @@ import { productionSidecarOptions } from './process-manager'
 import { tmpdir } from 'node:os'
 import { z } from 'zod'
 import type { DshAcpRuntimeId } from '../runtime/dsh-acp-client'
+import { aieWireRuntimeId, externalDshCredentials } from '../runtime/dsh-engine-routing'
 import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import type { RuntimeModelListOptions } from '../runtime/model-list'
 import { buildAieZcodeRuntimeLaunch, resolveAcpSidecarLaunch } from './acp-launch'
@@ -60,7 +61,7 @@ export async function probeAieAcpModels(runtimeId: DshAcpRuntimeId | 'cli_codex'
     if (!host) return null
     try {
       const client = await host.getClient()
-      if (!capability.parse(await client.runtimeCapabilities(runtimeId)).capabilities.models) return null
+      if (!capability.parse(await client.runtimeCapabilities(aieWireRuntimeId(runtimeId))).capabilities.models) return null
       return await client.runtimeModels({ runtimeId, cwd: options.workDir ?? tmpdir() }, options.timeoutMs ?? 20_000)
     } finally {
       await host.stop()
@@ -73,16 +74,16 @@ export async function probeAieAcpModels(runtimeId: DshAcpRuntimeId | 'cli_codex'
   const host = new AgentInteractionRuntimeHost({
     processManagerOptions: {
       ...productionSidecarOptions(),
-      extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [runtimeId]: launch }) }
+      extraEnv: { AGENT_INTERACTION_RUNTIME_LAUNCHES_JSON: JSON.stringify({ [aieWireRuntimeId(runtimeId)]: launch }) }
     }
   })
   try {
     const client = await host.getClient()
-    const descriptor = capability.parse(await client.runtimeCapabilities(runtimeId))
+    const descriptor = capability.parse(await client.runtimeCapabilities(aieWireRuntimeId(runtimeId)))
     if (!descriptor.capabilities.models) return null
-    const credentials = runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : {}
+    const credentials = runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : runtimeId === 'cli_dsh_external' ? externalDshCredentials() : {}
     return await client.runtimeModels({
-      runtimeId,
+      runtimeId: aieWireRuntimeId(runtimeId),
       cwd: options.workDir ?? tmpdir(),
       ...(Object.keys(credentials).length ? { dshCredentials: credentials } : {})
     }, options.timeoutMs ?? launch.startupTimeoutMs + 15_000)

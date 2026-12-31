@@ -23,6 +23,7 @@ function rowToTarget(row: SqlRow): PublishTargetConfig {
     credentialRef: String(row.credential_ref),
     mode: String(row.mode) as PublishTargetConfig['mode'],
     autoPublishEnabled: Number(row.auto_publish_enabled) === 1,
+    dispatchAfterApproval: Number(row.dispatch_after_approval) === 1,
     targetReviewCapability: String(row.target_review_capability) as PublishTargetConfig['targetReviewCapability'],
     policyVersion: String(row.policy_version),
     createdAt: String(row.created_at),
@@ -56,15 +57,22 @@ export function configurePublishTarget(store: AdeStore, input: ConfigurePublishT
   if (mode === 'target_review') {
     throw new Error('target_review 尚未通过真实待审验收，当前为 unavailable')
   }
+  if (input.dispatchAfterApproval !== undefined && typeof input.dispatchAfterApproval !== 'boolean') {
+    throw new Error('审批后自动执行开关必须为布尔值')
+  }
+  const dispatch = Number(input.dispatchAfterApproval === true)
   const now = nowIso()
   const existing = getPublishTarget(store, account.id)
+  if (input.expectedPolicyVersion !== undefined && input.expectedPolicyVersion !== (existing?.policyVersion ?? null)) {
+    throw new Error('发布目标配置已变更，请刷新后重新确认')
+  }
   const credentialRef = discourseCredentialRef(account.id)
   if (existing) {
     store.db.prepare(
       `UPDATE publish_targets
        SET connector_id = ?, connector_version = ?, site_id = ?, site_url = ?, category_id = ?,
            api_username = ?, credential_ref = ?, mode = 'review_then_publish',
-           auto_publish_enabled = 0, target_review_capability = 'unavailable',
+           auto_publish_enabled = 0, dispatch_after_approval = ?, target_review_capability = 'unavailable',
            policy_version = ?, updated_at = ?
        WHERE id = ?`
     ).run(
@@ -75,6 +83,7 @@ export function configurePublishTarget(store: AdeStore, input: ConfigurePublishT
       input.categoryId.trim(),
       input.apiUsername.trim(),
       credentialRef,
+      dispatch,
       String(Number(existing.policyVersion || '1') + 1),
       now,
       existing.id
@@ -84,8 +93,8 @@ export function configurePublishTarget(store: AdeStore, input: ConfigurePublishT
       `INSERT INTO publish_targets (
         id, project_id, account_track_id, connector_id, connector_version,
         site_id, site_url, category_id, api_username, credential_ref, mode,
-        auto_publish_enabled, target_review_capability, policy_version, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'review_then_publish', 0, 'unavailable', '1', ?, ?)`
+        auto_publish_enabled, dispatch_after_approval, target_review_capability, policy_version, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'review_then_publish', 0, ?, 'unavailable', '1', ?, ?)`
     ).run(
       newId('ptgt'),
       account.projectId,
@@ -97,6 +106,7 @@ export function configurePublishTarget(store: AdeStore, input: ConfigurePublishT
       input.categoryId.trim(),
       input.apiUsername.trim(),
       credentialRef,
+      dispatch,
       now,
       now
     )
@@ -109,7 +119,7 @@ export function configurePublishTarget(store: AdeStore, input: ConfigurePublishT
     eventType: 'publish_target_configured',
     decision: 'allowed',
     reason: `配置 Discourse 目标 ${input.siteId} / 类目 ${input.categoryId}`,
-    metadata: { siteUrl, categoryId: input.categoryId, credentialRef }
+    metadata: { siteUrl, categoryId: input.categoryId, credentialRef, dispatchAfterApproval: dispatch === 1 }
   })
   return getPublishTarget(store, account.id)!
 }

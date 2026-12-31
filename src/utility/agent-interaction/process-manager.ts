@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import {
   AGENT_INTERACTION_PROTOCOL_VERSION,
   type AgentInteractionInitializeResult
@@ -60,6 +60,19 @@ export function verifyLockFileIntegrity(filePath: string, expected: AgentInterac
   const actualSha = sha256FileHex(filePath)
   if (actualSha !== expected.sha256) {
     throw new AgentInteractionSidecarError('SIDECAR_ARTIFACT_HASH_MISMATCH', `sidecar artifact SHA-256 mismatch for ${basename(filePath)}`)
+  }
+}
+
+// A release may contain another executable which the verified sidecar loads directly.
+// The supervisor is part of the trust boundary: verify its locked bytes before any
+// sidecar process starts. Old releases/fixtures without this artifact remain supported.
+export function verifyExecutableLockArtifacts(entryPath: string, lock: AgentInteractionLock): void {
+  const entry = lock.artifacts[lock.entryFile]
+  if (!entry) throw new AgentInteractionSidecarError('SIDECAR_LOCK_INVALID', 'lock missing entryFile artifact hash')
+  verifyLockFileIntegrity(entryPath, entry)
+  const supervisor = lock.artifacts['windows-job.exe']
+  if (supervisor) {
+    verifyLockFileIntegrity(join(dirname(entryPath), 'windows-job.exe'), supervisor)
   }
 }
 
@@ -162,9 +175,7 @@ export class AgentInteractionProcessManager {
       }
       const mustVerify = this.options.enforceHashForEntryPath === true
       if (mustVerify) {
-        const expected = lock.artifacts[lock.entryFile]
-        if (!expected) throw new AgentInteractionSidecarError('SIDECAR_LOCK_INVALID', 'lock missing entryFile artifact hash')
-        verifyLockFileIntegrity(resolved, expected)
+        verifyExecutableLockArtifacts(resolved, lock)
       }
       if (this.options.binaryPath || resolved.endsWith('.exe')) {
         return { command: resolved, args: [], verified: mustVerify }
@@ -178,9 +189,7 @@ export class AgentInteractionProcessManager {
 
     const resourcesRoot = this.options.resourcesRoot ?? join(this.options.repoRoot ?? process.cwd(), 'resources')
     const stagedPath = join(resourcesRoot, 'agent-interaction', lock.entryFile)
-    const expected = lock.artifacts[lock.entryFile]
-    if (!expected) throw new AgentInteractionSidecarError('SIDECAR_LOCK_INVALID', 'lock missing entryFile artifact hash')
-    verifyLockFileIntegrity(stagedPath, expected)
+    verifyExecutableLockArtifacts(stagedPath, lock)
     return {
       command: this.options.nodeExecutable ?? process.execPath,
       args: [stagedPath],

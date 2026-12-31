@@ -63,6 +63,13 @@ import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
 import type { TeamChangedHint, TeamDeliveryState, TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
+import type {
+  ApproveLearningCandidateInput,
+  CollectLearningCandidatesInput,
+  RejectLearningCandidateInput,
+  RevokeLearningCandidateInput,
+  SetLearningPolicyVersionInput
+} from '@shared/organization-learning-contracts'
 
 const api: AdeRendererApi = {
   onUtilityStatus: (listener) => {
@@ -82,6 +89,8 @@ const api: AdeRendererApi = {
       }),
     settleReservation: (reservationId, amountUsd, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
+    getNightShift: projectId=>ipcRenderer.invoke(IPC_CHANNELS.PROJECT_NIGHT_SHIFT_GET,{projectId}),
+    saveNightShift: input=>ipcRenderer.invoke(IPC_CHANNELS.PROJECT_NIGHT_SHIFT_SAVE,input),
     getManagerEnabled: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET, { projectId }),
     setManagerEnabled: (projectId, enabled) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET, { projectId, enabled }),
     getOrchestratorConfig: (projectId) =>
@@ -104,7 +113,9 @@ const api: AdeRendererApi = {
     setProductionBudget: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET, input),
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory })
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory }),
+    getFeatureMap: (projectId: string, query?: unknown) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_GET_FEATURE_MAP, { projectId, query })
   },
 
   browserSources: {
@@ -129,7 +140,51 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPDATE, input),
     remove: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_REMOVE, { id }),
     reconfirm: (input: ProjectMemoryReconfirmInput) =>
-      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_RECONFIRM, input)
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_RECONFIRM, input),
+    listLearningCandidates: (input: { projectId: string; includeDecided?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_LIST, {
+        projectId: input.projectId,
+        ...(input.includeDecided !== undefined ? { includeDecided: input.includeDecided } : {})
+      }),
+    collectLearningCandidates: (input: CollectLearningCandidatesInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_COLLECT, {
+        projectId: input.projectId,
+        ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        ...(input.reviewInstanceId !== undefined ? { reviewInstanceId: input.reviewInstanceId } : {}),
+        ...(input.turnId !== undefined ? { turnId: input.turnId } : {})
+      }),
+    approveLearningCandidate: (input: ApproveLearningCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_APPROVE, {
+        projectId: input.projectId,
+        candidateId: input.candidateId,
+        expectedRevision: input.expectedRevision,
+        expectedInputHash: input.expectedInputHash,
+        note: input.note,
+        ...(input.editedLesson !== undefined ? { editedLesson: input.editedLesson } : {})
+      }),
+    rejectLearningCandidate: (input: RejectLearningCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_REJECT, {
+        projectId: input.projectId,
+        candidateId: input.candidateId,
+        expectedRevision: input.expectedRevision,
+        expectedInputHash: input.expectedInputHash,
+        reason: input.reason
+      }),
+    revokeLearningCandidate: (input: RevokeLearningCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_REVOKE, {
+        projectId: input.projectId,
+        candidateId: input.candidateId,
+        expectedRevision: input.expectedRevision,
+        expectedInputHash: input.expectedInputHash,
+        reason: input.reason
+      }),
+    setLearningPolicyVersion: (input: SetLearningPolicyVersionInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LEARNING_POLICY_SET, {
+        projectId: input.projectId,
+        policyVersion: input.policyVersion,
+        expectedPolicyVersion: input.expectedPolicyVersion,
+        reason: input.reason
+      })
   },
 
   settings: {
@@ -650,7 +705,7 @@ const api: AdeRendererApi = {
 
   dsh: {
     getProviderConfig: () => ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET),
-    updateProviderConfig: (input: { baseUrl: string }) =>
+    updateProviderConfig: (input: Parameters<AdeRendererApi['dsh']['updateProviderConfig']>[0]) =>
       ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE, input)
   },
 

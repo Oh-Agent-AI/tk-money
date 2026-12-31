@@ -46,7 +46,7 @@ export async function buildAieAcpRuntimeLaunch(
   const resolveDsh = deps.resolveDsh ?? resolveCliDshRuntime
   const resolveCommand = deps.resolveCommand ?? resolveCliCommand
   const toSpawnable = deps.toSpawnable ?? toSpawnableCommand
-  const base = runtimeId === 'cli_dsh' ? resolveDsh().command : resolveCommand(runtimeId)
+  const base = runtimeId === 'cli_dsh' ? resolveDsh({ preference: 'bundled' }).command : resolveCommand(runtimeId)
   const spawnable = await toSpawnable(base)
   if (!spawnable) return null
   return resolveAcpSidecarLaunch(runtimeId, deps.dataDir, spawnable)
@@ -57,6 +57,8 @@ export async function buildDefaultAieAcpLaunches(
 ): Promise<Record<string, AieAcpLaunchSpec>> {
   const out: Record<string, AieAcpLaunchSpec> = {}
   for (const runtimeId of Object.keys(ACP_LAUNCH_PROFILES) as DshAcpRuntimeId[]) {
+    // External DSH has its own AIE host with a separate wire cli_dsh route.
+    if (runtimeId === 'cli_dsh_external') continue
     const spec = await buildAieAcpRuntimeLaunch(runtimeId, deps)
     if (spec) out[runtimeId] = spec
   }
@@ -147,11 +149,11 @@ export function windowsDshDesktopShim(
 
 export async function resolveAcpSidecarLaunch(runtimeId: DshAcpRuntimeId, dataDir?: string, commandOverride?: ResolvedCommand) {
   const profile = ACP_LAUNCH_PROFILES[runtimeId]
-  const command = commandOverride ?? await toSpawnableCommand(runtimeId === 'cli_dsh' ? resolveCliDshRuntime().command : resolveCliCommand(profile.resolveId))
+  const command = commandOverride ?? await toSpawnableCommand(runtimeId === 'cli_dsh' ? resolveCliDshRuntime({ preference: 'bundled' }).command : resolveCliCommand(profile.resolveId))
   if (!command) return null
   const inheritedPaths = Object.fromEntries(
     ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
-      ...(runtimeId === 'cli_dsh' && command.envPolicy !== 'isolated' ? ['DSH_HOME', 'DSH_AGENTS_HOME'] : [])]
+      ...(runtimeId === 'cli_dsh_external' ? ['DSH_HOME', 'DSH_AGENTS_HOME'] : [])]
       .flatMap(key => process.env[key] ? [[key, process.env[key]!]] : [])
   )
   const env = Object.fromEntries(
@@ -167,7 +169,7 @@ export async function resolveAcpSidecarLaunch(runtimeId: DshAcpRuntimeId, dataDi
   const needsElectronNodeMode = env.ELECTRON_RUN_AS_NODE === '1'
   const legacySidecar = AGENT_INTERACTION_PROTOCOL_SOURCE.coreVersion === '0.7.6'
   if (needsElectronNodeMode) delete env.ELECTRON_RUN_AS_NODE
-  if (legacySidecar && needsElectronNodeMode && runtimeId === 'cli_dsh' && process.platform === 'win32' &&
+  if (legacySidecar && needsElectronNodeMode && (runtimeId === 'cli_dsh' || runtimeId === 'cli_dsh_external') && process.platform === 'win32' &&
       win32.basename(command.executable).toLowerCase() === 'deepseek harness.exe') {
     // The 0.7.6 sidecar predates the trusted Node-mode flag.
     const shim = windowsDshDesktopShim(command)

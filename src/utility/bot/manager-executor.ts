@@ -1,3 +1,4 @@
+import { prepareConfigurationPatch,configurationProposalDetail,sealConfigurationProposal } from './project-configuration-service'
 /**
  * Manager 管理动作的真实执行器（SPEC V1.1 §5 / §7.2）。
  *
@@ -13,6 +14,7 @@ import { createHash } from 'node:crypto'
 import type { RuntimeProviderId, RuntimeTestResult, SkillMeta, Task, TaskStatus } from '../../shared/contracts'
 import {
   MANAGER_ACTION_TIER,
+  MANAGER_ACTION_KINDS,
   MANAGER_ERROR_CODES,
   type CancelTaskPayload,
   type ManagerActionEnvelope,
@@ -155,30 +157,7 @@ import {
 } from './manager-cost-gate'
 import { runMemberDeliveryLiveTest } from '../runtime/member-delivery-live-test'
 
-export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
-  'propose_plan',
-  'propose_plan_patch',
-  'dispatch_task',
-  'review_delivery',
-  'resolve_blocker',
-  'request_approval',
-  'request_decision',
-  'propose_memory',
-  'team_member_invite',
-  'team_member_deactivate',
-  'propose_work_order',
-  'link_work_order_task',
-  'record_metrics',
-  'assign_member_work',
-  'delegate_member_work',
-  'pause_member_work',
-  'start_member_work',
-  'continue_member_work',
-  'reassign_task',
-  'cancel_task',
-  'answer_member_question',
-  'send_member_note'
-]
+export { MANAGER_ACTION_KINDS } from '../../shared/manager-contracts'
 
 export interface ManagerLiveAuthorization {
   policy: ManagerPolicy
@@ -476,7 +455,7 @@ function rejectedByHost(
   detail: string,
   issues: readonly PlanIssue[]
 ): ManagerActionReceipt {
-  const body = issues.length > 0 ? formatPlanIssues(issues) : detail
+  const body = issues.length > 0 ? formatPlanIssues(issues, issues.length) : detail
   return {
     actionId,
     status: 'rejected',
@@ -541,6 +520,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           const plan = getPlanConfirmation(store, action.payload.planId)
           return plan && plan.projectId === projectId ? plan.projectId : null
         }
+        case 'propose_configuration_patch':
         case 'propose_plan':
         case 'propose_work_order':
         case 'record_metrics':
@@ -601,6 +581,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         }
         case 'propose_plan_patch':
           return getPlanConfirmation(store, action.payload.planId)?.version ?? null
+        case 'propose_configuration_patch':
         case 'propose_plan':
         case 'propose_work_order':
         case 'record_metrics':
@@ -2537,7 +2518,7 @@ function performManagerAction(
           actionId: envelope.actionId,
           status: 'applied',
           reason:
-            `计划未能自动确认（${issues[0]?.reason ?? errMsg}）：没有创建任务，也没有派工。` +
+            `计划未能自动确认（${issues.length > 0 ? formatPlanIssues(issues, issues.length) : errMsg}）：没有创建任务，也没有派工。` +
             `计划卡片（消息 ${message.id}）等待 CEO 处理；可修正后重新提交计划`,
           data: planProposedData({
             messageId: message.id,
@@ -2621,6 +2602,9 @@ function performManagerAction(
         throw new Error('该交付需要 CEO 人工验收，Manager 不得自动验收')
       }
       const decision = action.payload.decision === 'accept' ? 'approve' : 'reject'
+      if (decision === 'approve' && taskIsWaitingExternal(store, task.id)) {
+        throw new Error('任务的外部结果尚待核实，不能验收')
+      }
       const reworkLimit = decision === 'reject'
         ? qualityReworkLimitReason(store, task.id, options.policy.maxRecoveryAttempts)
         : null
@@ -2639,7 +2623,7 @@ function performManagerAction(
         })
         return applied(`已停止任务「${blocked.title}」的自动返工并升级人工：${reworkLimit}`)
       }
-      store.reviewTask({
+      const reviewed = store.reviewTask({
         taskId: task.id,
         decision,
         feedback: action.payload.feedback,
@@ -2649,9 +2633,26 @@ function performManagerAction(
           ? { candidateVersionNo: action.payload.candidateVersionNo }
           : {})
       })
-      return decision === 'approve'
-        ? applied(`已验收任务「${task.title}」`, true)
-        : applied(`已退回任务「${task.title}」返工：${action.payload.feedback}`, true)
+      if (decision === 'reject') {
+        return applied(`已退回任务「${task.title}」返工：${action.payload.feedback}`, true)
+      }
+      const candidate = reviewed.targetArtifactId ? store.getAsset(reviewed.targetArtifactId) : null
+      const versionLabel = candidate ? `（v${candidate.versionNo}）` : ''
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已验收任务「${reviewed.title}」${versionLabel}`,
+          data: {
+            kind: 'delivery_accepted',
+            taskId: reviewed.id,
+            taskStatus: reviewed.status,
+            candidateArtifactId: candidate?.id ?? null,
+            candidateVersionNo: candidate?.versionNo ?? null
+          }
+        },
+        wakeWorkflow: true
+      }
     }
 
     case 'resolve_blocker': {
@@ -2745,6 +2746,19 @@ function performManagerAction(
       }
     }
 
+    case 'propose_configuration_patch': {
+      const p=prepareConfigurationPatch(store,projectId,envelope.actionId,action.payload)
+      const decision=createManagerDecisionCard({
+        store,projectId,taskId:null,decisionKind:'request_approval',subject:'确认项目配置：'+({night_shift:'定时经营',runtime_binding:'角色执行引擎',manager_policy:'Manager策略'}[p.patch.domain]),
+        detail:configurationProposalDetail(p),reason:'仅 CEO 确认后的宿主复核可使配置生效',managerActionId:envelope.actionId,
+        options:[
+          {key:'approve',label:'确认并应用此配置',detail:'仅应用卡片中的明确版本与范围',proposal:{kind:'configuration_patch',proposalId:p.proposalId,digest:p.digest,decision:'approve'}},
+          {key:'reject',label:'拒绝，保持原设置',proposal:{kind:'configuration_patch',proposalId:p.proposalId,digest:p.digest,decision:'reject'}}
+        ]
+      })
+      sealConfigurationProposal(store,p,decision.approval.id)
+      return {receipt:{actionId:envelope.actionId,status:'applied',reason:'配置提案已提交待 CEO 确认；没有修改真实设置',data:{kind:'configuration_proposal',approvalId:decision.approval.id,messageId:decision.message.id,proposalId:p.proposalId,digest:p.digest}},wakeWorkflow:false}
+    }
     case 'request_decision': {
       const taskId = findLastTaskId(store, projectId, envelope.targetRef)
       const decision = createManagerDecisionCard({

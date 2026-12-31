@@ -14,11 +14,9 @@ import {
 } from '../agent-interaction/process-manager'
 import { AgentInteractionRpcError } from '../agent-interaction/client'
 import { AgentInteractionEventBridge } from '../agent-interaction/event-bridge'
-import {
-  REPO_ROOT,
-  stageAgentInteraction,
-  verifyStagedAgentInteraction
-} from '../../../scripts/stage-agent-interaction.mjs'
+import { createRequire } from 'node:module'
+// Load the actual executable ESM script through Node, not Vite's shebang transform.
+const { REPO_ROOT, stageAgentInteraction, verifyStagedAgentInteraction } = createRequire(import.meta.url)('../../../scripts/stage-agent-interaction.mjs') as typeof import('../../../scripts/stage-agent-interaction.mjs')
 
 const tempDirs: string[] = []
 
@@ -191,6 +189,41 @@ describe('AgentInteractionProcessManager + staging', () => {
     expect(pm.pid).toBeNull()
   })
 
+  it.each(['staged', 'explicit'] as const)('rejects missing or tampered pinned Windows supervisor before %s launch', async (entrySource) => {
+    const dir = tempDir()
+    const content = Buffer.from(fakeSidecarSource())
+    const lock = makeTestLock('agent-interaction-ts-0.2.0.cjs', content)
+    const helper = Buffer.from('test-supervisor-bytes-not-executable')
+    lock.artifacts['windows-job.exe'] = { sha256: sha256Hex(helper), sizeBytes: helper.length, mode: '0755' }
+    const resourcesRoot = join(dir, 'resources')
+    const stagedDir = join(resourcesRoot, 'agent-interaction')
+    mkdirSync(stagedDir, { recursive: true })
+    const stagedFile = join(stagedDir, lock.entryFile)
+    const helperFile = join(stagedDir, 'windows-job.exe')
+    writeFileSync(stagedFile, content)
+    const pm = new AgentInteractionProcessManager({
+      lock, allowEnvOverride: false,
+      ...(entrySource === 'staged' ? { resourcesRoot } : { entryPath: stagedFile, enforceHashForEntryPath: true })
+    })
+    await expect(pm.start()).rejects.toMatchObject({ code: 'SIDECAR_ARTIFACT_MISSING' })
+    expect(pm.pid).toBeNull()
+    writeFileSync(helperFile, Buffer.concat([helper, Buffer.from('wrong size')]))
+    await expect(pm.start()).rejects.toMatchObject({ code: 'SIDECAR_ARTIFACT_SIZE_MISMATCH' })
+    expect(pm.pid).toBeNull()
+    const changed = Buffer.from(helper)
+    changed[0] = changed[0]! ^ 0xff
+    writeFileSync(helperFile, changed)
+    await expect(pm.start()).rejects.toMatchObject({ code: 'SIDECAR_ARTIFACT_HASH_MISMATCH' })
+    expect(pm.pid).toBeNull()
+    writeFileSync(helperFile, helper)
+    try {
+      await expect(pm.start()).resolves.toMatchObject({ protocolVersion: 'agent-interaction/v1' })
+      expect(pm.pid).not.toBeNull()
+    } finally {
+      await pm.stop()
+    }
+  })
+
   it('rejects core/adapter version mismatch after hash-verified start and leaves no child running', async () => {
     const dir = tempDir()
     const content = Buffer.from(fakeSidecarSource('9.9.9'))
@@ -272,7 +305,7 @@ describe('AgentInteractionProcessManager + staging', () => {
     const out = join(dir, 'out')
     const res = stageAgentInteraction({ fromDir: from, outDir: out, lock })
     expect(res.ok).toBe(true)
-    expect(statSync(res.entryFile).mode & 0o111).not.toBe(0)
+    if (process.platform !== 'win32') expect(statSync(res.entryFile).mode & 0o111).not.toBe(0)
     const manifest1 = readFileSync(join(out, 'manifest.json'), 'utf8')
     stageAgentInteraction({ fromDir: from, outDir: out, lock })
     expect(readFileSync(join(out, 'manifest.json'), 'utf8')).toBe(manifest1)

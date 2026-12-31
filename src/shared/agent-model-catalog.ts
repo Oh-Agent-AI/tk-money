@@ -199,6 +199,7 @@ const DSH_EFFORT_LEVELS: readonly AgentEffortChoice[] = [
 const AGENT_EFFORT_CATALOG: Partial<Record<RuntimeProviderId, readonly AgentEffortChoice[]>> = {
   cli_codex: CODEX_EFFORT_LEVELS,
   cli_claude: CLAUDE_EFFORT_LEVELS,
+  cli_dsh_external: DSH_EFFORT_LEVELS,
   cli_dsh: DSH_EFFORT_LEVELS
 }
 

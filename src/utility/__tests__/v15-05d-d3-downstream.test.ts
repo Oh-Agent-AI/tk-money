@@ -1,3 +1,9 @@
+import { createBotRuntime } from '../bot/runtime'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { getToolSpec } from '../tools/tool-registry'
+import { DEFAULT_NIGHT_SHIFT } from '../../shared/night-shift'
+import { getNightShiftView, saveNightShiftPlan } from '../scheduler/night-shift'
+import { createAuthorizedTaskExecutionAuthorization, taskProposalDigest } from '../db/task-execution-authorizations'
 /**
  * 05D D3 · D3-5 签收后的单上游交接（05D 规格 §5 第 6 条、§7 第 3 条头一句）＋ MW12 ＋ 端到端演示链。
  *
@@ -8,7 +14,8 @@
  * 不撤回已经成立的上游验收；缺工单链接 / WorkerScope 时不上共享路径绕过权限。
  * 全程假驱动，零真实调用。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { writeFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -44,6 +51,10 @@ import { startWorkflowTask, workflowAuthorityFor, workflowReworkContext } from '
 import { AdeStore } from '../db/store'
 import { disposeProjectWorkflowHost, getProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
 import { loadArtifactInputs } from '../executor/artifact-input'
+import { workflowCapacity } from '../executor/workflow-capacity'
+import { updateManagerSettings } from '../db/manager-policy'
+import { createOkrRuntime } from '../okr/service'
+import { workflowRunBatchStatus,workflowBatchTerminal } from '../db/workflow-runs'
 import type { WorkOrderProposalContent } from '../../shared/work-order-contracts'
 
 const tempDirs: string[] = []
@@ -130,9 +141,10 @@ interface Fixture {
   readonly dispose: () => void
 }
 
-function setup(reply: Reply = stepReply): Fixture {
-  const dir = tempDirs[tempDirs.length - 1]!
-  const store = new AdeStore(':memory:')
+function setup(reply: Reply = stepReply, persistentDir?:string): Fixture {
+  const dir = persistentDir ?? tempDirs[tempDirs.length - 1]!
+  if(persistentDir && existsSync(join(persistentDir,'ade.sqlite'))) throw Error('QA50 persistent fixture must use a new isolated empty profile')
+  const store = new AdeStore(persistentDir ? join(persistentDir,'ade.sqlite') : ':memory:')
   const drivers: FakeDriver[] = []
   const service = new AgentSessionService(store, {
     dataDir: dir,
@@ -142,7 +154,7 @@ function setup(reply: Reply = stepReply): Fixture {
       return driver
     }
   })
-  const project = store.createProject({ name: '05D D3 下游交接', category: 'SaaS' })
+  const project = store.createProject({ name: persistentDir ? (process.env.NIGHT_SHIFT_QA_PROFILE ? 'Night Shift｜合成晨报验收（禁止发布）' : '万里邻｜QA50 合成候选验收实验（禁止发布）') : '05D D3 下游交接', category: 'SaaS' })
   const deps: WorkflowHostDeps = {
     registry: new ExecutorRegistry(),
     sessions: service,
@@ -186,7 +198,7 @@ function readyRuntime(fx: Fixture): void {
 
 const LITERAL = '材料 A 第 1 页：样本组共 20 人。'
 
-function workflowTask(fx: Fixture, title: string): Task {
+function workflowTask(fx: Fixture, title: string, objectiveId?: string): Task {
   const parsed = parseProposedExecution({
     mode: 'builtin',
     executorId: 'workflow_kit',
@@ -201,7 +213,7 @@ function workflowTask(fx: Fixture, title: string): Task {
   if ('error' in parsed) throw new Error(parsed.error)
   return fx.store.createTask({
     projectId: fx.projectId,
-    title,
+    title,objectiveId,
     taskType: 'general',
     agentRole: 'research',
     execution: parsed.execution
@@ -767,4 +779,260 @@ describe('05D D3 · 复审修正（D3-02）', () => {
       fx.dispose()
     }
   })
+})
+
+it('QA50 isolated daily workflow scale: 50 unique planned tasks, cap two, 45 synthetic valid candidates/5 failed quality, zero publication',async()=>{
+  const begin=Date.now(), sha=(s:string)=>createHash('sha256').update(s).digest('hex')
+  let active=0,peak=0,modelCalls=0
+  const fixturePersistDir=process.env.ADE_QA50_PERSIST_DIR
+  const fx=setup(async(prompt)=>{
+    active++;peak=Math.max(peak,active);modelCalls++
+    try{
+      await new Promise(r=>setTimeout(r,1))
+      const marker=prompt.match(/QA50-\d{3}/)?.[0]
+      if(!marker)throw Error('fixture marker missing')
+      const n=Number(marker.slice(5)),quote=`${marker} is synthetic QA material`;
+      const payload=prompt.includes('独立审稿会话')?{articleCandidate:JSON.stringify({title:`${marker} synthetic candidate`,summary:'仅测试',bodyMarkdown:`合成 ${marker}，不构成真实咨询。`,locale:'zh-CN',sourceIds:[marker],missingEvidence:[]}),sourceReview:`独立合成审稿：「${quote}」。不是真实来源。`,reviewPassed:n%10!==0}:prompt.includes('撰写 500–800')?{draft:`${marker} 合成文章草稿`}:{facts:`${marker} synthetic facts: ${quote}`}
+      return {stopReason:'end_turn',text:JSON.stringify(payload)}
+    }finally{active--}
+  },fixturePersistDir)
+  try{
+    readyRuntime(fx)
+    updateManagerSettings(fx.store,fx.projectId,{policy:{maxConcurrentTaskRuns:2,maxAdditionalTasks:0,autoDispatchApprovedTasks:false,autoReviewInternalDeliveries:false,autoRecoverFailedTasks:false,autoConfirmPlan:false}})
+    const okr=createOkrRuntime({store:fx.store,postMessage:()=>null})
+    const objective=okr.setObjective(fx.projectId,{objectiveTitle:'QA 每日50篇候选（仅合成演练，禁止发布）',cycleDays:1,keyResults:[{title:'候选验收任务完成率（不是候选数量）',metric:{kind:'task_completion_rate',taskType:'content',scale:100},direction:'higher',baseline:0,target:100,unit:'%',dataSource:'native task done; manual review only',weight:1},{title:'禁止发布',metric:{kind:'publish_count'},direction:'lower',baseline:1,target:0,unit:'条',dataSource:'publish receipts only',weight:1}]})
+    expect(objective.title).toContain('50篇候选')
+    const tasks:Task[]=[];const keys=new Set<string>()
+    for(let batch=0;batch<5;batch++){
+      for(let offset=1;offset<=10;offset++){
+        const n=batch*10+offset,marker=`QA50-${String(n).padStart(3,'0')}`,channel=n<=20?'省钱':n<=35?'教育':'养老资讯',material=`${marker} is synthetic QA material`,key=sha(`${channel}|${marker}|${sha(material)}|zh-CN`)
+        if(keys.has(key))throw Error('duplicate key');keys.add(key)
+        const evidence=JSON.stringify([{sourceId:marker,canonicalUrl:`https://example.test/${marker}`,retrievedAt:'2026-12-31T00:00:00Z',evidenceHash:sha(material),permission:'own',locator:'SYNTHETIC QA; not a public source'}])
+        const exec=parseProposedExecution({mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],expectedOutputs:[{key:'articleCandidate',kind:'text',required:true,acceptanceCriteria:[]},{key:'sourceReview',kind:'text',required:true,acceptanceCriteria:[]},{key:'reviewPassed',kind:'structured_data',required:true,acceptanceCriteria:[]}],workflow:{method:{source:'kit',kitId:'article-production',version:'1.0.0'},bindings:{sourceMaterial:{from:'literal',value:material},sourceEvidence:{from:'literal',value:evidence}},selectionReason:'synthetic deterministic QA; not live material'}} ,{skillIds:[]})
+        if('error'in exec)throw Error(exec.error)
+        tasks.push(fx.store.createTask({projectId:fx.projectId,title:`${marker} ${channel}`,description:`synthetic QA only contentKey=${key}`,taskType:'content',agentRole:'creative',estimatedCostUsd:0,execution:exec.execution}))
+      }
+    }
+    expect(tasks).toHaveLength(50);expect(keys.size).toBe(50);expect(fx.store.listTasks(fx.projectId)).toHaveLength(50)
+    const replay=Array.from(keys).filter(key=>!fx.store.listTasks(fx.projectId).some(t=>t.description.includes('contentKey='+key)))
+    expect(replay).toHaveLength(0) // persistent QA manifest replay, not a native production dedup feature
+    expect(fx.store.listTasks(fx.projectId).filter(t=>t.title.endsWith('省钱'))).toHaveLength(20)
+    expect(fx.store.listTasks(fx.projectId).filter(t=>t.title.endsWith('教育'))).toHaveLength(15)
+    expect(fx.store.listTasks(fx.projectId).filter(t=>t.title.endsWith('养老资讯'))).toHaveLength(15)
+    expect(fx.store.getTask(tasks[0].id)?.status).toBe('todo')
+    let capPeak=0;let capRejects=0
+    // Five batches, each 10 tasks; no more than 2 active workflows. Actual host claim+Kit+fake driver.
+    for(let batch=0;batch<5;batch++){
+      for(let i=batch*10;i<(batch+1)*10;i+=2){
+        const pair=tasks.slice(i,i+2)
+        const starts=pair.map(t=>startWorkflowTask(fx.store,t.id,fx.deps))
+        expect(starts.every(r=>r.kind==='workflow_accepted')).toBe(true)
+        capPeak=Math.max(capPeak,workflowCapacity(fx.store,fx.projectId).deviceOccupied)
+        if(i===0){const denied=startWorkflowTask(fx.store,tasks[2].id,fx.deps);expect(denied).toMatchObject({kind:'rejected',code:'WORKFLOW_CAPACITY_FULL'});expect(fx.store.getTask(tasks[2].id)?.status).toBe('todo');capRejects++;const dupe=startWorkflowTask(fx.store,pair[0].id,fx.deps);expect(dupe.kind).toBe('rejected')}
+        const runIds=starts.flatMap(r=>r.kind==='workflow_accepted'?[r.runId]:[])
+        await waitFor(()=>runIds.every(id=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,id))||workflowRunBatchStatus(fx.store,id)==='needs_review'),12000)
+        syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+        for(const id of runIds){if(workflowRunBatchStatus(fx.store,id)==='needs_review'){const run=listWorkflowRuns(fx.store).find(r=>r.id===id)!;expect(fx.store.getTask(run.taskId!)?.targetArtifactId).toBeNull();fx.store.transitionTask({taskId:run.taskId!,actor:'user',toStatus:'cancelled',reason:'QA synthetic quality failed; explicit cancel, never accept'});await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,id)))}}
+      }
+    }
+    const rows=fx.store.listTasks(fx.projectId),runs=listWorkflowRuns(fx.store,{projectId:fx.projectId})
+    expect(runs).toHaveLength(50);expect(new Set(runs.map(r=>r.taskId)).size).toBe(50);expect(modelCalls).toBe(150)
+    const candidates=rows.filter(t=>t.status==='review'),failed=rows.filter(t=>t.status!=='review')
+    // Quality-gate output false must not produce a claimable candidate, even if graph returned a value.
+    expect(candidates).toHaveLength(45);expect(failed).toHaveLength(5);expect(rows.filter(t=>t.status==='done')).toHaveLength(0)
+    updateManagerSettings(fx.store,fx.projectId,{enabled:false,policy:{autoDispatchApprovedTasks:false,autoReviewInternalDeliveries:false,autoRecoverFailedTasks:false,autoConfirmPlan:false,maxAdditionalTasks:0}})
+    for(const task of candidates){const run=runs.find(r=>r.taskId===task.id)!;const outputs=listWorkflowItemOutputs(fx.store,run.id);expect(outputs.filter(o=>o.assetId)).toHaveLength(3);for(const o of outputs){const asset=fx.store.getAsset(o.assetId!)!;expect(createHash('sha256').update(readFileSync(asset.filePath)).digest('hex')).toBe(asset.sha256)}}
+    expect(failed.every(task=>!task.targetArtifactId)).toBe(true)
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0});expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM external_effect_operations').get()).toEqual({n:0})
+    expect(capPeak).toBe(2);expect(peak).toBeLessThanOrEqual(2);expect(capRejects).toBe(1)
+    console.info(JSON.stringify({synthetic:true,planned:50,batches:5,channels:{savings:20,education:15,elder:15},runs:runs.length,fixtureCalls:modelCalls,capPeak,modelPeak:peak,reviewCandidates:candidates.length,qualityRejected:failed.length,manualApproved:0,published:0,elapsedMs:Date.now()-begin}))
+  }finally{fx.dispose()}
+},60000)
+it('workflow capacity is rechecked inside claim fence after competing start; no extra claim/run',async()=>{
+  let release!:()=>void;const barrier=new Promise<void>(r=>release=r)
+  const fx=setup(async p=>{await barrier;return stepReply(p)})
+  try{
+    readyRuntime(fx);updateManagerSettings(fx.store,fx.projectId,{policy:{maxConcurrentTaskRuns:2}})
+    const a=workflowTask(fx,'fence A'),b=workflowTask(fx,'fence B'),c=workflowTask(fx,'fence C')
+    expect(startWorkflowTask(fx.store,a.id,fx.deps).kind).toBe('workflow_accepted')
+    let competitor:ReturnType<typeof startWorkflowTask>|undefined
+    const rejected=startWorkflowTask(fx.store,b.id,fx.deps,{beforeClaim:()=>{competitor=startWorkflowTask(fx.store,c.id,fx.deps)}})
+    expect(competitor?.kind).toBe('workflow_accepted');expect(rejected).toMatchObject({kind:'rejected',code:'WORKFLOW_CAPACITY_FULL'});expect(fx.store.getTask(b.id)?.status).toBe('todo');expect(latestWorkflowTaskStart(fx.store,b.id)).toBeNull();expect(listWorkflowRuns(fx.store,{projectId:fx.projectId})).toHaveLength(2)
+    release();await waitFor(()=>listWorkflowRuns(fx.store,{projectId:fx.projectId}).every(r=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,r.id))))
+    expect(workflowCapacity(fx.store,fx.projectId).available).toBe(true)
+    expect(startWorkflowTask(fx.store,b.id,fx.deps).kind).toBe('workflow_accepted');await waitFor(()=>listWorkflowRuns(fx.store,{projectId:fx.projectId}).every(r=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,r.id))))
+    expect(listWorkflowRuns(fx.store,{projectId:fx.projectId})).toHaveLength(3)
+  }finally{release();fx.dispose()}
+},30000)
+
+it('Night Shift reuses actual BotRuntime and canonical Workflow host; synthetic candidate never accepted, no publish or duplicate',async()=>{
+  const persistentDir=process.env.NIGHT_SHIFT_QA_PROFILE
+  const fx=setup(stepReply,persistentDir)
+  try{
+    readyRuntime(fx)
+    const o=fx.store.createObjective({projectId:fx.projectId,title:'Night shift fixture; not real output',cycleStart:'2026-12-01',cycleEnd:'2027-01-01',source:'ceo'})
+    updateManagerSettings(fx.store,fx.projectId,{enabled:true,policy:{maxConcurrentTaskRuns:2}})
+    const t=workflowTask(fx,'Schedule host synthetic',o.id)
+    const held=workflowTask(fx,'Outside pinned scope',o.id)
+    createAuthorizedTaskExecutionAuthorization(fx.store,{projectId:fx.projectId,taskId:t.id,proposalHash:taskProposalDigest(t),expectedVersion:1,grantedBy:'ceo'})
+    createAuthorizedTaskExecutionAuthorization(fx.store,{projectId:fx.projectId,taskId:held.id,proposalHash:taskProposalDigest(held),expectedVersion:1,grantedBy:'ceo'})
+    const bot=createBotRuntime({store:fx.store,guardrails:new GuardrailEngine(fx.store,getToolSpec),dataDir:fx.dataDir,getSkills:()=>[],workflowHostDeps:fx.deps})
+    const clock=Date.parse('2026-12-30T14:35:00Z')
+    saveNightShiftPlan(fx.store,{projectId:fx.projectId,expectedRevision:0,plan:{...DEFAULT_NIGHT_SHIFT,enabled:true,mode:'scheduled',objectiveId:o.id,taskIds:[t.id],targetAcceptedTasks:1,maxTasks:1}},clock)
+    expect(bot.requestWorkflowScheduling(fx.projectId).accepted).toBe(false)
+    expect(bot.startWorkflowTask(held.id).kind).toBe('rejected')
+    bot.runNightShift(clock)
+    bot.runNightShift(clock+1000)
+    await waitFor(()=>fx.store.getTask(t.id)?.status==='review',12000)
+    const starts=fx.store.db.prepare('SELECT task_id,run_id,status FROM night_shift_admissions WHERE project_id=?').all(fx.projectId)
+    expect(starts).toHaveLength(1)
+    expect(starts[0]).toMatchObject({task_id:t.id,status:'registered'})
+    expect(listWorkflowRuns(fx.store,{projectId:fx.projectId})).toHaveLength(1)
+    expect(fx.store.getTask(held.id)?.status).toBe('todo')
+    expect(getNightShiftView(fx.store,fx.projectId,clock).report).toMatchObject({reserved:1,accepted:0,pending:1,published:0,measuredCostUsd:null})
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM external_effect_operations').get()).toEqual({n:0})
+    bot.runNightShift(clock+510*60000)
+    const report=getNightShiftView(fx.store,fx.projectId,clock+510*60000)
+    expect(report.report).toMatchObject({reserved:1,pending:1,accepted:0,published:0})
+    expect(report.report?.generatedAt).not.toBeNull()
+    saveNightShiftPlan(fx.store,{projectId:fx.projectId,expectedRevision:report.plan.revision,plan:{...report.plan,enabled:false}},clock+510*60000)
+    if(persistentDir)writeFileSync(join(persistentDir,'night-shift-qa-receipt.json'),JSON.stringify({synthetic:true,actualCanonicalWorkflow:true,fakeModel:true,projectId:fx.projectId,taskId:t.id,runId:starts[0]!.run_id,report:report.report,heldTaskStatus:fx.store.getTask(held.id)?.status,published:0,externalEffects:0,disabled:true},null,2))
+  }finally{fx.dispose()}
+},30000)
+it.each(['clean','contradicted','wrong-model','missing-binding'] as const)('article v2 runs real host + role-bound review, %s',async(mode)=>{
+  const {articleReviewFixture,GOVUK_INPUTS}=await import('./fixtures/article-review-v2')
+  const fixture=articleReviewFixture(mode==='contradicted')
+  const fx=setup(async(prompt)=>{
+    const payload=prompt.includes('独立审稿，不执行')?fixture.outputs:prompt.includes('撰写 500–800')?{draft:'合成草稿（真实官方材料）'}:{facts:'真实来源事实，合成模型输出'}
+    return {stopReason:'end_turn',text:JSON.stringify(payload)}
+  })
+  try{
+    readyRuntime(fx)
+    if(mode!=='missing-binding')fx.store.setRuntimeBinding({agentRole:'compliance',projectId:fx.projectId,runtimeId:'cli_codex',modelOverride:mode==='wrong-model'?'not-the-real-model':'fake-model'})
+    const exec=parseProposedExecution({mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],expectedOutputs:[{key:'articleCandidate',kind:'text',required:true,acceptanceCriteria:[]},{key:'sourceReview',kind:'text',required:true,acceptanceCriteria:[]},{key:'reviewPassed',kind:'structured_data',required:true,acceptanceCriteria:[]}],workflow:{method:{source:'kit',kitId:'article-production',version:'2.0.0'},bindings:{sourceMaterial:{from:'literal',value:GOVUK_INPUTS.sourceMaterial},sourceEvidence:{from:'literal',value:GOVUK_INPUTS.sourceEvidence}},selectionReason:'real source; synthetic model, no publisher'}} ,{skillIds:[]})
+    if('error'in exec)throw Error(exec.error)
+    const task=fx.store.createTask({projectId:fx.projectId,title:'Article QA v2 '+mode,description:'synthetic model outputs',taskType:'content',agentRole:'creative',execution:exec.execution})
+    const start=await startWorkflowTask(fx.store,task.id,fx.deps)
+    expect(start.kind).toBe('workflow_accepted')
+    if(start.kind!=='workflow_accepted')throw Error(JSON.stringify(start))
+    await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,start.runId))||workflowRunBatchStatus(fx.store,start.runId)==='needs_review',12000)
+    syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+    const runs=fx.store.listAgentRuns(task.id)
+    if(mode==='clean'){
+      expect(fx.store.getTask(task.id)?.status).toBe('review')
+      expect(listWorkflowItemOutputs(fx.store,start.runId).filter(o=>o.assetId)).toHaveLength(3)
+      const rev=runs.find(r=>r.agentRole==='compliance')!
+      expect(rev).toBeTruthy()
+      const proof=JSON.parse(rev.summary!)
+      expect(proof.modelIndependence).toBe('same-model-separate-session')
+      expect(proof.sessionId).not.toBe(fx.store.getAgentSessionRunLink(proof.writerRunId)?.sessionId)
+      const duplicate=fx.store.createTask({projectId:fx.projectId,title:'Different task, same article',description:'duplicate test',taskType:'content',agentRole:'creative',execution:exec.execution})
+      const second=await startWorkflowTask(fx.store,duplicate.id,fx.deps)
+      expect(second.kind).toBe('workflow_accepted')
+      if(second.kind!=='workflow_accepted')throw Error(JSON.stringify(second))
+      await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,second.runId))||workflowRunBatchStatus(fx.store,second.runId)==='needs_review',12000)
+      syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+      expect(fx.store.getTask(duplicate.id)?.targetArtifactId).toBeNull()
+      expect(listWorkflowItemOutputs(fx.store,second.runId).filter(o=>o.assetId)).toHaveLength(0)
+
+    } else {
+      expect(fx.store.getTask(task.id)?.targetArtifactId).toBeNull()
+      expect(listWorkflowItemOutputs(fx.store,start.runId).filter(o=>o.assetId)).toHaveLength(0)
+      expect(fx.store.getTask(task.id)?.status).not.toBe('done')
+      expect(fx.store.getTask(task.id)?.status).not.toBe('review')
+    }
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
+  }finally{fx.dispose()}
+})
+
+it.each(['clean','contradicted','forged-ref'] as const)('article v2.1 runs real host + role-bound review, %s',async(mode)=>{
+  const {GOVUK_INPUTS}=await import('./fixtures/article-review-v2')
+  const {segmentFixture}=await import('./fixtures/article-review-segments')
+  const fixture=segmentFixture(mode==='contradicted')
+  if(mode==='forged-ref'){fixture.review.claims[0]!.segmentRefs[0]!.segmentId='fake';fixture.outputs.sourceReview=JSON.stringify(fixture.review)}
+  const fx=setup(async(prompt)=>{
+    const payload=prompt.includes('独立审稿，不执行')?fixture.outputs:prompt.includes('撰写 500–800')?{draft:'合成草稿（真实官方材料）'}:{facts:'真实来源事实，合成模型输出'}
+    return {stopReason:'end_turn',text:JSON.stringify(payload)}
+  })
+  try{
+    readyRuntime(fx)
+    fx.store.setRuntimeBinding({agentRole:'compliance',projectId:fx.projectId,runtimeId:'cli_codex',modelOverride:'fake-model'})
+    const exec=parseProposedExecution({mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],expectedOutputs:[{key:'articleCandidate',kind:'text',required:true,acceptanceCriteria:[]},{key:'sourceReview',kind:'text',required:true,acceptanceCriteria:[]},{key:'reviewPassed',kind:'structured_data',required:true,acceptanceCriteria:[]}],workflow:{method:{source:'kit',kitId:'article-production',version:'2.1.0'},bindings:{sourceMaterial:{from:'literal',value:GOVUK_INPUTS.sourceMaterial},sourceEvidence:{from:'literal',value:GOVUK_INPUTS.sourceEvidence}},selectionReason:'real source; synthetic model, no publisher'}} ,{skillIds:[]})
+    if('error'in exec)throw Error(exec.error)
+    const task=fx.store.createTask({projectId:fx.projectId,title:'Article QA v2 '+mode,description:'synthetic model outputs',taskType:'content',agentRole:'creative',execution:exec.execution})
+    const start=await startWorkflowTask(fx.store,task.id,fx.deps)
+    expect(start.kind).toBe('workflow_accepted')
+    if(start.kind!=='workflow_accepted')throw Error(JSON.stringify(start))
+    await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,start.runId))||workflowRunBatchStatus(fx.store,start.runId)==='needs_review',12000)
+    syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+    const runs=fx.store.listAgentRuns(task.id)
+    if(mode==='clean'){
+      expect(fx.store.getTask(task.id)?.status).toBe('review')
+      expect(listWorkflowItemOutputs(fx.store,start.runId).filter(o=>o.assetId)).toHaveLength(3)
+      const rev=runs.find(r=>r.agentRole==='compliance')!
+      expect(rev).toBeTruthy()
+      const proof=JSON.parse(rev.summary!)
+      expect(proof.modelIndependence).toBe('same-model-separate-session')
+      expect(proof.sessionId).not.toBe(fx.store.getAgentSessionRunLink(proof.writerRunId)?.sessionId)
+      const reportRow=listWorkflowItemOutputs(fx.store,start.runId).find(o=>o.outputKey==='sourceReview')!
+      const enriched=JSON.parse(JSON.parse(reportRow.valueJson));expect(enriched.modelOriginalReview).toBe(fixture.outputs.sourceReview);expect(enriched.hostResolvedEvidence[2][0].text).toContain('If you’re applying from another country')
+      const duplicate=fx.store.createTask({projectId:fx.projectId,title:'Different task, same article',description:'duplicate test',taskType:'content',agentRole:'creative',execution:exec.execution})
+      const second=await startWorkflowTask(fx.store,duplicate.id,fx.deps)
+      expect(second.kind).toBe('workflow_accepted')
+      if(second.kind!=='workflow_accepted')throw Error(JSON.stringify(second))
+      await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,second.runId))||workflowRunBatchStatus(fx.store,second.runId)==='needs_review',12000)
+      syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+      expect(fx.store.getTask(duplicate.id)?.targetArtifactId).toBeNull()
+      expect(listWorkflowItemOutputs(fx.store,second.runId).filter(o=>o.assetId)).toHaveLength(0)
+
+    } else {
+      expect(fx.store.getTask(task.id)?.targetArtifactId).toBeNull()
+      expect(listWorkflowItemOutputs(fx.store,start.runId).filter(o=>o.assetId)).toHaveLength(0)
+      expect(fx.store.getTask(task.id)?.status).not.toBe('done')
+      expect(fx.store.getTask(task.id)?.status).not.toBe('review')
+    }
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
+  }finally{fx.dispose()}
+})
+it.each(['clean','contradicted','forged-index','repairable','repairable-negative'] as const)('article v2.2 compact runs role-bound host review, %s',async(mode)=>{
+  const {GOVUK_INPUTS}=await import('./fixtures/article-review-v2')
+  const {segmentFixture}=await import('./fixtures/article-review-segments')
+  const {buildReviewSegments}=await import('../workflow/article-review-segments')
+  const {compactReviewIndex}=await import('../workflow/article-review-compact')
+  const fixture=segmentFixture(mode==='contradicted'||mode==='repairable-negative')
+  const segments=buildReviewSegments(GOVUK_INPUTS.sourceMaterial,GOVUK_INPUTS.sourceEvidence)
+  const index=compactReviewIndex(GOVUK_INPUTS.sourceMaterial,GOVUK_INPUTS.sourceEvidence)
+  const compact={schemaVersion:4,sourceIndexDigest:mode==='forged-index'?'foreign':index.sourceIndexDigest,verdict:fixture.review.verdict,rubric:fixture.review.rubric,reasons:fixture.review.reasons,
+    claims:fixture.review.claims.map(c=>({claimText:c.claimText,segmentIndexes:c.segmentRefs.map(r=>segments.findIndex(s=>s.segmentId===r.segmentId)+1),status:c.status,reason:c.reason}))}
+  const fx=setup(async(prompt)=>{
+    const payload=prompt.includes('独立审稿，不执行')?{articleCandidate:JSON.parse(fixture.outputs.articleCandidate),sourceReview:compact,reviewPassed:fixture.outputs.reviewPassed}:prompt.includes('撰写 250–500')?{draft:'合成草稿（真实官方材料）'}:{facts:'真实来源事实，合成模型输出'}
+        const raw=JSON.stringify(payload)
+    const repairedFixture=prompt.includes('独立审稿，不执行')&&mode.startsWith('repairable')?raw.replace(',"sourceReview"','\n"sourceReview"').replace(/}$/,',}'):raw
+    return {stopReason:'end_turn',text:repairedFixture}
+  })
+  try{
+    readyRuntime(fx)
+    fx.store.setRuntimeBinding({agentRole:'compliance',projectId:fx.projectId,runtimeId:'cli_codex',modelOverride:'fake-model'})
+    const exec=parseProposedExecution({mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],expectedOutputs:[{key:'articleCandidate',kind:'text',required:true,acceptanceCriteria:[]},{key:'sourceReview',kind:'text',required:true,acceptanceCriteria:[]},{key:'reviewPassed',kind:'structured_data',required:true,acceptanceCriteria:[]}],workflow:{method:{source:'kit',kitId:'article-production',version:'2.2.0'},bindings:{sourceMaterial:{from:'literal',value:GOVUK_INPUTS.sourceMaterial},sourceEvidence:{from:'literal',value:GOVUK_INPUTS.sourceEvidence}},selectionReason:'synthetic model host compact review gate only'}},{skillIds:[]})
+    if('error'in exec)throw Error(exec.error)
+    const task=fx.store.createTask({projectId:fx.projectId,title:'Article QA v2.2 '+mode,description:'synthetic model outputs',taskType:'content',agentRole:'creative',execution:exec.execution})
+    const start=await startWorkflowTask(fx.store,task.id,fx.deps);expect(start.kind).toBe('workflow_accepted')
+    if(start.kind!=='workflow_accepted')throw Error(JSON.stringify(start))
+    await waitFor(()=>workflowBatchTerminal(workflowRunBatchStatus(fx.store,start.runId))||workflowRunBatchStatus(fx.store,start.runId)==='needs_review',12000)
+    syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+    const outputs=listWorkflowItemOutputs(fx.store,start.runId)
+    if(mode==='clean'||mode==='repairable'){
+      expect(fx.store.getTask(task.id)?.status).toBe('review');expect(outputs.filter(o=>o.assetId)).toHaveLength(3)
+      const rev=fx.store.listAgentRuns(task.id).find(r=>r.agentRole==='compliance')!,proof=JSON.parse(rev.summary!)
+      expect(proof.modelIndependence).toBe('same-model-separate-session')
+      if(mode==='repairable'){expect(proof.jsonRepairAudit.edits.map((e:any)=>e.kind)).toEqual(['missing_comma','trailing_comma']);expect(proof.jsonRepairAudit.originalSha256).not.toBe(proof.jsonRepairAudit.repairedSha256)}
+      const enriched=JSON.parse(JSON.parse(outputs.find(o=>o.outputKey==='sourceReview')!.valueJson))
+      expect(enriched.compactOriginalReview).toBe(JSON.stringify(compact));expect(enriched.hostResolvedEvidence[2][0].text).toContain('If you’re applying from another country')
+    }else{
+      expect(fx.store.getTask(task.id)?.targetArtifactId).toBeNull();expect(outputs.filter(o=>o.assetId)).toHaveLength(0)
+      expect(fx.store.getTask(task.id)?.status).not.toBe('review')
+    }
+    expect(fx.store.db.prepare('SELECT COUNT(*) AS n FROM publish_records').get()).toEqual({n:0})
+  }finally{fx.dispose()}
 })

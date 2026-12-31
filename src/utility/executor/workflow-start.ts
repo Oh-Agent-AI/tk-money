@@ -10,6 +10,7 @@
  * 可恢复：认领与登记之间崩溃，启动记录停在 claiming——登记先于任何外部效果，没有运行行就可以安全重试。
  * 本文件不含 Kit 的领域内容，也不启动任何未经确认的任务。
  */
+import { workflowCapacity } from './workflow-capacity'
 import type { Task, TaskExecution, TaskStatus, WorkflowAcceptedResult } from '../../shared/contracts'
 import type { WorkflowBinding } from '../../shared/execution-contract'
 import { WORKFLOW_KIT_START_ENV, workflowStartDisabledReason } from '../../shared/execution'
@@ -67,6 +68,7 @@ import {
 
 export type WorkflowStartRejectionCode =
   /** 宿主的启动开关没有打开。 */
+  | 'WORKFLOW_CAPACITY_FULL'
   | 'WORKFLOW_START_DISABLED'
   /** 任务的状态或执行契约不允许启动。 */
   | 'WORKFLOW_TASK_NOT_STARTABLE'
@@ -676,6 +678,13 @@ export function startWorkflowTask(
       createFence: (current) => {
         const locked = prepare(store, current)
         if (!locked.ok) throw new WorkflowClaimPreparationError(locked.rejection)
+        const previous=latestWorkflowTaskStart(store,current.id)
+        // Mismatched historical claim can only be parked as REQUEST_CONFLICT, not dispatched.
+        const conflictOnly=previous?.state==='claiming'&&previous.requestDigest!==locked.prepared.requestDigest
+        if (!hasReusableRun(store,current) && !conflictOnly) {
+          const capacity=workflowCapacity(store,current.projectId,current.id)
+          if(!capacity.available)throw new WorkflowClaimPreparationError(reject('WORKFLOW_CAPACITY_FULL',`工作流队列已满：项目 ${capacity.projectOccupied}/${capacity.projectLimit}，设备 ${capacity.deviceOccupied}/${capacity.deviceLimit}`,'保留待办；等待已启动工作流结算后再推进，不增加并发或重复调用'))
+        }
         const record = chooseStartRecord(store, current, locked.prepared)
         if (locked.prepared.artifactSnapshot && locked.prepared.artifactSnapshot.length > 0) {
           recordArtifactInputSnapshot(store, {

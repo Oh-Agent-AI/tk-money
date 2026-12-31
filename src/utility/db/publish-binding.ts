@@ -113,14 +113,15 @@ export function assertPackageApprovalCurrent(store: AdeStore, approval: Approval
   if (targetPayload) {
     const current = store.db.prepare(
       `SELECT category_id, site_url, site_id, account_track_id, api_username,
-              connector_id, connector_version, policy_version, mode
+              connector_id, connector_version, policy_version, mode, dispatch_after_approval
          FROM publish_targets WHERE account_track_id = ?`
     ).get(task.accountTrackId) as SqlRow | undefined
     const matches = current && current.category_id === targetPayload.categoryId &&
       current.site_url === targetPayload.siteUrl && current.site_id === targetPayload.siteId &&
       current.account_track_id === targetPayload.accountTrackId && current.api_username === targetPayload.apiUsername &&
       current.connector_id === targetPayload.connectorId && current.connector_version === targetPayload.connectorVersion &&
-      current.policy_version === targetPayload.policyVersion && current.mode === targetPayload.mode
+      current.policy_version === targetPayload.policyVersion && current.mode === targetPayload.mode &&
+      (Number(current.dispatch_after_approval) === 1) === (targetPayload.dispatchAfterApproval === true)
     if (!matches) throw new Error('发布目标、发布者或策略已变更，请重新发起审批')
   }
 }

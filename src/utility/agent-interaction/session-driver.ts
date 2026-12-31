@@ -1,3 +1,6 @@
+import { readDshCapabilityFile } from '../runtime/dsh-capability-file'
+import { resolveBundledDshDataDirs } from '../runtime/dsh-runtime'
+import { aieWireRuntimeId, externalDshCredentials } from '../runtime/dsh-engine-routing'
 import { resolveDshProvisionedCredentials } from '../runtime/dsh-credentials'
 import { randomUUID } from 'node:crypto'
 import { codexQuotaExceededError } from '../runtime/codex-errors'
@@ -172,7 +175,7 @@ const DSH_INVALID_KEY_PATTERN = /authentication[\s_-]+(?:fails?|failed|failure|e
 
 function failureError(runtime: string, message: string, kind: EngineFailureKind | null, retryable = false, code?: string | null): Error {
   const safeMessage = redact(message)
-  if (runtime === 'cli_dsh' && (kind === 'agent_execution_failed' || kind === 'unknown') && DSH_INVALID_KEY_PATTERN.test(message)) {
+  if ((runtime === 'cli_dsh' || runtime === 'cli_dsh_external') && (kind === 'agent_execution_failed' || kind === 'unknown') && DSH_INVALID_KEY_PATTERN.test(message)) {
     kind = 'auth_required'
     retryable = false
   }
@@ -417,9 +420,23 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
     try {
       const dshCredentials = runtimeId === 'cli_dsh'
         ? await (this.opts.resolveDshCredentials ?? resolveDshProvisionedCredentials)()
-        : undefined
+        : runtimeId === 'cli_dsh_external' ? externalDshCredentials() : undefined
       if (this.isClosed) throw new Error('agent-interaction closed during startup')
       const credentialParams = dshCredentials ? { dshCredentials } : {}
+      let effectiveModel = this.opts.modelOverride?.trim() || null
+      if (!effectiveModel && runtimeId === 'cli_dsh') {
+        const configured = readDshCapabilityFile(resolveBundledDshDataDirs().dataDir)?.capability.defaultModel
+        if (configured) effectiveModel = 'deepseek-official/' + configured
+      }
+      // AIE's DSH adapter has its own built-in fallback. Read the actual external
+      // ACP default and pass it explicitly; otherwise the fallback could replace the user's choice.
+      if (!effectiveModel && runtimeId === 'cli_dsh_external') {
+        const catalog = await this.opts.client.runtimeModels({ runtimeId: 'cli_dsh', cwd: this.opts.workDir, ...credentialParams }, openTimeoutMs ?? 120_000)
+        const defaults = catalog.models.filter(model => model.isDefault)
+        if (defaults.length !== 1) throw new Error('外置 DSH 未宣告唯一默认模型，请选择实际模型后重试')
+        effectiveModel = defaults[0].id
+      }
+      if (this.isClosed) throw new Error('agent-interaction closed during model discovery')
       // 显式 ephemeral 会话不续接旧原生线程（与 legacy DshAcpSession 一致；Codex 维持原行为）
       const allowNativeResume = this.opts.resumeSessionId && (this.opts.runtimeId === 'cli_codex' || this.opts.sessionPersistence !== 'ephemeral')
       if (allowNativeResume) {
@@ -427,14 +444,14 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
           ...credentialParams,
           sessionId: this.protocolSessionId,
           generation: this.generation,
-          runtimeId: this.opts.runtimeId ?? 'cli_codex',
+          runtimeId: aieWireRuntimeId(runtimeId),
           attemptId: `open_${randomUUID().slice(0, 8)}`,
           nativeSessionId: this.opts.resumeSessionId,
           resumeToken: this.opts.resumeSessionId,
           ...engineParams,
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
           cwd: this.opts.workDir,
-          model: this.opts.modelOverride ?? null,
+          model: effectiveModel,
           allowRecreate: true,
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {})
@@ -448,12 +465,12 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         const openInfo = await this.opts.client.openSession({
           ...credentialParams,
           sessionId: this.protocolSessionId,
-          runtimeId: this.opts.runtimeId ?? 'cli_codex',
+          runtimeId: aieWireRuntimeId(runtimeId),
           generation: this.generation,
           cwd: this.opts.workDir,
           sandbox: { mode: this.opts.sandboxMode ?? 'read-only', approvalPolicy: 'never' },
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
-          model: this.opts.modelOverride ?? null,
+          model: effectiveModel,
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...engineParams
         }, openTimeoutMs)
@@ -464,12 +481,12 @@ export class AgentInteractionSessionDriver implements AgentSessionHandle {
         const open = await this.opts.client.openSession({
           ...credentialParams,
           sessionId: this.protocolSessionId,
-          runtimeId: this.opts.runtimeId ?? 'cli_codex',
+          runtimeId: aieWireRuntimeId(runtimeId),
           generation: this.generation,
           cwd: this.opts.workDir,
           sandbox: { mode: this.opts.sandboxMode ?? 'read-only', approvalPolicy: 'never' },
           ...(mcpServers ? { hostMcpServers: mcpServers } : {}),
-          model: this.opts.modelOverride ?? null,
+          model: effectiveModel,
           ephemeral: this.opts.sessionPersistence !== 'persistent',
           ...(this.opts.hostMcpSettleTimeoutMs !== undefined ? { hostMcpSettleTimeoutMs: this.opts.hostMcpSettleTimeoutMs } : {}),
           ...(this.opts.expectedTools ? { expectedTools: this.opts.expectedTools } : {}),

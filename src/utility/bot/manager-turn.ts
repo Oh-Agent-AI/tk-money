@@ -622,13 +622,15 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
           receipt = {
             actionId: envelope.actionId,
             status: 'rejected',
-            reason: '工具未返回有效回执'
+            reason: '工具未返回有效回执，结果待核实',
+            data: { outcome: 'unknown' }
           }
         } else if (returned.actionId !== envelope.actionId) {
           receipt = {
             actionId: envelope.actionId,
-            status: returned.status,
-            ...(returned.reason ? { reason: returned.reason } : {})
+            status: 'rejected',
+            reason: '工具回执未能与当前动作匹配，结果待核实',
+            data: { outcome: 'unknown' }
           }
         } else {
           receipt = returned
@@ -638,7 +640,8 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
         receipt = {
           actionId: envelope.actionId,
           status: 'rejected',
-          reason: '工具执行失败：' + message
+          reason: '工具执行结果待核实：' + message,
+          data: { outcome: 'unknown' }
         }
       }
       stepReceipts.push(receipt)

@@ -120,7 +120,7 @@ export interface BeginExecutorWorkerCollaborationInput {
 
 /** 只有已关联 active 工单、基线一致且走 generic_agent 契约的任务才进入协作 scope。 */
 function workerCollaborationSkipReason(store: AdeStore, task: Task): string | null {
-  if (!task.execution || task.execution.executorId !== 'generic_agent') return 'not_generic_agent'
+  if (!task.execution || !['generic_agent','govuk_source_capture'].includes(task.execution.executorId ?? '')) return 'not_generic_agent'
   const link = getWorkOrderTaskLink(store, task.id)
   if (!link) return 'task_not_linked_to_work_order'
   const order = getWorkOrder(store, link.orderId)
@@ -148,8 +148,8 @@ export function beginExecutorWorkerCollaboration(
   const budget: WorkerScopeBudget = {
     // Worker 的费用未知：不会按 0 元假扣；费用预算留空，沿用原有未知费用语境。
     maxCostUsd: null,
-    maxModelCalls: limits.maxToolTurns,
-    maxToolActions: limits.maxActionsPerRun,
+    maxModelCalls: task.execution?.executorId === 'govuk_source_capture' ? 0 : limits.maxToolTurns,
+    maxToolActions: task.execution?.executorId === 'govuk_source_capture' ? 0 : limits.maxActionsPerRun,
     maxWallClockMs: input.timeoutMs ?? null
   }
   const boundRow = store.db.prepare('SELECT assignee_member_id FROM tasks WHERE id = ?').get(task.id) as

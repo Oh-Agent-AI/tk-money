@@ -10,9 +10,11 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import { backfillContextIndex, ensureContextSearchTable } from '../search/context-index'
 import { CONTEXT_TOKENIZER_ID } from '../search/tokenize'
 
+import { migrateFeishuChannel } from '../feishu/schema'
+
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 66
+export const SCHEMA_VERSION = 70
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3231,6 +3233,86 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateControlledPublishV66(db)
     }
+  },
+  {
+    version: 67,
+    name: 'night_shift_v67',
+    up: (db) => db.exec(`
+      CREATE TABLE IF NOT EXISTS night_shift_plans (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        plan_json TEXT NOT NULL,
+        pinned_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS night_shift_cycles (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        cycle_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        plan_json TEXT NOT NULL,
+        start_at TEXT NOT NULL,
+        cutoff_at TEXT NOT NULL,
+        report_at TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK(phase IN ('running','closed','stopped')),
+        reason TEXT,
+        generated_at TEXT,
+        report_json TEXT,
+        PRIMARY KEY(project_id,cycle_id)
+      );
+      CREATE TABLE IF NOT EXISTS night_shift_admissions (
+        project_id TEXT NOT NULL,
+        cycle_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        lease_id TEXT NOT NULL UNIQUE,
+        lease_until TEXT NOT NULL,
+        task_digest TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('reserved','registered','rejected','unknown')),
+        run_id TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(project_id,cycle_id,task_id),
+        FOREIGN KEY(project_id,cycle_id) REFERENCES night_shift_cycles(project_id,cycle_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_night_shift_task ON night_shift_admissions(project_id,task_id);
+    `)
+  },
+  {
+    version: 68,
+    name: 'feishu_channel_v68',
+    up: migrateFeishuChannel
+  },
+  {
+    version: 69,
+    name: 'publish_after_approval_v69',
+    up: (db) => {
+      addColumnIfMissing(db, 'publish_targets', 'dispatch_after_approval', 'INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_after_approval IN (0, 1))')
+    }
+  },
+  {
+    version: 70,
+    name: 'dual_dsh_engine_v70',
+    up: (db) => {
+      // Old cli_dsh could mean either source. Unknown native IDs remain readable history,
+      // never automatically resume against a different DSH home.
+      addColumnIfMissing(db, 'agent_sessions', 'dsh_native_source', "TEXT CHECK (dsh_native_source IN ('bundled', 'external'))")
+      // SQLite CHECK constraints are immutable: rebuild this one leaf table, preserving every row.
+      db.exec(`
+        CREATE TABLE team_member_runtime_prefs_v70 (
+          member_id TEXT PRIMARY KEY REFERENCES team_members(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          runtime_id TEXT CHECK (runtime_id IS NULL OR runtime_id IN (
+            ${RUNTIME_PROVIDER_IDS.map(id => "'"+id+"'").join(', ')}
+          )),
+          model_override TEXT, effort TEXT, endpoint_id TEXT,
+          revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0), updated_at TEXT NOT NULL
+        );
+        INSERT INTO team_member_runtime_prefs_v70 (member_id,project_id,runtime_id,model_override,effort,endpoint_id,revision,updated_at)
+        SELECT member_id,project_id,runtime_id,model_override,effort,endpoint_id,revision,updated_at FROM team_member_runtime_prefs;
+        DROP TABLE team_member_runtime_prefs;
+        ALTER TABLE team_member_runtime_prefs_v70 RENAME TO team_member_runtime_prefs;
+        CREATE INDEX idx_team_member_runtime_prefs_project ON team_member_runtime_prefs(project_id, runtime_id);
+      `)
+    }
   }
 ]
 
@@ -4039,8 +4121,18 @@ export function applyMigrations(db: DatabaseSync): void {
   `)
 
   const appliedRows = db
-    .prepare('SELECT version FROM schema_migrations')
+    .prepare('SELECT version, name FROM schema_migrations')
     .all() as Array<Record<string, unknown>>
+  // The three independent pre-release v67 migrations had distinct identities.
+  // A journal row with an unexpected identity must never silently skip a table migration.
+  for (const row of appliedRows) {
+    const version = Number(row.version)
+    if (version < 67) continue
+    const expected = MIGRATIONS.find(migration => migration.version === version)
+    if (!expected || row.name !== expected.name) {
+      throw new Error('P0 迁移版本名称不匹配：v' + version + ' (' + String(row.name) + ')，拒绝静默升级')
+    }
+  }
   const appliedVersions = new Set(appliedRows.map((row) => Number(row.version)))
 
   for (const migration of MIGRATIONS) {
@@ -4095,10 +4187,38 @@ export function applyMigrations(db: DatabaseSync): void {
   }
 }
 
+/** Preserve known, unreleased branch QA DBs. No published migration <=66 is renumbered.
+ * Back up before changing only the journal identity, verify the actual prior schema first.
+ * Never guess the meaning of an unknown/conflicting journal row.
+ */
+function normalizeP0LocalV67(db:DatabaseSync,dbPath:string):void {
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get())return
+  const row=db.prepare('SELECT name FROM schema_migrations WHERE version=67').get() as {name:string}|undefined
+  if(!row||row.name==='night_shift_v67')return
+  const tables=(name:string)=>Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))
+  let canonical:{version:number;name:string}
+  if(row.name==='feishu_channel_v67'){
+    if(!['feishu_channel_receipts','feishu_manager_results','feishu_approval_challenges'].every(tables))throw new Error('本地飞书 v67 数据库结构不完整，拒绝自动重排迁移')
+    canonical={version:68,name:'feishu_channel_v68'}
+  }else if(row.name==='publish_after_approval_v67'){
+    if(!tables('publish_targets')||!db.prepare('PRAGMA table_info(publish_targets)').all().some(column=>column.name==='dispatch_after_approval'))throw new Error('本地发布 v67 数据库缺少已批准发布列，拒绝自动重排迁移')
+    canonical={version:69,name:'publish_after_approval_v69'}
+  }else throw new Error('未知的本地 v67 迁移标识，拒绝升级：'+row.name)
+  if(db.prepare('SELECT 1 FROM schema_migrations WHERE version>=68').get())throw new Error('本地 v67 迁移与集成迁移版本冲突，拒绝自动重排')
+  const backup=dbPath+'.before-p0-local-v67-lineage.sqlite'
+  if(!existsSync(backup))db.prepare('VACUUM INTO ?').run(backup)
+  db.exec('BEGIN IMMEDIATE')
+  try{
+    const changed=db.prepare('UPDATE schema_migrations SET version=?,name=? WHERE version=67 AND name=?').run(canonical.version,canonical.name,row.name)
+    if(changed.changes!==1)throw Error('本地 v67 迁移标识已发生并发变化')
+    db.exec('COMMIT')
+  }catch(err){db.exec('ROLLBACK');throw err}
+}
 export function openDatabase(dbPath: string): DatabaseSync {
   const existing = dbPath !== ':memory:' && existsSync(dbPath)
   const db = new DatabaseSync(dbPath)
   if (existing) {
+    try { normalizeP0LocalV67(db,dbPath) } catch(err) { db.close();throw err }
     const hasSchema = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
     const hasTable = (name: string): boolean => Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
@@ -4174,7 +4294,11 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 63, suffix: 'project-execution-unification-v63' },
       { exists: hasSchema, version: 64, suffix: 'scheduler-precheck-grace-v64' },
       { exists: hasSchema, version: 65, suffix: 'member-collab-aie-match-v65' },
-      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' }
+      { exists: hasSchema, version: 66, suffix: 'controlled-publish-v66' },
+      { exists: hasSchema, version: 67, suffix: 'night-shift-v67' },
+      { exists: hasSchema, version: 68, suffix: 'feishu-channel-v68' },
+      { exists: hasSchema, version: 69, suffix: 'publish-after-approval-v69' },
+      { exists: hasSchema, version: 70, suffix: 'dual-dsh-engine-v70' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
@@ -4201,6 +4325,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
   try {
     db.exec(SCHEMA_SQL)
     applyMigrations(db)
+    // Accept databases opened by the initial, unreleased v67 build.
+    migrateFeishuChannel(db)
   } catch (err) {
     try {
       db.close()

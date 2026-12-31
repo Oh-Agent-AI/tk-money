@@ -1,3 +1,4 @@
+import type { ProjectConfigurationDomain } from './project-configuration'
 /**
  * 管家决策卡（ZCode 式 pending interaction）的共享契约。
  *
@@ -13,6 +14,7 @@ export const MANAGER_DECISION_APPROVAL_KIND = 'manager_decision' as const
 
 /** 选项可携带的结构化变更：CEO 选中该项后由宿主执行。 */
 export type ManagerApprovalProposal =
+  | { kind:'configuration_patch';proposalId:string;digest:string;decision:'approve'|'reject' }
   | {
       kind: 'role_binding'
       agentRole: AgentRole
@@ -62,6 +64,7 @@ export interface RequestApprovalPayload {
 export type ManagerDecisionKind = 'request_decision' | 'request_approval'
 
 export type ManagerDecisionEffect =
+  | {kind:'configuration_patch';domain:ProjectConfigurationDomain;summary:string;receiptId:string;decision:'approve'|'reject'}
   | {
       kind: 'role_binding'
       agentRole: AgentRole
@@ -118,6 +121,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function parseProposal(raw: unknown): ManagerApprovalProposal | undefined | null {
   if (raw == null) return undefined
   if (!isRecord(raw) || typeof raw.kind !== 'string') return null
+  if(raw.kind==='configuration_patch'){
+    if(typeof raw.proposalId!=='string'||typeof raw.digest!=='string'||!/^[a-f0-9]{64}$/.test(raw.digest)||(raw.decision!=='approve'&&raw.decision!=='reject'))return null
+    return {kind:'configuration_patch',proposalId:raw.proposalId,digest:raw.digest,decision:raw.decision}
+  }
   if (raw.kind === 'role_binding') {
     if (typeof raw.agentRole !== 'string' || typeof raw.runtimeId !== 'string') return null
     return {
@@ -210,7 +217,10 @@ export function parseManagerDecisionApprovalPayload(
     let effect: ManagerDecisionEffect | null = null
     if (effectRaw != null) {
       if (!isRecord(effectRaw) || typeof effectRaw.kind !== 'string') return null
-      if (effectRaw.kind === 'role_binding') {
+      if(effectRaw.kind==='configuration_patch'){
+        if(!['night_shift','runtime_binding','manager_policy'].includes(String(effectRaw.domain))||typeof effectRaw.summary!=='string'||typeof effectRaw.receiptId!=='string'||(effectRaw.decision!=='approve'&&effectRaw.decision!=='reject'))return null
+        effect={kind:'configuration_patch',domain:effectRaw.domain as ProjectConfigurationDomain,summary:effectRaw.summary,receiptId:effectRaw.receiptId,decision:effectRaw.decision}
+      } else if (effectRaw.kind === 'role_binding') {
         if (
           typeof effectRaw.agentRole !== 'string' ||
           typeof effectRaw.runtimeId !== 'string' ||

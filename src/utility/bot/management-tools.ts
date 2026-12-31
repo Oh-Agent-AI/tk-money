@@ -1,10 +1,11 @@
+import { readProjectConfiguration } from './project-configuration-service'
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
 import type { AccountTrack, Asset, TaskStatus } from '../../shared/contracts'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
-import { DEFAULT_MANAGER_TURN_BUDGET, type ManagerPlanProposal } from '../../shared/manager-contracts'
+import { DEFAULT_MANAGER_TURN_BUDGET, MANAGER_READ_TOOL_IDS, type ManagerPlanProposal } from '../../shared/manager-contracts'
 import {
   parseWorkBrief,
   type WorkBrief
@@ -47,6 +48,12 @@ import {
   resolveManagementSkillsDir
 } from '../skills/management-skill-registry'
 import { getMemberProgress } from '../db/member-collab'
+import { queryProjectFeatureMap } from '../verification/feature-map'
+import { FEATURE_MAP_HASH_REGEX, FEATURE_MAP_ID_REGEX, isSafeFeatureMapSourcePath } from '../../shared/feature-map'
+import {
+  listLearningCandidates,
+  resolveProjectManagerMemberId
+} from '../memory/organization-learning'
 
 // ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
 //
@@ -54,20 +61,7 @@ import { getMemberProgress } from '../db/member-collab'
 // 每次调用都返回执行回执。只读工具由宿主执行并返回结构化结果；
 // propose_plan / review_delivery 只产出「提案记录」，绝不写库、不改任何业务状态。
 
-export const MANAGEMENT_TOOL_IDS = [
-  'get_project_state',
-  'query_metrics',
-  'search_resources',
-  'read_artifact',
-  'get_task_briefs',
-  'get_team',
-  'get_task_discussion',
-  'get_runtime_capabilities',
-  'read_management_skill',
-  'get_member_progress',
-  'propose_plan',
-  'review_delivery'
-] as const
+export const MANAGEMENT_TOOL_IDS = [...MANAGER_READ_TOOL_IDS, 'propose_plan', 'review_delivery'] as const
 
 export type ManagementToolId = (typeof MANAGEMENT_TOOL_IDS)[number]
 
@@ -740,6 +734,12 @@ const MANAGER_PLAN_ITEM_SCHEMA = z
       independentReviewer: z.boolean(),
       checkDefinitionId: z.string().trim().min(1).optional(),
       checkIds: z.array(z.string().trim().min(1)).optional(),
+      featureMap: z.object({
+        mapId: z.string().trim().min(1).refine((v) => FEATURE_MAP_ID_REGEX.test(v), 'mapId 非法'),
+        version: z.string().trim().min(1).max(64),
+        definitionHash: z.string().trim().refine((v) => FEATURE_MAP_HASH_REGEX.test(v), 'definitionHash 必须是 64 位 SHA-256'),
+        sourcePath: z.string().trim().refine(isSafeFeatureMapSourcePath, 'sourcePath 非法').optional()
+      }).strict().optional(),
       candidateRef: z.string().trim().min(1).optional()
     }).strict().optional(),
     artifactBindings: z.record(
@@ -1377,6 +1377,15 @@ const GET_TASK_DISCUSSION_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_PROJECT_CONFIGURATION_TOOL:ManagementToolDefinition={
+ id:'get_project_configuration',description:'本项目三类可配置字段、当前值、版本、合法候选和运行能力；仅只读，隐藏密钥/路径/跨项目日志。不产生执行授权。',risk:'read',
+ inputSchema:z.object({}).strict(),
+ execute:(_input,ctx)=>{
+  const missing=requireProject(ctx.store,ctx.projectId)
+  if(missing)return missing
+  return ok(readProjectConfiguration(ctx.store,ctx.projectId))
+ }
+}
 const GET_RUNTIME_CAPABILITIES_TOOL: ManagementToolDefinition = {
   id: 'get_runtime_capabilities',
   description:
@@ -1557,6 +1566,71 @@ const GET_MEMBER_PROGRESS_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_FEATURE_MAP_SCHEMA = z
+  .object({
+    mapId: z.string().trim().min(1).max(128).optional(),
+    checkIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+    relativePath: z.string().trim().min(1).max(256).optional(),
+    includeChecks: z.boolean().optional()
+  })
+  .strict()
+
+const GET_FEATURE_MAP_TOOL: ManagementToolDefinition = {
+  id: 'get_feature_map',
+  description:
+    '按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），用于规划或绑定 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
+  risk: 'read',
+  inputSchema: GET_FEATURE_MAP_SCHEMA,
+  execute: (input: z.infer<typeof GET_FEATURE_MAP_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    return ok(queryProjectFeatureMap(ctx.store, ctx.projectId, input))
+  }
+}
+
+const GET_LEARNING_CANDIDATES_SCHEMA = z
+  .object({
+    states: z.array(z.enum(['proposed', 'current', 'stale', 'superseded'])).optional(),
+    targetTypes: z.array(z.enum(['knowledge', 'skill_change', 'regression_check'])).optional(),
+    includeDecided: z.boolean().optional(),
+    limit: z.number().int().min(1).max(50).optional()
+  })
+  .strict()
+
+const GET_LEARNING_CANDIDATES_TOOL: ManagementToolDefinition = {
+  id: 'get_learning_candidates',
+  description:
+    '只读查看当前项目的组织学习改进候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围、目标类型与审批状态）。只读不修改状态；候选未经有权人批准不构成规则。',
+  risk: 'read',
+  inputSchema: GET_LEARNING_CANDIDATES_SCHEMA,
+  execute: (input: z.infer<typeof GET_LEARNING_CANDIDATES_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const principalId = resolveProjectManagerMemberId(ctx.store, ctx.projectId)
+    if (!principalId) {
+      return ok({
+        projectId: ctx.projectId,
+        items: [],
+        deniedReason: 'principal_not_active',
+        withheldCount: 0,
+        counts: { proposed: 0, approved: 0, stale: 0, rejected: 0, revoked: 0 },
+        approvedKnowledgeCount: 0,
+        governanceTaskCount: 0
+      })
+    }
+    return ok(
+      listLearningCandidates(ctx.store, {
+        projectId: ctx.projectId,
+        viewer: { principalId, authorizationVersion: 'manager-read-only' },
+        ...(input.states ? { states: input.states } : {}),
+        ...(input.targetTypes ? { targetTypes: input.targetTypes } : {}),
+        ...(input.includeDecided !== undefined ? { includeDecided: input.includeDecided } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {})
+      })
+    )
+  }
+}
+
 const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_PROJECT_STATE_TOOL,
   QUERY_METRICS_TOOL,
@@ -1566,8 +1640,11 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_TEAM_TOOL,
   GET_TASK_DISCUSSION_TOOL,
   GET_RUNTIME_CAPABILITIES_TOOL,
+  GET_PROJECT_CONFIGURATION_TOOL,
   READ_MANAGEMENT_SKILL_TOOL,
   GET_MEMBER_PROGRESS_TOOL,
+  GET_FEATURE_MAP_TOOL,
+  GET_LEARNING_CANDIDATES_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

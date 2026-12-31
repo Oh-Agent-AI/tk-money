@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
 import { orchestratorContextKey } from '../../shared/orchestrator-audience'
@@ -363,6 +363,33 @@ describe('交接检测与幂等（L6 的幂等半边）', () => {
       (audit) => (JSON.parse(audit.metadataJson) as { fromSessionId?: string }).fromSessionId
     )
     expect(fromIds).toEqual([rowB, rowA])
+  })
+
+  it('A4c records the second handoff when closed and new sessions share the same millisecond', async () => {
+    // Freeze Date only, not timers; both the closing update and new INSERT see
+    // the exact same timestamp, as may happen on a fast local switch.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-31T10:00:00.000Z'))
+    try {
+      const store = newStore()
+      const projectId = newProject(store, 'handoff equal timestamp')
+      const rowA = seedOldSession(store, projectId, 'cli_dsh')
+      const fx = makePort(store, projectId, { reply: '{"reply":"ok"}' })
+      await runBotTurn(segmentsInput(store, fx.port, projectId, { binding: bindingFor('cli_zcode') }))
+      const rowB = fx.createdRowIds[0]!
+      expect(rowB).toBeDefined()
+      const a = store.getAgentSession(rowA)!
+      const b = store.getAgentSession(rowB)!
+      expect(a.status).toBe('closed')
+      expect(b.status).toBe('active')
+      expect(a.createdAt).toBe(b.createdAt)
+      expect(a.lastActiveAt).toBe(b.lastActiveAt)
+      expect(detectManagerEngineHandoff(store, projectId, 'cli_dsh', orchestratorContextKey('team'))?.session.id).toBe(rowB)
+      await runBotTurn(segmentsInput(store, fx.port, projectId, { binding: bindingFor('cli_dsh') }))
+      expect(handoffAudits(store, projectId).map((audit) => JSON.parse(audit.metadataJson).fromSessionId)).toEqual([rowB, rowA])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('A5 不同上下文：私密线程的旧会话不触发 team 回合的交接', async () => {

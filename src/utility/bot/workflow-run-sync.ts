@@ -180,10 +180,10 @@ function mappingOf(
     case 'needs_review':
       return {
         target: 'needs_you',
-        reason: `工作流待处理：有条目缺必需产物（运行 ${runRef}）`,
+        reason: `工作流待处理：有条目缺必需产物或必需检查未通过（运行 ${runRef}）`,
         card: {
           kind: 'needs_you',
-          text: `任务「${title}」的工作流待处理：可运行的条目已经跑完，有条目缺必需产物，等人工处理（Kit ${kit}）。`,
+          text: `任务「${title}」的工作流待处理：可运行的条目已经跑完，有条目缺必需产物或必需检查未通过，等人工处理（Kit ${kit}）。`,
           actions: [openTaskAction(task.id), cancelTaskAction(task.id)]
         },
         notifyFailure: false,

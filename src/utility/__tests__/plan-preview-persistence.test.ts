@@ -12,7 +12,12 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ManagerKeyResultProposal, ManagerPlanItem } from '../../shared/manager-contracts'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
-import { confirmPlan } from '../coordinator/planner'
+import { confirmPlan, rememberPlanPreview } from '../coordinator/planner'
+import { grantBrowserSourceAuthorization, revokeBrowserSourceAuthorization } from '../db/browser-source-authorizations'
+import { replaceRuntimeAdapterObservations } from '../db/runtime-adapter-observations'
+import { verifiedSessionObservationInput, seedVerifiedSessionObservation } from './helpers/session-adapter-observation-fixtures'
+import { sessionAdapterVersion } from '../agent-session/driver-factory'
+import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import {
   DEFAULT_PLAN_PREVIEW_TTL_MS,
@@ -669,5 +674,131 @@ describe('INT-14 预览状态查询（前端真值）', () => {
     } finally {
       store.close()
     }
+  })
+})
+
+
+describe('trusted persisted preview revalidates host-native browser lane', () => {
+  function nativeBrowserFixture() {
+    const { store, projectId } = setup()
+    store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_dsh', projectId })
+    const observation = verifiedSessionObservationInput({
+      runtime: 'cli_dsh',
+      adapterVersion: sessionAdapterVersion('cli_dsh'),
+      configDigest: 'sha256:native-browser-confirm-fixture',
+      verifiedAt: new Date().toISOString()
+    })
+    seedVerifiedSessionObservation(store, observation)
+    const grant = grantBrowserSourceAuthorization(store, {
+      projectId, origins: ['https://www.gov.uk'], purpose: '只读公开学校申请研究'
+    })
+    const research = baseItem({
+      key: 'research',
+      execution: {
+        ...genericExecution(),
+        runtimeId: 'cli_dsh',
+        runtimeMode: 'inference',
+        browserResearch: { allowedOrigins: ['https://www.gov.uk'] },
+        expectedOutputs: [
+          { key: 'sourceMaterial', kind: 'text', required: true, acceptanceCriteria: [] },
+          { key: 'sourceEvidence', kind: 'text', required: true, acceptanceCriteria: [] }
+        ]
+      }
+    })
+    const article = baseItem({
+      key: 'article', title: '文章 Kit', agentRole: 'creative', taskType: 'content',
+      dependsOnKey: 'research',
+      execution: {
+        mode: 'builtin', executorId: 'workflow_kit', runtimeBindingId: null,
+        inputArtifactIds: [], expectedOutputs: [
+          { key: 'articleCandidate', kind: 'text', required: true, acceptanceCriteria: [] },
+          { key: 'sourceReview', kind: 'text', required: true, acceptanceCriteria: [] },
+          { key: 'reviewPassed', kind: 'structured_data', required: true, acceptanceCriteria: [] }
+        ],
+        workflow: {
+          method: { source: 'kit', kitId: 'article-production', version: '1.0.0' },
+          bindings: {
+            sourceMaterial: { from: 'task', taskKey: 'research', outputKey: 'sourceMaterial' },
+            sourceEvidence: { from: 'task', taskKey: 'research', outputKey: 'sourceEvidence' }
+          },
+          selectionReason: '真实来源资产任务交接'
+        }
+      }
+    })
+    return { store, projectId, grant, observation, research, article }
+  }
+
+  it('confirms a persisted host-stamped native_session plus downstream from:task bindings', () => {
+    const { store, projectId, research, article } = nativeBrowserFixture()
+    try {
+      const preview = buildPreview(store, projectId, [research, article])
+      expect(preview.items[0].execution?.runtimeMode).toBe('native_session')
+      expect(getPlanPreview(store, preview.previewToken)?.contentHashValid).toBe(true)
+      const result = confirmPlan(store, { projectId, previewToken: preview.previewToken })
+      expect(result.createdTasks).toHaveLength(2)
+      const upstream = result.createdTasks.find(t => t.execution?.runtimeMode === 'native_session')!
+      const downstream = result.createdTasks.find(t => t.execution?.executorId === 'workflow_kit')!
+      expect(upstream.execution?.browserResearch?.allowedOrigins).toEqual(['https://www.gov.uk'])
+      expect(downstream.execution?.workflow?.bindings.sourceMaterial).toMatchObject({
+        from: 'task', taskKey: 'research', outputKey: 'sourceMaterial'
+      })
+      expect(store.listTaskDependencies(downstream.id).map(row => row.upstreamTaskId)).toContain(upstream.id)
+    } finally { store.close() }
+  })
+
+  it('blocks after source authorization is revoked between preview and confirm', () => {
+    const { store, projectId, research, grant } = nativeBrowserFixture()
+    try {
+      const preview = buildPreview(store, projectId, [research])
+      revokeBrowserSourceAuthorization(store, {
+        projectId, authorizationId: grant.id, revokedBy: 'ceo', expectedRevision: grant.revision
+      })
+      expectConfirmCode(() => confirmPlan(store, { projectId, previewToken: preview.previewToken }),
+        'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
+      expect(store.listTasks(projectId)).toHaveLength(0)
+    } finally { store.close() }
+  })
+
+  it('blocks when the current session adapter verification changed to a failed passport', () => {
+    const { store, projectId, research, observation } = nativeBrowserFixture()
+    try {
+      const preview = buildPreview(store, projectId, [research])
+      replaceRuntimeAdapterObservations(store, 'cli_dsh', [{
+        ...observation, configDigest: 'sha256:changed-native-browser-fixture',
+        result: 'failed', reason: 'host handshake failure'
+      }], { onlySource: HOST_SESSION_ADAPTER_VERIFICATION_SOURCE })
+      expectConfirmCode(() => confirmPlan(store, { projectId, previewToken: preview.previewToken }),
+        'RUNTIME_UNAVAILABLE')
+      expect(store.listTasks(projectId)).toHaveLength(0)
+    } finally { store.close() }
+  })
+
+  it('requires re-planning after a new verified passport replaces the preview authority', async () => {
+    const { store, projectId, research, observation } = nativeBrowserFixture()
+    try {
+      const preview = buildPreview(store, projectId, [research])
+      await new Promise(resolve => setTimeout(resolve, 15))
+      replaceRuntimeAdapterObservations(store, 'cli_dsh', [{
+        ...observation, configDigest: 'sha256:new-verified-native-browser-fixture',
+        verifiedAt: new Date().toISOString(), result: 'verified'
+      }], { onlySource: HOST_SESSION_ADAPTER_VERIFICATION_SOURCE })
+      expectConfirmCode(() => confirmPlan(store, { projectId, previewToken: preview.previewToken }),
+        'RUNTIME_UNAVAILABLE')
+      expect(store.listTasks(projectId)).toHaveLength(0)
+    } finally { store.close() }
+  })
+
+  it('never accepts the host-only runtimeMode from model or cache-only preview data', () => {
+    const { store, projectId, research } = nativeBrowserFixture()
+    try {
+      const forged = { ...research, execution: { ...research.execution!, runtimeMode: 'native_session' } } as unknown as ManagerPlanItem
+      expect(() => buildPreview(store, projectId, [forged])).toThrow(/EXECUTION_CONTRACT_INVALID/)
+      const persisted = buildPreview(store, projectId, [research])
+      const cacheOnly = { ...persisted, previewToken: 'untrusted-cache-only-native-preview' }
+      rememberPlanPreview(cacheOnly)
+      expectConfirmCode(() => confirmPlan(store, { projectId, previewToken: cacheOnly.previewToken }),
+        'EXECUTION_CONTRACT_INVALID')
+      expect(store.listTasks(projectId)).toHaveLength(0)
+    } finally { store.close() }
   })
 })

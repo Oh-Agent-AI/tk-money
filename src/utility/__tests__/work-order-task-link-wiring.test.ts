@@ -23,8 +23,11 @@ import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import type { TaskExecution } from '../../shared/contracts'
 
 const tempDirs: string[] = []
+const fileStores: AdeStore[] = []
 
 afterEach(() => {
+  // SQLite keeps the file open on Windows until the test-owned connection is closed.
+  for (const store of fileStores.splice(0)) store.close()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!
     rmSync(dir, { recursive: true, force: true })
@@ -35,6 +38,7 @@ function setupProject() {
   const dir = mkdtempSync(join(tmpdir(), 'tk-wo-link-wiring-'))
   tempDirs.push(dir)
   const store = new AdeStore(join(dir, 'ade.sqlite'), dir)
+  fileStores.push(store)
   const project = store.createProject({ name: '工单绑定实测项目', category: '3C配件' })
   store.setRuntimeBinding({
     projectId: project.id,

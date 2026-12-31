@@ -24,6 +24,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
       'cli_claude',
       'cli_gemini',
       'cli_dsh',
+      'cli_dsh_external',
       'cli_mcode',
       'cli_zcode',
       'cli_kimi',
@@ -44,6 +45,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
   it('derives the session runtime lists with identical values and order', () => {
     expect([...SESSION_DRIVER_RUNTIMES]).toEqual([
       'cli_dsh',
+      'cli_dsh_external',
       'cli_mcode',
       'cli_codex',
       'cli_agy',
@@ -52,6 +54,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
     ])
     expect([...AGENT_SESSION_RUNTIMES]).toEqual([
       'cli_dsh',
+      'cli_dsh_external',
       'cli_mcode',
       'cli_codex',
       'cli_agy',
@@ -60,6 +63,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
     ])
     expect([...NATIVE_SESSION_RUNTIME_IDS]).toEqual([
       'cli_dsh',
+      'cli_dsh_external',
       'cli_mcode',
       'cli_codex',
       'cli_agy',

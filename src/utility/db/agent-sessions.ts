@@ -39,8 +39,8 @@ export function createAgentSession(
       `INSERT INTO agent_sessions (
         id, project_id, agent_role, runtime_id, native_session_id,
         model_override, effort, endpoint_id, surface, purpose, status, owner_kind, owner_ref,
-        created_at, updated_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        created_at, updated_at, last_active_at, dsh_native_source
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -58,9 +58,23 @@ export function createAgentSession(
       ownerRef,
       now,
       now,
-      now
+      now,
+      dshNativeSource(input.runtimeId)
     )
   return getAgentSession(store, id)!
+}
+
+export function dshNativeSource(runtimeId: string): 'bundled' | 'external' | null {
+  return runtimeId === 'cli_dsh' ? 'bundled' : runtimeId === 'cli_dsh_external' ? 'external' : null
+}
+
+export function assertDshNativeSource(store: AdeStore, session: AgentSession): void {
+  const expected = dshNativeSource(session.runtimeId)
+  if (!expected || !session.nativeSessionId) return
+  const row = store.db.prepare('SELECT dsh_native_source FROM agent_sessions WHERE id=?').get(session.id) as { dsh_native_source?: string | null } | undefined
+  if (row?.dsh_native_source !== expected) {
+    throw new Error('历史 DSH 会话来源未知或不匹配；原对话保留，请明确选择内置或外置 DSH 后新建会话，不会跨来源续接。')
+  }
 }
 
 export function getAgentSession(store: AdeStore, sessionId: string): AgentSession | null {
@@ -70,10 +84,12 @@ export function getAgentSession(store: AdeStore, sessionId: string): AgentSessio
   return row ? rowToAgentSession(row) : null
 }
 
+// A close and a replacement INSERT can have identical millisecond timestamps.
+// The later inserted row is the new session and must win the ordering tie.
 export function listAgentSessions(store: AdeStore, projectId: string): AgentSession[] {
   const rows = store.db
     .prepare(
-      'SELECT * FROM agent_sessions WHERE project_id = ? ORDER BY last_active_at DESC, created_at DESC'
+      'SELECT * FROM agent_sessions WHERE project_id = ? ORDER BY last_active_at DESC, created_at DESC, rowid DESC'
     )
     .all(projectId) as SqlRow[]
   return rows.map(rowToAgentSession)
@@ -129,7 +145,7 @@ export function listAgentSessionSummaries(
          AND s.purpose = 'interactive'
          AND EXISTS (SELECT 1 FROM agent_session_events e
           WHERE e.session_id = s.id AND e.type = 'user')
-       ORDER BY s.last_active_at DESC, s.created_at DESC`
+       ORDER BY s.last_active_at DESC, s.created_at DESC, s.rowid DESC`
     )
     .all(projectId, surface) as SqlRow[]
   return rows.map((row) => {
@@ -226,7 +242,8 @@ export function updateAgentSession(
     .prepare(
       `UPDATE agent_sessions
        SET native_session_id = ?, model_override = ?, effort = ?, status = ?,
-           updated_at = ?, last_active_at = ?
+           updated_at = ?, last_active_at = ?,
+           dsh_native_source = CASE WHEN ? THEN ? ELSE dsh_native_source END
        WHERE id = ?`
     )
     .run(
@@ -236,6 +253,8 @@ export function updateAgentSession(
       next.status,
       now,
       next.lastActiveAt,
+      Number(patch.nativeSessionId !== undefined && patch.nativeSessionId !== current.nativeSessionId),
+      dshNativeSource(current.runtimeId),
       sessionId
     )
   return getAgentSession(store, sessionId)!

@@ -47,7 +47,8 @@ describe('codex-home-lock', () => {
         maxActive = Math.max(maxActive, active)
         if (i === 0) {
           const mode = statSync(lockPath).mode & 0o777
-          expect(mode).toBe(0o600)
+          // Windows does not expose POSIX group/other permission bits.
+          if (process.platform !== 'win32') expect(mode).toBe(0o600)
           const record = JSON.parse(readFileSync(lockPath, 'utf-8'))
           expect(record.pid).toBe(process.pid)
           expect(typeof record.token).toBe('string')

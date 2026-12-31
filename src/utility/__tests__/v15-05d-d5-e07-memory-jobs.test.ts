@@ -29,8 +29,7 @@ import {
   revokeTeamMemoryAccess,
   saveTeamDigest,
   saveUserTeamMemory,
-  correctTeamMemory,
-  transitionTeamDigestState
+  correctTeamMemory
 } from '../db/team-memory'
 import { getTeamMemorySettings, setTeamMemorySettings } from '../db/team-memory-settings'
 import {
@@ -875,15 +874,7 @@ describe('D5-E T32 三入口同源去重、超预算与关闭学习记忆', () =
         projectId: f.projectId, kind: 'memory_candidate', subjectMemberId: null, contextKey: 'default', audienceRef: 'project',
         topic: 'learned-pref', sourceRefs: ref,
         payload: { facts: [{ text: '可选学习记忆 LEARNED_OPTIONAL_MARK', refs: [0] }], suggestions: [], openQuestions: [], nextActions: [] },
-        origin: 'model', policyVersion: 'p-learn', authorizationVersion: 'auth-v1'
-      })
-      // 模型 learning 草稿需宿主核实后转 current 才是可加载长期学习项
-      const learnedProposed = listMemoryIndex(f.store, {
-        projectId: f.projectId, viewer: viewer(f, f.bob), kind: 'memory_candidate', states: ['proposed']
-      }).items[0]!
-      transitionTeamDigestState(f.store, {
-        projectId: f.projectId, id: learnedProposed.digest.id, state: 'current',
-        expectedRevision: learnedProposed.digest.revision, hostVerified: true
+        origin: 'host', policyVersion: 'p-learn', authorizationVersion: 'auth-v1'
       })
       f.store.createProjectMemory({ projectId: f.projectId, content: 'CEO正式约束 FACT_CEO_KEEP', source: 'ceo' })
 

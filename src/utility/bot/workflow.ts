@@ -346,6 +346,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         }
         continue
       }
+      if (outcome?.kind === 'rejected' && outcome.code === 'WORKFLOW_CAPACITY_FULL') continue
       const reason = outcome?.kind === 'rejected' ? outcome.reason : '宿主没有装配 Workflow 执行依赖'
       const resolution = outcome?.kind === 'rejected' ? outcome.resolution : '由宿主装配后重新执行'
       const after = store.getTask(workflowTask.id) ?? workflowTask

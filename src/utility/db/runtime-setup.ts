@@ -143,7 +143,12 @@ function writeJson(store: AdeStore, key: string, value: unknown): void {
 
 export function getRuntimeCliOverrides(store: AdeStore): Partial<Record<RuntimeCliId, string>> {
   const parsed = OverridesSchema.safeParse(readJson(store, RUNTIME_CLI_OVERRIDES_KEY))
-  return parsed.success ? parsed.data.values : {}
+  if (!parsed.success) return {}
+  const values = { ...parsed.data.values }
+  // Old custom DSH binaries were external. Move their setting, not existing session IDs.
+  if (values.cli_dsh && !values.cli_dsh_external) values.cli_dsh_external = values.cli_dsh
+  delete values.cli_dsh
+  return values
 }
 
 export function setRuntimeCliOverride(
@@ -151,6 +156,7 @@ export function setRuntimeCliOverride(
   runtimeId: RuntimeCliId,
   binaryPath: string | null
 ): Partial<Record<RuntimeCliId, string>> {
+  if (runtimeId === 'cli_dsh') throw new Error('内置 DSH 不允许设置外部 Binary Path，请选择外置 DSH')
   const values = { ...getRuntimeCliOverrides(store) }
   if (binaryPath === null) {
     delete values[runtimeId]

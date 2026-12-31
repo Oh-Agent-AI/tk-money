@@ -10,6 +10,7 @@ import { syncObligationsForTask } from './manager-obligations'
 import { parseTaskExecution } from '../../shared/execution'
 import { parseReviewTarget, withReviewReportExecution } from '../../shared/review-quality'
 import { bindTaskReviewCandidates, taskQualityAcceptanceBlockers } from './task-quality'
+import { resolvePinnedFeatureMap } from '../verification/feature-map'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
 import { requiresHumanArtifactReview, reviewTask, teardownWorkflowStateOnTaskCancel, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
@@ -142,6 +143,12 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
     }
     if (target.reviewTarget?.required) {
       throw new Error('INVALID_DEPENDENCY_GRAPH：首版不允许必需质检任务再挂必需质检')
+    }
+    if (reviewTarget.featureMap) {
+      const pinned = resolvePinnedFeatureMap(store, input.projectId, reviewTarget.featureMap, reviewTarget.checkIds)
+      if (!pinned.ok) {
+        throw new Error(`REVIEW_TARGET_STALE：${pinned.reason}`)
+      }
     }
     if (input.execution) {
       const parsed = parseTaskExecution(input.execution)

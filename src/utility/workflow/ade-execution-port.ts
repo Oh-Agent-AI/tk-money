@@ -49,6 +49,7 @@ export interface AgentDelegationRequest {
    * { preferred, fallback } 表示优先与备用；省略表示按 requires 自动选择。选择与切换不在图内发生。
    */
   readonly runtime?: KitAgentRuntime
+  readonly reviewerRole?: 'compliance'
   readonly skills: readonly string[]
   readonly acceptance: readonly string[]
   /** 端口引用解析后的输入值。 */

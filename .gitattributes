@@ -1,3 +1,7 @@
 scripts/ade-db-maintenance.mjs text eol=lf
 # 数据样包按字节校验（AT31 的登记摘要），任何平台都不做换行转换
 *.loomkit -text
+
+# GOV.UK captured source fixture: preserve original snapshot bytes for SHA-256.
+src/utility/__tests__/fixtures/article-review-v2/govuk-source-material.txt -text
+scripts/wanlilin-remote-source-collector.py text eol=lf

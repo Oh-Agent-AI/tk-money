@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { assembleArticlePackage } from '../acceptance/assemble-article-package'
 import { AdeStore } from '../db/store'
-import { configurePublishTarget } from '../publish/publish-targets'
+import { configurePublishTarget, getPublishTarget } from '../publish/publish-targets'
+import { ApprovedPublishDispatcher } from '../publish/approved-dispatch'
 import { executeControlledPublish, reconcilePublishOperation } from '../publish/external-effect-service'
 import { createFetchPublisherHttp } from '../publish/fetch-http'
 import type { PublisherHttp } from '../publish/publisher-registry'
@@ -34,6 +35,7 @@ function articleInput(taskId: string, body: string) {
 
 class FakeDiscourse implements PublisherHttp {
   posts = 0
+  reads = 0
   topics = new Map<string, { title: string; raw: string; username: string; category: string; postId: string }>()
   mode: 'ok' | 'timeout-after-write' | 'http200-no-topic' = 'ok'
   nextId = 10
@@ -43,6 +45,7 @@ class FakeDiscourse implements PublisherHttp {
 
   async request(input: { method: string; url: string; headers: Record<string, string>; body?: string; timeoutMs: number }) {
     const url = new URL(input.url)
+    if (input.method === 'GET') this.reads += 1
     if (input.method === 'POST' && url.pathname === '/posts.json') {
       this.posts += 1
       const payload = JSON.parse(input.body ?? '{}') as { title: string; raw: string; category: number | string }
@@ -76,7 +79,7 @@ class FakeDiscourse implements PublisherHttp {
           slug: 'synthetic',
           category_id: Number(topic.category),
           visible: true,
-          post_stream: { posts: [{ id: Number(topic.postId), username: topic.username, raw: this.changedBody ? topic.raw + '追加的未经批准文字' : topic.raw, cooked: topic.title }] }
+          post_stream: { posts: [{ id: Number(topic.postId), username: topic.username, raw: input.headers['Api-Key'] && url.searchParams.get('include_raw') !== 'true' ? undefined : (this.changedBody ? topic.raw + '追加的未经批准文字' : topic.raw), cooked: topic.title }] }
         })
       }
     }
@@ -93,9 +96,10 @@ class FakeDiscourse implements PublisherHttp {
   }
 }
 
-async function setup() {
+async function setup(dispatchAfterApproval = false, persistent = false) {
   const dir = mkdtempSync(join(tmpdir(), 'ade-a2-'))
-  const store = new AdeStore(':memory:')
+  const dbPath = join(dir, 'ade-qa.sqlite')
+  const store = new AdeStore(persistent ? dbPath : ':memory:')
   const projectId = store.createProject({ name: 'A2', category: '社区' }).id
   const account = store.createAccountTrack({
     projectId, name: '站 A', platform: 'discourse', accountKind: 'discourse_site', stage: 'warmup'
@@ -105,7 +109,7 @@ async function setup() {
   })
   configurePublishTarget(store, {
     accountTrackId: account.id, connectorId: 'discourse', siteId: 'site-a',
-    siteUrl: 'http://127.0.0.1:18080', categoryId: '7', apiUsername: 'publisher_a'
+    siteUrl: 'http://127.0.0.1:18080', categoryId: '7', apiUsername: 'publisher_a', dispatchAfterApproval
   })
   configurePublishTarget(store, {
     accountTrackId: other.id, connectorId: 'discourse', siteId: 'site-b',
@@ -122,7 +126,7 @@ async function setup() {
   })
   store.updateTask({ taskId: publish.id, targetArtifactId: asset.id })
   return {
-    dir, store, projectId, account, other, content, publish, asset,
+    dir, dbPath, store, projectId, account, other, content, publish, asset,
     close: () => { store.close(); rmSync(dir, { recursive: true, force: true }) }
   }
 }
@@ -383,4 +387,132 @@ it('refuses redirects in the publishing HTTP transport', async () => {
   } finally {
     vi.unstubAllGlobals()
   }
+})
+
+
+describe('approved host-only dispatcher', () => {
+  it('rejects stale config edits and keeps exact target identity when only enabling approved dispatch', async () => {
+    const f = await setup()
+    try {
+      const old = getPublishTarget(f.store, f.account.id)!
+      const input = { accountTrackId: old.accountTrackId, connectorId: old.connectorId,
+        siteId: old.siteId, siteUrl: old.siteUrl, categoryId: old.categoryId, apiUsername: old.apiUsername }
+      const current = configurePublishTarget(f.store, { ...input, dispatchAfterApproval: true, expectedPolicyVersion: old.policyVersion })
+      expect(current).toMatchObject({ siteId: old.siteId, siteUrl: old.siteUrl, categoryId: old.categoryId,
+        apiUsername: old.apiUsername, dispatchAfterApproval: true, autoPublishEnabled: false })
+      expect(current.policyVersion).not.toBe(old.policyVersion)
+      expect(() => configurePublishTarget(f.store, { ...input, siteUrl: 'http://127.0.0.1:65534',
+        dispatchAfterApproval: false, expectedPolicyVersion: old.policyVersion })).toThrow(/配置已变更/)
+      expect(getPublishTarget(f.store, f.account.id)).toEqual(current)
+      expect(() => configurePublishTarget(f.store, { ...input, expectedPolicyVersion: null })).toThrow(/配置已变更/)
+    } finally { f.close() }
+  })
+
+  it('defaults to manual; an approval alone does not authorize host execution', async () => {
+    const f = await setup()
+    const http = new FakeDiscourse()
+    const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+    try {
+      const approval = f.store.requestPublishApproval(f.publish.id)
+      f.store.resolveApproval(approval.id, 'approved')
+      await new ApprovedPublishDispatcher(f.store, deps).wake(f.projectId)
+      expect(http.posts).toBe(0)
+      await expect(executeControlledPublish(f.store, deps, { taskId: f.publish.id, actor: 'host' })).rejects.toThrow(/未开启/)
+    } finally { f.close() }
+  })
+
+  it('requires explicit exact approval, then host dispatches once across concurrent wake and restart', async () => {
+    const f = await setup(true)
+    const http = new FakeDiscourse()
+    const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+    const completed = vi.fn()
+    try {
+      const host = new ApprovedPublishDispatcher(f.store, deps, completed)
+      await host.wake(f.projectId)
+      const approval = f.store.requestPublishApproval(f.publish.id)
+      await host.wake(f.projectId)
+      expect(http.posts).toBe(0)
+      f.store.resolveApproval(approval.id, 'approved')
+      await host.wake('unrelated-project')
+      expect(http.posts).toBe(0)
+      await Promise.all([host.wake(f.projectId), host.wake(f.projectId), new ApprovedPublishDispatcher(f.store, deps).wake()])
+      expect(http.posts).toBe(1)
+      expect(f.store.listPublishRecords(f.projectId)).toHaveLength(1)
+      expect(f.store.getTask(f.publish.id)?.status).toBe('done')
+      await new ApprovedPublishDispatcher(f.store, deps).wake()
+      expect(http.posts).toBe(1)
+      expect(completed.mock.calls.length).toBeLessThanOrEqual(1)
+    } finally { f.close() }
+  })
+
+  it.each(['revoked', 'target changed', 'disabled', 'cancelled'])('blocks %s before any write', async (scenario) => {
+    const f = await setup(true)
+    const http = new FakeDiscourse()
+    const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+    try {
+      const approval = f.store.requestPublishApproval(f.publish.id)
+      f.store.resolveApproval(approval.id, 'approved')
+      if (scenario === 'revoked') f.store.resolveApproval(approval.id, 'invalidated')
+      if (scenario === 'cancelled') f.store.db.prepare("UPDATE tasks SET status='cancelled' WHERE id=?").run(f.publish.id)
+      if (scenario === 'target changed' || scenario === 'disabled') {
+        configurePublishTarget(f.store, {
+          accountTrackId: f.account.id, connectorId: 'discourse', siteId: 'site-a',
+          siteUrl: 'http://127.0.0.1:18080', categoryId: scenario === 'target changed' ? '99' : '7',
+          apiUsername: 'publisher_a', dispatchAfterApproval: scenario !== 'disabled'
+        })
+      }
+      await new ApprovedPublishDispatcher(f.store, deps).wake()
+      expect(http.posts).toBe(0)
+    } finally { f.close() }
+  })
+
+  it('restart reconciles timeout after write, never resends; private verified readback stays submitted', async () => {
+    const f = await setup(true)
+    const http = new FakeDiscourse()
+    http.mode = 'timeout-after-write'
+    const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+    try {
+      const approval = f.store.requestPublishApproval(f.publish.id)
+      f.store.resolveApproval(approval.id, 'approved')
+      await new ApprovedPublishDispatcher(f.store, deps).wake()
+      expect(http.posts).toBe(1)
+      expect(f.store.getTask(f.publish.id)?.status).not.toBe('done')
+      http.mode = 'ok'
+      http.publicAccess = false
+      await new ApprovedPublishDispatcher(f.store, deps).wake()
+      expect(http.posts).toBe(1)
+      const row = f.store.db.prepare('SELECT status, receipt_json FROM external_effect_operations WHERE task_id = ?').get(f.publish.id) as { status: string; receipt_json: string }
+      expect(row.status).toBe('submitted')
+      expect(JSON.parse(row.receipt_json)).toMatchObject({
+        authenticatedVerified: true, visibility: 'restricted_or_unavailable', externalId: '10', postId: '110',
+        authorUsername: 'publisher_a', categoryId: '7'
+      })
+      expect(f.store.listPublishRecords(f.projectId)).toHaveLength(0)
+      expect(f.store.getTask(f.publish.id)?.status).not.toBe('done')
+      const reads = http.reads
+      await new ApprovedPublishDispatcher(f.store, deps).wake()
+      expect(http.posts).toBe(1)
+      expect(http.reads).toBe(reads)
+    } finally { f.close() }
+  })
+
+  it('reopens a durable DB and recovers an approved publish without duplicate POST', async () => {
+    const f = await setup(true, true)
+    const http = new FakeDiscourse()
+    const deps = { dataDir: f.dir, http, readCredential: () => 'test-key' }
+    const approval = f.store.requestPublishApproval(f.publish.id)
+    f.store.resolveApproval(approval.id, 'approved')
+    f.store.close()
+    let reopened = new AdeStore(f.dbPath)
+    try {
+      await new ApprovedPublishDispatcher(reopened, deps).wake()
+      expect(http.posts).toBe(1)
+      expect(reopened.getTask(f.publish.id)?.status).toBe('done')
+      reopened.close()
+      reopened = new AdeStore(f.dbPath)
+      await new ApprovedPublishDispatcher(reopened, deps).wake()
+      expect(http.posts).toBe(1)
+      expect(reopened.listPublishRecords(f.projectId)).toHaveLength(1)
+    } finally { reopened.close(); rmSync(f.dir, { recursive: true, force: true }) }
+  })
 })

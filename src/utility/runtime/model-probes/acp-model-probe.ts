@@ -18,7 +18,7 @@ import {
 } from './probe-process'
 import type { ModelProbeOptions } from './types'
 
-export type AcpProbeRuntimeId = 'cli_dsh' | 'cli_kimi' | 'cli_mcode' | 'cli_agy'
+export type AcpProbeRuntimeId = 'cli_dsh' | 'cli_dsh_external' | 'cli_kimi' | 'cli_mcode' | 'cli_agy'
 
 interface AcpProbeLaunchProfile {
   /** 与 dsh-acp-client.ts ACP_LAUNCH_PROFILES 的 resolveId 一一对应 */
@@ -42,6 +42,9 @@ export const ACP_MODEL_PROBE_PROFILES: Record<AcpProbeRuntimeId, AcpProbeLaunchP
     extraArgs: ['--profile', 'acp'],
     label: 'DSH',
     missingMessage: 'DeepSeek Harness CLI (dsh) is not installed or could not be resolved'
+  },
+  cli_dsh_external: {
+    resolveId: 'cli_dsh_external', extraArgs: ['--profile','acp'], label: 'DSH · 外置', missingMessage: '未检测到外置 DSH'
   },
   cli_mcode: {
     resolveId: 'cli_mcode',
@@ -81,7 +84,7 @@ async function resolveAcpProbeCommand(
   if (override) return override
   const profile = ACP_MODEL_PROBE_PROFILES[runtimeId]
   if (profile.resolveId === 'cli_dsh') {
-    const resolution = resolveCliDshRuntime()
+    const resolution = resolveCliDshRuntime({ preference: 'bundled' })
     return toSpawnableCommand(resolution.command)
   }
   return toSpawnableCommand(resolveCliCommand(profile.resolveId))

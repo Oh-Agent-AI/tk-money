@@ -30,13 +30,13 @@ describe('数据库迁移 v62 agent_interaction_receipts（sidecar durable 事�
     expect(raw.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 61 })
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(66)
+    expect(SCHEMA_VERSION).toBe(70)
     const backupPath = `${dbPath}.before-agent-interaction-receipts-v62.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 66 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 62').get()).toEqual({
           version: 62,
           name: 'agent_interaction_receipts_v62'

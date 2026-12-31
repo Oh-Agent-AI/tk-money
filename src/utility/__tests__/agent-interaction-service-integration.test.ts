@@ -1,7 +1,9 @@
+import { nativeCodexFixture } from './helpers/native-codex-fixture'
 import { probeAieAcpModels } from '../agent-interaction/acp-model-discovery'
 import { AGENT_INTERACTION_PROTOCOL_SOURCE } from '../../shared/agent-interaction-contracts'
 import { runAieAcpOnce } from '../agent-interaction/acp-one-shot'
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
+import { captureProcessTree } from '../runtime/run-controller'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -295,7 +297,7 @@ io.on('line', (line) => {
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
-            codexExecutable: fakeCodex,
+            codexExecutable: nativeCodexFixture(fakeCodex),
             allowEnvOverride: false
           }
         }
@@ -508,33 +510,39 @@ io.on('line', (line) => {
           processManagerOptions: {
             entryPath: SIDECAR_ENTRY,
             enforceHashForEntryPath: true,
-            codexExecutable: fakeCodex,
+            codexExecutable: nativeCodexFixture(fakeCodex),
             allowEnvOverride: false
           }
         }
       })
 
-      const killTestSidecarTree = (): number => {
-        const out = execFileSync('ps', ['-axo', 'pid=,ppid=,args='], { encoding: 'utf-8' })
-        const rows: Array<{ pid: number; ppid: number; args: string }> = []
-        for (const line of out.split('\n')) {
-          const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)
-          if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] })
+      const killTestSidecarTree = (required = true): number => {
+        // Match only a direct child of the Vitest worker and the exact locked entry.
+        let candidates: Array<{ pid: number; args: string }>
+        if (process.platform === 'win32') {
+          const json = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+            'Get-CimInstance Win32_Process -Filter "ParentProcessId = '+process.pid+'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress'
+          ], { encoding: 'utf8', windowsHide: true })
+          const rows = JSON.parse(json || '[]')
+          candidates = (Array.isArray(rows) ? rows : [rows]).map(row => ({pid: Number(row.ProcessId), args: String(row.CommandLine)}))
+        } else {
+          const out = execFileSync('ps', ['-axo', 'pid=,ppid=,args='], { encoding: 'utf8' })
+          candidates = out.split('\n').flatMap(line => {
+            const row = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)
+            return row && Number(row[2]) === process.pid ? [{ pid: Number(row[1]), args: row[3]! }] : []
+          })
         }
-        const sidecar = rows.find((r) => r.ppid === process.pid && r.args.includes(SIDECAR_ENTRY!))
-        if (!sidecar) return 0
-        const pids = new Set<number>([sidecar.pid])
-        let changed = true
-        while (changed) {
-          changed = false
-          for (const r of rows) {
-            if (pids.has(r.ppid) && !pids.has(r.pid)) { pids.add(r.pid); changed = true }
-          }
+        const matched = candidates.filter(row => row.args.replaceAll('\\', '/').includes(SIDECAR_ENTRY!.replaceAll('\\', '/')))
+        if (!required && matched.length === 0) return 0
+        expect(matched).toHaveLength(1)
+        const pid = matched[0]!.pid
+        const snapshot = captureProcessTree(pid)
+        expect(snapshot.complete).toBe(true)
+        for (const childPid of snapshot.pids.filter((childPid) => childPid !== pid)) {
+          try { process.kill(childPid, 'SIGKILL') } catch { /* exited */ }
         }
-        const ordered = Array.from(pids).filter((p) => p !== sidecar.pid).sort((a, b) => b - a)
-        ordered.push(sidecar.pid)
-        for (const pid of ordered) { try { process.kill(pid, 'SIGKILL') } catch { /* exited */ } }
-        return sidecar.pid
+        process.kill(pid, 'SIGKILL')
+        return pid
       }
 
       try {
@@ -575,7 +583,7 @@ io.on('line', (line) => {
         await service.closeSession(session.id, { timeoutMs: 8_000 })
       } finally {
         await service.closeAllAndWait(8_000)
-        killTestSidecarTree()
+        killTestSidecarTree(false)
         store.close()
       }
     },

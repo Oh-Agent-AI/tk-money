@@ -5,7 +5,7 @@
  * 三个入口都只读：不写事件、不写回合、不改简报（A7 / C4 断言渲染前后库逐字节不变）。
  * 事实与自述的区分在每一处呈现里都要在（「成员自述」字样）。
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { genericDocumentExecution } from '../../shared/execution'
 import type { ManagerActionEnvelope, ManagerEventType } from '../../shared/manager-contracts'
 import { MANAGER_READ_TOOL_IDS } from '../../shared/manager-contracts'
@@ -35,7 +35,14 @@ import { buildRetrospective } from '../okr/retro'
 
 const stores: AdeStore[] = []
 
+// This suite uses a fixed December cycle and hard-coded brief timestamps.
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-12-25T08:00:00.000Z'))
+})
+
 afterEach(() => {
+  vi.useRealTimers()
   for (const store of stores.splice(0)) {
     try {
       store.close()

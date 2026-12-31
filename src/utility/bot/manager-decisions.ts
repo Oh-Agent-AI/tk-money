@@ -1,3 +1,4 @@
+import { decideConfigurationPatch, runtimeConfigurationEligible } from './project-configuration-service'
 /**
  * 管家决策卡（ZCode 式 pending interaction）的宿主实现。
  *
@@ -91,6 +92,10 @@ function normalizeSubject(subject: string): string {
 
 function validateProposal(proposal: ManagerApprovalProposal | undefined): void {
   if (!proposal) return
+  if(proposal.kind==='configuration_patch'){
+    if(!proposal.proposalId||!/^[a-f0-9]{64}$/.test(proposal.digest)||!['approve','reject'].includes(proposal.decision))throw Error('配置提案凭据无效')
+    return
+  }
   if (proposal.kind === 'role_binding') {
     if (!(AGENT_ROLES as readonly string[]).includes(proposal.agentRole)) {
       throw new Error(`未知的角色：${String(proposal.agentRole)}`)
@@ -235,6 +240,8 @@ export interface RespondManagerDecisionInput {
   optionKey: string
   note?: string | null
   actor?: string
+  /** Only supplied by trusted project chat BotAction handler; never from model or generic approval resolution. */
+  configurationContext?:{projectId:string;messageId:string;health:()=>boolean}
 }
 
 export interface RespondManagerDecisionResult {
@@ -254,7 +261,9 @@ function applyDecisionProposal(
   actor: string
 ): ManagerDecisionEffect {
   validateProposal(proposal)
+  if(proposal.kind==='configuration_patch')throw Error('配置提案仅能通过可信项目聊天裁决')
   if (proposal.kind === 'role_binding') {
+    if(!runtimeConfigurationEligible(store,projectId,proposal.agentRole,proposal.runtimeId))throw Error('引擎尚未通过真实运行验证或项目费用授权，请重新核对；不修改绑定')
     const before = store.getRuntimeBinding(proposal.agentRole, projectId)
     const updated = store.setRuntimeBinding({
       projectId,
@@ -441,6 +450,7 @@ function applyDecisionProposal(
 
 export function formatDecisionEffectText(effect: ManagerDecisionEffect | null): string {
   if (!effect) return ''
+  if(effect.kind==='configuration_patch')return effect.summary
   if (effect.kind === 'confirm_lightweight_task') {
     return `已授权并派发正式任务（${effect.taskId}）`
   }
@@ -487,6 +497,10 @@ function resolveDecisionInTransaction(
     )
   }
 
+  const config=option.proposal?.kind==='configuration_patch'?option.proposal:null
+  const sealedConfig=store.db.prepare("SELECT 1 FROM audit_logs WHERE project_id=? AND action='manager.configuration_proposed' AND json_extract(metadata_json,'$.approvalId')=?").get(approval.projectId,approval.id)
+  if(sealedConfig&&(!config||option.key!==config.decision))throw Error('配置提案选项与原始冻结决策不一致')
+  if(config&&(!input.configurationContext||input.configurationContext.projectId!==approval.projectId||input.configurationContext.messageId!==payload.messageId||input.actor!=='ceo'))throw Error('配置裁决必须来自当前项目的原始 CEO 聊天卡片')
   if (approval.status !== 'pending') {
     if (approval.status === 'resolved') {
       const existingResponse = payload.response
@@ -523,7 +537,7 @@ function resolveDecisionInTransaction(
   const actor = input.actor?.trim() || 'ceo'
   const decidedAt = new Date().toISOString()
 
-  const effect = option.proposal
+  const effect = config ? {kind:'configuration_patch' as const,...decideConfigurationPatch(store,{projectId:approval.projectId,approvalId:approval.id,proposalId:config.proposalId,digest:config.digest,decision:config.decision,cardDetail:payload.detail,health:input.configurationContext?.health})} : option.proposal
     ? applyDecisionProposal(store, approval.projectId, option.proposal, approval.id, actor)
     : null
   const response: ManagerDecisionResponse = {

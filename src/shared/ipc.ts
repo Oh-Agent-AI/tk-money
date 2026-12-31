@@ -1,3 +1,5 @@
+import type { DshModelCapabilities } from './dsh-model-capabilities'
+import type { NightShiftView, NightShiftSaveInput } from './night-shift'
 import type {
   AccountStage,
   ActualCostInput,
@@ -86,6 +88,7 @@ import type {
   WorkbenchSummary
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
+import type { ProjectFeatureMapQueryInput, ProjectFeatureMapQueryResult } from './feature-map'
 import type { OpenMemberContextSessionInput } from './team-context-contracts'
 import type { MemberContextSessionView } from './chat/contracts'
 import type { AgentSessionSendResponse, BotSendResponse } from './chat/send-contract'
@@ -144,6 +147,16 @@ import type {
 } from './member-contracts'
 import type { TeamMemorySettings } from './team-memory-contracts'
 import type {
+  ApproveLearningCandidateInput,
+  CollectLearningCandidatesInput,
+  CollectLearningCandidatesResult,
+  LearningCandidateOverview,
+  LearningCandidateView,
+  RejectLearningCandidateInput,
+  RevokeLearningCandidateInput,
+  SetLearningPolicyVersionInput
+} from './organization-learning-contracts'
+import type {
   ConversationPageResult,
   ConversationReadOptions,
   ConversationRef,
@@ -196,6 +209,8 @@ export const IPC_CHANNELS = {
   PROJECT_ORCHESTRATOR_CONFIG_GET: 'ade:project:orchestratorConfigGet',
   PROJECT_ORCHESTRATOR_CONFIG_UPDATE: 'ade:project:orchestratorConfigUpdate',
   PROJECT_ORCHESTRATOR_CONFIG_RESET: 'ade:project:orchestratorConfigReset',
+  PROJECT_NIGHT_SHIFT_GET: 'ade:projects:night-shift:get',
+  PROJECT_NIGHT_SHIFT_SAVE: 'ade:projects:night-shift:save',
   PROJECT_MANAGER_ENABLED_GET: 'ade:projects:manager:enabled:get',
   PROJECT_MANAGER_ENABLED_SET: 'ade:projects:manager:enabled:set',
   PROJECT_MANAGER_EVENTS_BLOCKED: 'ade:projects:manager:events:blocked',
@@ -218,6 +233,7 @@ export const IPC_CHANNELS = {
   PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
+  PROJECTS_GET_FEATURE_MAP: 'ade:projects:featureMap:get',
   SKUS_LIST: 'ade:skus:list',
   SKUS_CREATE: 'ade:skus:create',
   ASSETS_LIST: 'ade:assets:list',
@@ -390,6 +406,12 @@ export const IPC_CHANNELS = {
   MEMORY_UPDATE: 'ade:memory:update',
   MEMORY_REMOVE: 'ade:memory:remove',
   MEMORY_RECONFIRM: 'ade:memory:reconfirm',
+  MEMORY_LEARNING_LIST: 'ade:memory:learning:list',
+  MEMORY_LEARNING_COLLECT: 'ade:memory:learning:collect',
+  MEMORY_LEARNING_APPROVE: 'ade:memory:learning:approve',
+  MEMORY_LEARNING_REJECT: 'ade:memory:learning:reject',
+  MEMORY_LEARNING_REVOKE: 'ade:memory:learning:revoke',
+  MEMORY_LEARNING_POLICY_SET: 'ade:memory:learning:policy:set',
   SETTINGS_GET: 'ade:settings:get',
   SETTINGS_UPDATE: 'ade:settings:update',
   OKR_OVERVIEW: 'ade:okr:overview',
@@ -445,7 +467,7 @@ export interface WindowChromeState {
   platform: string
 }
 
-export interface DshProviderConfig {
+export interface DshProviderConfig extends DshModelCapabilities {
   /** 已保存的自定义 Base URL；空字符串表示使用官方默认地址。 */
   baseUrl: string
   /** DSH 官方默认地址，供界面提示与恢复默认使用。 */
@@ -501,6 +523,8 @@ export interface AdeRendererApi {
     ): Promise<ProductionReservation>
     /** 人工结算（按确认的 USD 金额入账，仅用户入口） */
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
+    getNightShift(projectId:string):Promise<NightShiftView>
+    saveNightShift(input:NightShiftSaveInput):Promise<NightShiftView>
     getManagerEnabled(projectId: string): Promise<boolean>
     setManagerEnabled(projectId: string, enabled: boolean): Promise<boolean>
     getOrchestratorConfig(projectId: string): Promise<unknown>
@@ -520,6 +544,7 @@ export interface AdeRendererApi {
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
+    getFeatureMap(projectId: string, query?: ProjectFeatureMapQueryInput): Promise<ProjectFeatureMapQueryResult>
   }
   browserSources: {
     /** 项目范围内全部浏览器研究来源授权（候选、有效、已拒绝、已撤销、过期都在内） */
@@ -550,6 +575,19 @@ export interface AdeRendererApi {
     update(input: ProjectMemoryUpdateInput): Promise<ProjectMemoryOverview>
     remove(id: string): Promise<ProjectMemoryOverview>
     reconfirm(input: ProjectMemoryReconfirmInput): Promise<ProjectMemoryOverview>
+    listLearningCandidates(input: {
+      projectId: string
+      includeDecided?: boolean
+    }): Promise<LearningCandidateOverview>
+    collectLearningCandidates(
+      input: CollectLearningCandidatesInput
+    ): Promise<CollectLearningCandidatesResult>
+    approveLearningCandidate(input: ApproveLearningCandidateInput): Promise<LearningCandidateView>
+    rejectLearningCandidate(input: RejectLearningCandidateInput): Promise<LearningCandidateView>
+    revokeLearningCandidate(input: RevokeLearningCandidateInput): Promise<LearningCandidateView>
+    setLearningPolicyVersion(
+      input: SetLearningPolicyVersionInput
+    ): Promise<{ policyVersion: string; expiredCandidateIds: string[] }>
   }
   settings: {
     get(): Promise<AppSettings>
@@ -946,7 +984,7 @@ export interface AdeRendererApi {
   }
   dsh: {
     getProviderConfig(): Promise<DshProviderConfig>
-    updateProviderConfig(input: { baseUrl: string }): Promise<DshProviderConfig>
+    updateProviderConfig(input: { baseUrl: string; capabilities?: DshModelCapabilities }): Promise<DshProviderConfig>
   }
   window?: {
     minimize(): Promise<void>

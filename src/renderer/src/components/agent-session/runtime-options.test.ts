@@ -11,6 +11,7 @@ describe('session runtime options', () => {
   it('offers the engines that have a session driver, each with a label and a mode', () => {
     expect(AGENT_SESSION_RUNTIME_OPTIONS.map((option) => option.id)).toEqual([
       'cli_dsh',
+      'cli_dsh_external',
       'cli_codex',
       'cli_zcode',
       'cli_mcode',
@@ -34,13 +35,14 @@ describe('session runtime options', () => {
     expect(sessionModelLabel('cli_zcode', null)).toBe('模型在 ZCode 内选')
   })
 
-  it('binds the catalog default when the model is left empty', () => {
+  it('uses each selected DSH default when the model is left empty', () => {
     // DSH 默认走 API Key 路由（deepseek-official），对应密钥设置里的 API Key 与 Base URL
     const dshDefault = getAgentModelChoices('cli_dsh').find((choice) => choice.isDefault)
     expect(dshDefault?.id).toBe('deepseek-official/deepseek-flash')
-    expect(resolveSessionModel('cli_dsh', '')).toBe(dshDefault?.id ?? null)
-    expect(resolveSessionModel('cli_dsh', '   ')).toBe(dshDefault?.id ?? null)
-    expect(resolveSessionModel('cli_dsh', null)).toBe(dshDefault?.id ?? null)
+    expect(resolveSessionModel('cli_dsh', '')).toBeNull()
+    expect(resolveSessionModel('cli_dsh', '   ')).toBeNull()
+    expect(resolveSessionModel('cli_dsh', null)).toBeNull()
+    expect(resolveSessionModel('cli_dsh_external', null)).toBeNull()
     // 手填的照原样传（压掉首尾空白）
     expect(resolveSessionModel('cli_dsh', ' deepseek-account/deepseek-v4-pro ')).toBe(
       'deepseek-account/deepseek-v4-pro'

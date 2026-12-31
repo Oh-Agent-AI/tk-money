@@ -143,7 +143,7 @@ export type { RuntimeRealRunRecord } from './real-run-registry'
 
 
 export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInvocation {
-  if (opts.runtimeId === 'cli_dsh') {
+  if (opts.runtimeId === 'cli_dsh' || opts.runtimeId === 'cli_dsh_external') {
     // DSH 不走 CLI 参数：它由 runStructuredCli 分支交给 ACP 客户端处理
     throw new StructuredCliNotStartedError('cli_dsh runs over ACP, not CLI arguments')
   }
@@ -1071,6 +1071,7 @@ async function executeStructuredCli<T>(
   // 答案仍按同一套 Zod 校验；不再依赖各 CLI 自己的 stream-json / --json-schema 参数。
   if (
     req.runtimeId === 'cli_dsh' ||
+    req.runtimeId === 'cli_dsh_external' ||
     req.runtimeId === 'cli_kimi' ||
     req.runtimeId === 'cli_agy' ||
     req.runtimeId === 'cli_mcode'

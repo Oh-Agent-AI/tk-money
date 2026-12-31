@@ -35,6 +35,7 @@ import { syncObligationsForTurn } from './manager-obligations'
 import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
 import { requiresHumanArtifactReview } from './task-lifecycle'
 import { consumeQueuedMemberNotes, renderQueuedMemberNotes } from './member-collab'
+import { collectLearningCandidates } from '../memory/organization-learning'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
 export type MemberWorkTurnStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
@@ -678,6 +679,23 @@ export function finishMemberWorkTurn(
     }
     return finished
   })
+  if (result.status === 'failed' && result.taskId) {
+    try {
+      collectLearningCandidates(
+        store,
+        {
+          projectId: result.projectId,
+          taskId: result.taskId,
+          turnId: result.id
+        },
+        {
+          triggerSource: 'task_failed'
+        }
+      )
+    } catch {
+      // 组织学习候选采集失败不影响成员回合收口
+    }
+  }
   if (notifyWake) scheduleMemberTurnFinishedWake(result.projectId)
   return result
 }

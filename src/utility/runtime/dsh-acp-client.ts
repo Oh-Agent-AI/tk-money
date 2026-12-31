@@ -1,3 +1,4 @@
+import { externalDshCredentials } from './dsh-engine-routing'
 import { redactRuntimeLog } from '../runtime/engine-failure-observer'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
@@ -87,7 +88,7 @@ const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
 const FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS = process.platform === 'win32' ? 10_000 : 1_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
-export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
+export type DshAcpRuntimeId = 'cli_dsh' | 'cli_dsh_external' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
 
 /** 宿主适配器契约版本（不是 Agent CLI 的 semver），供能力护照指纹/验证记录对齐。 */
 export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v3'
@@ -173,6 +174,10 @@ export const ACP_LAUNCH_PROFILES: Record<DshAcpRuntimeId, AcpLaunchProfile> = {
     label: 'DSH',
     missingMessage: 'DeepSeek Harness CLI (dsh) is not installed or could not be resolved',
     startTimeoutMs: DEFAULT_START_TIMEOUT_MS
+  },
+  cli_dsh_external: {
+    resolveId: 'cli_dsh_external', extraArgs: ['--profile','acp'], label: 'DSH · 外置',
+    missingMessage: '未检测到本机安装的外置 DSH', startTimeoutMs: DEFAULT_START_TIMEOUT_MS
   },
   cli_mcode: {
     resolveId: 'cli_mcode',
@@ -997,7 +1002,7 @@ export class DshAcpSession {
     if (this.opts.commandOverride) {
       resolved = this.opts.commandOverride
     } else if (profile.resolveId === 'cli_dsh') {
-      const resolution = resolveCliDshRuntime()
+      const resolution = resolveCliDshRuntime({ preference: 'bundled' })
       unavailableReason = resolution.error
       resolved = await toSpawnableCommand(resolution.command)
     } else {
@@ -1016,7 +1021,7 @@ export class DshAcpSession {
     })
     // 凭据只来自主进程安全配置（按白名单）；内置与外置 DSH 共用同一供给规则，值不进日志。
     const provisionedCredentials =
-      this.runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : {}
+      this.runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : this.runtimeId === 'cli_dsh_external' ? externalDshCredentials() : {}
     const spawnEnv = mergeProvisionedDshCredentials(
       buildCliSpawnEnv(resolved),
       provisionedCredentials
@@ -1219,7 +1224,7 @@ export class DshAcpSession {
       // modelUsed 只记真正下发给 Agent 的模型：会话没宣告模型选项、Agent 沿用自身默认值时，
       // 实际模型对宿主未知（保持 null），不能把请求值冒充成已生效的模型。
       if (requestedModel || fallbackModel) {
-        if (this.runtimeId === 'cli_dsh') {
+        if (this.runtimeId === 'cli_dsh' || this.runtimeId === 'cli_dsh_external') {
           // DSH 专属：把用户填的模型解析成 provider/model tuple
           const modelOption = modelOptionOf(configOptions)
           // 用户指定的模型没列出照旧报错；兜底模型只在会话列出它时才下发
@@ -1269,7 +1274,7 @@ export class DshAcpSession {
 
       const requestedEffort = this.opts.effort?.trim()
       if (requestedEffort) {
-        if (this.runtimeId === 'cli_dsh') {
+        if (this.runtimeId === 'cli_dsh' || this.runtimeId === 'cli_dsh_external') {
           const effortOption = effortOptionOf(configOptions)
           const offered = effortOption ? flattenOptions(effortOption.options) : []
           if (effortOption && offered.some((option) => option.value === requestedEffort)) {
