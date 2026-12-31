@@ -84,10 +84,12 @@ export function getAgentSession(store: AdeStore, sessionId: string): AgentSessio
   return row ? rowToAgentSession(row) : null
 }
 
+// A close and a replacement INSERT can have identical millisecond timestamps.
+// The later inserted row is the new session and must win the ordering tie.
 export function listAgentSessions(store: AdeStore, projectId: string): AgentSession[] {
   const rows = store.db
     .prepare(
-      'SELECT * FROM agent_sessions WHERE project_id = ? ORDER BY last_active_at DESC, created_at DESC'
+      'SELECT * FROM agent_sessions WHERE project_id = ? ORDER BY last_active_at DESC, created_at DESC, rowid DESC'
     )
     .all(projectId) as SqlRow[]
   return rows.map(rowToAgentSession)
@@ -143,7 +145,7 @@ export function listAgentSessionSummaries(
          AND s.purpose = 'interactive'
          AND EXISTS (SELECT 1 FROM agent_session_events e
           WHERE e.session_id = s.id AND e.type = 'user')
-       ORDER BY s.last_active_at DESC, s.created_at DESC`
+       ORDER BY s.last_active_at DESC, s.created_at DESC, s.rowid DESC`
     )
     .all(projectId, surface) as SqlRow[]
   return rows.map((row) => {
