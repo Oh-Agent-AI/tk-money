@@ -1,5 +1,6 @@
 import { getNightShiftView, saveNightShiftPlan } from './scheduler/night-shift'
 import type { NightShiftSaveInput } from '../shared/night-shift'
+import { startDesktopFeishu } from './feishu/desktop'
 import { modelReadiness } from './runtime/model-readiness'
 import { resolveZcodeModelSelectionFromEnv } from './runtime/zcode-provider-runtime'
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
@@ -720,6 +721,43 @@ export function createUtilityRuntime(options?: {
     return dispatchNow(method, params)
   }
 
+  async function sendTeamInput(params: unknown, externalInput = false): Promise<import('../shared/team-contracts').TeamReceipt> {
+    // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
+    // 群普通发言由 routeTeamSend 经 bot.send 适配器路由一次；任务评论仍走原 sendTeamMessage。
+    // 任务卡评论的管家唤醒也在接口处理函数里做（routeTeamSend 自身保持零管家调用），见下方 wake。
+    const receipt = await routeTeamSend(store, bot, params, {
+      beforeBotSend: (messageId, send) => {
+        const inspection = inspectTeamTextForExecution(send.text)
+        if (inspection.kind === 'suggestion_or_discussion') return null
+        if (externalInput) return { intercepted: true, reasonCode: 'DESKTOP_CONFIRMATION_REQUIRED' }
+        const outcome = respondToTeamPlanningText(store, { projectId: send.projectId, messageId })
+        return {
+          intercepted: true,
+          reasonCode: outcome.outcome.toUpperCase(),
+          guidance: outcome.guidance
+        }
+      }
+    })
+    const projectId = String(asRecord(params).projectId ?? '').trim()
+    if (projectId && receipt.status !== 'blocked' && receipt.displaySurface === 'task_and_project') {
+      try {
+        syncTeamMemoryTrigger(store, { projectId, trigger: 'chat_threshold', audienceRef: 'project' })
+      } catch {
+        // 记忆同步投影失败不回滚群发送
+      }
+    }
+    // 任务卡上的用户评论唤醒管家：接口不等管家回合结束，回执照旧立即返回；
+    // wakeManagerForTaskComment 里的判断是第二道防线（作者、来源面与受众）。
+    const commentTaskId = String(asRecord(params).taskId ?? '').trim()
+    if (projectId && commentTaskId && receipt.status !== 'blocked') {
+      void wakeManagerForTaskComment(store, bot, projectId, receipt.messageId).catch(() => undefined)
+    }
+    if (projectId && receipt.status !== 'blocked') {
+      triggerAutoTeamPump(projectId)
+    }
+    return receipt
+  }
+
   async function dispatchNow(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case IPC_CHANNELS.PROJECTS_LIST:
@@ -1336,41 +1374,8 @@ export function createUtilityRuntime(options?: {
         return promoteDelegationToTask(store, dataDir, input)
       }
 
-      case IPC_CHANNELS.TEAM_SEND: {
-        // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
-        // 群普通发言由 routeTeamSend 经 bot.send 适配器路由一次；任务评论仍走原 sendTeamMessage。
-        // 任务卡评论的管家唤醒也在接口处理函数里做（routeTeamSend 自身保持零管家调用），见下方 wake。
-        const receipt = await routeTeamSend(store, bot, params, {
-          beforeBotSend: (messageId, send) => {
-            const inspection = inspectTeamTextForExecution(send.text)
-            if (inspection.kind === 'suggestion_or_discussion') return null
-            const outcome = respondToTeamPlanningText(store, { projectId: send.projectId, messageId })
-            return {
-              intercepted: true,
-              reasonCode: outcome.outcome.toUpperCase(),
-              guidance: outcome.guidance
-            }
-          }
-        })
-        const projectId = String(asRecord(params).projectId ?? '').trim()
-        if (projectId && receipt.status !== 'blocked' && receipt.displaySurface === 'task_and_project') {
-          try {
-            syncTeamMemoryTrigger(store, { projectId, trigger: 'chat_threshold', audienceRef: 'project' })
-          } catch {
-            // 记忆同步投影失败不回滚群发送
-          }
-        }
-        // 任务卡上的用户评论唤醒管家：接口不等管家回合结束，回执照旧立即返回；
-        // wakeManagerForTaskComment 里的判断是第二道防线（作者、来源面与受众）。
-        const commentTaskId = String(asRecord(params).taskId ?? '').trim()
-        if (projectId && commentTaskId && receipt.status !== 'blocked') {
-          void wakeManagerForTaskComment(store, bot, projectId, receipt.messageId).catch(() => undefined)
-        }
-        if (projectId && receipt.status !== 'blocked') {
-          triggerAutoTeamPump(projectId)
-        }
-        return receipt
-      }
+      case IPC_CHANNELS.TEAM_SEND:
+        return sendTeamInput(params)
 
       case IPC_CHANNELS.TEAM_CHANGES: {
         const rec = asRecord(params)
@@ -2635,7 +2640,10 @@ export function createUtilityRuntime(options?: {
     }
   }
 
-  return { store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest }
+  return {
+    store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest,
+    sendFeishuTeamInput: (send: import('../shared/team-contracts').TeamSend) => sendTeamInput(send, true)
+  }
 }
 
 const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
@@ -2665,6 +2673,15 @@ if (parentPort) {
       parentPort.postMessage(res)
     })
   })
+
+  if (process.versions.electron && process.env.ADE_DATA_DIR) {
+    void startDesktopFeishu(runtime.store, process.env.ADE_DATA_DIR, runtime.sendFeishuTeamInput)
+      .catch((error: unknown) => {
+        const code = error instanceof Error && /^FEISHU_[A-Z_]+$/.test(error.message)
+          ? error.message : 'startup_failed'
+        console.error('[feishu]', code)
+      })
+  }
 
   // Notify main process that utility worker is ready
   parentPort.postMessage({ type: 'ready', pid: process.pid })

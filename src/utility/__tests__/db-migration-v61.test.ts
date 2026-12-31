@@ -75,13 +75,13 @@ describe('数据库迁移 v61 管家自主运营（请求义务表与成员回�
     ) as Record<(typeof sourceTables)[number], number>
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(67)
+    expect(SCHEMA_VERSION).toBe(68)
     const backupPath = `${dbPath}.before-manager-obligations-v61.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 67 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 68 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 61').get()).toEqual({
           version: 61,
           name: 'manager_autonomous_operations_v61'

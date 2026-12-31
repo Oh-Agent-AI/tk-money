@@ -1,4 +1,5 @@
 import { nightShiftOwnsAutomaticDispatch, tickNightShift, tickNightShiftAll } from '../scheduler/night-shift'
+import { recordFeishuManagerResult } from '../feishu/manager-result'
 import { enqueueDueInquiryFollowups } from './inquiry-followup'
 import type {
   BotAction,
@@ -120,7 +121,7 @@ import {
   type ManagerEventDrainResult
 } from './manager-events'
 import { reviewUpstreamCancelledAfterEvents } from './upstream-cancelled'
-import { createManagerTurnRunner } from './manager-runtime'
+import { createManagerTurnRunner, stripMachineReceiptText } from './manager-runtime'
 import {
   detectMemberLifecycleClaim,
   MEMBER_CLAIM_HOST_NOTE,
@@ -1299,7 +1300,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           }
         })
         // 领取后立即续期，覆盖排队等待和执行。不要改成进闸门后才领取。
-        const { message, result } = await holdManagerEventLeases(
+        const { message, result, directReply } = await holdManagerEventLeases(
           store,
           projectId,
           [claim],
@@ -1331,6 +1332,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         )
         const outcome = managerTurnOutcome(result)
         if (outcome.kind === 'completed') {
+          if (directReply) recordFeishuManagerResult(store, planOptions?.teamSourceMessageId, message, directReply)
           completeManagerEvents(store, projectId, [claim])
           // V1.5 §5.6 写入点第 2 条：只有 completed 收尾才写 replied_at 与状态；失败 / 重试不写
           try {
@@ -1437,7 +1439,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       }
     }
 
-    created.push(...handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions))
+    const replies = handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions)
+    if (interpreted.intent === 'chat' && interpreted.reply && replies.length === 1) {
+      recordFeishuManagerResult(store, planOptions?.teamSourceMessageId, replies[0], stripMachineReceiptText(replies[0].text))
+    }
+    created.push(...replies)
     return created
   }
 

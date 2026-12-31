@@ -557,6 +557,6 @@ describe('C 不变量', () => {
   })
 
   it('C3 SCHEMA_VERSION 仍是 59（本包不升 schema、不写迁移）', () => {
-    expect(SCHEMA_VERSION).toBe(67)
+    expect(SCHEMA_VERSION).toBe(68)
   })
 })

@@ -36,7 +36,7 @@ export class SecretsStore {
     this.load()
   }
 
-  set(key: string, plaintext: string): void {
+  set(key: string, plaintext: string, requireEncryption = false): void {
     const normalizedKey = this.normalizeKey(key)
     const canEncrypt = safeStorage.isEncryptionAvailable()
 
@@ -47,7 +47,7 @@ export class SecretsStore {
         value: cipherBuf.toString('base64')
       }
     } else {
-      if (process.env.ADE_ALLOW_INSECURE_SECRETS_FALLBACK !== '1') {
+      if (requireEncryption || process.env.ADE_ALLOW_INSECURE_SECRETS_FALLBACK !== '1') {
         throw new Error('系统钥匙串加密不可用（safeStorage 不可用），已拒绝以明文方式落盘保存密钥。')
       }
       this.warnFallbackOnce()
@@ -116,6 +116,10 @@ export class SecretsStore {
     const plaintext = safeStorage.decryptString(rawBuf)
     this.plaintextCache.set(normalizedKey, plaintext)
     return plaintext
+  }
+
+  getEncryptedPlaintext(key: string): string | null {
+    return this.entries[key]?.encrypted ? this.getPlaintext(key) : null
   }
 
   private normalizeKey(key: string): string {
