@@ -1,0 +1,357 @@
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AgentSessionService } from '../agent-session/service'
+import { confirmCostAuthorization } from '../db/cost-authorization'
+import { createUtilityRuntime } from '../index'
+import { builtinKitCatalog } from '../kits'
+import { confirmPlan, planRun } from '../workflow/confirmation'
+import { createLocalPackDockerSandbox, PACK_DOCKER_RUNTIME } from '../workflow/pack-docker-sandbox'
+import type { LocalDockerPin } from '../workflow/pack-docker-transport'
+import type { IsolatedInvocation, ProvenPackSandbox } from '../workflow/pack-execution'
+import { inspectProjectPack, packBytesHash } from '../workflow/pack-manifest'
+import type { RestrictedPackProjectApproval } from '../workflow/restricted-pack-composition'
+import { segmentFixture } from './fixtures/article-review-segments'
+import { GOVUK_EVIDENCE, GOVUK_MATERIAL } from './fixtures/article-review-v2'
+
+const kitId = { id: 'article-production', version: '3.0.0' }
+const distribution = join(__dirname, '../../../packs/article-production@3.0.0')
+const program = readFileSync(join(distribution, 'tools/check.py'))
+const token = 'synthetic-r31-credential'
+const cleanup: Array<() => void> = []
+
+afterEach(() => {
+  for (const dispose of cleanup.splice(0).reverse()) dispose()
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+})
+
+function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 5000, optedIn = true, realSandbox?: ProvenPackSandbox) {
+  vi.stubEnv('ADE_SEED_DEMO', '0')
+  vi.stubEnv('ADE_DISABLE_PROTOCOL_REVERIFY', '1')
+  vi.stubEnv('ADE_RUNTIME_FORCE_LOGIN_SHELL', '0')
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-31T00:00:00Z'))
+  const dataDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'r31-pack-')))
+  let policy: RestrictedPackProjectApproval | undefined
+  const runTool = vi.fn(async (invocation: IsolatedInvocation) => {
+    expect(Buffer.from(invocation.program)).toEqual(program)
+    const result = spawnSync('python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
+      input: invocation.stdin, env: { PATH: process.env.PATH }, maxBuffer: invocation.limits.outputBytes,
+      timeout: invocation.limits.wallMs
+    })
+    if (result.error || result.status === null) throw result.error ?? Error('Fixture checker failed')
+    return { status: 'exited' as const, exitCode: result.status, stdout: result.stdout, stderrBytes: result.stderr.length }
+  })
+  const sandbox = realSandbox ?? {
+    resolve: (id: string) => id === PACK_DOCKER_RUNTIME ? 'a'.repeat(64) : undefined,
+    open: () => ({ run: runTool, stop: async () => true })
+  }
+  const unrestricted = vi.spyOn(AgentSessionService.prototype, 'openForRun').mockRejectedValue(Error('unrestricted session'))
+  const credential = vi.fn(() => token)
+  const runtime = createUtilityRuntime({
+    dataDir, dbPath: ':memory:',
+    ...(optedIn ? { restrictedPacks: {
+      projectApproval: (id: string) => policy?.installs[0]?.projectId === id ? policy : undefined,
+      sandboxFor: () => sandbox
+    } } : {})
+  })
+  cleanup.push(() => { runtime.store.close(); rmSync(dataDir, { recursive: true, force: true }) })
+  const { store } = runtime
+  const project = store.createProject({ name: 'Synthetic R3.1 project', category: 'article fixture' })
+  const projectId = project.id
+  const packDir = join(project.projectDir, '.oaw', 'packs', 'article-production@3.0.0')
+  mkdirSync(packDir, { recursive: true })
+  cpSync(distribution, packDir, { recursive: true })
+  const pack = inspectProjectPack(project.projectDir, kitId).snapshot.ref
+  const task = store.createTask({ projectId, title: 'Synthetic workflow', description: 'Fixtures', taskType: 'content', agentRole: 'creative' })
+  const capture = store.createTask({ projectId, title: 'Synthetic source', description: 'Fixtures', taskType: 'research', agentRole: 'research' })
+  const sourceRun = store.createAgentRun({ projectId, taskId: capture.id, agentRole: 'research', status: 'running' })
+  const captureDir = join(dataDir, 'runs', sourceRun.id)
+  mkdirSync(captureDir, { recursive: true })
+  const sourceArtifacts = [
+    { name: 'material', schema: 'article.material@1', text: GOVUK_MATERIAL },
+    { name: 'evidence', schema: 'article.evidence@1', text: JSON.stringify([GOVUK_EVIDENCE]) }
+  ].map(({ name, schema, text }, index) => {
+    const filePath = join(captureDir, name)
+    writeFileSync(filePath, text)
+    const versionNo = index + 1
+    const sha256 = packBytesHash(Buffer.from(text))
+    const asset = store.createAsset({ projectId, taskId: capture.id, runId: sourceRun.id, skuId: null,
+      kind: 'text', filePath, sha256, verificationStatus: 'verified', versionNo, durationMs: null })
+    return { projectId, artifactId: asset.id, schema, version: versionNo, sha256 }
+  })
+  store.updateAgentRun(sourceRun.id, { status: 'succeeded', artifactIds: sourceArtifacts.map((ref) => ref.artifactId) })
+  // Fixture state for an independently accepted capture.
+  store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(capture.id)
+  const roles = ['creative', 'compliance'] as const
+  policy = {
+    installs: [{ pack, projectId, enabled: true, approvedBy: 'fixture-operator', revision: 1 }],
+    routes: roles.map((role) => ({ id: `route-${role}`, revision: 1, approvedBy: 'fixture-operator', enabled: true,
+      projectId, role, provider: 'openai-chat-text/v1', model: `fixture-${role}`, url, allowPlainHttp: true, credential, timeoutMs })),
+    sourceArtifacts, taskIds: [task.id],
+    authority: { executors: ['article-index@3.0.0', 'article-gate@3.0.0'],
+      capabilities: ['agent_session_execution', 'tool.run.isolated'] }
+  }
+  for (const role of roles) store.setRuntimeBinding({ projectId, agentRole: role, runtimeId: 'local_builtin', modelOverride: `fixture-${role}` })
+  confirmCostAuthorization(store, { projectId, billingMode: 'free', allowedRuntimeIds: ['local_builtin'], extraSpendCapUsd: 0 })
+  const host = runtime.workflowHostFor(projectId)
+  const preview = () => host.previewPack(pack, kitId, task.id)
+  const items = [{ itemId: 'article', input: {
+    sourceMaterial: JSON.stringify(sourceArtifacts[0]), sourceEvidence: JSON.stringify(sourceArtifacts[1])
+  } }]
+  const prepare = () => {
+    const { kit, plan } = preview()
+    return { kit, pack, projectId, taskId: task.id, items, requestId: 'synthetic-r31', confirmed: confirmPlan(planRun({ plan, items, pack })) }
+  }
+  const start = () => host.coordinator.startRun(prepare()).runId
+  const result = async (runId: string) => {
+    await host.coordinator.waitUntilQuiescent(runId)
+    return host.coordinator.status(runId).items[0]!
+  }
+  return { store, projectId, dataDir, task, host, pack, preview, prepare, start, result, unrestricted, credential, runTool,
+    replacePolicy: (change: (current: RestrictedPackProjectApproval) => RestrictedPackProjectApproval) => {
+      policy = change(policy!)
+    } }
+}
+
+describe('R3.1 trusted utility host preview', () => {
+  it('leaves the default utility host blocked even with files on disk', () => {
+    const ctx = fixture(undefined, undefined, false)
+    expect(() => ctx.preview()).toThrow('PACK_PROJECT_UNAVAILABLE')
+    expect(ctx.credential).not.toHaveBeenCalled()
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
+  it('stages registered capture bytes and rejects a provider revoked before dispatch', async () => {
+    const ctx = fixture()
+    const runTool = ctx.runTool.getMockImplementation()!
+    ctx.runTool.mockImplementationOnce(async (invocation) => {
+      const result = await runTool(invocation)
+      expect(result.exitCode).toBe(0)
+      ctx.replacePolicy((policy) => ({
+        ...policy,
+        routes: policy.routes.map((route) => ({ ...route, enabled: false }))
+      }))
+      return result
+    })
+    const runId = ctx.start()
+    expect(await ctx.result(runId)).toMatchObject({ state: 'failed', error: 'PACK_TEXT_ROUTE_UNAVAILABLE' })
+    expect(ctx.runTool).toHaveBeenCalledOnce()
+    expect(ctx.store.listAgentRuns(ctx.task.id)).toHaveLength(0)
+    expect(ctx.credential).not.toHaveBeenCalled()
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
+  it('binds exact install, route and task revisions without reading credentials', () => {
+    const ctx = fixture()
+    const prepared = ctx.prepare()
+    expect(ctx.preview()).toMatchObject({ kit: kitId, plan: { packHostApprovalHash: expect.stringMatching(/^[a-f0-9]{64}$/) } })
+    expect(builtinKitCatalog().lookup(kitId.id, '2.1.0').status).toBe('ok')
+    expect(builtinKitCatalog().lookup(kitId.id, kitId.version).status).toBe('unknown_version')
+    expect(() => ctx.host.previewPack({ ...ctx.pack, contentHash: 'b'.repeat(64) }, kitId, ctx.task.id)).toThrow('PACK_APPROVAL_INVALID')
+    expect(() => ctx.host.previewPack(ctx.pack, kitId)).toThrow('PACK_TASK_NOT_APPROVED')
+    ctx.replacePolicy((policy) => ({ ...policy, installs: policy.installs.map((entry) => ({ ...entry, revision: 2 })) }))
+    expect(() => ctx.host.coordinator.startRun(prepared)).toThrow()
+    const second = ctx.prepare()
+    ctx.replacePolicy((policy) => ({ ...policy, routes: policy.routes.map((entry) => ({ ...entry, revision: 2 })) }))
+    expect(() => ctx.host.coordinator.startRun(second)).toThrow()
+    expect(ctx.credential).not.toHaveBeenCalled()
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
+  it('reports live capability, runtime binding, route and installation denials', () => {
+    const ctx = fixture()
+    const initial = ctx.preview()
+    ctx.store.setRuntimeBinding({ projectId: ctx.projectId, agentRole: 'compliance', runtimeId: 'cli_dsh_external', modelOverride: 'fixture-compliance' })
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_BINDING_MISMATCH')
+    ctx.store.setRuntimeBinding({ projectId: ctx.projectId, agentRole: 'compliance', runtimeId: 'local_builtin', modelOverride: 'fixture-compliance' })
+    ctx.replacePolicy((policy) => ({ ...policy, routes: policy.routes.map((entry) => ({ ...entry, enabled: false })) }))
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_ROUTE_UNAVAILABLE')
+    ctx.replacePolicy((policy) => ({ ...policy, routes: policy.routes.map((entry) =>
+      Object.assign({ ...entry, enabled: true }, { provider: 'unknown' })) }))
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_ROUTE_INVALID')
+    ctx.replacePolicy((policy) => ({ ...policy, routes: [], authority: { ...policy.authority, capabilities: ['tool.run.isolated'] } }))
+    expect(() => ctx.preview()).toThrow('PACK_AGENT_CAPABILITY_UNAVAILABLE')
+    ctx.replacePolicy((policy) => ({ ...policy, authority: { ...policy.authority, capabilities: initial.plan.requiredCapabilities } }))
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_ROUTE_UNAVAILABLE')
+    ctx.replacePolicy((policy) => ({ ...policy, installs: policy.installs.map((entry) => ({ ...entry, enabled: false })) }))
+    expect(() => ctx.preview()).toThrow('PACK_APPROVAL_INVALID')
+    expect(ctx.credential).not.toHaveBeenCalled()
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
+  it('denies a hostname route without a DNS lookup and rejects unregistered refs before tool or model dispatch', async () => {
+    const ctx = fixture()
+    const prepared = ctx.prepare()
+    prepared.items[0]!.input.sourceMaterial = JSON.stringify({ projectId: ctx.projectId, artifactId: 'foreign', version: 1,
+      schema: 'article.material@1', sha256: 'a'.repeat(64), path: '/private/synthetic' })
+    const { plan } = ctx.preview()
+    prepared.confirmed = confirmPlan(planRun({ plan, items: prepared.items, pack: ctx.pack }))
+    const runId = ctx.host.coordinator.startRun(prepared).runId
+    expect(await ctx.result(runId)).toMatchObject({ state: 'failed', error: 'PACK_ARTIFACT_INVALID' })
+    expect(ctx.runTool).not.toHaveBeenCalled()
+    ctx.replacePolicy((policy) => ({ ...policy, routes: policy.routes.map((entry) => ({ ...entry, url: 'https://example.invalid/v1/chat/completions' })) }))
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_ROUTE_INVALID')
+    expect(ctx.credential).not.toHaveBeenCalled()
+  })
+})
+
+async function loopback(handler: (request: IncomingMessage, response: ServerResponse) => void) {
+  const server = createServer(handler)
+  cleanup.push(() => { server.closeAllConnections(); server.close() })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw Error('Missing loopback address')
+  return `http://127.0.0.1:${address.port}/v1/chat/completions`
+}
+
+function response(model: string, content: string) {
+  return { id: 'fixture-completion', object: 'chat.completion', created: 1, model,
+    choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }
+}
+
+async function body(req: IncomingMessage) {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(chunk)
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+}
+
+describe('R3.1 loopback transport through the utility host', () => {
+  it('sends only text and binds observed model and distinct role sessions to receipts', async () => {
+    const requests: Array<{ url?: string; authorization?: string; payload: Awaited<ReturnType<typeof body>> }> = []
+    const author = segmentFixture()
+    const url = await loopback(async (req, res) => {
+      const payload = await body(req)
+      requests.push({ url: req.url, authorization: req.headers.authorization, payload })
+      const prompt = payload.messages[0].content
+      const output = prompt.startsWith('Extract') ? { facts: 'Synthetic source facts' }
+        : prompt.startsWith('Draft') ? { draft: author.outputs.articleCandidate }
+        : { candidate: author.outputs.articleCandidate, report: JSON.stringify(author.review) }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(response(payload.model, JSON.stringify(output))))
+    })
+    const ctx = fixture(url)
+    const result = await ctx.result(ctx.start())
+    expect(result, result.error).toMatchObject({ state: 'waiting_review' })
+    expect(requests.map(({ payload }) => payload.model)).toEqual(['fixture-creative', 'fixture-creative', 'fixture-compliance'])
+    for (const { url: path, authorization, payload } of requests) {
+      expect(path).toBe('/v1/chat/completions')
+      expect(authorization).toBe(`Bearer ${token}`)
+      expect(payload).toEqual({ model: expect.any(String), messages: [{ role: 'user', content: expect.any(String) }],
+        stream: false, max_tokens: 8192 })
+      expect(JSON.stringify(payload)).not.toContain(ctx.dataDir)
+      expect(JSON.stringify(payload)).not.toContain(token)
+    }
+    const draft = ctx.host.receiptStore.lookup(result.receiptRefs!.draft!)
+    const review = ctx.host.receiptStore.lookup(result.receiptRefs!.review!)
+    expect(draft).toMatchObject({ status: 'recorded', receipt: { evidence: { session: { role: 'creative', modelUsed: 'fixture-creative' } } } })
+    expect(review).toMatchObject({ status: 'recorded', receipt: { evidence: { session: { role: 'compliance', modelUsed: 'fixture-compliance' },
+      review: { distinctModel: true }, authorReceipt: result.receiptRefs!.draft } } })
+    if (draft.status !== 'recorded' || review.status !== 'recorded') throw Error('Missing receipts')
+    const writerSession = draft.receipt.evidence?.session as { sessionId: string; routeHash: string }
+    expect(review.receipt.evidence?.session).toMatchObject({
+      sessionId: expect.any(String), routeHash: expect.any(String), usage: { totalTokens: 15, costStatus: 'unknown' }
+    })
+    expect(review.receipt.evidence?.session).not.toMatchObject({ sessionId: writerSession.sessionId })
+    expect(review.receipt.evidence?.session).not.toMatchObject({ routeHash: writerSession.routeHash })
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
+  it.each(['redirect', 'tool_calls', 'function_call', 'unknown_shape', 'wrong_role', 'wrong_model', 'malformed_json',
+    'overflow', 'timeout', 'cancel', 'revoked_install', 'revoked_route', 'revoked_capability'] as const)(
+    'rejects %s without fallback', async (scenario) => {
+      let calls = 0
+      let received!: () => void
+      let closed!: () => void
+      let respond!: () => void
+      const requestReceived = new Promise<void>((resolve) => { received = resolve })
+      const socketClosed = new Promise<void>((resolve) => { closed = resolve })
+      const url = await loopback(async (req, res) => {
+        calls++
+        req.socket.once('close', closed)
+        const payload = await body(req)
+        const value = response(scenario === 'wrong_model' ? 'unexpected' : payload.model, '{"facts":"synthetic"}')
+        const message = value.choices[0]!.message
+        if (scenario === 'tool_calls' || scenario === 'function_call' || scenario === 'unknown_shape') {
+          Object.assign(message, { [scenario]: {} })
+        }
+        if (scenario === 'wrong_role') message.role = 'user'
+        respond = () => {
+          if (scenario === 'redirect') res.writeHead(307, { Location: '/must-not-follow' }).end()
+          else res.writeHead(200, { 'Content-Type': 'application/json' }).end(scenario === 'overflow' ? 'x'.repeat(300_000)
+            : scenario === 'malformed_json' ? '{' : JSON.stringify(value))
+        }
+        received()
+      })
+      const ctx = fixture(url, scenario === 'timeout' ? 500 : 5000)
+      const runId = ctx.start()
+      await requestReceived
+      if (scenario === 'cancel') ctx.host.coordinator.cancelRun(runId)
+      if (scenario === 'revoked_install') ctx.replacePolicy((p) => ({ ...p, installs: p.installs.map((i) => ({ ...i, enabled: false })) }))
+      if (scenario === 'revoked_route') ctx.replacePolicy((p) => ({ ...p, routes: p.routes.map((r) => ({ ...r, enabled: false })) }))
+      if (scenario === 'revoked_capability') ctx.replacePolicy((p) => ({ ...p, authority: { ...p.authority, capabilities: [] } }))
+      if (scenario !== 'cancel' && scenario !== 'timeout') respond()
+      const result = await ctx.result(runId)
+      await socketClosed
+      expect(result.receiptRefs?.draft).toBeUndefined()
+      expect(result.receiptRefs?.review).toBeUndefined()
+      expect(result.pendingReview).toBeUndefined()
+      expect(calls).toBe(1)
+      expect(ctx.unrestricted).not.toHaveBeenCalled()
+      const [run] = ctx.store.listAgentRuns(ctx.task.id)
+      expect(run?.status).not.toBe('succeeded')
+      if (scenario === 'timeout' || scenario === 'cancel') expect(run?.stopBlockedReason).toBeTruthy()
+    }
+  )
+})
+
+it.skipIf(process.env.OAW_R31_REAL_DOCKER !== '1')('combines the production restricted text provider with approved real rootless Pack tools', async () => {
+  const pin: LocalDockerPin = {
+    cli: process.env.OAW_R21_DOCKER_CLI as LocalDockerPin['cli'],
+    cliSha256: process.env.OAW_R21_CLI_SHA256 ?? '',
+    daemonId: process.env.OAW_R21_DAEMON_ID ?? '',
+    engineVersion: process.env.OAW_R21_ENGINE_VERSION ?? '',
+    runcCommit: process.env.OAW_R21_RUNC_COMMIT ?? '',
+    containerdCommit: process.env.OAW_R21_CONTAINERD_COMMIT ?? '',
+    image: process.env.OAW_R21_IMAGE_ID ?? ''
+  }
+  const sandbox = createLocalPackDockerSandbox(pin)
+  expect(sandbox).toBeDefined()
+  const author = segmentFixture()
+  const models: string[] = []
+  const url = await loopback(async (req, res) => {
+    const payload = await body(req)
+    models.push(payload.model)
+    expect(Object.keys(payload).sort()).toEqual(['max_tokens', 'messages', 'model', 'stream'])
+    expect(req.headers.authorization).toBe(`Bearer ${token}`)
+    const prompt = payload.messages[0].content
+    const output = prompt.startsWith('Extract') ? { facts: 'Synthetic source facts' }
+      : prompt.startsWith('Draft') ? { draft: author.outputs.articleCandidate }
+      : { candidate: author.outputs.articleCandidate, report: JSON.stringify(author.review) }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(response(payload.model, JSON.stringify(output))))
+  })
+  const ctx = fixture(url, 5000, true, sandbox)
+  const id = ctx.start()
+  const parked = await ctx.result(id)
+  expect(parked, parked.error).toMatchObject({ state: 'waiting_review' })
+  expect(parked.artifactRefs).toBeUndefined()
+  expect(ctx.host.coordinator.submitDecision(id, 'article', { action: 'approve', digest: parked.pendingReview!.candidateDigest })).toMatchObject({ status: 'accepted' })
+  const item = await ctx.result(id)
+  expect(item, item.error).toMatchObject({ state: 'completed', outputs: { reviewPassed: true } })
+  expect(models).toEqual(['fixture-creative', 'fixture-creative', 'fixture-compliance'])
+  const receipt = JSON.parse(String(item.outputs!.qualityReceipt))
+  expect(receipt.evidence.runtimeHash).toBe(sandbox!.resolve!(PACK_DOCKER_RUNTIME))
+  expect(receipt.evidence.verdict).toBe('pass')
+  expect(receipt.upstream.review.evidence.session.role).toBe('compliance')
+  expect(receipt.upstream.review.evidence.session.routeHash).toMatch(/^[a-f0-9]{64}$/)
+  expect(receipt.upstream.review.evidence.review.distinctModel).toBe(true)
+  expect(ctx.unrestricted).not.toHaveBeenCalled()
+  expect(ctx.runTool).not.toHaveBeenCalled()
+  console.info(JSON.stringify({ evidence: 'real-rootless-and-real-loopback-text-provider-synthetic-model', id, receipt }))
+}, 60000)

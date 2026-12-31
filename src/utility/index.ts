@@ -222,7 +222,8 @@ import {
   runTaskExecutor,
   stopTaskRun
 } from './executor/task-executor'
-import type { WorkflowHostDeps } from './executor/workflow-host'
+import { getProjectWorkflowHost, type WorkflowHostDeps } from './executor/workflow-host'
+import { composeRestrictedPacks, type RestrictedPackHostConfig } from './workflow/restricted-pack-composition'
 import { workflowAuthorityFor } from './executor/workflow-start'
 import {
   auditWorkflowActionRefusal,
@@ -375,6 +376,7 @@ export function createUtilityRuntime(options?: {
   skillsDir?: string
   // Trusted embedding only. The desktop entry point supplies no Pack approval provider.
   packExecutionFor?: WorkflowHostDeps['packExecutionFor']
+  restrictedPacks?: RestrictedPackHostConfig
   createAgentSessions?: (store: AdeStore, dataDir: string) => AgentSessionService
   onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
   onAgentSessionStatus?: (record: AgentSessionStatusRecord) => void
@@ -429,11 +431,15 @@ export function createUtilityRuntime(options?: {
   // 共用这一个对象。注册表里现在没有任何已登记的执行器：内置 Kit 只有 agent 步骤（经真实委派端口执行），
   // 带工具步骤的 Kit 在目录层就判为不可用。授权清单取自项目里已确认的工作流任务：用户确认计划就是
   // 对相应能力的批准，任务取消后随之收回；启动本身还要宿主开关 ADE_WORKFLOW_KIT_START=1。
+  const restrictedPacks = options?.restrictedPacks
+    ? composeRestrictedPacks(store, dataDir, options.restrictedPacks)
+    : undefined
   const workflowHostDeps: WorkflowHostDeps = {
     registry: new ExecutorRegistry(),
     sessions: agentSessions,
     dataDir,
     packExecutionFor: options?.packExecutionFor,
+    ...restrictedPacks,
     authorityFor: (projectId) => workflowAuthorityFor(store, projectId)
   }
   const memberProfileRepository = createMemberProfileRepository(store, {
@@ -2654,6 +2660,7 @@ export function createUtilityRuntime(options?: {
   }
 
   return {
+    workflowHostFor: (projectId: string) => getProjectWorkflowHost(store, projectId, workflowHostDeps),
     store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest,
     sendFeishuTeamInput: (send: import('../shared/team-contracts').TeamSend) => sendTeamInput(send, true)
   }

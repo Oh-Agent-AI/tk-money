@@ -80,6 +80,8 @@ export interface PackExecutionDeps {
   readonly projectId: string
   readonly projectRoot: string
   readonly approvals: () => readonly PackInstallApproval[]
+  readonly confirmationFor?: (ref: PackRef, kit: WorkflowKit, taskId: string | null) => string
+  readonly readRegisteredArtifact?: (ref: Readonly<ArtifactRef>, maxBytes: number) => Uint8Array
   readonly sandbox?: ProvenPackSandbox
   readonly artifacts?: ProjectArtifactStore
   /** Read only from the host's immutable version store, after scope and size checks. */
@@ -162,7 +164,7 @@ function exactKeys(actual: object, expected: object): boolean {
 }
 
 /** Freeze one approved Kit selection for the existing coordinator. This registry has no builtin fallback. */
-export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: WorkflowKit, reviewerBinding?: RuntimeBinding) {
+export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: WorkflowKit, reviewerBinding?: RuntimeBinding, taskId: string | null = null) {
   const ref = Object.freeze({ ...selection })
   const pack = loadApproved(deps, ref)
   if (!pack.kits.some((candidate) => isDeepStrictEqual(candidate, kit))) reject('PACK_KIT_INVALID')
@@ -269,7 +271,11 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
   }
   const compiled = compileKit(kit, registry)
   if (!compiled.ok) reject('PACK_KIT_INVALID')
-  const assertApproved = () => { loadApproved(deps, ref) }
+  const hostApprovalHash = deps.confirmationFor?.(ref, kit, taskId)
+  const assertApproved = () => {
+    loadApproved(deps, ref)
+    if (deps.confirmationFor?.(ref, kit, taskId) !== hostApprovalHash) reject('PACK_HOST_APPROVAL_CHANGED')
+  }
   async function invokeTool(
     tool: PackTool, step: CompiledStep, input: Record<string, unknown>, signal: AbortSignal,
     beforeDispatch: () => void, provenance: Readonly<Record<string, unknown>>
@@ -361,6 +367,7 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
   return {
     plan: {
       ...compiled.plan,
+      ...(hostApprovalHash ? { packHostApprovalHash: hostApprovalHash } : {}),
       packRuntimeHashes: Object.fromEntries(runtimeHashes),
       ...(reviewerBinding ? { packReviewerHash: digestOf(reviewerBinding) } : {}),
       requiredCapabilities: [...new Set([...compiled.plan.requiredCapabilities, ...(tools.size ? ['tool.run.isolated'] : [])])].sort()
@@ -402,13 +409,18 @@ function stageInputs(
     try {
       if (typeof value !== 'string' || Buffer.byteLength(value) > 4096) reject('PACK_ARTIFACT_INVALID')
       const ref = Object.freeze(artifactRef.parse(parsePackJson(Buffer.from(value))))
-      if (ref.projectId !== deps.projectId || ref.schema !== schema ||
-          deps.artifacts?.projectId !== deps.projectId || !deps.readArtifact) reject('PACK_ARTIFACT_INVALID')
-      const access = deps.artifacts.read(ref)
-      if (access.status !== 'ok' || access.record.byteLength > remaining) reject('PACK_ARTIFACT_INVALID')
-      const source = deps.readArtifact(ref, remaining)
-      if (!(source instanceof Uint8Array) || source.byteLength > remaining ||
-          source.byteLength !== access.record.byteLength) reject('PACK_ARTIFACT_INVALID')
+      if (ref.projectId !== deps.projectId || ref.schema !== schema) reject('PACK_ARTIFACT_INVALID')
+      let source: Uint8Array
+      if (deps.readRegisteredArtifact) {
+        source = deps.readRegisteredArtifact(ref, remaining)
+      } else {
+        if (deps.artifacts?.projectId !== deps.projectId || !deps.readArtifact) reject('PACK_ARTIFACT_INVALID')
+        const access = deps.artifacts.read(ref)
+        if (access.status !== 'ok' || access.record.byteLength > remaining) reject('PACK_ARTIFACT_INVALID')
+        source = deps.readArtifact(ref, remaining)
+        if (source.byteLength !== access.record.byteLength) reject('PACK_ARTIFACT_INVALID')
+      }
+      if (!(source instanceof Uint8Array) || source.byteLength > remaining) reject('PACK_ARTIFACT_INVALID')
       const bytes = Buffer.from(source)
       if (packBytesHash(bytes) !== ref.sha256) reject('PACK_ARTIFACT_INVALID')
       const payload = tool.textArtifacts?.includes(key)

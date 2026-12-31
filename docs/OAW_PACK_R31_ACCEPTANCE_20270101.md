@@ -1,0 +1,46 @@
+# OAW R3.1 restricted Pack runtime acceptance
+
+Base `d36fd334dab7c2e98978532bf98c8ba4b6a423d2`. The implementation and evidence are uncommitted in the isolated Mac worktree. [R3.1 follows the Pack architecture boundary](../../../docs/OAW_PACK_ARCHITECTURE_REFACTOR_SPEC_20261231.md) and builds on the [R3 acceptance record](OAW_PACK_R3_ACCEPTANCE_20270101.md).
+
+## Runtime and approval boundary
+
+Bundled and external DSH select separate AIE launch configurations for ACP sessions. Codex and ZCode also use AIE agent adapters. Protocol verification establishes adapter availability. It cannot establish tool-free model execution. The existing model endpoint settings are tied to individual runtime adapters. The utility has no reusable production direct text client for this path.
+
+R3.1 adds an explicit host provider for one stateless OpenAI-compatible chat completion. It uses the existing `local_builtin` runtime ID for the host engine and records the actual `openai-chat-text/v1` protocol and exact route hash in Pack receipts. Each turn creates a fresh host session ID with the task owner, role and exact model. The writer and compliance reviewer have separate roles and session IDs. The host verifies the model reported in the response and links the reviewer receipt to the exact candidate and writer receipt. Built-in Kit versions and normal AgentSessionService dispatch retain their existing configuration and routes.
+
+A request contains only the fixed model, one user message containing the bounded workflow prompt, `stream: false`, and a fixed output token cap. The host supplies the optional bearer header at dispatch. Pack data supplies neither a destination nor headers or runtime settings. The provider gets no workspace handle, tool declarations, MCP connection, subprocess, conversation history, or credential access. The endpoint itself must be operator-controlled and configured to serve plain text completions without server-side tools. The client rejects tool/function calls, non-assistant roles, model mismatch, streaming, redirects, compressed bodies, oversized responses, and unknown response fields. Optional valid usage counts go into the session receipt. The existing ledger handles cost authorization and reconciliation.
+
+The route URL must be canonical and identify a literal IP and exact path. No DNS resolution, redirect following, or proxy is used. HTTPS verifies the IP certificate. An explicitly approved private IPv4 LAN route may use plain HTTP only without a credential. Plain HTTP on explicit loopback routes can carry a synthetic bearer for tests. Use a dedicated trusted transport for a future LAN endpoint. Timeout and cancellation destroy the local HTTP request. A response interrupted before completion leaves remote generation and billing unconfirmed, with the existing stop block and cost reconciliation behavior.
+
+## Trusted host installation and preview
+
+1. From the registered project root, install the exact locked Pack under `.oaw/packs/article-production@3.0.0`. Inspect it with `inspectProjectPack` and have an authenticated operator or CEO explicitly approve its returned manifest and content hashes. R3 recorded manifest `afe9fedaafededa27021449acd11113e7f58c7a193b5cb9ad7513d471e70df42` and content `9feef95bac429b1ba1aa296e140c812f1b4554a93d4d9a83724149a50281468c`. Revisions come from the trusted approval source. Retain disabled approvals, and advance revisions when reapproving or changing configuration.
+2. Supply `createUtilityRuntime({ restrictedPacks })` from a trusted host integration. Its live `projectApproval(projectId)` returns the exact versioned installs, explicitly allowed task IDs, versioned routes, authorized source refs, and the Pack-only capability and executor grant. There is no environment switch, IPC setter, agent approval tool or persisted default. The integration authenticates the operator upstream of this in-process boundary. Supply a stable approved `sandboxFor(projectId)` adapter for the project. The article Pack requires `agent_session_execution`, `tool.run.isolated`, `article-index@3.0.0`, and `article-gate@3.0.0`.
+3. Explicitly configure the task role and compliance project runtime bindings with `local_builtin` and the exact models. The Pack route approvals supply the endpoint and provider details separately from ordinary runtime endpoint settings. Keep those binding endpoint and effort fields empty. The workspace and role bindings of a staging project should be chosen with its ordinary tasks in mind. The trusted route supplies its project, role, ID, revision, approver, exact URL and model, optional timeout and host credential resolver. Any credential rotation or provider configuration change requires a route revision bump. The project's existing cost approval must authorize the host runtime and the actual billing mode.
+4. Approve the exact `ArtifactRef` for each source. For the article Pack, map the accepted capture outputs to `article.material@1` and `article.evidence@1` and pass them as JSON strings in `sourceMaterial` and `sourceEvidence`. The host verifies the approved ref against the same-project registered asset and links to the accepted task and successful source run. It reads a bounded regular file under the host run directory, using the registered row for path selection, then checks its byte hash and declared schema.
+5. Select the exact Pack and Kit with `runtime.workflowHostFor(projectId).previewPack(packRef, { id, version }, taskId)`. The preview reports denials such as `PACK_PROJECT_UNAVAILABLE`, `PACK_TASK_NOT_APPROVED`, `PACK_APPROVAL_INVALID`, `PACK_TEXT_ROUTE_UNAVAILABLE`, `PACK_TEXT_BINDING_MISMATCH` and `PACK_AGENT_CAPABILITY_UNAVAILABLE`. It does not connect to the endpoint or read the credential. Use `planRun` with that plan, exact items and Pack reference, collect explicit plan confirmation from the operator, then pass the confirmed plan to that host's existing `coordinator.startRun`. Start recomputes the approval, role route and dependency hashes. Before dispatch and result acceptance the same host rechecks live authorization. The existing receipt-bound human review dock still gates the technical candidate.
+
+The normal Electron utility entry supplies no Pack opt-in. Desktop and Manager Kit discovery continue through their existing built-in selection paths. The exact Pack preview and start path is the trusted in-process gateway. A persistent authenticated installer, desktop selection and capture-to-plan UI, and end-user acceptance remain open.
+
+## Mac evidence
+
+Node 24.22.3, pnpm 10.34.10 and Python 3.9.1. Existing dependency symlink used as-is.
+
+```sh
+pnpm test --maxWorkers=1 src/utility/__tests__/restricted-pack-runtime.test.ts -t 'trusted utility host preview'
+pnpm test --maxWorkers=1 src/utility/__tests__/{article-production-pack,pack-execution,project-pack-catalog,pack-reviewer,v15-04-confirmation,v15-05c-host-registry,v15-05d-kit-catalog}.test.ts
+pnpm test --maxWorkers=1 src/utility/__tests__/{restricted-pack-runtime,article-production-pack,pack-execution,project-pack-catalog,pack-reviewer,v15-04-confirmation,v15-05c-host-registry,v15-05d-kit-catalog}.test.ts -t '^(?!.*R3.1 loopback transport)'
+pnpm test --maxWorkers=1 src/utility/__tests__/restricted-pack-runtime.test.ts -t 'loopback transport'
+pnpm run typecheck
+git diff --check
+```
+
+- The trusted utility host preview selection passed 5 tests. It covered default denial, exact confirmation and revision changes, missing/unknown/disabled providers, binding and capability rejection, registered capture staging with the locked Python fixture, and denial before model dispatch on route revocation. The Python fixture executes the reviewed checker locally as a sandbox double and supplies no isolation evidence.
+- The seven existing regression files passed 141 tests with 2 real Docker opt-ins skipped. The final combined rerun passed 146 tests across eight files, with the 2 Docker opt-ins skipped and the 14 blocked loopback cases filtered.
+- The 14 loopback cases stopped at `listen EPERM: operation not permitted 127.0.0.1` in the ordinary Mac sandbox. They made no HTTP request. The command above is the independent rerun target for authorized loopback access. Inspect the on-wire payload, approval changes during a turn, role/model and output-shape denials, redirects, cancellation, timeouts, and socket teardown there.
+- Node and Web type checks and the diff whitespace check passed.
+- The x64 Mac tests used fixture projects, registrations, approvals, and secrets. No production config change, real model/source request, Docker launch, external side effect, or desktop interaction occurred. Full suite and app build were outside this slice.
+
+## Independent Linux follow-up
+
+Use the already approved dedicated rootless runtime and pinned, already-local Python image as described in [R2.1](OAW_PACK_R21_ACCEPTANCE_20270101.md) and [R3](OAW_PACK_R3_ACCEPTANCE_20270101.md). Repeat the R3 Gold and negative checker cases and R2.1 isolation checks, then repeat the composition with the pinned adapter and a synthetic loopback endpoint. Compare exact Pack, runtime, source, candidate, checker and model route evidence. The prior MiniPC results cover the R3 code and sandbox, with synthetic sessions and approvals. R3.1 has no fresh Linux or real Strata evidence.

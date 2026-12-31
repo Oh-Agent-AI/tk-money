@@ -396,6 +396,7 @@ export interface CoordinatorOptions {
   /** 跨「进程重启」共享线程状态时，由调用方传入同一个检查点器。 */
   readonly checkpointer?: MemorySaver
   readonly receiptStore?: ReceiptStore
+  readonly packGrant?: AuthorityGrant
   readonly artifacts?: ProjectArtifactStore
   readonly candidateDigest?: (value: unknown) => string
 }
@@ -502,7 +503,7 @@ export class WorkflowRunCoordinator {
     const packReviewerBinding = pack && kit.steps.some((step) => step.type === 'agent' && step.reviewerRole)
       ? frozenCopy(this.options.store.getRuntimeBinding('compliance', options.projectId))
       : undefined
-    const packTools = pack && packDeps ? bindPackTools(packDeps, pack, kit, packReviewerBinding) : undefined
+    const packTools = pack && packDeps ? bindPackTools(packDeps, pack, kit, packReviewerBinding, options.taskId) : undefined
     const outcome = packTools ? { ok: true as const, plan: packTools.plan } : compileKit(kit, this.options.registry)
     if (!outcome.ok) throw new KitValidationError(outcome.issues as KitIssue[])
     const items = frozenCopy(options.items) as RunItemSpec[]
@@ -986,6 +987,10 @@ export class WorkflowRunCoordinator {
     }
   }
 
+  private grantFor(run: RunRecord): AuthorityGrant {
+    return run.pack && this.options.packGrant ? this.options.packGrant : this.options.grant
+  }
+
   /**
    * 条目停靠结算（05D D3）：结算产出的输出与条目状态在同一个事务里落库（05D 规格 §9「运行交付」）。
    * 输出只存 Kit outputs 声明的那些；没有可落库的输出时与普通投影完全一致。
@@ -998,11 +1003,11 @@ export class WorkflowRunCoordinator {
       if (item.state === 'completed' && run.packTools) {
         run.packTools.assertApproved()
         for (const capability of run.plan.requiredCapabilities) {
-          const grant = this.options.grant.allowsCapability(capability)
+          const grant = this.grantFor(run).allowsCapability(capability)
           if (!grant.allowed) throw grant.denial
         }
         for (const key of run.plan.executorKeys) {
-          const grant = this.options.grant.allowsExecutor(key)
+          const grant = this.grantFor(run).allowsExecutor(key)
           if (!grant.allowed) throw grant.denial
         }
         for (const [name, step] of run.packTools.sealedOutputs) {
@@ -1269,7 +1274,7 @@ export class WorkflowRunCoordinator {
   ): Promise<ToolOutcome> {
     const ref = step.use as string
     const assertAuthorized = (): void => {
-      const allowed = this.options.grant.allowsExecutor(ref)
+      const allowed = this.grantFor(run).allowsExecutor(ref)
       if (!allowed.allowed) throw allowed.denial
     }
     assertAuthorized()
@@ -1281,7 +1286,7 @@ export class WorkflowRunCoordinator {
         this.assertNotCancelled(run)
         this.assertNotPaused(run)
         assertAuthorized()
-        const capability = this.options.grant.allowsCapability('tool.run.isolated')
+        const capability = this.grantFor(run).allowsCapability('tool.run.isolated')
         if (!capability.allowed) throw capability.denial
         packTools.assertApproved()
       }
@@ -1452,7 +1457,7 @@ export class WorkflowRunCoordinator {
     const assertAuthorized = (): void => {
       run.packTools?.assertApproved()
       for (const capability of step.requires ?? []) {
-        const allowed = this.options.grant.allowsCapability(capability)
+        const allowed = this.grantFor(run).allowsCapability(capability)
         if (!allowed.allowed) throw allowed.denial
       }
     }

@@ -37,6 +37,7 @@ import type {
 } from '../workflow/run'
 import { WorkflowRunCoordinator } from '../workflow/run'
 import type { WorkflowBatchStatus } from '../db/workflow-runs'
+import type { RestrictedTextSessions } from '../agent-session/restricted-text'
 import type { AdeStore } from '../db/store'
 import { WorkflowAgentDelegationPort, type DelegationAgentSessions } from './workflow-agent-delegation'
 
@@ -53,6 +54,8 @@ export type {
 }
 
 export interface WorkflowHostDeps {
+  readonly restrictedText?: RestrictedTextSessions
+  readonly packAuthorityFor?: (projectId: string) => AuthorityGrantEntries
   readonly packExecutionFor?: (projectId: string) => PackExecutionDeps | undefined
   /** 执行器注册表：宿主装配点注入；测试注入夹具注册表。 */
   readonly registry: WorkflowExecutorRegistry
@@ -72,7 +75,7 @@ export interface WorkflowHostDeps {
 export interface ProjectWorkflowHost {
   readonly projectId: string
   /** Resolve and compile only the confirmed catalog selection, without opening a provider. */
-  previewPack(pack: PackRef, identity: PackIdentity): {
+  previewPack(pack: PackRef, identity: PackIdentity, taskId?: string): {
     kit: ReturnType<typeof loadPackKit>
     plan: ReturnType<typeof bindPackTools>['plan']
   }
@@ -174,14 +177,16 @@ export function getProjectWorkflowHost(
     throw new Error(`项目 ${projectId} 不存在：Workflow 宿主挂在真实项目上，不给不存在的项目建实例`)
   }
   const grant = new LiveAuthorityGrant(projectId, () => deps.authorityFor(projectId))
-  const port = new WorkflowAgentDelegationPort(store, deps.sessions, deps.dataDir)
+  const port = new WorkflowAgentDelegationPort(store, deps.sessions, deps.dataDir, { restrictedText: deps.restrictedText })
   const receiptStore = new ReceiptStore()
+  const packAuthorityFor = deps.packAuthorityFor
   const packExecution = deps.packExecutionFor?.(projectId)
   const coordinator = new WorkflowRunCoordinator({
     registry: deps.registry,
     packExecution,
     deliveryDataDir: deps.dataDir,
     grant,
+    ...(packAuthorityFor ? { packGrant: new LiveAuthorityGrant(projectId, () => packAuthorityFor(projectId)) } : {}),
     port,
     store,
     receiptStore,
@@ -189,13 +194,13 @@ export function getProjectWorkflowHost(
   })
   const host: ProjectWorkflowHost = {
     projectId,
-    previewPack(pack, identity) {
+    previewPack(pack, identity, taskId) {
       if (!packExecution || packExecution.projectId !== projectId) throw new PackExecutionError('PACK_PROJECT_UNAVAILABLE')
       const kit = loadPackKit(packExecution, pack, identity)
       const reviewer = kit.steps.some((step) => step.type === 'agent' && step.reviewerRole)
         ? store.getRuntimeBinding('compliance', projectId)
         : undefined
-      return { kit, plan: bindPackTools(packExecution, pack, kit, reviewer).plan }
+      return { kit, plan: bindPackTools(packExecution, pack, kit, reviewer, taskId).plan }
     },
     registry: deps.registry,
     port,

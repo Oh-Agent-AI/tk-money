@@ -34,6 +34,7 @@ import { AGENT_ROLES } from '../../shared/contracts'
 import { decideAutomationCost, type CostGateDecision } from '../../shared/cost-authorization'
 import { AGENT_SESSION_RUNTIMES } from '../../shared/runtime-descriptors'
 import { isScalarSchema } from '../../shared/workflow/kit-contract'
+import { RESTRICTED_TEXT_RUNTIME, type RestrictedTextSessions } from '../agent-session/restricted-text'
 import type { AgentSendOptions } from '../agent-session/service'
 import type { AgentRunStopResult } from '../agent-session/stop-result'
 import { classifyAgentRunStop, mustHoldResourcesForRunStop } from '../agent-session/stop-result'
@@ -111,6 +112,7 @@ export interface DelegationAgentSessions {
 }
 
 export interface WorkflowAgentDelegationPortOptions {
+  readonly restrictedText?: RestrictedTextSessions
   /** 费用预占用的护栏引擎；缺省按本端口的委派工具规格构造。 */
   readonly guardrails?: GuardrailEngine
   readonly now?: () => number
@@ -159,7 +161,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     private readonly store: AdeStore,
     private readonly sessions: DelegationAgentSessions,
     private readonly dataDir: string,
-    options: WorkflowAgentDelegationPortOptions = {}
+    private readonly options: WorkflowAgentDelegationPortOptions = {}
   ) {
     this.guardrails =
       options.guardrails ??
@@ -177,12 +179,17 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       throw refuse('CANCELLED_BEFORE_DISPATCH', '委派在调用发出之前已被取消，没有发生任何调用')
     }
     const packAgent = request.packAgent
+    const textSessions = packAgent ? this.options.restrictedText : undefined
+    const workflow = this.store.getWorkflowRun(request.workflowRunId)
+    if (workflow?.confirmed.pack && !packAgent) {
+      throw refuse('PACK_AGENT_UNAVAILABLE', 'Pack nodes require the restricted session contract')
+    }
     if (packAgent) {
-      const run = this.store.getWorkflowRun(request.workflowRunId)
+      const run = workflow
       const node = run?.kit.steps.find((step) => step.id === request.nodeId)
-      if (!this.sessions.openRestrictedForRun || !run?.confirmed.pack || run.projectId !== request.projectId ||
-          run.taskId !== request.taskId || run.revision !== request.revision || node?.type !== 'agent' ||
-          node.reviewerRole !== request.reviewerRole || digestOf(run.confirmed.pack) !== digestOf(packAgent.format.pack)) {
+      if ((!textSessions && !this.sessions.openRestrictedForRun) || !run?.confirmed.pack || run.projectId !== request.projectId ||
+          run.taskId !== request.taskId || (textSessions && !request.beforeSend) || run.revision !== request.revision || node?.type !== 'agent' ||
+          run.cancelRequestedAt || node.reviewerRole !== request.reviewerRole || digestOf(run.confirmed.pack) !== digestOf(packAgent.format.pack)) {
         throw refuse('PACK_AGENT_UNAVAILABLE', '需要已确认的 Pack 节点和受限会话提供方')
       }
     }
@@ -199,7 +206,13 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     }
     // Validate source index before opening a session (no cost or provider calls on invalid input).
     if(reviewerBinding && (this.segmentReviewVersion(request)||this.compactReviewVersion(request))) buildReviewSegments(request.inputs.material,request.inputs.evidence)
-    const { runtimeId, decision } = this.selectRuntime(request, reviewerBinding?.runtimeId)
+    const role = request.reviewerRole ?? task.agentRole
+    const textRoute = textSessions?.resolve(task.projectId, role)
+    if (textRoute && request.runtime !== undefined && request.runtime !== RESTRICTED_TEXT_RUNTIME) {
+      throw refuse('PACK_TEXT_RUNTIME_MISMATCH', 'Pack runtime must match the approved text route')
+    }
+    const { runtimeId, decision } = this.selectRuntime(request,
+      textRoute ? RESTRICTED_TEXT_RUNTIME : reviewerBinding?.runtimeId, Boolean(textRoute))
     // 操作键由协调器生成并随请求传入：端口按它做费用预占与对账，与协调器的回执是同一笔逻辑操作。
     // 不在端口里再推导一遍——两处各算一次，迟早漂移
     const opKey = request.operationKey?.trim()
@@ -245,18 +258,22 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
 
     let session: AgentSession
     // 会话服务要求登记的 workDir 必须已存在：先建目录再打开会话
-    mkdirSync(this.runWorkDir(runId), { recursive: true })
     try {
-      const parentTurnId = packAgent ? undefined : currentTurnId(task.projectId) ?? currentDelegatedTurn(task.projectId)
-      const open = packAgent ? this.sessions.openRestrictedForRun! : this.sessions.openForRun
-      session = await open.call(this.sessions, {
-        runId,
-        inputVersion: this.inputVersionOf(request),
-        configurationFingerprint: reviewerBinding ? `workflow-review/v2:${digestOf(reviewerBinding)}` : `workflow-agent-delegation/v1:${runtimeId}`,
-        ...(reviewerBinding ? { modelOverride: reviewerBinding.modelOverride, effort: reviewerBinding.effort ?? null, endpointId: reviewerBinding.endpointId ?? null } : {}),
-        workDir: this.runWorkDir(runId),
-        ...(parentTurnId ? { parentTurnId } : {})
-      })
+      if (textSessions && textRoute) {
+        session = textSessions.openRestrictedForRun(runId, textRoute.hash)
+      } else {
+        mkdirSync(this.runWorkDir(runId), { recursive: true })
+        const parentTurnId = packAgent ? undefined : currentTurnId(task.projectId) ?? currentDelegatedTurn(task.projectId)
+        const open = packAgent ? this.sessions.openRestrictedForRun! : this.sessions.openForRun
+        session = await open.call(this.sessions, {
+          runId,
+          inputVersion: this.inputVersionOf(request),
+          configurationFingerprint: reviewerBinding ? `workflow-review/v2:${digestOf(reviewerBinding)}` : `workflow-agent-delegation/v1:${runtimeId}`,
+          ...(reviewerBinding ? { modelOverride: reviewerBinding.modelOverride, effort: reviewerBinding.effort ?? null, endpointId: reviewerBinding.endpointId ?? null } : {}),
+          workDir: this.runWorkDir(runId),
+          ...(parentTurnId ? { parentTurnId } : {})
+        })
+      }
     } catch (error) {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
       // 会话没建立、提示词没有发出：供应商没有被调用，明确未扣费——释放预占并按调用前拒绝处理
@@ -276,6 +293,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
             session.agentRole !== (request.reviewerRole ?? task.agentRole) || session.runtimeId !== runtimeId) {
           throw new Error('PACK_SESSION_SCOPE_INVALID')
         }
+        textSessions?.assertCurrent(session)
         if (reviewer && scope && reviewerBinding) reviewDispatch = reviewer.verifyDispatch(scope, reviewerBinding, session)
       } catch (error) { routeProblem = String(error) }
     }
@@ -286,13 +304,14 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       reservationId,
       runId,
       opKey,
-      abortController.signal
+      abortController.signal,
+      Boolean(textRoute)
     )
     if (!verdict.ok) {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
       this.releaseUnboundReservation(reservationId, runId, verdict.reason)
       this.finalizeRun(runId, verdict.cancelled ? 'cancelled' : 'failed', verdict.reason)
-      this.closeSessionQuietly(session.id)
+      this.closeSessionQuietly(session, textSessions)
       throw refuse(verdict.code, verdict.reason)
     }
     // 订阅计费按「今日调用次数」限额：调用一发出就该计数。等完成再记的话，并行的那几笔互相看不见，
@@ -306,7 +325,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         if (signal) signal.removeEventListener('abort', onExternalAbort)
         const message = `订阅调用记账失败，委派未发出：${error instanceof Error ? error.message : String(error)}`
         this.finalizeRun(runId, 'failed', message)
-        this.closeSessionQuietly(session.id)
+        this.closeSessionQuietly(session, textSessions)
         throw refuse('COST_RECORD_FAILED', message)
       }
     }
@@ -314,11 +333,14 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     let sendResult: AgentSessionSendResult | null = null
     let sendError: unknown = null
     try {
-      sendResult = await this.sessions.send(session.id, this.composePrompt(request), {
+      const sendOptions = {
         runId,
         ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
         signal: abortController.signal
-      })
+      }
+      const prompt = this.composePrompt(request)
+      sendResult = await (textSessions ? textSessions.send(session, prompt, sendOptions)
+        : this.sessions.send(session.id, prompt, sendOptions))
     } catch (error) {
       sendError = error
     } finally {
@@ -342,8 +364,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       const message = this.interruptedMessage(decision.mode, reason, stop)
       this.finalizeRun(runId, cancelled ? 'cancelled' : 'failed', message)
       // 停止已确认或已可靠隔离：会话可以收掉；未确认的保留现场供核实
-      if (stop && (stop.disposition === 'confirmed' || stop.disposition === 'isolated')) {
-        this.closeSessionQuietly(session.id)
+      if (textSessions || (stop && (stop.disposition === 'confirmed' || stop.disposition === 'isolated'))) {
+        this.closeSessionQuietly(session, textSessions)
       }
       if (sendError !== null) throw sendError
       throw new Error(message)
@@ -351,6 +373,14 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     try {
       const checkPackResult = packAgent ? () => {
         request.beforeSend?.()
+        if (textSessions) {
+          const current = this.store.getWorkflowRun(request.workflowRunId)
+          if (!current || current.cancelRequestedAt || current.revision !== request.revision ||
+              current.planHash !== workflow?.planHash || this.inspectDispatchableTask(request).problem) {
+            throw Error('PACK_TEXT_RUN_CHANGED')
+          }
+          if (textSessions.assertCurrent(session).model !== sendResult!.modelUsed) throw Error('PACK_TEXT_MODEL_MISMATCH')
+        }
         const review = reviewDispatch && scope && request.reviewerRole
           ? reviewDispatch.verifyResult(scope, this.store.getRuntimeBinding(request.reviewerRole, request.projectId), session,
             sendResult!.modelUsed ?? undefined)
@@ -363,7 +393,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
           skills: packAgent.skills.map(({ ref, sha256 }) => ({ ref, sha256 })),
           session: {
             sessionId: session.id, nativeSessionId: session.nativeSessionId, role: session.agentRole,
-            modelUsed: sendResult!.modelUsed, runtimeId: session.runtimeId, endpointId: session.endpointId
+            modelUsed: sendResult!.modelUsed, runtimeId: session.runtimeId, endpointId: session.endpointId,
+            ...(textRoute ? { provider: 'openai-chat-text/v1', routeHash: textRoute.hash, usage: sendResult!.usage ?? null } : {})
           },
           ...(review && scope ? { review, candidateHash: scope.candidateHash, authorReceipt: packReview?.authorReceipt } : {})
         } }
@@ -373,7 +404,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     } finally {
       // 回合已经正常结束：会话用完即关，不让每一笔委派都留一个驻留的原生进程等空闲回收。
       // 停止结果未核实的运行除外——保留现场
-      if (!this.store.getAgentRun(runId)?.stopBlockedReason) this.closeSessionQuietly(session.id)
+      if (textSessions || !this.store.getAgentRun(runId)?.stopBlockedReason) this.closeSessionQuietly(session, textSessions)
     }
   }
 
@@ -386,10 +417,15 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     if (!run || run.triggeredBy !== WORKFLOW_DELEGATION_TRIGGERED_BY) return null
     let stop: AgentRunStopResult
     try {
-      stop = await this.sessions.stopRun(executionRef, {
-        timeoutMs: options?.timeoutMs ?? this.stopTimeoutMs,
-        settleTimeoutMs: this.settleTimeoutMs
-      })
+      if (run.runtimeId === RESTRICTED_TEXT_RUNTIME) {
+        if (!this.options.restrictedText) throw Error('PACK_TEXT_ROUTE_UNAVAILABLE')
+        stop = await this.options.restrictedText.stopRun(executionRef)
+      } else {
+        stop = await this.sessions.stopRun(executionRef, {
+          timeoutMs: options?.timeoutMs ?? this.stopTimeoutMs,
+          settleTimeoutMs: this.settleTimeoutMs
+        })
+      }
     } catch (error) {
       stop = {
         runId: executionRef,
@@ -508,7 +544,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     reservationId: string | null,
     runId: string,
     opKey: string,
-    abortSignal: AbortSignal
+    abortSignal: AbortSignal,
+    restrictedText: boolean
   ): PreDispatchVerdict {
     // 运行已取消：这是取消而不是拒绝
     if (abortSignal.aborted) {
@@ -550,7 +587,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       }
     }
     // Runtime 的验证记录仍然新鲜且结论为已验证（AT16）：握手期间可能过了有效期，或者指纹变了
-    const verification = this.verificationProblem(runtimeId)
+    const verification = restrictedText ? null : this.verificationProblem(runtimeId)
     if (verification) {
       return {
         ok: false,
@@ -616,7 +653,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
    * 直接终止；候选级拒绝（验证缺失、能力不支撑、运行时未授权）才允许尝试下一候选——
    * 交给 fallback 的只有「这个 Runtime 当前不可用」，不是任何执行路径的降级。
    */
-  private selectRuntime(request: AgentDelegationRequest, exactReviewerRuntime?: string): { runtimeId: string; decision: AllowedCostDecision } {
+  private selectRuntime(request: AgentDelegationRequest, exactReviewerRuntime?: string, restrictedText = false): { runtimeId: string; decision: AllowedCostDecision } {
     const candidates = exactReviewerRuntime ? [exactReviewerRuntime] : this.candidateRuntimeIds(request)
     if (candidates.length === 0) {
       throw refuse(
@@ -626,7 +663,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     }
     const failures: Array<{ code: string; reason: string; projectLevel: boolean; runtimeId: string }> = []
     for (const runtimeId of candidates) {
-      const check = this.checkRuntimeCandidate(request, runtimeId)
+      const check = this.checkRuntimeCandidate(request, runtimeId, restrictedText)
       if (check.ok) return { runtimeId, decision: check.decision }
       failures.push({ code: check.code, reason: check.reason, projectLevel: check.projectLevel, runtimeId })
       if (check.projectLevel) break
@@ -695,8 +732,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     return [...runtime.preferred, ...(runtime.fallback ?? [])]
   }
 
-  private checkRuntimeCandidate(request: AgentDelegationRequest, runtimeId: string): CandidateCheck {
-    const verification = this.verificationProblem(runtimeId)
+  private checkRuntimeCandidate(request: AgentDelegationRequest, runtimeId: string, restrictedText: boolean): CandidateCheck {
+    const verification = restrictedText ? null : this.verificationProblem(runtimeId)
     if (verification) return verification
     const unsupported = request.requires.filter(
       (capability) => capability !== AGENT_SESSION_EXECUTION_CAPABILITY
@@ -1029,9 +1066,10 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
   }
 
   /** 用完即关：一笔委派只开一个会话，正常结束后不留驻留进程。关闭失败不改变执行结果。 */
-  private closeSessionQuietly(sessionId: string): void {
+  private closeSessionQuietly(session: AgentSession, restricted?: RestrictedTextSessions): void {
     try {
-      this.sessions.close(sessionId)
+      if (restricted) restricted.close(session)
+      else this.sessions.close(session.id)
     } catch {
       // 关闭失败不掩盖原始结果：会话留给宿主的空闲回收
     }
