@@ -64,7 +64,7 @@ The four-file run passed 113 tests with two real Docker opt-ins skipped. After t
 
 - The desktop planner, automatic source-to-Kit Task wiring, and production provider registration remain on the existing built-in path. The v3 host entrance needs an authorized caller to supply the captured ArtifactRefs and a production-grade restricted session provider. With the provider absent, the host refuses Pack model dispatch. The Mac run verifies neither real model calls nor desktop interaction.
 - The settled output receipt remains readable from SQLite. The existing in-memory operation ledger and live graph are not restored as a resumable workflow after restart.
-- MiniPC rootless Docker execution is pending. The Mac acceptance did not start Docker or call a source, model, production service, publisher or sync endpoint.
+- The initial Mac acceptance did not start Docker or call a source, model, production service, publisher or sync endpoint. MiniPC opt-in execution is now verified; see independent final evidence below.
 
 ## MiniPC opt-in
 
@@ -74,3 +74,29 @@ Use the independently approved `OAW_R21_DOCKER_CLI`, `OAW_R21_CLI_SHA256`, `OAW_
 OAW_R3_REAL_DOCKER=1 pnpm test --maxWorkers=1 \
   src/utility/__tests__/article-production-pack.test.ts -t 'approved rootless Linux Docker runtime'
 ```
+
+
+## Independent final acceptance (2027-01-01)
+
+Exact production-code commit: `f12a3927c4e3ff333632d845fe1397430391c721`, parent `f407dd74c2ea0ed8909e9f7247ec2d00925d8ff7`. This is a local isolated branch; no dev/main merge or push.
+
+- MacBook, Node 24.22.3: final independent 22-file regression **305 passed, 4 intentional opt-in skips, 0 failed**, 138.02s. Article Pack suite: 41 passed/1 actual Docker opt-in skip; pre-existing 42 delegation-port local loopback cases all passed. Node/Web type checks and diff whitespace check passed. Initial Node24.12.0 catalog test encountered a symlink-cleanup fixture error; the same unchanged test passed 27/27 on Node24.22.3, which is the runtime of the full final green regression.
+- MiniPC WSL Linux x86-64: exact bundle verified by SHA256 `bea60b0dff5ff8d78f10aee1ac96252f31a6f88eb30bbfbe97002ce1c460f016`. Approved isolated temporary rootless Docker daemon 29.1.3, cgroup2/systemd, builtin seccomp and immutable Python image. Genuine R3 Gold + original R2.1 isolation: **2 actual passed**, 73 unrelated filtered; 8.256s and 17.624s respectively.
+- Two additional **actual** negative Pack tests, using a temporary test-only patch (reverted afterward), rejected contradicted review and foreign-source segment references. Both recorded actual validator verdict fail, reviewPassed false, needs_review, no registered artifacts or human approval dock. Two passed in 20.10s; 75 unrelated tests filtered. No runtime changes.
+- No QA containers remained. Temporary dedicated user-level daemon stopped, private socket absent. Existing Discourse read-only check confirmed running since 2026-12-29T03:38:03.239719786Z, restart count 0.
+- Real Linux tool results are not real model or end-user desktop acceptance: model/author/reviewer sessions and CEO approval were synthetic fixtures, and no production provider, remote source, public post or knowledge sync was used. Production-grade restricted session provider, desktop planner and authorized source-to-Pack artifact mapping still need wiring/acceptance; independent effect adapter work remains R4.
+
+Final real runtime evidence:
+
+| Evidence | SHA-256 |
+|---|---|
+| Pack manifest | `afe9fedaafededa27021449acd11113e7f58c7a193b5cb9ad7513d471e70df42` |
+| Pack content | `9feef95bac429b1ba1aa296e140c812f1b4554a93d4d9a83724149a50281468c` |
+| Pinned runtime | `a71d4bb3593e48a8b8964ef39bed637314341d798cf14653c1b850c5e58ccf47` |
+| Gold candidate | `986ebefae7d694eb2c246df06334d5f9d42190790cb784780ae2f92754bf5f59` |
+| Gold validator stdout | `edd2e5aabe9a79f8f68d6010494aa3902417dfef6b1b05d7c496a2b8dd178d22` |
+| Mac final regression original log | `8f9160952a104e04c750bcc65bf902a86495aba5490563fa6b26679701d18020` |
+| Linux positive + R2.1 original log | `670b47892f2cc96354e6da2d310a9f4ca7ada293155a2d01092d4940c28b74c4` |
+| Linux negative original log | `83f3f701cf6bd063a728390112c361385078a4f90cf5c0ce4524c94923c85f0b` |
+| Additional test-only patch | `809ff56589203627a3daf678374c150491ab10ae090923795f3da4d860aed05f` |
+| Temporary daemon journal | `52b3b1b3248748647a425dc575fe94ec6e248b8709bad4ad3d9249b63e5a63d9` |
