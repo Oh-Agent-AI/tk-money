@@ -18,6 +18,8 @@ export interface PackManifest extends PackIdentity {
   readonly skills?: ReadonlyArray<PackIdentity & { readonly path: string }>
   readonly schemas?: ReadonlyArray<{ readonly id: string; readonly path: string }>
   readonly tools?: readonly PackTool[]
+  readonly agents?: readonly PackAgent[]
+  readonly data?: readonly string[]
   readonly lock: 'lock.json'
 }
 
@@ -47,15 +49,40 @@ export interface PackInstallApproval {
   readonly pack: PackRef
 }
 
+/** Exact model wire schema and (for review) direct input from the writer node. */
+export interface PackAgent {
+  readonly step: string
+  readonly outputSchema: string
+  readonly authorInput?: string
+}
+
+/** Host-owned projection of a direct string field from a published JSON string output. */
+export interface PackContentFingerprint {
+  readonly sourceOutput: string
+  readonly field: string
+  readonly digestPort: string
+  readonly algorithm: 'strip-punctuation-js-whitespace-lowercase-sha256'
+}
+
 /** Pure isolated invocation. Pack values are staged as bytes, never host paths. */
 export interface PackTool extends PackIdentity {
   readonly kind: 'tool' | 'validator'
   readonly path: string
   /** Host-managed runtime identity and pinned build digest. */
   readonly runtime: string
-  readonly runtimeHash: string
+  readonly runtimeHash?: string
   readonly argv: readonly string[]
   readonly artifacts?: Readonly<Record<string, string>>
+  /** Inputs staged as strict UTF-8 instead of parsed JSON, with the same reference and schema checks. */
+  readonly textArtifacts?: readonly string[]
+  /** A validator can seal a scalar workflow input instead of a staged artifact. */
+  readonly valueSubject?: { readonly input: string; readonly output: string }
+  /** Read-only clock snapshot supplied by the host, in milliseconds. */
+  readonly clock?: true
+  /** Host-generated quality receipt output port. */
+  readonly receipt?: string
+  /** Host-generated digest ports to compare within this project's Kit lineage. */
+  readonly contentFingerprints?: readonly PackContentFingerprint[]
   /** Validator target. Must name an exact staged artifact input. */
   readonly subject?: string
   readonly outputSchema: string

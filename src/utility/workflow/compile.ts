@@ -51,6 +51,8 @@ export interface CompiledStep {
 }
 
 export interface CompiledPlan {
+  readonly packReviewerHash?: string
+  readonly packRuntimeHashes?: Readonly<Record<string, string>>
   readonly kit: WorkflowKit
   readonly steps: readonly CompiledStep[]
   readonly entryIds: readonly string[]

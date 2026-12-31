@@ -1,0 +1,147 @@
+{
+  "id": "article-production",
+  "version": "3.0.0",
+  "description": "Produce an article candidate from a single approved source artifact and check independent review evidence.",
+  "inputs": {
+    "sourceMaterial": "string",
+    "sourceEvidence": "string"
+  },
+  "steps": [
+    {
+      "id": "index",
+      "type": "tool",
+      "use": "article-index@3.0.0",
+      "in": {
+        "material": "$input.sourceMaterial",
+        "evidence": "$input.sourceEvidence"
+      },
+      "out": {
+        "evidence": "string",
+        "segments": "string"
+      }
+    },
+    {
+      "id": "extract",
+      "type": "agent",
+      "goal": "Extract a source-grounded fact list.",
+      "skills": [
+        "article.extract@3.0.0"
+      ],
+      "requires": [
+        "agent_session_execution"
+      ],
+      "timeoutMs": 300000,
+      "in": {
+        "evidence": "index.evidence",
+        "segments": "index.segments"
+      },
+      "out": {
+        "facts": "string"
+      }
+    },
+    {
+      "id": "draft",
+      "type": "agent",
+      "goal": "Draft an article from the extracted facts.",
+      "skills": [
+        "article.draft@3.0.0"
+      ],
+      "requires": [
+        "agent_session_execution"
+      ],
+      "timeoutMs": 300000,
+      "in": {
+        "facts": "extract.facts"
+      },
+      "out": {
+        "draft": "string"
+      }
+    },
+    {
+      "id": "review",
+      "type": "agent",
+      "goal": "Independently review the draft against the source.",
+      "skills": [
+        "article.review@3.0.0"
+      ],
+      "requires": [
+        "agent_session_execution"
+      ],
+      "timeoutMs": 300000,
+      "in": {
+        "evidence": "index.evidence",
+        "segments": "index.segments",
+        "draft": "draft.draft"
+      },
+      "out": {
+        "candidate": "string",
+        "report": "string"
+      },
+      "reviewerRole": "compliance"
+    },
+    {
+      "id": "gate",
+      "type": "tool",
+      "use": "article-gate@3.0.0",
+      "in": {
+        "candidate": "review.candidate",
+        "report": "review.report",
+        "material": "$input.sourceMaterial",
+        "evidence": "$input.sourceEvidence"
+      },
+      "out": {
+        "status": "string",
+        "candidate": "string",
+        "report": "string",
+        "titleKey": "string",
+        "bodyKey": "string",
+        "receipt": "string",
+        "pass": "boolean"
+      }
+    },
+    {
+      "id": "accept",
+      "type": "review",
+      "candidate": "gate.receipt",
+      "actions": [
+        "approve",
+        "revise",
+        "reject"
+      ],
+      "in": {
+        "receipt": "gate.receipt"
+      },
+      "out": {
+        "approved": "boolean"
+      },
+      "when": {
+        "eq": [
+          "gate.pass",
+          true
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "articleCandidate": "gate.candidate",
+    "sourceReview": "gate.report",
+    "reviewPassed": "gate.pass",
+    "titleKey": "gate.titleKey",
+    "bodyKey": "gate.bodyKey",
+    "qualityReceipt": "gate.receipt"
+  },
+  "acceptance": {
+    "required": [
+      "articleCandidate",
+      "sourceReview",
+      "reviewPassed",
+      "titleKey",
+      "bodyKey",
+      "qualityReceipt"
+    ],
+    "mustPass": [
+      "gate.pass",
+      "accept.approved"
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "evidence": {
+      "type": "string"
+    },
+    "segments": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "evidence",
+    "segments"
+  ],
+  "additionalProperties": false
+}

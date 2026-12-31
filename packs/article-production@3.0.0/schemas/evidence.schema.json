@@ -1,0 +1,47 @@
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {
+      "sourceId": {
+        "type": "string"
+      },
+      "canonicalUrl": {
+        "type": "string"
+      },
+      "evidenceHash": {
+        "type": "string"
+      },
+      "materialSha256": {
+        "type": "string"
+      },
+      "retrievedAt": {
+        "type": "string"
+      },
+      "jurisdiction": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "permission": {
+        "type": "string"
+      },
+      "freshness": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sourceId",
+      "canonicalUrl",
+      "evidenceHash",
+      "materialSha256",
+      "retrievedAt",
+      "jurisdiction",
+      "locator",
+      "permission"
+    ],
+    "additionalProperties": false
+  },
+  "maxItems": 1
+}

@@ -47,6 +47,9 @@ export function createPackDockerSandbox(pin: LocalDockerPin, transport: DockerTr
   }
 
   return {
+    resolve(id) {
+      return valid && !quarantined && id === PACK_DOCKER_RUNTIME ? hash : undefined
+    },
     open(runtime) {
       if (!valid || active || quarantined || runtime.id !== PACK_DOCKER_RUNTIME || runtime.sha256 !== hash) return null
       const token = randomUUID()

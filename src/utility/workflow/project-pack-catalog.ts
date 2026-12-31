@@ -23,10 +23,17 @@ function freezeSnapshot(snapshot: PackSnapshot): PackSnapshot {
     Object.freeze(asset)
   }
   for (const tool of snapshot.manifest.tools ?? []) {
+    Object.freeze(tool.valueSubject)
+    tool.contentFingerprints?.forEach(Object.freeze)
+    Object.freeze(tool.contentFingerprints)
+    Object.freeze(tool.textArtifacts)
     Object.freeze(tool.argv)
     Object.freeze(tool.artifacts)
     Object.freeze(tool)
   }
+  snapshot.manifest.agents?.forEach(Object.freeze)
+  Object.freeze(snapshot.manifest.agents)
+  Object.freeze(snapshot.manifest.data)
   Object.freeze(snapshot.manifest.tools)
   Object.freeze(snapshot.manifest.skills)
   Object.freeze(snapshot.manifest.schemas)
@@ -56,7 +63,8 @@ export function buildProjectPackCatalog(input: {
   }
 
   const entries: PackCatalogEntry[] = []
-  const builtinIds = new Set(builtinKitCatalog().summaries.map(({ id }) => id))
+  const builtins = builtinKitCatalog()
+  const builtinIds = new Set(builtins.summaries.map(({ id }) => id))
   for (const group of groups.values()) {
     const { pack } = group[0]!
     const ref = Object.freeze({ ...pack })
@@ -75,7 +83,8 @@ export function buildProjectPackCatalog(input: {
       const source = `pack:${ref.id}@${ref.version}`
       const catalog = buildKitCatalog(kits.map((kit) => ({ kit, source })), { executors: input.executors })
       const keys = new Set(catalog.summaries.map(({ id, version }) => `${id}@${version}`))
-      if (keys.size !== kits.length || catalog.summaries.some(({ id }) => builtinIds.has(id))) {
+      if (keys.size !== kits.length || catalog.summaries.some(({ id, version }) =>
+          builtinIds.has(id) && (id !== ref.id || builtins.lookup(id, version).status !== 'unknown_version'))) {
         entries.push({ status: 'quarantined', ref, reason: 'Pack claims a builtin or duplicate Kit identity' })
         continue
       }

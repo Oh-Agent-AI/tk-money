@@ -27,15 +27,27 @@ const toolSchema = identity.extend({
   kind: z.enum(['tool', 'validator']),
   path: path.refine((value) => value.startsWith('tools/')),
   runtime: id,
-  runtimeHash: sha256,
+  runtimeHash: sha256.optional(),
   argv: z.array(z.string().max(1024).refine((value) => !value.includes('\0'))).max(32),
   artifacts: z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/), schemaId).optional(),
+  textArtifacts: z.array(z.string().min(1).max(64)).max(16).optional(),
+  valueSubject: z.object({ input: id, output: z.string().min(1).max(64) }).strict().optional(),
+  clock: z.literal(true).optional(),
+  receipt: z.string().min(1).max(64).optional(),
+  contentFingerprints: z.array(z.object({
+    sourceOutput: z.string().min(1).max(64),
+    field: z.string().min(1).max(64),
+    digestPort: z.string().min(1).max(64),
+    algorithm: z.literal('strip-punctuation-js-whitespace-lowercase-sha256')
+  }).strict()).min(1).max(8).optional(),
   subject: z.string().max(64).optional(),
   outputSchema: schemaId,
   timeoutMs: z.number().int().min(1).max(60_000)
 }).strict().refine((tool) => tool.kind === 'validator'
-  ? !!tool.subject && Object.hasOwn(tool.artifacts ?? {}, tool.subject)
-  : tool.subject === undefined)
+  ? tool.valueSubject
+    ? !tool.subject && !Object.hasOwn(tool.artifacts ?? {}, tool.valueSubject.input)
+    : !!tool.subject && Object.hasOwn(tool.artifacts ?? {}, tool.subject)
+  : !tool.subject && !tool.valueSubject && !tool.contentFingerprints && !tool.receipt)
 const manifestSchema = identity.extend({
   manifestVersion: z.literal(1),
   hostApi: z.literal('1'),
@@ -44,6 +56,8 @@ const manifestSchema = identity.extend({
   skills: z.array(z.object({ id: z.string().max(96).regex(/^[a-z][a-z0-9.-]*$/), version, path: skillPath }).strict()).max(MAX_FILES).optional(),
   schemas: z.array(z.object({ id: z.string().max(96).regex(/^[a-z][a-z0-9.-]*(@[1-9][0-9]*)?$/), path: schemaPath }).strict()).max(MAX_FILES).optional(),
   tools: z.array(toolSchema).max(MAX_FILES).optional(),
+  agents: z.array(z.object({ step: id, outputSchema: schemaId, authorInput: id.optional() }).strict()).max(MAX_FILES).optional(),
+  data: z.array(path.refine((value) => value.startsWith('data/') && value.endsWith('.json'))).max(MAX_FILES).optional(),
   lock: z.literal('lock.json')
 }).strict()
 const lockSchema = z.object({
@@ -109,9 +123,14 @@ function checkedPath(root: string, parts: readonly string[]): string {
 
 /** Installation is a host operation on a stable, operator-controlled project directory. */
 function readPackFile(root: string, parts: readonly string[]): Buffer {
+  return readBoundedRegularFile(root, parts, MAX_FILE_BYTES)
+}
+
+/** Read a host-selected file from a canonical root without following links. */
+export function readBoundedRegularFile(root: string, parts: readonly string[], maxBytes: number): Buffer {
   const filename = checkedPath(root, parts)
   const before = lstatSync(filename)
-  if (!before.isFile() || before.nlink !== 1 || before.size > MAX_FILE_BYTES) {
+  if (!before.isFile() || before.nlink !== 1 || before.size > maxBytes) {
     fail('Pack file is not a bounded regular file with a single link')
   }
   const fd = openSync(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
@@ -120,7 +139,7 @@ function readPackFile(root: string, parts: readonly string[]): Buffer {
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) {
       fail('Pack file changed before reading')
     }
-    if (opened.size > MAX_FILE_BYTES) fail('Pack file exceeds size limit')
+    if (opened.size > maxBytes) fail('Pack file exceeds size limit')
     const buffer = Buffer.alloc(opened.size + 1)
     let length = 0
     while (length < buffer.length) {
@@ -175,16 +194,19 @@ export function inspectProjectPack(
   const schemas = manifest.schemas ?? []
   const tools = manifest.tools ?? []
   const schemaIds = new Set(schemas.map(({ id }) => id))
-  const declared = [...manifest.kits, ...skills.map((skill) => skill.path), ...schemas.map((schema) => schema.path), ...tools.map((tool) => tool.path)]
+  const declared = [...(manifest.data ?? []), ...manifest.kits, ...skills.map((skill) => skill.path), ...schemas.map((schema) => schema.path), ...new Set(tools.map((tool) => tool.path))]
   const paths = new Set(declared)
   const hashes = new Map(lock.files.map((file) => [file.path, file.sha256]))
   if (paths.size !== declared.length || hashes.size !== lock.files.length ||
       hashes.size !== paths.size || declared.some((file) => !hashes.has(file)) ||
       new Set(skills.map((skill) => `${skill.id}@${skill.version}`)).size !== skills.length ||
       schemaIds.size !== schemas.length ||
+      new Set(manifest.agents?.map((agent) => agent.step)).size !== (manifest.agents?.length ?? 0) ||
+      manifest.agents?.some((agent) => !schemaIds.has(agent.outputSchema)) ||
       new Set(tools.map((tool) => `${tool.id}@${tool.version}`)).size !== tools.length ||
       tools.some((tool) => !schemaIds.has(tool.outputSchema) ||
-        Object.values(tool.artifacts ?? {}).some((schema) => !schemaIds.has(schema)))) {
+        Object.values(tool.artifacts ?? {}).some((schema) => !schemaIds.has(schema)) ||
+        tool.textArtifacts?.some((port) => !Object.hasOwn(tool.artifacts ?? {}, port)))) {
     fail('Pack lock must cover each declared file exactly once with unique asset identities')
   }
 
@@ -208,6 +230,7 @@ export function inspectProjectPack(
     if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('Pack schema must be a JSON object')
   }
 
+  for (const file of manifest.data ?? []) parsePackJson(readLocked(file))
   for (const tool of tools) readLocked(tool.path)
   return {
     snapshot: { ref, lockHash, manifest, files: lock.files },

@@ -32,7 +32,10 @@
 import { Command, MemorySaver, interrupt } from '@langchain/langgraph'
 import type { ArtifactRef, ExecutorDescriptor, KitIssue, WorkflowKit } from '../../shared/workflow/kit-contract'
 import { KitValidationError } from '../../shared/workflow/kit-contract'
+import type { RuntimeBinding } from '../../shared/contracts'
+import type { AuthorSession } from './reviewer-policy'
 import type { PackRef } from '../../shared/workflow/pack-contract'
+import { packDuplicateProblem } from './pack-duplicate-settlement'
 import { bindPackTools, PackExecutionError, type PackExecutionDeps } from './pack-execution'
 import type { ExecutorLookup } from '../../shared/workflow/executor-registry'
 import { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
@@ -249,7 +252,7 @@ export type DecisionOutcome =
   | {
       readonly status: 'rejected'
       readonly applied: false
-      readonly reason: 'no_pending_review' | 'stale_candidate' | 'run_cancelled'
+      readonly reason: 'no_pending_review' | 'stale_candidate' | 'run_cancelled' | 'action_not_allowed'
       readonly message: string
     }
 
@@ -359,6 +362,7 @@ interface RunRecord {
   readonly plan: CompiledPlan
   readonly confirmed: ConfirmedPlan
   readonly pack?: PackRef
+  readonly packReviewerBinding?: RuntimeBinding
   readonly packTools?: ReturnType<typeof bindPackTools>
   readonly packAttempts: Map<string, { attempts: number; failure?: PackExecutionError }>
   readonly items: readonly RunItemSpec[]
@@ -379,6 +383,7 @@ interface RunRecord {
 }
 
 export interface CoordinatorOptions {
+  readonly deliveryDataDir?: string
   readonly packExecution?: PackExecutionDeps
   readonly registry: WorkflowExecutorRegistry
   readonly grant: AuthorityGrant
@@ -494,7 +499,10 @@ export class WorkflowRunCoordinator {
     if (pack && (!packDeps || packDeps.projectId !== options.projectId)) {
       throw new PackExecutionError('PACK_PROJECT_UNAVAILABLE')
     }
-    const packTools = pack && packDeps ? bindPackTools(packDeps, pack, kit) : undefined
+    const packReviewerBinding = pack && kit.steps.some((step) => step.type === 'agent' && step.reviewerRole)
+      ? frozenCopy(this.options.store.getRuntimeBinding('compliance', options.projectId))
+      : undefined
+    const packTools = pack && packDeps ? bindPackTools(packDeps, pack, kit, packReviewerBinding) : undefined
     const outcome = packTools ? { ok: true as const, plan: packTools.plan } : compileKit(kit, this.options.registry)
     if (!outcome.ok) throw new KitValidationError(outcome.issues as KitIssue[])
     const items = frozenCopy(options.items) as RunItemSpec[]
@@ -525,6 +533,7 @@ export class WorkflowRunCoordinator {
       confirmed,
       pack,
       packTools,
+      packReviewerBinding,
       packAttempts: new Map(),
       items,
       modelConfig,
@@ -533,7 +542,7 @@ export class WorkflowRunCoordinator {
       ...(rework ? { rework } : {}),
       revision: (options.parent?.revision ?? 0) + 1,
       parentRunId: options.parent?.runId,
-      candidateDigest: options.candidateDigest ?? this.options.candidateDigest ?? ((value: unknown) => digestOf(value)),
+      candidateDigest: pack ? digestOf : options.candidateDigest ?? this.options.candidateDigest ?? digestOf,
       reconciler: options.reconciler,
       faults: options.faults,
       cancelled: false,
@@ -653,6 +662,9 @@ export class WorkflowRunCoordinator {
         message: `决定指向的候选摘要 ${submission.digest} 与当前候选 ${pending.candidateDigest} 不一致；旧决定不能重放到新候选`
       }
     }
+    if (run.packTools && !pending.actions.includes(submission.action)) {
+      return { status: 'rejected', applied: false, reason: 'action_not_allowed', message: 'Pack review action is not declared' }
+    }
     this.appliedDecisions.add(`${itemKey}\u0000${pending.stepId}\u0000${actionKey}`)
     const appliedActions = this.appliedActionsByItem.get(itemKey) ?? new Set<string>()
     appliedActions.add(actionKey)
@@ -664,7 +676,9 @@ export class WorkflowRunCoordinator {
     const envelope: DecisionEnvelope = {
       digest: submission.digest,
       revision: pending.revision,
-      payload: submission.payload ?? { action: submission.action }
+      payload: run.packTools
+        ? { action: submission.action, approved: submission.action === 'approve' }
+        : submission.payload ?? { action: submission.action }
     }
     void this.drive(run, item, new Command({ resume: envelope }))
     return { status: 'accepted', applied: true }
@@ -981,7 +995,35 @@ export class WorkflowRunCoordinator {
   private projectItemSettlement(run: RunRecord, item: ItemState): void {
     const outputs = this.settledOutputs(run, item)
     withTransaction(this.options.store, () => {
-      if (outputs.length > 0) {
+      if (item.state === 'completed' && run.packTools) {
+        run.packTools.assertApproved()
+        for (const capability of run.plan.requiredCapabilities) {
+          const grant = this.options.grant.allowsCapability(capability)
+          if (!grant.allowed) throw grant.denial
+        }
+        for (const key of run.plan.executorKeys) {
+          const grant = this.options.grant.allowsExecutor(key)
+          if (!grant.allowed) throw grant.denial
+        }
+        for (const [name, step] of run.packTools.sealedOutputs) {
+          const receipt = this.receiptStore.lookup(item.receiptRefs?.[step] ?? '')
+          if (receipt.status !== 'recorded' || receipt.receipt.evidence?.verdict !== 'pass' ||
+              receipt.receipt.evidence.valueHash !== digestOf(item.outputs?.[name])) {
+            throw new PackExecutionError('PACK_SEAL_REQUIRED')
+          }
+        }
+        const duplicateProblem = packDuplicateProblem(this.options.store, {
+          projectId: run.projectId, kitId: run.kit.id, kitVersion: run.kit.version,
+          runId: run.runId, taskId: run.taskId, itemId: item.itemId
+        }, item.outputs ?? {}, run.packTools.fingerprints, this.options.deliveryDataDir)
+        if (duplicateProblem) {
+          item.state = 'needs_review'
+          item.gaps = [duplicateProblem]
+          // Preserve the technical checker receipt without promoting provisional outputs.
+          item.outputs = {}
+        }
+      }
+      if (outputs.length && item.outputs && Object.keys(item.outputs).length > 0) {
         persistWorkflowItemOutputs(this.options.store, run.runId, run.revision, item.itemId, outputs)
       }
       const updated = updateWorkflowItemState(this.options.store, run.runId, item.itemId, item.state)
@@ -1005,7 +1047,7 @@ export class WorkflowRunCoordinator {
         outputKey: name,
         portSchema: schemaOfPort(run.plan, ref),
         sha256: digestOf(value),
-        byteLength: canonicalJson(value).length,
+        byteLength: run.packTools ? Buffer.byteLength(canonicalJson(value)) : canonicalJson(value).length,
         valueJson: canonicalJson(value)
       })
     }
@@ -1099,6 +1141,7 @@ export class WorkflowRunCoordinator {
         this.settle(run, item, result)
         // 结算的条目把输出与状态一起落库（05D D3）；失败或取消的条目照旧只写状态投影
         this.projectItemSettlement(run, item)
+        if (run.packTools && item.state === 'completed') item.artifactRefs = this.registerArtifacts(run, item, item.outputs!)
         return
       }
       this.projectItemState(run, item)
@@ -1172,7 +1215,7 @@ export class WorkflowRunCoordinator {
     }
     item.gaps = gaps
     item.state = gaps.length === 0 ? 'completed' : 'needs_review'
-    item.artifactRefs = gaps.length === 0 ? this.registerArtifacts(run, item, outputs) : []
+    item.artifactRefs = gaps.length === 0 && !run.packTools ? this.registerArtifacts(run, item, outputs) : []
   }
 
   /** 完成的条目把必需输出登记为本项目产物；摘要即产物版本引用的一部分。 */
@@ -1188,7 +1231,7 @@ export class WorkflowRunCoordinator {
         version: 1,
         schema,
         sha256: digestOf(outputs[name]),
-        byteLength: canonicalJson(outputs[name]).length
+        byteLength: run.packTools ? Buffer.byteLength(canonicalJson(outputs[name])) : canonicalJson(outputs[name]).length
       }
       this.artifacts.put(record)
       refs.push(record)
@@ -1203,8 +1246,8 @@ export class WorkflowRunCoordinator {
   private handlers(run: RunRecord, item: ItemState): KitGraphHandlers {
     return {
       candidateDigest: run.candidateDigest,
-      invokeTool: (step, input) => this.invokeTool(run, item, step, input),
-      invokeAgent: (step, input) => this.invokeAgent(run, item, step, input),
+      invokeTool: (step, input, receipts) => this.invokeTool(run, item, step, input, receipts),
+      invokeAgent: (step, input, receipts) => this.invokeAgent(run, item, step, input, receipts),
       // review 步骤只做暂停与读取决定；恢复值由宿主按绑定核对后下发
       review: (step, binding) => {
         this.assertNotPaused(run)
@@ -1220,7 +1263,10 @@ export class WorkflowRunCoordinator {
     }
   }
 
-  private invokeTool(run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> {
+  private invokeTool(
+    run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>,
+    receipts: Readonly<Record<string, string>>
+  ): Promise<ToolOutcome> {
     const ref = step.use as string
     const assertAuthorized = (): void => {
       const allowed = this.options.grant.allowsExecutor(ref)
@@ -1240,9 +1286,20 @@ export class WorkflowRunCoordinator {
         packTools.assertApproved()
       }
       check()
-      const requestDigest = requestDigestOf({ pack: run.pack, stepId: step.id, executorKey: ref, input })
-      return this.runMetered(run, item, step.id, ref, requestDigest, `isolated:${ref}`, check,
-        () => packTools.invoke(step, input, run.abort.signal, check), true)
+      const upstream = Object.fromEntries(Object.entries(receipts).flatMap(([node, key]) => {
+        const result = this.receiptStore.lookup(key)
+        return result.status === 'recorded' ? [[node, { key, executionRef: result.receipt.executionRef,
+          evidence: result.receipt.evidence }]] : []
+      }))
+      const requestDigest = requestDigestOf({ pack: run.pack, stepId: step.id, executorKey: ref, input, upstream })
+      const operation = `isolated:${ref}`
+      const provenance = {
+        projectId: run.projectId, runId: run.runId, itemId: item.itemId, revision: run.revision,
+        operationKey: operationKey({ projectId: run.projectId, operation, target: `${run.runId}/${item.itemId}/${step.id}`, requestDigest }),
+        upstream
+      }
+      return this.runMetered(run, item, step.id, ref, requestDigest, operation, check,
+        () => packTools.invoke(step, input, run.abort.signal, check, provenance), true)
     }
     if (!step.metered) {
       return this.options.registry.invoke(ref, input, undefined).then((output) => ({ output }))
@@ -1368,11 +1425,32 @@ export class WorkflowRunCoordinator {
    * 运行带返工上下文时（05D D3 复审修正 D3-02）每一次委派都带上它，它也是这笔调用的请求内容：
    * 同一步骤换了退回意见就是另一笔调用。首次执行不带，请求与操作键与之前完全相同。
    */
-  private invokeAgent(run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> {
+  private invokeAgent(
+    run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>,
+    receipts: Readonly<Record<string, string>>
+  ): Promise<ToolOutcome> {
     if (step.type !== 'agent' || step.goal === undefined) {
       throw new Error(`步骤「${step.id}」不是 agent 步骤，不能经执行端口委派`)
     }
+    const boundAgent = run.packTools?.agent(step)
+    const authorPort = boundAgent?.authorPort
+    const authorReceipt = authorPort ? receipts[authorPort.split('.')[0]] : undefined
+    const writer = authorReceipt ? this.receiptStore.lookup(authorReceipt) : undefined
+    const author = writer?.status === 'recorded' ? writer.receipt.evidence?.session as AuthorSession | undefined : undefined
+    const authorOutput = authorPort?.split('.')[1]
+    const authorInput = Object.entries(step.inputs).find(([, source]) => source === authorPort)?.[0]
+    const reviewValue = authorInput ? input[authorInput] : undefined
+    const writerOutput = writer?.status === 'recorded' ? writer.receipt.output as Record<string, unknown> : undefined
+    const reviewer = authorOutput && authorReceipt && author && run.packReviewerBinding &&
+      typeof reviewValue === 'string' && writerOutput?.[authorOutput] === reviewValue ? {
+        binding: run.packReviewerBinding,
+        author,
+        authorReceipt,
+        candidateHash: digestOf(reviewValue)
+      } : undefined
+    if (boundAgent && step.reviewerRole && !reviewer) throw new PackExecutionError('PACK_AUTHOR_RECEIPT_REQUIRED')
     const assertAuthorized = (): void => {
+      run.packTools?.assertApproved()
       for (const capability of step.requires ?? []) {
         const allowed = this.options.grant.allowsCapability(capability)
         if (!allowed.allowed) throw allowed.denial
@@ -1389,6 +1467,7 @@ export class WorkflowRunCoordinator {
       runtime: step.runtime ?? null,
       ...(step.reviewerRole ? { reviewerRole: step.reviewerRole } : {}),
       skills: step.skills ?? [],
+      ...(run.pack ? { pack: run.pack, reviewer } : {}),
       budget: step.budget ?? null,
       timeoutMs: step.timeoutMs ?? null,
       acceptance: step.acceptance ?? [],
@@ -1404,6 +1483,7 @@ export class WorkflowRunCoordinator {
       requestDigest
     })
     const request: AgentDelegationRequest = {
+      ...(boundAgent ? { packAgent: { skills: boundAgent.skills, format: boundAgent.format, reviewer } } : {}),
       projectId: run.projectId,
       taskId: run.taskId,
       workflowRunId: run.runId,
@@ -1432,7 +1512,9 @@ export class WorkflowRunCoordinator {
     }
     return this.runMetered(run, item, step.id, `agent:${step.id}`, requestDigest, `delegate:${step.id}`, assertAuthorized, async () => {
       const result = await this.options.port.executeAgent(request)
+      if (boundAgent && !result.evidence) throw new PackExecutionError('PACK_AGENT_EVIDENCE_REQUIRED')
       return {
+        ...(result.evidence ? { evidence: result.evidence } : {}),
         output: result.output,
         ...(result.executionRef ? { executionRef: result.executionRef } : {}),
         ...(result.usage ? { usage: result.usage } : {})

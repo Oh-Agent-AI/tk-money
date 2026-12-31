@@ -9,6 +9,9 @@
  * 端口请求是 Task 执行契约的精简版：字段与 kit 的 agent 步骤及 shared/execution-contract.ts 的
  * TaskExecution 一一对应（skills ↔ skillIds、budget ↔ 费用上限、acceptance ↔ acceptanceCriteria）。
  */
+import type { RuntimeBinding } from '../../shared/contracts'
+import type { bindPackModelFormat, loadPackSkill } from './pack-execution'
+import type { AuthorSession } from './reviewer-policy'
 import type { KitAgentRuntime, SchemaRef } from '../../shared/workflow/kit-contract'
 
 /**
@@ -33,7 +36,19 @@ export interface ReworkPreviousDelivery {
   readonly content: string
 }
 
+export interface PackAgentRequest {
+  readonly skills: readonly ReturnType<typeof loadPackSkill>[]
+  readonly format: ReturnType<typeof bindPackModelFormat>
+  readonly reviewer?: {
+    readonly binding: RuntimeBinding
+    readonly author: AuthorSession
+    readonly candidateHash: string
+    readonly authorReceipt: string
+  }
+}
+
 export interface AgentDelegationRequest {
+  readonly packAgent?: PackAgentRequest
   readonly projectId: string
   /** 承载本次运行的 Task 引用；必须是调用方项目下真实存在、处于可执行状态的已审批 Task。 */
   readonly taskId: string
@@ -92,6 +107,7 @@ export interface AgentDelegationUsage {
 }
 
 export interface AgentDelegationResult {
+  readonly evidence?: Readonly<Record<string, unknown>>
   /** 执行引用（ADE 侧的执行标识），图内保存引用即可追溯。 */
   readonly executionRef: string
   /** 按步骤输出端口组织的返回值；单端口步骤允许直接返回值本身。 */

@@ -1,10 +1,12 @@
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import type { PackInstallApproval, PackRef, PackTool } from '../../shared/workflow/pack-contract'
+import type { RuntimeBinding } from '../../shared/contracts'
+import type { PackContentFingerprint, PackInstallApproval, PackRef, PackTool } from '../../shared/workflow/pack-contract'
 import { type ArtifactRef, type WorkflowKit, isScalarSchema } from '../../shared/workflow/kit-contract'
 import { ExecutorRegistry } from '../../shared/workflow/executor-registry'
 import { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
 import { digestOf } from './canonical'
+import { contentFingerprint } from './pack-content-fingerprint'
 import { compileKit, type CompiledStep } from './compile'
 import { runOutputChecks } from './output-checks'
 import { inspectProjectPack, packBytesHash, parsePackJson } from './pack-manifest'
@@ -69,6 +71,8 @@ export interface IsolatedSession {
  * copies and private scratch. Never expose host paths or accept output paths from the guest.
  */
 export interface ProvenPackSandbox {
+  /** Resolve a portable runtime name to the operator-approved local build without dispatch. */
+  resolve?(id: string): string | undefined
   open(runtime: Readonly<{ id: string; sha256: string }>): IsolatedSession | null
 }
 
@@ -119,6 +123,13 @@ function loadApproved(deps: PackExecutionDeps, ref: PackRef) {
   }
 }
 
+/** Exact Kit lookup for the host entrance, using the same installed approval as compilation. */
+export function loadPackKit(deps: PackExecutionDeps, ref: PackRef, identity: Pick<WorkflowKit, 'id' | 'version'>) {
+  const kit = loadApproved(deps, ref).kits.find(({ id, version }) => id === identity.id && version === identity.version)
+  if (!kit) reject('PACK_KIT_INVALID')
+  return kit
+}
+
 /** Resolves exact protected Skill text as data for a host-owned session prompt. */
 export function loadPackSkill(deps: PackExecutionDeps, ref: PackRef, skillRef: string) {
   const pack = loadApproved(deps, ref)
@@ -151,7 +162,7 @@ function exactKeys(actual: object, expected: object): boolean {
 }
 
 /** Freeze one approved Kit selection for the existing coordinator. This registry has no builtin fallback. */
-export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: WorkflowKit) {
+export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: WorkflowKit, reviewerBinding?: RuntimeBinding) {
   const ref = Object.freeze({ ...selection })
   const pack = loadApproved(deps, ref)
   if (!pack.kits.some((candidate) => isDeepStrictEqual(candidate, kit))) reject('PACK_KIT_INVALID')
@@ -159,6 +170,7 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
     step: CompiledStep
     signal: AbortSignal
     beforeDispatch: () => void
+    provenance: Readonly<Record<string, unknown>>
   }>()
   const tools = new Map(pack.snapshot.manifest.tools?.map((tool) => [`${tool.id}@${tool.version}`, tool]))
   const schemas = new Map<string, ReturnType<typeof compilePackSchema>>()
@@ -169,21 +181,71 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
   } catch {
     reject('PACK_SCHEMA_INVALID')
   }
+  const runtimeHashes = new Map<string, string>()
+  const agents = new Map(pack.snapshot.manifest.agents?.map((agent) => [agent.step, agent]))
+  const skillRefs = new Set(pack.snapshot.manifest.skills?.map(({ id, version }) => `${id}@${version}`))
+  const agentPorts = new Map<string, string>()
+  const fingerprints = new Map<string, PackContentFingerprint>()
+  const sealedOutputs = new Map<string, string>()
   const types = new Map(Object.entries(kit.inputs).map(([port, type]) => [`$input.${port}`, type]))
   for (const step of kit.steps) {
     for (const [port, type] of Object.entries(step.out)) types.set(`${step.id}.${port}`, type)
   }
   for (const step of kit.steps) {
     if (step.type === 'review') continue
+    if (step.type === 'agent') {
+      const agent = agents.get(step.id)
+      const author = agent?.authorInput ? step.in[agent.authorInput] : undefined
+      const writer = kit.steps.find((candidate) => candidate.id === author?.split('.')[0])
+      if (!agent || !step.skills?.length || step.skills.some((skill) => !skillRefs.has(skill)) ||
+          !step.requires?.includes('agent_session_execution') || Object.values(step.out).some((type) => !isScalarSchema(type)) ||
+          (step.reviewerRole ? writer?.type !== 'agent' || !!writer.reviewerRole : !!agent.authorInput)) {
+        reject('PACK_AGENT_INVALID')
+      }
+      if (author) {
+        if (reviewerBinding?.scope !== 'project' || reviewerBinding.agentRole !== step.reviewerRole ||
+            !reviewerBinding.modelOverride?.trim()) reject('PACK_REVIEWER_BINDING_REQUIRED')
+        agentPorts.set(step.id, author)
+      }
+      continue
+    }
     if (step.type !== 'tool') reject('PACK_STEP_UNAVAILABLE')
     const tool = tools.get(step.use)
     if (!tool) reject('PACK_TOOL_UNKNOWN')
+    const runtimeHash = tool.runtimeHash ?? deps.sandbox?.resolve?.(tool.runtime)
+    if (!runtimeHash || !/^[a-f0-9]{64}$/.test(runtimeHash)) reject('PACK_SANDBOX_UNAVAILABLE')
+    runtimeHashes.set(step.use, runtimeHash)
+    if (tool.valueSubject) {
+      const { input, output } = tool.valueSubject
+      const source = step.in[input]
+      const published = Object.entries(kit.outputs).find(([, port]) => port === `${step.id}.${output}`)?.[0]
+      if (!source || types.get(source) !== 'string' || step.out[output] !== 'string' || !published ||
+          !kit.acceptance.required.includes(published) || !kit.acceptance.mustPass.includes(`${step.id}.pass`)) {
+        reject('PACK_SUBJECT_INVALID')
+      }
+      sealedOutputs.set(published, step.id)
+    }
+    if (tool.receipt && (!tool.valueSubject || step.out[tool.receipt] !== 'string' ||
+        !Object.entries(kit.outputs).some(([name, source]) => source === `${step.id}.${tool.receipt}` &&
+          kit.acceptance.required.includes(name)))) reject('PACK_RECEIPT_PORT_INVALID')
+    for (const projection of tool.contentFingerprints ?? []) {
+      const { digestPort, sourceOutput } = projection
+      const names = Object.keys(kit.outputs).filter((name) => kit.outputs[name] === `${step.id}.${digestPort}`)
+      const [name] = names
+      if (names.length !== 1 || step.out[digestPort] !== 'string' || !tool.valueSubject ||
+          digestPort === tool.valueSubject.output || digestPort === tool.receipt || digestPort === 'status' ||
+          sealedOutputs.get(sourceOutput) !== step.id || !kit.acceptance.required.includes(name) ||
+          fingerprints.has(name)) {
+        reject('PACK_UNIQUE_OUTPUT_INVALID')
+      }
+      fingerprints.set(name, projection)
+    }
     if (Object.keys(step.in).some((key) => key.length > 64) ||
         Object.keys(step.out).some((key) => key.length > 64) ||
         Object.keys(tool.artifacts ?? {}).some((key) => !Object.hasOwn(step.in, key) || key === 'constructor') ||
         Object.values(step.out).some((type) => !isScalarSchema(type)) ||
         (tool.kind === 'validator' && (step.out.pass !== 'boolean' || step.out.status !== 'string' ||
-          !tool.subject))) reject('PACK_PORT_INVALID')
+          (!tool.subject && !tool.valueSubject)))) reject('PACK_PORT_INVALID')
     const inputs = Object.fromEntries(Object.entries(step.in).map(([key, source]) => {
       const type = types.get(source)
       if (!type || !isScalarSchema(type) || (Object.hasOwn(tool.artifacts ?? {}, key) && type !== 'string')) {
@@ -202,15 +264,15 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
       capabilities: ['tool.run.isolated'],
       inputs,
       outputs: step.out
-    }, (input: Record<string, unknown>, { step, signal, beforeDispatch }) =>
-      invokeTool(tool, step, input, signal, beforeDispatch))
+    }, (input: Record<string, unknown>, { step, signal, beforeDispatch, provenance }) =>
+      invokeTool(tool, step, input, signal, beforeDispatch, provenance))
   }
   const compiled = compileKit(kit, registry)
   if (!compiled.ok) reject('PACK_KIT_INVALID')
   const assertApproved = () => { loadApproved(deps, ref) }
   async function invokeTool(
     tool: PackTool, step: CompiledStep, input: Record<string, unknown>, signal: AbortSignal,
-    beforeDispatch: () => void
+    beforeDispatch: () => void, provenance: Readonly<Record<string, unknown>>
   ) {
     assertApproved()
     const entry = registry.lookup(step.use ?? '')
@@ -221,12 +283,14 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
     if (!sandbox || quarantined.has(sandbox)) reject('PACK_SANDBOX_UNAVAILABLE')
     if (busy.has(sandbox)) throw new PackExecutionError('PACK_SANDBOX_BUSY', true)
     const staged = stageInputs(deps, tool, input, schemas)
+    const runtimeHash = runtimeHashes.get(step.use!)!
+    if (!tool.runtimeHash && sandbox.resolve?.(tool.runtime) !== runtimeHash) reject('PACK_RUNTIME_CHANGED')
     const program = pack.readAsset(tool.path)
     const programHash = packBytesHash(program)
     beforeDispatch()
     if (signal.aborted) reject('PACK_CANCELLED')
     let session: IsolatedSession | null
-    try { session = sandbox.open({ id: tool.runtime, sha256: tool.runtimeHash }) }
+    try { session = sandbox.open({ id: tool.runtime, sha256: runtimeHash }) }
     catch { reject('PACK_SANDBOX_UNAVAILABLE') }
     if (!session) reject('PACK_SANDBOX_UNAVAILABLE')
     busy.add(sandbox)
@@ -269,21 +333,53 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
         result.stderrBytes < 0 || result.stdout.byteLength + result.stderrBytes > MAX_STAGE) reject('PACK_OUTPUT_LIMIT')
     const bytes = Buffer.from(result.stdout)
     const output = decodeOutput(bytes, tool, schemas.get(tool.outputSchema)!, step.outputs)
-    return {
-      output,
-      evidence: {
-        pack: ref, tool: step.use, kind: tool.kind, runtime: tool.runtime, runtimeHash: tool.runtimeHash,
-        programHash, stdinHash: staged.hash, outputHash: packBytesHash(bytes),
-        outputSchema: tool.outputSchema, inputs: staged.refs,
-        ...(tool.kind === 'validator' ? { verdict: output.status, subject: staged.refs[tool.subject!] } : {})
+    const valueSubject = tool.valueSubject
+    const valueHash = valueSubject ? digestOf(input[valueSubject.input]) : undefined
+    if (valueSubject && digestOf(output[valueSubject.output]) !== valueHash) reject('PACK_SUBJECT_INVALID')
+    if (output.pass === true && valueSubject) {
+      for (const projection of tool.contentFingerprints ?? []) {
+        const fingerprint = contentFingerprint(output[valueSubject.output], projection)
+        if (fingerprint === undefined) reject('PACK_FINGERPRINT_INVALID')
+        output[projection.digestPort] = fingerprint
       }
     }
+    const evidence = {
+      pack: ref, tool: step.use, kind: tool.kind, runtime: tool.runtime, runtimeHash,
+      programHash, stdinHash: staged.hash, outputHash: packBytesHash(bytes),
+      outputSchema: tool.outputSchema, inputs: staged.refs,
+      ...(tool.kind === 'validator' ? { verdict: output.status } : {}),
+      ...(tool.subject ? { subject: staged.refs[tool.subject] } : {}),
+      ...(valueHash ? { valueHash } : {})
+    }
+    if (tool.receipt) {
+      output[tool.receipt] = JSON.stringify({ ...provenance, evidence, ports: Object.fromEntries(
+        Object.entries(output).filter(([port]) => port !== tool.receipt).map(([port, value]) => [port, digestOf(value)])
+      ) })
+    }
+    return { output, evidence }
   }
   return {
-    plan: { ...compiled.plan, requiredCapabilities: ['tool.run.isolated'] },
+    plan: {
+      ...compiled.plan,
+      packRuntimeHashes: Object.fromEntries(runtimeHashes),
+      ...(reviewerBinding ? { packReviewerHash: digestOf(reviewerBinding) } : {}),
+      requiredCapabilities: [...new Set([...compiled.plan.requiredCapabilities, ...(tools.size ? ['tool.run.isolated'] : [])])].sort()
+    },
+    fingerprints,
+    sealedOutputs,
+    agent(step: CompiledStep) {
+      const definition = agents.get(step.id)
+      if (!definition) reject('PACK_AGENT_INVALID')
+      return {
+        authorPort: agentPorts.get(step.id),
+        skills: (step.skills ?? []).map((skill) => loadPackSkill(deps, ref, skill)),
+        format: bindPackModelFormat(deps, ref, definition.outputSchema, 'fenced-json@1')
+      }
+    },
     assertApproved,
-    invoke(step: CompiledStep, input: Record<string, unknown>, signal: AbortSignal, beforeDispatch: () => void) {
-      return registry.invoke<Awaited<ReturnType<typeof invokeTool>>>(step.use ?? '', input, { step, signal, beforeDispatch })
+    invoke(step: CompiledStep, input: Record<string, unknown>, signal: AbortSignal, beforeDispatch: () => void,
+      provenance: Readonly<Record<string, unknown>> = {}) {
+      return registry.invoke<Awaited<ReturnType<typeof invokeTool>>>(step.use ?? '', input, { step, signal, beforeDispatch, provenance })
     }
   }
 }
@@ -315,7 +411,10 @@ function stageInputs(
           source.byteLength !== access.record.byteLength) reject('PACK_ARTIFACT_INVALID')
       const bytes = Buffer.from(source)
       if (packBytesHash(bytes) !== ref.sha256) reject('PACK_ARTIFACT_INVALID')
-      schemas.get(schema)!.parse(parsePackJson(bytes))
+      const payload = tool.textArtifacts?.includes(key)
+        ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+        : parsePackJson(bytes)
+      schemas.get(schema)!.parse(payload)
       remaining -= bytes.length
       values[key] = { ref, base64: bytes.toString('base64') }
       refs[key] = ref
@@ -323,7 +422,7 @@ function stageInputs(
       reject('PACK_ARTIFACT_INVALID')
     }
   }
-  const bytes = Buffer.from(JSON.stringify(values))
+  const bytes = Buffer.from(JSON.stringify(tool.clock ? { inputs: values, nowMs: Date.now() } : values))
   if (bytes.length > MAX_STAGE) reject('PACK_INPUT_INVALID')
   return { bytes, hash: packBytesHash(bytes), refs }
 }
@@ -342,6 +441,14 @@ function decodeOutput(bytes: Buffer, tool: PackTool, schema: z.ZodTypeAny, ports
     if (tool.kind === 'validator') {
       if (Object.hasOwn(output, 'pass')) reject('PACK_OUTPUT_INVALID')
       output.pass = verdict.parse(output.status) === 'pass'
+    }
+    if (tool.receipt) {
+      if (Object.hasOwn(output, tool.receipt)) reject('PACK_OUTPUT_INVALID')
+      output[tool.receipt] = ''
+    }
+    for (const { digestPort } of tool.contentFingerprints ?? []) {
+      if (Object.hasOwn(output, digestPort)) reject('PACK_OUTPUT_INVALID')
+      output[digestPort] = ''
     }
     if (!exactKeys(output, ports) || Object.entries(ports).some(([key, type]) =>
       !runOutputChecks([`scalar.${type}`], output[key], { inputs: {} }).passed)) reject('PACK_OUTPUT_INVALID')

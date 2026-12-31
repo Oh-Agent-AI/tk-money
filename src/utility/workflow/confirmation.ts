@@ -186,7 +186,7 @@ export function planRun(options: PlanRunOptions): TrialPlan {
     ...contentSections(plan.kit, items, modelConfig, budget, goal ?? ''),
     dependencies: digestOf({
       executors: [...plan.executorKeys].sort(), capabilities: [...plan.requiredCapabilities].sort(),
-      ...(options.pack ? { pack: options.pack } : {})
+      ...(options.pack ? { pack: options.pack, runtimes: plan.packRuntimeHashes, reviewer: plan.packReviewerHash } : {})
     })
   }
   const delegations = plan.steps.filter((step) => step.type === 'agent').map((step) => step.id)

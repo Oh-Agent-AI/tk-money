@@ -22,7 +22,8 @@ import {
   type AuthorityDeniedError,
   type AuthorityGrantEntries
 } from '../workflow/authority'
-import type { PackExecutionDeps } from '../workflow/pack-execution'
+import type { PackIdentity, PackRef } from '../../shared/workflow/pack-contract'
+import { bindPackTools, loadPackKit, PackExecutionError, type PackExecutionDeps } from '../workflow/pack-execution'
 import { ReceiptStore } from '../workflow/receipts'
 import type {
   DecisionOutcome,
@@ -70,6 +71,11 @@ export interface WorkflowHostDeps {
 
 export interface ProjectWorkflowHost {
   readonly projectId: string
+  /** Resolve and compile only the confirmed catalog selection, without opening a provider. */
+  previewPack(pack: PackRef, identity: PackIdentity): {
+    kit: ReturnType<typeof loadPackKit>
+    plan: ReturnType<typeof bindPackTools>['plan']
+  }
   /** 本项目唯一的执行器注册表（依赖注入的那一份）。 */
   readonly registry: WorkflowExecutorRegistry
   /** 真实委派端口：经注入的会话服务在归属 Task 名下委派。 */
@@ -170,9 +176,11 @@ export function getProjectWorkflowHost(
   const grant = new LiveAuthorityGrant(projectId, () => deps.authorityFor(projectId))
   const port = new WorkflowAgentDelegationPort(store, deps.sessions, deps.dataDir)
   const receiptStore = new ReceiptStore()
+  const packExecution = deps.packExecutionFor?.(projectId)
   const coordinator = new WorkflowRunCoordinator({
     registry: deps.registry,
-    packExecution: deps.packExecutionFor?.(projectId),
+    packExecution,
+    deliveryDataDir: deps.dataDir,
     grant,
     port,
     store,
@@ -181,6 +189,14 @@ export function getProjectWorkflowHost(
   })
   const host: ProjectWorkflowHost = {
     projectId,
+    previewPack(pack, identity) {
+      if (!packExecution || packExecution.projectId !== projectId) throw new PackExecutionError('PACK_PROJECT_UNAVAILABLE')
+      const kit = loadPackKit(packExecution, pack, identity)
+      const reviewer = kit.steps.some((step) => step.type === 'agent' && step.reviewerRole)
+        ? store.getRuntimeBinding('compliance', projectId)
+        : undefined
+      return { kit, plan: bindPackTools(packExecution, pack, kit, reviewer).plan }
+    },
     registry: deps.registry,
     port,
     receiptStore,

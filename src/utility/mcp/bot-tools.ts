@@ -315,7 +315,7 @@ export type AdeWorkflowDecisionOutcome =
       runId: string
       itemId: string
       approvalId: string
-      reason: 'no_pending_review' | 'stale_candidate' | 'run_cancelled'
+      reason: 'no_pending_review' | 'stale_candidate' | 'run_cancelled' | 'action_not_allowed'
       summary: string
     }
   /** 宿主拒绝：reason 是给模型的代码（见 summary），没有可转达的人工确认时也走这里。 */
