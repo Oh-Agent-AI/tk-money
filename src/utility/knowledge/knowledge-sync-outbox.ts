@@ -114,21 +114,15 @@ export class KnowledgeSyncOutbox {
   private readonly endpoint:string
   constructor(private readonly store:AdeStore,private readonly deps:HostDeps) {
     this.endpoint=knowledgeEndpoint(deps.localTestEndpoint)
-    // Host-only prototype namespace: no generic ApprovalKind, no implicit migration/external-write tool.
-    // Keep history independent of task deletion to support explicit revocation.
-    store.db.exec(`CREATE TABLE IF NOT EXISTS knowledge_sync_outbox_v1 (
-      id TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK (scope='knowledge_sync_confirm'),
-      project_id TEXT NOT NULL, document_id INTEGER NOT NULL, revision INTEGER NOT NULL,
-      binding_json TEXT NOT NULL, revoked_operation_id TEXT, event_json TEXT NOT NULL, event_hash TEXT NOT NULL,
-      approval_hash TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','approved','sending','unknown','blocked','invalidated','applied')),
-      approved_at TEXT, attempt INTEGER NOT NULL DEFAULT 0, lease_token TEXT, lease_until INTEGER, receipt_json TEXT,
-      last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(document_id,revision)
-    )`)
+    // Registered in ADE migration v71; never silently create a second outbox.
   }
   private now(){return this.deps.now?.()??new Date()}
   get(id:string):KnowledgeApprovalSnapshot|null{
     const row=this.store.db.prepare('SELECT * FROM knowledge_sync_outbox_v1 WHERE id=?').get(id) as SqlRow|undefined
     return row?parseRow(row):null
+  }
+  list(projectId:string):KnowledgeApprovalSnapshot[]{
+    return (this.store.db.prepare('SELECT * FROM knowledge_sync_outbox_v1 WHERE project_id=? ORDER BY document_id,revision DESC').all(projectId) as SqlRow[]).map(parseRow)
   }
   private require(id:string){const s=this.get(id);if(!s)throw Error('Knowledge sync: approval not found');return s}
   private history(documentId:number):KnowledgeApprovalSnapshot[]{

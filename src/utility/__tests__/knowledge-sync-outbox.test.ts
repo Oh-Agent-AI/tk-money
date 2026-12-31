@@ -1,12 +1,14 @@
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash,createHmac,randomBytes } from 'node:crypto'
-import { mkdtempSync,writeFileSync,rmSync } from 'node:fs'
+import { existsSync,mkdtempSync,writeFileSync,rmSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { tmpdir,userInfo } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe,it,expect } from 'vitest'
 import { AdeStore } from '../db/store'
 import { assembleArticlePackage } from '../acceptance/assemble-article-package'
+import { runKnowledgeOperator } from '../knowledge/knowledge-sync-operator'
 import { KnowledgeSyncOutbox,type KnowledgeArticleProposal } from '../knowledge/knowledge-sync-outbox'
 import { KNOWLEDGE_SYNC_PATH,knowledgeEndpoint,KNOWLEDGE_SYNC_PRODUCTION_URL } from '../knowledge/knowledge-sync-protocol'
 
@@ -166,4 +168,67 @@ describe('dedicated knowledge outbox host boundary',()=>{
       expect(remote.observations).toHaveLength(2)
     }finally{f.store.close();await remote.close();rmSync(f.dir,{recursive:true,force:true})}
   })
+})
+
+
+describe('local knowledge-sync operator',()=>{
+  it('preserves existing prototype history in v70 -> v71 migration and refuses piped approval in the real executable',async()=>{
+    const f=await fixture()
+    let store=f.store
+    try{
+      f.review()
+      const out=new KnowledgeSyncOutbox(store,{readSecret:()=>null})
+      const pending=out.stageApprove({...f.proposal,approvedBy:userInfo().username},'host')
+      store.db.exec('DELETE FROM schema_migrations WHERE version=71')
+      store.close()
+      store=new AdeStore(f.dbPath)
+      expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version=71').get()).toEqual({name:'knowledge_sync_outbox_v71'})
+      expect(existsSync(f.dbPath+'.before-knowledge-sync-outbox-v71.sqlite')).toBe(true)
+      expect(new KnowledgeSyncOutbox(store,{readSecret:()=>null}).get(pending.id)).toEqual(pending)
+      // Real executable built against repository code, run as a separate process.
+      execFileSync(process.execPath,['scripts/build-knowledge-sync-operator.mjs'],{stdio:'pipe'})
+      const cli=(...args:string[])=>spawnSync(process.execPath,['out/knowledge-sync/operator.cjs','--db',f.dbPath,...args],{encoding:'utf8'})
+      const show=cli('show',pending.id)
+      expect(show.status).toBe(0);expect(JSON.parse(show.stdout)).toEqual(pending)
+      const list=cli('list',f.proposal.projectId)
+      expect(list.status).toBe(0);expect(JSON.parse(list.stdout)[0]).toMatchObject({id:pending.id,status:'pending'})
+      const denied=spawnSync(process.execPath,['out/knowledge-sync/operator.cjs','--db',f.dbPath,'confirm',pending.id],
+        {encoding:'utf8',input:'confirm knowledge_sync_confirm '+pending.approvalHash+'\n'})
+      expect(denied.status).not.toBe(0);expect(denied.stderr).toContain('Human terminal input required')
+      expect(new KnowledgeSyncOutbox(store,{readSecret:()=>null}).get(pending.id)?.status).toBe('pending')
+    }finally{store.close();rmSync(f.dir,{recursive:true,force:true})}
+  },30000)
+  it('operator stages, displays exact snapshot, requires independent human decision and reconciles unknown across process reopen',async()=>{
+    const f=await fixture(),remote=await mockReceiver()
+    let store=f.store
+    try{
+      f.review()
+      const proposalPath=join(f.dir,'proposal.json')
+      const {approvedBy,...proposal}=f.proposal
+      writeFileSync(proposalPath,JSON.stringify(proposal))
+      const messages:unknown[]=[]
+      let answer=(q:string)=>Promise.resolve('cancel')
+      const io={interactive:true,editor:approvedBy,write:(s:string)=>messages.push(JSON.parse(s)),prompt:(q:string)=>answer(q)}
+      const make=()=>new KnowledgeSyncOutbox(store,{enabled:true,readSecret:()=>key,localTestEndpoint:remote.endpoint})
+      let out=make()
+      await runKnowledgeOperator(out,'stage',proposalPath,io)
+      const p=out.list(proposal.projectId)[0]
+      await expect(runKnowledgeOperator(out,'confirm',p.id,{...io,interactive:false})).rejects.toThrow(/Human terminal/)
+      await expect(runKnowledgeOperator(out,'confirm',p.id,io)).rejects.toThrow(/cancelled/)
+      expect(out.get(p.id)?.status).toBe('pending')
+      answer=()=>Promise.resolve('confirm knowledge_sync_confirm '+p.approvalHash)
+      await runKnowledgeOperator(out,'confirm',p.id,io)
+      expect(out.get(p.id)?.status).toBe('approved')
+      remote.mode('disconnect')
+      answer=()=>Promise.resolve('dispatch knowledge_sync_confirm '+p.approvalHash)
+      await expect(runKnowledgeOperator(out,'dispatch',p.id,io)).rejects.toThrow(/NOT settled/)
+      expect(out.get(p.id)?.status).toBe('unknown')
+      store.close();store=new AdeStore(f.dbPath);out=make();remote.mode('normal')
+      await runKnowledgeOperator(out,'dispatch',p.id,io)
+      expect(out.get(p.id)?.receipt?.result).toBe('duplicate')
+      expect(remote.count()).toBe(1)
+      expect(remote.observations.every(o=>o.verified)).toBe(true)
+      expect(messages).toContainEqual(expect.objectContaining({destination:'https://aiwojia.net/api/internal/knowledge/sync'}))
+    }finally{store.close();await remote.close();rmSync(f.dir,{recursive:true,force:true})}
+  },30000)
 })

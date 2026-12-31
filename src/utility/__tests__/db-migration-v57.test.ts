@@ -32,7 +32,7 @@ describe('数据库迁移 v57 成员执行暂停', () => {
     `)
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(70)
+    expect(SCHEMA_VERSION).toBe(71)
     const backupPath = `${dbPath}.before-member-execution-pauses-v57.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {

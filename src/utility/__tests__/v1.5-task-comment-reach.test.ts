@@ -442,7 +442,7 @@ describe('A 任务卡评论唤醒管家', () => {
 
 describe('E 任务卡评论不变量', () => {
   it('E1 SCHEMA_VERSION 仍是 59，本包不升 schema', () => {
-    expect(SCHEMA_VERSION).toBe(70)
+    expect(SCHEMA_VERSION).toBe(71)
   })
 
   it('E2 团队工具纳入会话适配器指纹（G15）：configDigest 与含全部 TEAM_MCP_TOOL_DEFINITIONS 的名单一致', () => {

@@ -7,7 +7,7 @@ import {AdeStore} from '../db/store'
 import {SCHEMA_VERSION} from '../db/schema'
 import {getNightShiftView} from '../scheduler/night-shift'
 import {getPublishTarget} from '../publish/publish-targets'
-const migrations=[{version:67,name:'night_shift_v67'},{version:68,name:'feishu_channel_v68'},{version:69,name:'publish_after_approval_v69'},{version:70,name:'dual_dsh_engine_v70'}]
+const migrations=[{version:67,name:'night_shift_v67'},{version:68,name:'feishu_channel_v68'},{version:69,name:'publish_after_approval_v69'},{version:70,name:'dual_dsh_engine_v70'},{version:71,name:'knowledge_sync_outbox_v71'}]
 function assertIntegrated(store:AdeStore){
  expect(store.db.prepare('SELECT version,name FROM schema_migrations WHERE version>=67 ORDER BY version').all()).toEqual(migrations)
  for(const name of ['night_shift_plans','night_shift_cycles','night_shift_admissions','feishu_channel_receipts','feishu_manager_results','feishu_approval_challenges','publish_targets','external_effect_operations']){
@@ -33,7 +33,7 @@ describe('P0 integrated migration journal and historical data',()=>{
  it('fresh v69 has all three modules with default-disabled runtime/publish switches',()=>{
   const store=new AdeStore(':memory:')
   try{
-   expect(SCHEMA_VERSION).toBe(70);assertIntegrated(store)
+   expect(SCHEMA_VERSION).toBe(71);assertIntegrated(store)
    const p=store.createProject({name:'fresh',category:'QA'});expect(getNightShiftView(store,p.id).plan.enabled).toBe(false)
   }finally{store.close()}
  })

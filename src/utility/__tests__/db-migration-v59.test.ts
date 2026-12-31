@@ -42,7 +42,7 @@ describe('数据库迁移 v59 成员工作简报列', () => {
     `)
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(70)
+    expect(SCHEMA_VERSION).toBe(71)
     const backupPath = `${dbPath}.before-member-work-brief-v59.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
