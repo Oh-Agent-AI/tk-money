@@ -150,7 +150,7 @@ describe('数据库迁移 v39：AgentRun 停止阻断事实与遗留 active scop
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       const columns = tableColumns(upgraded, 'agent_runs')
       expect(columns).toContain('stop_blocked_reason')
       expect(columns).toContain('stop_blocked_at')

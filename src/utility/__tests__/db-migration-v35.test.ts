@@ -150,7 +150,7 @@ describe('数据库迁移 v35：Worker 独立协作表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])

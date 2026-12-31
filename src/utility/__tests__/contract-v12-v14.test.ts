@@ -147,7 +147,9 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
         [66, 'controlled_publish_v66'],
         [67, 'night_shift_v67'],
         [68, 'feishu_channel_v68'],
-        [69, 'publish_after_approval_v69']
+        [69, 'publish_after_approval_v69'],
+
+        [70, 'dual_dsh_engine_v70']
       ])
 
       const sessionColumns = (

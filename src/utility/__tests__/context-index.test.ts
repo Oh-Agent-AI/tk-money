@@ -313,7 +313,7 @@ describe('索引行的写入与文本渲染（§6.1/§6.8）', () => {
       const last = reopened.db
         .prepare('SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1')
         .get() as Record<string, unknown>
-      expect(last).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(last).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       expect(existsSync(backupPath)).toBe(true)
 
       // 源表逐字节不变

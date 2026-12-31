@@ -164,7 +164,7 @@ describe('数据库迁移 v38：停止未核实时的租约释放阻断列', () 
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       const columns = tableColumns(upgraded, 'collab_resource_leases')
       expect(columns).toContain('release_blocked_reason')
       expect(columns).toContain('release_blocked_at')

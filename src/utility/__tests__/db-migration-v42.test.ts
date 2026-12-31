@@ -155,7 +155,7 @@ describe('数据库迁移 v42：工作流条目输出表（运行交付）', () 
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
 
       // 列：运行与条目、修订、输出键、端口 Schema、摘要与字节数、规范化值、资产回填、时间戳齐全
       expect(tableColumns(upgraded, 'workflow_item_outputs')).toEqual([
@@ -310,7 +310,7 @@ describe('数据库迁移 v42：工作流条目输出表（运行交付）', () 
 
     const reopened = openDatabase(dbPath)
     try {
-      expect(migrationRows(reopened).at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(migrationRows(reopened).at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       expect(scalar(reopened, 'SELECT COUNT(*) FROM workflow_item_outputs')).toBe(1)
       expect(reopened.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     } finally {

@@ -111,7 +111,7 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       expect(rows.filter((row) => row.version >= 28)).toEqual([
         { version: 28, name: 'cost_authorization_v28' },
         { version: 29, name: 'plan_preview_persistence_v29' },
@@ -154,7 +154,9 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
         { version: 66, name: 'controlled_publish_v66' },
         { version: 67, name: 'night_shift_v67' },
         { version: 68, name: 'feishu_channel_v68' },
-        { version: 69, name: 'publish_after_approval_v69' }
+        { version: 69, name: 'publish_after_approval_v69' },
+
+        { version: 70, name: 'dual_dsh_engine_v70' }
       ])
       expect(tableColumns(upgraded, 'plan_previews')).toEqual(PLAN_PREVIEW_COLUMNS)
       expect(tableColumns(upgraded, 'plan_confirmations')).toEqual(PLAN_CONFIRMATION_COLUMNS)

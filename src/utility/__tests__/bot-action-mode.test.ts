@@ -275,7 +275,7 @@ describe('动作模式的八个场景（spec 管家动作化 §6.6，假会话�
     expect(created).toHaveLength(2)
     expect(created[1].kind).toBe('text')
     expect(created[1].text).toContain('项目经理')
-    expect(created[1].generatedBy).toBe('DSH · m-1')
+    expect(created[1].generatedBy).toBe('DSH · 内置 · m-1')
 
     // 动作回合的发送：不带 outputSchema，提示词是四部分管家说明，没有 JSON 输出约定
     expect(fx.sends).toHaveLength(1)
@@ -420,7 +420,7 @@ describe('动作回合的收尾与提示词（spec 管家动作化 §6.2 / §6.3
     const created = await fx.bot.send(fx.projectId, '在吗')
     expect(created).toHaveLength(2)
     expect(created[1].text).toBe(
-      '「DSH」这次没有回应（没有回复，也没有调用工具），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。'
+      '「DSH · 内置」这次没有回应（没有回复，也没有调用工具），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。'
     )
     // 这回合的日志如实记失败
     expect(fx.logLines[0]).toContain('mode=action')

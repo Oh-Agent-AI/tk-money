@@ -135,7 +135,7 @@ describe('数据库迁移 v37：Run ↔ Session 显式归属', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
       expect(tableColumns(upgraded, 'agent_sessions')).toContain('purpose')
       expect(tableColumns(upgraded, 'agent_session_run_links')).toEqual([
         'run_id',

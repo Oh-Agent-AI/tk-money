@@ -145,7 +145,7 @@ describe('数据库迁移 v41：工作流任务的启动记录表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 69, name: 'publish_after_approval_v69' })
+      expect(rows.at(-1)).toEqual({ version: 70, name: 'dual_dsh_engine_v70' })
 
       // 列：启动请求号、任务关联、内容摘要与次数、Kit 与确认快照、状态、运行关联、回写键、时间戳齐全
       expect(tableColumns(upgraded, 'workflow_task_starts')).toEqual([
