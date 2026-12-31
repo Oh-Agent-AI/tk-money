@@ -373,6 +373,8 @@ export function createUtilityRuntime(options?: {
   dataDir?: string
   dbPath?: string
   skillsDir?: string
+  // Trusted embedding only. The desktop entry point supplies no Pack approval provider.
+  packExecutionFor?: WorkflowHostDeps['packExecutionFor']
   createAgentSessions?: (store: AdeStore, dataDir: string) => AgentSessionService
   onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
   onAgentSessionStatus?: (record: AgentSessionStatusRecord) => void
@@ -431,6 +433,7 @@ export function createUtilityRuntime(options?: {
     registry: new ExecutorRegistry(),
     sessions: agentSessions,
     dataDir,
+    packExecutionFor: options?.packExecutionFor,
     authorityFor: (projectId) => workflowAuthorityFor(store, projectId)
   }
   const memberProfileRepository = createMemberProfileRepository(store, {

@@ -1,4 +1,4 @@
-import { linkSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
@@ -9,6 +9,8 @@ import { confirmPlan, planRun } from '../workflow/confirmation'
 import {
   bindPackModelFormat, bindPackTools, loadPackSkill, type IsolatedInvocation, type IsolatedSession, type ProvenPackSandbox
 } from '../workflow/pack-execution'
+import { createLocalPackDockerSandbox, PACK_DOCKER_RUNTIME, packDockerRuntimeHash } from '../workflow/pack-docker-sandbox'
+import type { LocalDockerPin } from '../workflow/pack-docker-transport'
 import { inspectProjectPack, packBytesHash } from '../workflow/pack-manifest'
 import { createRunFixture, disposeRunFixture, type RunFixture } from './helpers/workflow-run-fixture'
 
@@ -30,13 +32,14 @@ const exited = (stdout: string) => ({
 
 const fixtures: RunFixture[] = []
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const fixture of fixtures.splice(0)) disposeRunFixture(fixture)
 })
 
 function setup(options: {
   run?: IsolatedSession['run']
   stop?: IsolatedSession['stop']
-  sandbox?: 'absent' | 'unsupported'
+  sandbox?: 'absent' | 'unsupported' | ProvenPackSandbox
   tool?: Partial<PackTool>
   programBytes?: Uint8Array
   artifactBytes?: Uint8Array
@@ -51,7 +54,7 @@ function setup(options: {
   const run = vi.fn<IsolatedSession['run']>(options.run ?? (async () => exited('{"status":"pass"}')))
   const stop = vi.fn<IsolatedSession['stop']>(options.stop ?? (async () => true))
   const open = vi.fn(() => options.sandbox === 'unsupported' ? null : { run, stop })
-  const sandbox: ProvenPackSandbox | undefined = options.sandbox === 'absent' ? undefined : { open }
+  const sandbox: ProvenPackSandbox | undefined = typeof options.sandbox === 'object' ? options.sandbox : options.sandbox === 'absent' ? undefined : { open }
   const kit: WorkflowKit = {
     id: 'generic-check', version, inputs: { candidate: 'string', note: 'string' },
     steps: [{
@@ -345,3 +348,101 @@ describe('Pack tool through the existing project workflow host', () => {
     expect(() => loadPackSkill(ctx.packExecution, ctx.pack, 'inspect@2.0.0')).toThrow('PACK_SKILL_UNKNOWN')
   })
 })
+
+it.skipIf(process.env.OAW_R21_REAL_DOCKER !== '1')(
+  'uses the approved REAL local rootless Docker runtime through the workflow host', async () => {
+    const pin: LocalDockerPin = {
+      cli: process.env.OAW_R21_DOCKER_CLI as LocalDockerPin['cli'],
+      cliSha256: process.env.OAW_R21_CLI_SHA256 ?? '',
+      daemonId: process.env.OAW_R21_DAEMON_ID ?? '',
+      engineVersion: process.env.OAW_R21_ENGINE_VERSION ?? '',
+      runcCommit: process.env.OAW_R21_RUNC_COMMIT ?? '',
+      containerdCommit: process.env.OAW_R21_CONTAINERD_COMMIT ?? '',
+      image: process.env.OAW_R21_IMAGE_ID ?? ''
+    }
+    vi.stubEnv('OAW_R21_SYNTHETIC_CANARY', 'synthetic-host-value')
+    const sandbox = createLocalPackDockerSandbox(pin)
+    if (!sandbox) throw new Error('Approved local Docker transport unavailable')
+    const runtime = { id: PACK_DOCKER_RUNTIME, sha256: packDockerRuntimeHash(pin) }
+    const ctx = setup({
+      sandbox, tool: { runtime: runtime.id, runtimeHash: runtime.sha256, timeoutMs: 12000 },
+      programBytes: Buffer.from(`
+import ctypes, json, os, socket, sys
+
+def blocked(operation, errors):
+    try:
+        operation()
+    except OSError as error:
+        assert error.errno in errors, error.errno
+        return
+    raise AssertionError('operation was permitted')
+
+payload = json.load(sys.stdin)
+assert sys.argv[1:] == ${JSON.stringify(argv)}
+assert payload['note'] == 'literal $' + '(value)'
+assert os.getuid() == os.getgid() == 65534
+assert not os.environ
+assert 'OAW_R21_' not in open('/proc/self/environ', 'rb').read().decode()
+status = open('/proc/self/status').read()
+assert 'NoNewPrivs:\\t1' in status and 'CapEff:\\t0000000000000000' in status
+assert open('/sys/fs/cgroup/pids.max').read().strip() == '2'
+assert open('/sys/fs/cgroup/memory.max').read().strip() == '134217728'
+assert open('/sys/fs/cgroup/memory.swap.max').read().strip() == '0'
+assert open('/sys/fs/cgroup/cpu.max').read().strip().split() == ['25000', '100000']
+blocked(lambda: os.fork(), {1})
+blocked(lambda: os.kill(1, 9), {1})
+blocked(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM), {1})
+blocked(lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), {1})
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.shmget(0, 4096, 0o1600) == -1 and ctypes.get_errno() == 1
+assert all(line.split()[4] != '/dev/shm' for line in open('/proc/self/mountinfo'))
+blocked(lambda: open('/oaw-proof', 'wb'), {13, 30})
+blocked(lambda: open('/proc/1/mem', 'rb'), {13, 1})
+with open('/tmp/synthetic', 'wb', buffering=0) as scratch:
+    assert scratch.write(b'x' * 300000) == 262144
+    blocked(lambda: scratch.write(b'y' * 4096), {28})
+print('{"status":"pass"}', end='')
+`)
+    })
+    const marker = join(ctx.projectRoot, 'pack-docker-host-canary')
+    writeFileSync(marker, 'synthetic host marker')
+    const check = async (program: string, wallMs = 5000, cancel = false) => {
+      const session = sandbox.open(runtime)
+      if (!session) throw new Error('Approved runtime admission failed')
+      const controller = new AbortController()
+      const timer = cancel ? setTimeout(() => controller.abort(), 2000) : undefined
+      try {
+        return await session.run({
+          program: Buffer.from(program), argv: [marker], stdin: Buffer.from([255, 0, 1]), env: {},
+          limits: { wallMs, cpuMs: wallMs, memoryBytes: 134217728, outputBytes: 262144, writableBytes: 262144, maxProcesses: 1 }
+        }, controller.signal)
+      } finally {
+        clearTimeout(timer)
+        expect(await session.stop()).toBe(true)
+      }
+    }
+    const runId = ctx.start()
+    const item = await ctx.status(runId)
+    expect(item.outputs).toEqual({ status: 'pass', pass: true })
+    const receipt = ctx.receiptStore.lookup(item.receiptRefs!.check)
+    expect(receipt).toMatchObject({ status: 'recorded', receipt: { evidence: { runtimeHash: runtime.sha256 } } })
+    await expect(check(`
+import os, sys
+path = sys.argv[1]
+assert sys.stdin.buffer.read() == bytes([255, 0, 1])
+assert not os.path.exists(path)
+try:
+    open(path, 'wb')
+except OSError:
+    pass
+else:
+    raise AssertionError('host path write succeeded')
+`)).resolves.toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(readFileSync(marker, 'utf8')).toBe('synthetic host marker')
+    await expect(check("import os; os.write(1, b'x' * 300000)")).resolves.toEqual({ status: 'output_limit' })
+    await expect(check("data = bytearray(160 * 1024 * 1024)")).resolves.toEqual({ status: 'resource_limit' })
+    await expect(check('import time; time.sleep(120)', 5000)).rejects.toThrow('PACK_TIMEOUT')
+    await expect(check('import time; time.sleep(120)', 10000, true)).rejects.toThrow('PACK_CANCELLED')
+    console.info(JSON.stringify({ evidence: 'real-docker-synthetic-pack', runId, receipt, runtime }))
+  }, 45_000
+)
