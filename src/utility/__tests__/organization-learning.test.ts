@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -1940,5 +1940,106 @@ describe('组织学习权限边界与 IPC 严格契约（P0/P1 防伪造与 Fail
     })
     expect(unified.promptText).not.toContain('正文发布前必须附带合规免责声明')
     expect(unified.promptText).not.toContain('封面主标题字号不得低于 18px')
+  })
+})
+
+describe('P0-2 terminal feedback to governed learning', () => {
+  function terminalReceipt(fx: LearningFixture, name: string) {
+    const { store, projectId } = fx
+    const task = store.createTask({ projectId, taskType: 'content', agentRole: 'creative',
+      title: '合成交付 ' + name, execution: genericDocumentExecution() })
+    const run = store.createAgentRun({ projectId, taskId: task.id, runtimeId: 'cli_codex', status: 'succeeded' })
+    const root = store.getProject(projectId)!.assetRootDir
+    mkdirSync(root, { recursive: true })
+    const receipt = makeTempFile(root, name + '.md', '合成技术验收回执；不是真实内容')
+    const asset = store.createAsset({ projectId, taskId: task.id, runId: run.id, kind: 'document',
+      filePath: receipt.path, sha256: receipt.sha256, verificationStatus: 'verified' })
+    store.updateAgentRun(run.id, { artifactIds: [asset.id], finishedAt: '2026-12-30T10:20:00.000Z' })
+    store.db.prepare("UPDATE tasks SET status='review', target_artifact_id=? WHERE id=?").run(asset.id, task.id)
+    return { task, run, asset, receipt }
+  }
+
+  it('captures an actual accepted terminal receipt at the host review path; requires human approval and remains idempotent after restart', () => {
+    const fx = makeFixture()
+    const { task, run, asset, receipt } = terminalReceipt(fx, 'terminal-receipt')
+    // Real host acceptance entry point, not a direct call to the new extractor.
+    expect(fx.store.reviewTask({ taskId: task.id, decision: 'approve', actor: 'user',
+      candidateArtifactId: asset.id, candidateVersionNo: asset.versionNo }).status).toBe('done')
+    const first = listLearningCandidates(fx.store, { projectId: fx.projectId, viewer: viewer(fx.userId) })
+    expect(first.items).toHaveLength(1)
+    const candidate = first.items[0]!
+    expect(candidate.governanceStatus).toBe('proposed')
+    expect(candidate.isCurrentForRecall).toBe(false)
+    expect(candidate.terminalFeedback).toMatchObject({
+      outcome: 'succeeded', sourceRunId: run.id, rootCauseStatus: 'not_applicable',
+      ruleKind: 'soft_guidance', evidence: [{ artifactId: asset.id, version: asset.versionNo, sha256: receipt.sha256 }]
+    })
+    expect(confirmedLessons(fx.store, fx.projectId, fx.store.listProjectMemory(fx.projectId))).toHaveLength(0)
+    expect(collectLearningCandidates(fx.store, { projectId: fx.projectId, taskId: task.id }).replayedIds).toEqual([candidate.id])
+    fx.store.close()
+    openStores.splice(openStores.indexOf(fx.store), 1)
+    const reopened = new AdeStore(join(fx.dir, 'store.sqlite'))
+    openStores.push(reopened)
+    expect(collectLearningCandidates(reopened, { projectId: fx.projectId, taskId: task.id }).replayedIds).toEqual([candidate.id])
+    const approved = approveLearningCandidate(reopened, { projectId: fx.projectId, candidateId: candidate.id,
+      expectedRevision: candidate.revision, expectedInputHash: candidate.inputHash, note: '合成验收通过' },
+      { hostAction: testHumanAction(reopened, fx.projectId, fx.userId, 'approve_learning_candidate') })
+    expect(approved.isCurrentForRecall).toBe(true)
+    expect(confirmedLessons(reopened, fx.projectId, reopened.listProjectMemory(fx.projectId))).toHaveLength(1)
+    // A changed file with untouched metadata must immediately block planning recall.
+    writeFileSync(receipt.path, 'later corrupted bytes', 'utf8')
+    expect(confirmedLessons(reopened, fx.projectId, reopened.listProjectMemory(fx.projectId))).toHaveLength(0)
+    const after = getLearningCandidate(reopened, { projectId: fx.projectId, candidateId: candidate.id, viewer: viewer(fx.userId) })
+    expect(after.item?.isCurrentForRecall).toBe(false)
+    expect(after.item?.stalenessReason).toContain('终态运行回执')
+  })
+
+  it('rejects missing, tampered, incorrect project and unverified terminal evidence', () => {
+    const fx = makeFixture()
+    const { task, asset, receipt } = terminalReceipt(fx, 'tampered')
+    fx.store.db.prepare("UPDATE tasks SET status='done' WHERE id=?").run(task.id)
+    const other = fx.store.createProject({ name: 'other synthetic project', category: 'SaaS' })
+    expect(collectLearningCandidates(fx.store, { projectId: other.id, taskId: task.id }).skippedReasons[0]?.reason).toBe('CROSS_PROJECT_TASK')
+    writeFileSync(receipt.path, 'tampered bytes', 'utf8')
+    expect(collectLearningCandidates(fx.store, { projectId: fx.projectId, taskId: task.id }).skippedReasons[0]?.reason).toBe('NO_VERIFIED_TERMINAL_RECEIPT')
+    fx.store.db.prepare("UPDATE assets SET verification_status='pending_verification' WHERE id=?").run(asset.id)
+    expect(collectLearningCandidates(fx.store, { projectId: fx.projectId, taskId: task.id }).createdIds).toHaveLength(0)
+    const missing = fx.store.createTask({projectId:fx.projectId, taskType:'content', agentRole:'creative', title:'无真实回执的普通完成', execution: genericDocumentExecution()})
+    fx.store.db.prepare("UPDATE tasks SET status='done' WHERE id=?").run(missing.id)
+    expect(collectLearningCandidates(fx.store, { projectId: fx.projectId, taskId: missing.id }).skippedReasons[0]?.reason).toBe('NO_VERIFIED_TERMINAL_RECEIPT')
+    expect(fx.store.listProjectMemory(fx.projectId)).toHaveLength(0)
+  })
+
+  it.each([
+    '180s deadline 未贯通',
+    '空截图',
+    '失败回执只能对账，回执未知',
+    '无证据金额',
+    '并发上限超限'
+  ])('turns a real failed-run observation into a hard-guard proposal, not a rule: %s', (symptom) => {
+    const fx = makeFixture()
+    const task = fx.store.createTask({ projectId: fx.projectId, taskType: 'content', agentRole: 'creative',
+      title: '合成失败案例', execution: genericDocumentExecution() })
+    const run = fx.store.createAgentRun({projectId:fx.projectId,taskId:task.id,runtimeId:'cli_codex',status:'failed'})
+    fx.store.updateAgentRun(run.id,{errorMessage:symptom,finishedAt:'2026-12-30T10:20:00.000Z'})
+    expect(fx.store.transitionTask({taskId:task.id,toStatus:'failed',reason:symptom}).status).toBe('failed')
+    const beforeReplay=listLearningCandidates(fx.store,{projectId:fx.projectId,viewer:viewer(fx.userId)})
+    expect(beforeReplay.items).toHaveLength(1)
+    const candidate=beforeReplay.items[0]!
+    const collected=collectLearningCandidates(fx.store,{projectId:fx.projectId,taskId:task.id})
+    expect(collected.createdIds).toHaveLength(0)
+    expect(collected.replayedIds).toEqual([candidate.id])
+    expect(candidate).toMatchObject({ targetType:'regression_check', governanceStatus:'proposed', isCurrentForRecall:false,
+      terminalFeedback:{sourceRunId:run.id, outcome:'failed', rootCauseStatus:'unverified', ruleKind:'hard_guard_proposal'} })
+    expect(candidate.terminalFeedback?.phenomenon).toContain(symptom)
+    expect(candidate.terminalFeedback?.verification).toBeTruthy()
+    expect(fx.store.listProjectMemory(fx.projectId)).toHaveLength(0)
+    const approved=approveLearningCandidate(fx.store,{projectId:fx.projectId,candidateId:candidate.id,
+      expectedRevision:candidate.revision,expectedInputHash:candidate.inputHash,note:'仅批准合成回归治理任务，不激活规则'},
+      {hostAction:testHumanAction(fx.store,fx.projectId,fx.userId,'approve_learning_candidate')})
+    expect(approved.approval?.governanceTaskId).toBeTruthy()
+    expect(approved.approval?.memoryId).toBeNull()
+    expect(approved.isCurrentForRecall).toBe(false)
+    expect(fx.store.listProjectMemory(fx.projectId)).toHaveLength(0)
   })
 })

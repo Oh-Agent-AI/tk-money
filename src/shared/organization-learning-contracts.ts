@@ -108,6 +108,22 @@ export interface LearningCandidateAuditEntry {
   note?: string
 }
 
+/** A bounded, host-observed terminal snapshot; proposed explanations are never facts or active rules. */
+export interface TerminalLearningFeedback {
+  sourceRunId: string
+  outcome: 'succeeded' | 'failed'
+  finishedAt: string
+  stopBlocked: boolean
+  phenomenon: string
+  rootCause: string
+  rootCauseStatus: 'unverified' | 'not_applicable'
+  proposedFix: string
+  verification: string
+  suggestedRule: string
+  ruleKind: 'hard_guard_proposal' | 'soft_guidance'
+  riskScope: 'project'
+  evidence: Array<{ artifactId: string; version: number; sha256: string }>
+}
 export interface LearningCandidateMeta {
   digestId: string
   logicalKey: string
@@ -124,6 +140,7 @@ export interface LearningCandidateMeta {
   hostFacts: LearningCandidateHostFact[]
   modelInferences: LearningCandidateModelInference[]
   evidenceSummary: LearningCandidateEvidenceSummary
+  terminalFeedback?: TerminalLearningFeedback
   /** Project learning governance policy. */
   policyVersion: string
   /** Absent on legacy model candidates whose governance policy is unknown. */
@@ -163,6 +180,7 @@ export interface LearningCandidateView {
   hostFacts: LearningCandidateHostFact[]
   modelInferences: LearningCandidateModelInference[]
   evidenceSummary: LearningCandidateEvidenceSummary
+  terminalFeedback?: TerminalLearningFeedback
   governanceStatus: LearningCandidateGovernanceStatus
   approval: LearningCandidateApprovalRecord | null
   rejection: LearningCandidateDecisionRecord | null

@@ -5,6 +5,9 @@ import type {
 } from '@shared/organization-learning-contracts'
 import {
   candidatePromotionNote,
+  LEARNING_CANDIDATE_INTRO,
+  LEARNING_CANDIDATE_EMPTY,
+  terminalRecallLabel,
   formatSourceRefLabel,
   learningGovernanceStatusLabel,
   learningOriginLabel,
@@ -134,5 +137,23 @@ describe('组织学习候选展示纯函数', () => {
     })
     expect(candidatePromotionNote(govApproved)).toContain('task_gov_1')
     expect(candidatePromotionNote(govApproved)).toContain('D5 验收')
+  })
+})
+
+describe('终态复盘入口文案与实际召回状态', () => {
+  it('明确纳入成功或失败回执且不把治理任务说成规则已激活', () => {
+    expect(LEARNING_CANDIDATE_INTRO).toContain('成功或失败')
+    expect(LEARNING_CANDIDATE_INTRO).toContain('硬护栏批准仅生成治理任务')
+    expect(LEARNING_CANDIDATE_EMPTY).toContain('真实验收完成')
+    expect(terminalRecallLabel(sampleCandidate({ governanceStatus: 'proposed', isCurrentForRecall: false }))).toBe('待审批 · 不召回')
+    expect(terminalRecallLabel(sampleCandidate({ governanceStatus: 'approved', isCurrentForRecall: true }))).toBe('已批准 · 可召回')
+    const hardApproved = sampleCandidate({
+      governanceStatus: 'approved', isCurrentForRecall: false, targetType: 'regression_check',
+      approval: { approvedRevision: 1, approvedInputHash: 'hash', approvedBy: 'human', approvedAt: '2026-12-30',
+        note: '仅治理', retrospectiveId: null, memoryId: null, memoryContentHash: null,
+        governanceTaskId: 'task_governance', governanceArtifactId: 'ast_proposal' }
+    })
+    expect(terminalRecallLabel(hardApproved)).toBe('治理任务 · 规则未激活')
+    expect(terminalRecallLabel(sampleCandidate({ governanceStatus: 'stale', isCurrentForRecall: false }))).toBe('当前不可召回')
   })
 })

@@ -24,6 +24,7 @@ import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
 import { noteTaskMemberWork } from './member-work-turns'
+import { collectTerminalLearningOnTaskClosure } from '../memory/organization-learning'
 import { recordTeamSystemEvent } from './team-collaboration'
 import { taskStatusLabel } from '../../shared/task-status-label'
 import { getLinkedAssetsRaw } from './assets'
@@ -1272,6 +1273,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       ) {
         syncObligationsForTask(store, updated.projectId, updated.id)
       }
+      collectTerminalLearningOnTaskClosure(store, updated)
       return updated
     })
   } catch (error) {
@@ -1553,6 +1555,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         body: `${actorLabel}已签收任务「${updated.title}」${versionTag}${feedbackSuffix}`
       })
       syncObligationsForTask(store, updated.projectId, updated.id)
+      collectTerminalLearningOnTaskClosure(store, updated)
 
       return updated
     })
