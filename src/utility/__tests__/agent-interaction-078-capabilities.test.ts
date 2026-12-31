@@ -1,3 +1,4 @@
+import { nativeCodexFixture } from './helpers/native-codex-fixture'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -174,7 +175,7 @@ describe.skipIf(!SIDECAR_ENTRY)('AIE 0.7.9 host capabilities against the pinned 
         entryPath: SIDECAR_ENTRY!,
         enforceHashForEntryPath: true,
         allowEnvOverride: false,
-        codexExecutable: writeFakeCodex(dir),
+        codexExecutable: nativeCodexFixture(writeFakeCodex(dir)),
         extraEnv: { CODEX_HOME: join(dir, 'codex-home') }
       }
     })
@@ -277,7 +278,7 @@ describe.skipIf(!SIDECAR_ENTRY)('AIE 0.7.9 host capabilities against the pinned 
         entryPath: SIDECAR_ENTRY!,
         enforceHashForEntryPath: true,
         allowEnvOverride: false,
-        codexExecutable: fakeCodex,
+        codexExecutable: nativeCodexFixture(fakeCodex),
         extraEnv: { CODEX_HOME: join(dir, 'codex-home') }
       }
     })

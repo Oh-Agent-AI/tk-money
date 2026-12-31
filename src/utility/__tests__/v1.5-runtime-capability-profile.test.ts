@@ -104,9 +104,10 @@ function newStore(): AdeStore {
 }
 
 function writeFakeCli(path: string, version: string): string {
+  if (process.platform === 'win32' && !path.endsWith('.cjs')) path += '.cjs'
   mkdirSync(dirname(path), { recursive: true })
   if (process.platform === 'win32') {
-    writeFileSync(path, `echo fake ${version}\n`, 'utf-8')
+    writeFileSync(path, `console.log(${JSON.stringify(version)})\n`, 'utf-8')
   } else {
     writeFileSync(path, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\nexit 0\n`, 'utf-8')
   }

@@ -77,7 +77,7 @@ describe('process-supervisor', () => {
   it('stop() 先结束 stdin/SIGTERM 回收协作子进程，treeCleared=true 且可映射 confirmed AgentStopResult', async () => {
     let ready = false
     const child = spawnNode(
-      'process.on("SIGTERM", () => process.exit(0)); process.stdout.write("READY\\n"); setInterval(() => {}, 1000);'
+      'process.stdin.resume(); process.stdin.on("end", () => process.exit(0)); process.on("SIGTERM", () => process.exit(0)); process.stdout.write("READY\\n"); setInterval(() => {}, 1000);'
     )
     child.stdout?.on('data', (c) => {
       if (String(c).includes('READY')) ready = true

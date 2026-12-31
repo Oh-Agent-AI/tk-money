@@ -1,3 +1,4 @@
+import { nativeCodexFixture } from './helpers/native-codex-fixture'
 import { resolveLockedSidecarEntry } from './helpers/locked-sidecar'
 import { PassThrough } from 'node:stream'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -368,7 +369,7 @@ process.stdin.on('end', () => process.exit(0))
         entryPath: entry,
         enforceHashForEntryPath: false,
         allowEnvOverride: false,
-        codexExecutable: fakeCodexPath,
+        codexExecutable: nativeCodexFixture(fakeCodexPath),
         startupTimeoutMs: 15_000,
         shutdownTimeoutMs: 5_000,
         env: { PATH: process.env.PATH ?? '', HOME: dir, TMPDIR: tmpdir() },

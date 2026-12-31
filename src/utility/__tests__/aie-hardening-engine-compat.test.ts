@@ -386,10 +386,9 @@ describe('AIE 宿主 × sidecar 跨版本兼容（同一宿主代码跑 0.6.5 �
         expect(isPidAlive(grandchildPid)).toBe(true)
 
         const stop = await driver.stopOwnedProcess({ timeoutMs: 10_000 })
+        expect(stop).toMatchObject({ outcome: 'stopped', confirmed: true, descendants: 'released', mechanism: 'process_tree' })
         await waitFor(() => !isPidAlive(grandchildPid!), 5_000, 'setsid grandchild reaped after stop')
         orphanPids.delete(grandchildPid)
-        // 0.6.6 全 PPID 快照清理完成才返回 tree_cleared；宿主据此映射 stopped/confirmed/descendants=released
-        expect(stop).toMatchObject({ outcome: 'stopped', confirmed: true, descendants: 'released', mechanism: 'process_tree' })
       } finally {
         await host.stop()
       }

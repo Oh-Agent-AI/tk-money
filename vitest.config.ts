@@ -23,6 +23,8 @@ export default defineConfig({
         ? [...configDefaults.exclude, ...SERIAL_TEST_FILES]
         : [...configDefaults.exclude],
     fileParallelism: phase === 'main',
-    maxWorkers: phase === 'main' ? Math.min(4, availableParallelism()) : 1
+    // Windows SQLite migration fixtures contend for disk and antivirus file handles;
+    // keep two independent workers, without increasing test timeouts or changing assertions.
+    maxWorkers: phase === 'main' ? Math.min(process.platform === 'win32' ? 2 : 4, availableParallelism()) : 1
   }
 })

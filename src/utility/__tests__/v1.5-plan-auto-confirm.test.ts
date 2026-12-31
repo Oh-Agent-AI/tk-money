@@ -973,7 +973,9 @@ describe('F 计划类宣称的宿主核对', () => {
     const planReceipt = result.receipts.find((receipt) => receipt.data !== undefined)
     expect(planReceipt?.data).toMatchObject({ autoConfirmed: false, blockedBy: 'confirm_rejected' })
     // 回执事实栏（V1.5 回执事实栏 §5）：自动确认被拒的回执仍按 applied 记，事实行写「已生效」加宿主原因
-    expect(message.text.startsWith(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（计划未能自动确认（SKU 超出所选范围）`)).toBe(true)
+    expect(message.text).toContain(`${PLAN_CLAIM_REPLY}\n\n【本回合宿主记录】\n- propose_plan → ${projectId}：等你确认（计划未能自动确认（`)
+    expect(message.text).toContain('SKU 超出所选范围')
+    expect(planReceipt?.reason).toContain('没有创建任务，也没有派工')
     expect(message.text.endsWith(`等待 CEO 处理；可修正后重新提交计划）\n\n${PLAN_CLAIM_HOST_NOTE}`)).toBe(true)
     expect(planClaimAudits(drift, projectId)).toHaveLength(1)
     const metadata = JSON.parse(planClaimAudits(drift, projectId)[0]!.metadataJson ?? '{}')

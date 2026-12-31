@@ -14,11 +14,9 @@ import {
 } from '../agent-interaction/process-manager'
 import { AgentInteractionRpcError } from '../agent-interaction/client'
 import { AgentInteractionEventBridge } from '../agent-interaction/event-bridge'
-import {
-  REPO_ROOT,
-  stageAgentInteraction,
-  verifyStagedAgentInteraction
-} from '../../../scripts/stage-agent-interaction.mjs'
+import { createRequire } from 'node:module'
+// Load the actual executable ESM script through Node, not Vite's shebang transform.
+const { REPO_ROOT, stageAgentInteraction, verifyStagedAgentInteraction } = createRequire(import.meta.url)('../../../scripts/stage-agent-interaction.mjs') as typeof import('../../../scripts/stage-agent-interaction.mjs')
 
 const tempDirs: string[] = []
 
@@ -272,7 +270,7 @@ describe('AgentInteractionProcessManager + staging', () => {
     const out = join(dir, 'out')
     const res = stageAgentInteraction({ fromDir: from, outDir: out, lock })
     expect(res.ok).toBe(true)
-    expect(statSync(res.entryFile).mode & 0o111).not.toBe(0)
+    if (process.platform !== 'win32') expect(statSync(res.entryFile).mode & 0o111).not.toBe(0)
     const manifest1 = readFileSync(join(out, 'manifest.json'), 'utf8')
     stageAgentInteraction({ fromDir: from, outDir: out, lock })
     expect(readFileSync(join(out, 'manifest.json'), 'utf8')).toBe(manifest1)
