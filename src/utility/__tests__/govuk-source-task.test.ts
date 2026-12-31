@@ -19,3 +19,27 @@ describe('GOVUK source task host dispatcher (no real network; synthetic fixture)
   it('creates real claimed Run, registers both output keys + raw hash, waits review then accepted artifact gate allows both',async()=>{const f=setup();try{f.grant();const result=await runTaskExecutor({...f,taskId:f.task.id,govukSourceCaptureOverride:fixture});expect(result.run.status).toBe('succeeded');expect(result.task.status).toBe('review');expect(result.run.runtimeId).toBe('local_builtin');const assets=result.run.artifactIds.map(id=>f.store.getAsset(id)!);expect(assets).toHaveLength(2);expect(assets.map(a=>JSON.parse(a.metadataJson).outputKey)).toEqual(['sourceMaterial','sourceEvidence']);for(const a of assets){expect(sha(readFileSync(a.filePath))).toBe(a.sha256);expect(acceptedArtifactRejectionReason(f.store,f.project.id,a)).toBe('ARTIFACT_PRODUCER_NOT_DONE')};f.store.reviewTask({taskId:f.task.id,decision:'approve',actor:'user',feedback:'synthetic QA source verified; not publication'});for(const a of assets)expect(acceptedArtifactRejectionReason(f.store,f.project.id,a)).toBeNull()}finally{f.close()}})
   it('rejects revoked policy after capture without registering assets',async()=>{const f=setup();try{const p=f.grant();const result=await runTaskExecutor({...f,taskId:f.task.id,govukSourceCaptureOverride:async i=>{const r=await fixture(i);revokeBrowserSourceAuthorization(f.store,{projectId:f.project.id,authorizationId:p.id,revokedBy:'ceo'});return r}});expect(result.run.status).not.toBe('succeeded');expect(result.run.artifactIds).toEqual([])}finally{f.close()}})
 })
+
+// Explicit opt-in isolated host task acceptance via the fixed remote SSH source.
+// Network evidence is genuine; the temporary SQLite task is a QA fixture, not a production approval.
+it.runIf(process.env.ADE_QA_GOVUK_REMOTE === '1')('real remote capture travels through claimed task/run and review gate', async () => {
+  const f = setup()
+  try {
+    grantBrowserSourceAuthorization(f.store, { projectId: f.project.id, taskId: f.task.id,
+      origins: ['https://www.gov.uk'], purpose: GOVUK_SCHOOL_POLICY_PURPOSE,
+      evidenceRef: 'Owner approved isolated GOV.UK remote capture test 2026-12-31',
+      evidenceHash: sha('owner authorized isolated remote capture test 2026-12-31') })
+    const result = await runTaskExecutor({ ...f, taskId: f.task.id })
+    expect(result.run.status).toBe('succeeded')
+    expect(result.task.status).toBe('review')
+    expect(result.run.artifactIds).toHaveLength(2)
+    const assets = result.run.artifactIds.map(id => f.store.getAsset(id)!)
+    for (const a of assets) {
+      expect(sha(readFileSync(a.filePath))).toBe(a.sha256)
+      expect(acceptedArtifactRejectionReason(f.store, f.project.id, a)).toBe('ARTIFACT_PRODUCER_NOT_DONE')
+    }
+    const evidence = JSON.parse(readFileSync(assets.find(a => JSON.parse(a.metadataJson).outputKey === 'sourceEvidence')!.filePath, 'utf8'))[0]
+    expect(evidence.locator).toContain('pinned SSH collector')
+    console.info(JSON.stringify({ realRemoteTask: f.task.id, run: result.run.id, status: result.task.status, evidence, assets: assets.map(a=>({ key:JSON.parse(a.metadataJson).outputKey,sha256:a.sha256 })) }))
+  } finally { f.close() }
+}, 40000)
