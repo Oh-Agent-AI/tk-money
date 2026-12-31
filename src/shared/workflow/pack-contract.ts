@@ -10,6 +10,21 @@ export interface PackRef extends PackIdentity {
   readonly contentHash: string
 }
 
+export interface ProjectPackCandidateRequest extends PackIdentity {
+  readonly projectId: string
+}
+
+export type PackCandidateStatus = { readonly status: 'needs_you' } & (
+  | {
+      readonly candidate: PackRef
+      readonly reasons: readonly ['PACK_OPERATOR_AUTHORIZATION_REQUIRED', 'PACK_WORKER_UNAVAILABLE']
+    }
+  | {
+      readonly candidate: null
+      readonly reasons: readonly ['PACK_CANDIDATE_UNVERIFIED']
+    }
+)
+
 export interface PackManifest extends PackIdentity {
   readonly manifestVersion: 1
   readonly hostApi: '1'

@@ -14,6 +14,7 @@ import { CostAuthorizationSection } from './CostAuthorizationSection'
 import { RuntimeFallbackSection } from './RuntimeFallbackSection'
 import { BrowserSourceAuthorizationSection } from './BrowserSourceAuthorizationSection'
 import { TeamMemorySettingsSection } from './TeamMemorySettingsSection'
+import { ProjectPackCandidateSection } from './ProjectPackCandidateSection'
 import { ProjectDirectorySettingsSection } from './ProjectDirectorySettingsSection'
 import { ProjectMemorySettingsSection } from './ProjectMemorySettingsSection'
 
@@ -147,6 +148,10 @@ export function ProjectSettingsPanel() {
         <RuntimeFallbackSection projectId={selectedProjectId} />
         <BrowserSourceAuthorizationSection />
         <ProjectDirectorySettingsSection project={selectedProject} />
+        {selectedProject && (
+          <ProjectPackCandidateSection key={JSON.stringify([selectedProject.id, selectedProject.projectDir])}
+            projectId={selectedProject.id} />
+        )}
         <ProjectMemorySettingsSection projectId={selectedProjectId} />
         <TeamMemorySettingsSection projectId={selectedProjectId} />
         <ManagerEventsSection />

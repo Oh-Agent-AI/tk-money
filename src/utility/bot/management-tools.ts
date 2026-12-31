@@ -1,3 +1,4 @@
+import { packCandidateSelection, readPackCandidateStatus } from '../workflow/pack-candidate-status'
 import { readProjectConfiguration } from './project-configuration-service'
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
@@ -1631,6 +1632,14 @@ const GET_LEARNING_CANDIDATES_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_PACK_CANDIDATE_STATUS_TOOL: ManagementToolDefinition = {
+  id: 'get_pack_candidate_status',
+  description: '仅在用户指定本项目 Pack 候选的精确 id 和 version 时读取校验状态。返回 needs_you，Pack 执行需要独立的所有者授权和 Linux 工作节点。',
+  risk: 'read',
+  inputSchema: packCandidateSelection,
+  execute: (input, ctx) => ok(readPackCandidateStatus(ctx.store, ctx.projectId, input))
+}
+
 const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_PROJECT_STATE_TOOL,
   QUERY_METRICS_TOOL,
@@ -1641,6 +1650,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   GET_TASK_DISCUSSION_TOOL,
   GET_RUNTIME_CAPABILITIES_TOOL,
   GET_PROJECT_CONFIGURATION_TOOL,
+  GET_PACK_CANDIDATE_STATUS_TOOL,
   READ_MANAGEMENT_SKILL_TOOL,
   GET_MEMBER_PROGRESS_TOOL,
   GET_FEATURE_MAP_TOOL,

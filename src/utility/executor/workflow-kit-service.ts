@@ -133,7 +133,7 @@ export function checkWorkflowPlanItem(input: WorkflowPlanCheckInput): WorkflowPl
       lookupIssueCode(lookup.status),
       'execution.workflow.method',
       lookup.reason,
-      '从目录里可用的 Kit 中选择精确版本；宿主不会改用其他版本或执行器'
+      '从内置目录选择精确版本。项目 Pack 候选可单独查看，执行需要独立的所有者授权和 Linux 工作节点。'
     )
     return { issues, trial: null }
   }

@@ -70,6 +70,7 @@ import {
   listExternalEffectOperations,
   reconcilePublishOperation
 } from './publish/external-effect-service'
+import { projectPackCandidateRequest, readPackCandidateStatus } from './workflow/pack-candidate-status'
 import { ApprovedPublishDispatcher } from './publish/approved-dispatch'
 import { ScopeInputQueue } from './chat/input-queue'
 import { listRuntimeModels } from './runtime/model-list'
@@ -776,6 +777,13 @@ export function createUtilityRuntime(options?: {
 
   async function dispatchNow(method: string, params: unknown): Promise<unknown> {
     switch (method) {
+      case IPC_CHANNELS.PROJECTS_PACK_CANDIDATE_STATUS: {
+        const request = projectPackCandidateRequest.safeParse(params)
+        if (!request.success) throw new Error('PACK_CANDIDATE_REQUEST_INVALID')
+        const { projectId, ...selection } = request.data
+        return readPackCandidateStatus(store, projectId, selection)
+      }
+
       case IPC_CHANNELS.PROJECTS_LIST:
         return store.listProjects().map((project) => ({
           ...project,

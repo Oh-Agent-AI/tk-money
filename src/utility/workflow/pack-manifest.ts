@@ -12,7 +12,7 @@ const segment = /^[a-z0-9][a-z0-9._-]*$/
 const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/
 const id = z.string().max(64).regex(/^[a-z][a-z0-9-]*$/)
 const version = z.string().max(32).regex(/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/)
-const identity = z.object({ id, version })
+export const packIdentitySchema = z.object({ id, version })
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/)
 const path = z.string().max(160).refine((value) =>
   value.split('/').every((part, index, parts) =>
@@ -23,7 +23,7 @@ const kitPath = path.refine((value) => value.startsWith('kits/') && value.endsWi
 const skillPath = path.refine((value) => value.startsWith('skills/') && value.endsWith('/SKILL.md'))
 const schemaPath = path.refine((value) => value.startsWith('schemas/') && value.endsWith('.schema.json'))
 const schemaId = z.string().max(96).regex(/^[a-z][a-z0-9.-]*(@[1-9][0-9]*)?$/)
-const toolSchema = identity.extend({
+const toolSchema = packIdentitySchema.extend({
   kind: z.enum(['tool', 'validator']),
   path: path.refine((value) => value.startsWith('tools/')),
   runtime: id,
@@ -48,7 +48,7 @@ const toolSchema = identity.extend({
     ? !tool.subject && !Object.hasOwn(tool.artifacts ?? {}, tool.valueSubject.input)
     : !!tool.subject && Object.hasOwn(tool.artifacts ?? {}, tool.subject)
   : !tool.subject && !tool.valueSubject && !tool.contentFingerprints && !tool.receipt)
-const manifestSchema = identity.extend({
+const manifestSchema = packIdentitySchema.extend({
   manifestVersion: z.literal(1),
   hostApi: z.literal('1'),
   license: z.string().trim().min(1).max(128),
@@ -172,7 +172,7 @@ export function inspectProjectPack(
   selection: PackIdentity,
   approved?: PackRef
 ): PackInspection {
-  const { id, version } = identity.parse(selection)
+  const { id, version } = packIdentitySchema.parse(selection)
   if (!isAbsolute(projectRoot)) fail('Pack requires an absolute host project root')
   const root = realpathSync.native(projectRoot)
   const directory = ['.oaw', 'packs', `${id}@${version}`]
@@ -219,7 +219,7 @@ export function inspectProjectPack(
   }
   const kits = manifest.kits.map((file) => {
     const kit = parsePackJson(readLocked(file))
-    identity.parse(kit)
+    packIdentitySchema.parse(kit)
     const issue = validateKit(kit)[0]
     if (issue) fail(`Pack Kit ${file} failed validation at ${issue.path || 'root'} (${issue.code})`)
     return kit as WorkflowKit

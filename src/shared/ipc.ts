@@ -187,6 +187,7 @@ import type {
   WorkOrderTransitionRequest,
   WorkOrderTransitionResult
 } from './work-order-action-contracts'
+import type { PackCandidateStatus, ProjectPackCandidateRequest } from './workflow/pack-contract'
 import type { WorkflowTaskActionInput, WorkflowTaskStatusView } from './workflow-view-contracts'
 
 export interface BlockedManagerEvent {
@@ -201,6 +202,7 @@ export interface BlockedManagerEvent {
 export const IPC_CHANNELS = {
   // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
   PROJECTS_LIST: 'ade:projects:list',
+  PROJECTS_PACK_CANDIDATE_STATUS: 'ade:projects:packCandidateStatus',
   PROJECT_COSTS_LIST: 'ade:projects:costs:list',
   PROJECT_COSTS_RECORD: 'ade:projects:costs:record',
   PROJECT_COSTS_RESERVATIONS_LIST: 'ade:projects:costs:reservations:list',
@@ -508,6 +510,7 @@ export interface AdeRendererApi {
   onUtilityStatus?(listener: (status: UtilityStatusEvent) => void): () => void
   projects: {
     list(): Promise<Project[]>
+    packCandidateStatus(input: ProjectPackCandidateRequest): Promise<PackCandidateStatus>
     listCosts(projectId: string): Promise<CostEntry[]>
     recordCost(input: ActualCostInput): Promise<CostEntry>
     /** 成本预占/待对账列表（可按状态、SKU、账号、task/run 过滤） */

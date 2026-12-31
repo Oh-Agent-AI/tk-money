@@ -79,6 +79,7 @@ const api: AdeRendererApi = {
   },
   projects: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
+    packCandidateStatus: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_PACK_CANDIDATE_STATUS, input),
     listCosts: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_LIST, { projectId }),
     recordCost: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RECORD, input),
     listReservations: (projectId, filter) =>

@@ -19,7 +19,8 @@ export const MANAGER_READ_SELECTION = {
   get_member_progress:{when:'成员正在做什么、结果是否已收尾',readFirst:['get_team'],boundary:'记录与真实运行回执区分，不假装即时送达',onFailure:'未知不宣称完成或重新派工'},
   get_feature_map:{when:'检查项目功能和准确的候选验收要求',readFirst:['get_project_state'],boundary:'功能图不是实际测试通过，核验具体版本回执',onFailure:'缺验证明确待验收'},
   get_learning_candidates:{when:'看候选知识/技能/回归建议及审批状态',readFirst:[],boundary:'未批准候选不成为正式规则，不给自己审批权',onFailure:'未知保持未确认'},
-  get_project_configuration:{when:'夜班、角色模型绑定、管理开关/并发配置',readFirst:[],boundary:'只读域/角色真实版本；密钥不在此工具范围',onFailure:'没有版本不提交猜测配置，重新读取'}
+  get_project_configuration:{when:'夜班、角色模型绑定、管理开关/并发配置',readFirst:[],boundary:'只读域/角色真实版本；密钥不在此工具范围',onFailure:'没有版本不提交猜测配置，重新读取'},
+  get_pack_candidate_status:{when:'用户明确要求查看当前项目中指定 ID 和版本的 Pack 候选',readFirst:[],boundary:'只读验证候选；独立的所有者授权和 Linux 工作节点均未接入；不得提交普通任务代替 Pack 执行',onFailure:'报告 needs_you 和阻塞原因；缺少精确 ID 或版本时询问用户'}
 } as const satisfies Record<ManagerReadToolId,Selection>
 
 export const MANAGER_ACTION_SELECTION = {
