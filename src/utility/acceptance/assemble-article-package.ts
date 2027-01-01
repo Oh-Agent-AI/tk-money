@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { ArticlePackageInput, Asset, Task } from '../../shared/contracts'
+import type { ArticleCandidateManifest, ArticlePackageInput, Asset, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from '../db/stop-block-guard'
@@ -61,7 +61,6 @@ export async function assembleArticlePackage(store: AdeStore, dataDir: string, r
   if (task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'structured_data')) {
     throw new Error('该任务要求结构化数据交付，不能用手工文章包替代')
   }
-  const previousArtifactId = task.targetArtifactId
   const manifest = buildArticlePackage({
     title: (input.title ?? task.title).trim(),
     summary: input.summary,
@@ -74,6 +73,15 @@ export async function assembleArticlePackage(store: AdeStore, dataDir: string, r
     checkedAt: input.checkedAt ?? new Date().toISOString(),
     attribution: input.attribution
   })
+  return persistArticlePackage(store, dataDir, task, manifest)
+}
+
+/** Shared writer for manual assembly and trusted host assembly. */
+export function persistArticlePackage(
+  store: AdeStore, dataDir: string, task: Task, manifest: ArticleCandidateManifest,
+  recordPackAssembly?: (asset: Asset) => void
+): Asset {
+  const previousArtifactId = task.targetArtifactId
   const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
   assertPackagePlatform(manifest, account?.platform)
 
@@ -100,7 +108,7 @@ export async function assembleArticlePackage(store: AdeStore, dataDir: string, r
         outputLabel: '文章包',
         metadataJson: JSON.stringify({
           decodedContentHash: manifest.contentHash,
-          source: 'manual',
+          source: recordPackAssembly ? 'article_pack' : 'manual',
           articleSchemaVersion: 2
         })
       })
@@ -111,6 +119,7 @@ export async function assembleArticlePackage(store: AdeStore, dataDir: string, r
         invalidatePackageApprovals(store, previousArtifactId, '文章已换版，旧发布审批失效')
       }
       store.transitionTask({ taskId: task.id, toStatus: 'review' })
+      recordPackAssembly?.(asset)
       return asset
     })
   } catch (error) {

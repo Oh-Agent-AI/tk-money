@@ -1,4 +1,5 @@
 import type { Approval, Asset, ManualPublishReceipt, PublishRecord, RegisterPublishInput } from '../../shared/contracts'
+import { getPackArticleAssembly } from '../acceptance/pack-article-evidence'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { evaluateDependency } from '../bot/dependency-gate'
 import {
@@ -350,6 +351,9 @@ export function registerPublish(
   let manualReceipt: ManualPublishReceipt | null = null
   if (boundAsset.kind === 'content_package') {
     assertPackageApprovalCurrent(store, validApproval, task)
+    if (boundAsset.taskId && getPackArticleAssembly(store, task.projectId, boundAsset.taskId)) {
+      throw new Error('PACK_ARTICLE_CONTROLLED_RECEIPT_REQUIRED: use verified Discourse readback')
+    }
     const payload = JSON.parse(validApproval.payloadJson!) as {
       packageBinding: { version: number; contentHash: string }
     }

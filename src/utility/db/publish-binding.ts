@@ -1,3 +1,4 @@
+import { assertPackArticlePackage } from '../acceptance/pack-article-evidence'
 import type { AccountTrack, Approval, Asset, Task } from '../../shared/contracts'
 import { getPlatformProfile } from '../../shared/platform-registry'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
@@ -56,6 +57,7 @@ export function getPackagePublishBinding(store: AdeStore, task: Task, asset: Ass
   if (rejection) throw new Error(rejection)
   const manifest = readContentPackage(asset)
   assertPackagePlatform(manifest, account.platform)
+  if (isArticlePackage(manifest)) assertPackArticlePackage(store, producer, asset, manifest, account.id)
   const body = packageBody(manifest)
   if (task.publishCopy?.trim() && task.publishCopy.trim() !== body) {
     throw new Error('发布文案与已验收内容包不一致，请在内容任务创建新版本并重新验收')

@@ -1,9 +1,21 @@
+import { parseProposedExecution } from '../../shared/execution'
+import { readContentPackage } from '../acceptance/content-package'
+import { createBotToolHandlers } from '../bot/tool-handlers'
+import { ensureWorkflowDecisionApproval, resolveApprovalRequest } from '../bot/workflow-decision-approval'
+import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
+import { GOVUK_SCHOOL_POLICY_PURPOSE, deriveGovukSourceMaterial } from '../executor/govuk-source-adapter'
+import { runTaskExecutor } from '../executor/task-executor'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { executeControlledPublish, reconcilePublishOperation } from '../publish/external-effect-service'
+import { configurePublishTarget } from '../publish/publish-targets'
+import { getToolSpec } from '../tools/tool-registry'
+import { FakeDiscourse } from './helpers/fake-discourse'
 import { spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
-import { workflowOutputsDir } from '../executor/workflow-deliverables'
+import { registerWorkflowDeliverables, workflowOutputsDir } from '../executor/workflow-deliverables'
 import type { AgentSession, AgentSessionSendResult } from '../../shared/contracts'
 import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
 import { builtinKitCatalog } from '../kits'
@@ -53,8 +65,9 @@ function setup(options: {
   material?: string
   evidence?: typeof GOVUK_EVIDENCE
   noRestricted?: boolean
+  stagingAssembly?: boolean
 } = {}) {
-  vi.spyOn(Date, 'now').mockReturnValue(NOW)
+  if (!options.stagingAssembly) vi.spyOn(Date, 'now').mockReturnValue(NOW)
   const fixture = createRunFixture()
   fixtures.push(fixture)
   const { store, projectId, dataDir: projectRoot, artifacts } = fixture
@@ -89,7 +102,7 @@ function setup(options: {
   const packExecution = { projectId, projectRoot, approvals: () => [approval], sandbox, artifacts, readArtifact }
   const fingerprint = { runtime: 'cli_codex' as const, adapterVersion: 'synthetic', os: process.platform, configDigest: 'synthetic-config' }
   recordRuntimeAdapterObservation(store, {
-    ...fingerprint, verifiedAt: new Date(NOW).toISOString(), result: 'verified', source: HOST_SESSION_ADAPTER_VERIFICATION_SOURCE
+    ...fingerprint, verifiedAt: new Date(Date.now()).toISOString(), result: 'verified', source: HOST_SESSION_ADAPTER_VERIFICATION_SOURCE
   })
   confirmCostAuthorization(store, { projectId, billingMode: 'free', allowedRuntimeIds: ['cli_codex'], extraSpendCapUsd: 0 })
   store.setRuntimeBinding({ projectId, agentRole: 'compliance', runtimeId: 'cli_codex', modelOverride: model })
@@ -122,7 +135,7 @@ function setup(options: {
   })
   const unrestrictedOpen = vi.fn(async () => { throw Error('Unrestricted session dispatched') })
   const deps: WorkflowHostDeps = {
-    registry: fixture.registry, dataDir: projectRoot, packExecutionFor: () => packExecution,
+    registry: fixture.registry, dataDir: projectRoot, enableStagingArticleAssembly: options.stagingAssembly, packExecutionFor: () => packExecution,
     sessions: {
       openForRun: unrestrictedOpen,
       ...(options.noRestricted ? {} : { openRestrictedForRun: restrictedOpen }),
@@ -136,12 +149,14 @@ function setup(options: {
   }
   const host = getProjectWorkflowHost(store, projectId, deps)
   let request = 0
-  const start = (patch: Partial<typeof source> = {}) => {
+  const start = (patch: Partial<typeof source> = {}, approved?: {
+    taskId: string; source: typeof source; metadata: typeof metadata
+  }) => {
     const { kit, plan } = host.previewPack(pack, selection)
     const items = [{ itemId: 'article', input: {
-      sourceMaterial: JSON.stringify({ ...source, ...patch }), sourceEvidence: JSON.stringify(metadata)
+      sourceMaterial: JSON.stringify({ ...(approved?.source ?? source), ...patch }), sourceEvidence: JSON.stringify(approved?.metadata ?? metadata)
     } }]
-    return host.coordinator.startRun({ kit, pack, projectId, taskId: task.id, items,
+    return host.coordinator.startRun({ kit, pack, projectId, taskId: approved?.taskId ?? task.id, items,
       requestId: `article-${++request}`, confirmed: confirmPlan(planRun({ plan, items, pack })) }).runId
   }
   const status = async (id: string) => {
@@ -276,6 +291,7 @@ describe('external article-production Pack through the normal project Workflow h
     ])
     expect(legacyResult(segmentFixture().review)).toBe(true)
     const { id, receipt } = await verifyGold(ctx)
+    expect(() => ctx.assembleAcceptedArticle({} as never)).toThrow(/STAGING_ASSEMBLY_DISABLED/)
     if (process.env.OAW_R3_TEST_EVIDENCE === '1') console.info(JSON.stringify({ id, receipt }))
     const staged = JSON.parse(Buffer.from(ctx.runPython.mock.calls[0]![0].stdin).toString())
     expect(staged.nowMs).toBe(NOW)
@@ -501,3 +517,255 @@ it.skipIf(process.env.OAW_R3_REAL_DOCKER !== '1')('runs the same exact installed
   const result = await verifyGold(setup({ sandbox }))
   console.info(JSON.stringify(result))
 }, 60000)
+
+async function stageArticle(options: { badReview?: boolean } = {}) {
+  const ctx = setup({ stagingAssembly: true })
+  const { store, projectId, dataDir } = ctx
+  const execution = (executorId: string, outputs: string[], workflow?: unknown) => {
+    const parsed = parseProposedExecution({
+      executorId, mode: 'builtin', inputArtifactIds: [], workflow,
+      expectedOutputs: outputs.map(key => ({ key, kind: 'text', required: true, acceptanceCriteria: [] }))
+    }, { skillIds: [] })
+    if ('error' in parsed) throw Error(parsed.error)
+    return parsed.execution
+  }
+  const capture = store.createTask({
+    projectId, taskType: 'research', agentRole: 'research', title: 'Staging source capture',
+    execution: execution('govuk_source_capture', ['sourceMaterial', 'sourceEvidence']), estimatedCostUsd: 0
+  })
+  const policy = grantBrowserSourceAuthorization(store, {
+    projectId, taskId: capture.id, origins: ['https://www.gov.uk'], purpose: GOVUK_SCHOOL_POLICY_PURPOSE,
+    evidenceRef: 'synthetic owner source grant', evidenceHash: sha256Hex('synthetic owner source grant')
+  })
+  const raw = Buffer.from('<main>' + GOVUK_MATERIAL
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;') + '</main>')
+  const sourceMaterial = deriveGovukSourceMaterial(raw)
+  const retrievedAt = new Date().toISOString()
+  const sourceEvidence = [{
+    ...GOVUK_EVIDENCE, permission: 'public_authorized' as const, retrievedAt, evidenceHash: packBytesHash(raw), materialSha256: sha256Hex(sourceMaterial),
+    locator: 'Synthetic local fixture, permission evidence ' + policy.evidenceRef
+  }]
+  const captured = await runTaskExecutor({
+    store, dataDir, taskId: capture.id, guardrails: new GuardrailEngine(store, getToolSpec),
+    govukSourceCaptureOverride: async input => {
+      await input.revalidate()
+      return { sourceMaterial, sourceEvidence, raw, rawSha256: packBytesHash(raw),
+        materialSha256: sha256Hex(sourceMaterial), retrievedAt, peerAddress: '8.8.8.8' }
+    }
+  })
+  expect(captured.run.status, captured.run.errorMessage ?? '').toBe('succeeded')
+  const [material, evidence] = captured.run.artifactIds.map(id => store.getAsset(id)!)
+  expect(captured.task.status).toBe('review')
+  store.reviewTask({ taskId: capture.id, actor: 'user', decision: 'approve',
+    candidateArtifactId: material.id, candidateVersionNo: material.versionNo })
+  const source = { ...ctx.source, artifactId: material.id, version: material.versionNo, sha256: material.sha256 }
+  const metadata = { ...ctx.metadata, artifactId: evidence.id, version: evidence.versionNo, sha256: evidence.sha256 }
+  const captureBytes = new Map([material, evidence].map(asset => [asset.id, readFileSync(asset.filePath)]))
+  for (const ref of [source, metadata]) {
+    ctx.artifacts.put({ ...ref, byteLength: captureBytes.get(ref.artifactId)!.length })
+  }
+  ctx.readArtifact.mockImplementation(ref => captureBytes.get(ref.artifactId)!)
+  const draft = segmentFixture(options.badReview)
+  const segments = buildReviewSegments(sourceMaterial, JSON.stringify(sourceEvidence))
+  const claims = draft.review.claims.map((claim, index) => {
+    const original = buildReviewSegments(GOVUK_MATERIAL, GOVUK_INPUTS.sourceEvidence)
+      .find(segment => segment.segmentId === claim.segmentRefs[0]!.segmentId)!
+    const match = segments.find(segment => segment.text.includes(original.text.trim()))!
+    expect(match, `fixture claim ${index}`).toBeDefined()
+    const { text: _text, ...ref } = match
+    return { ...claim, ...sourceEvidence[0], segmentRefs: [ref] }
+  })
+  const defaultSend = ctx.send.getMockImplementation()!
+  ctx.send.mockImplementation(async (id, prompt) => {
+    if (!prompt.startsWith('Independently review')) return defaultSend(id, prompt)
+    const opts = { ...draft.review, claims }
+    return {
+      text: JSON.stringify({ candidate: draft.outputs.articleCandidate, report: JSON.stringify(opts) }),
+      stopReason: 'end_turn', modelUsed: model
+    } as AgentSessionSendResult
+  })
+  const task = store.createTask({
+    projectId, taskType: 'content', agentRole: 'creative', title: 'Staging Pack article',
+    execution: execution('workflow_kit', ['articleCandidate', 'sourceReview', 'qualityReceipt'], {
+      method: { source: 'kit', kitId: 'article-production', version: '3.0.0' },
+      bindings: {
+        sourceMaterial: { from: 'literal', value: JSON.stringify(source) },
+        sourceEvidence: { from: 'literal', value: JSON.stringify(metadata) }
+      },
+      selectionReason: 'Explicit staging Pack route'
+    })
+  })
+  store.transitionTask({ taskId: task.id, toStatus: 'running', actor: 'user' })
+  const runId = ctx.start({}, { taskId: task.id, source, metadata })
+  const run = getWorkflowRun(store, runId)!
+  const account = store.createAccountTrack({
+    projectId, name: 'Fixture site', platform: 'discourse', accountKind: 'discourse_site', stage: 'warmup'
+  })
+  const configure = (categoryId: string) => configurePublishTarget(store, {
+    accountTrackId: account.id, connectorId: 'discourse', siteId: 'fixture',
+    siteUrl: 'http://127.0.0.1:18080', categoryId, apiUsername: 'fixture_editor'
+  })
+  const target = configure('7')
+  const selection = {
+    taskId: task.id, runId, candidateAssetId: 'pending', candidateVersion: 1,
+    accountTrackId: account.id, targetId: target.id, policyVersion: target.policyVersion, categoryId: target.categoryId
+  }
+  const parked = await ctx.status(runId)
+  const approveWorkflow = async () => {
+    const card = ensureWorkflowDecisionApproval(store, { projectId, task, run, itemId: 'article', pending: parked.pendingReview! })
+    const handlers = createBotToolHandlers({ store, workflowHostDeps: ctx.deps, turnDeps: {} as never })
+    expect(await handlers.workflowDecision(projectId, { runId, itemId: 'article', approvalId: card.id }))
+      .toMatchObject({ status: 'error' })
+    expect(await resolveApprovalRequest({ store, workflowHandlers: handlers }, {
+      approvalId: card.id, status: 'approved', action: 'approve'
+    })).toMatchObject({ status: 'approved' })
+    expect(await ctx.status(runId)).toMatchObject({ state: 'completed' })
+    const delivery = registerWorkflowDeliverables(store, store.getTask(task.id)!, run, { dataDir })
+    expect(delivery, delivery.reason ?? '').toMatchObject({ ok: true, registered: 3 })
+    const candidate = delivery.assets[0]!
+    selection.candidateAssetId = candidate.id
+    selection.candidateVersion = candidate.versionNo
+    store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'bot' })
+    return candidate
+  }
+  const review = (asset: import('../../shared/contracts').Asset, decision: 'approve' | 'reject' = 'approve') =>
+    store.reviewTask({ taskId: asset.taskId!, decision, actor: 'user', candidateArtifactId: asset.id,
+      candidateVersionNo: asset.versionNo, ...(decision === 'reject' ? { feedback: 'Fixture owner declined' } : {}) })
+  return { ...ctx, material, evidence, selection, sourceEvidence, parked, account, configure, approveWorkflow, review }
+}
+
+describe('R4 content closure through the opt-in Pack host and existing publisher', () => {
+  it.each(['public', 'private', 'unknown'] as const)('preserves the exact article and handles %s receipt', async outcome => {
+    const ctx = await stageArticle()
+    const { store, projectId, dataDir, selection } = ctx
+    expect(ctx.parked).toMatchObject({ state: 'waiting_review', pendingReview: { stepId: 'accept' } })
+    expect(() => ctx.assembleAcceptedArticle(selection)).toThrow(/PACK_ARTICLE/)
+    const raw = await ctx.approveWorkflow()
+    expect(() => ctx.assembleAcceptedArticle(selection)).toThrow(/owner artifact review/)
+    ctx.review(raw)
+    expect(() => ctx.assembleAcceptedArticle({ ...selection, bodyMarkdown: 'replacement' } as never)).toThrow()
+    expect(() => ctx.assembleAcceptedArticle({ ...selection, candidateVersion: raw.versionNo + 1 })).toThrow(/version/)
+    expect(() => ctx.assembleAcceptedArticle({ ...selection, categoryId: '99' })).toThrow(/destination/)
+    const report = listWorkflowItemOutputs(store, selection.runId).find(row => row.outputKey === 'sourceReview')!
+    const reportAsset = store.getAsset(report.assetId!)!
+    const reportBytes = readFileSync(reportAsset.filePath)
+    writeFileSync(reportAsset.filePath, 'replacement')
+    expect(() => ctx.assembleAcceptedArticle(selection)).toThrow(/artifact bytes changed|successful article Pack/)
+    writeFileSync(reportAsset.filePath, reportBytes)
+    const foreign = store.createProject({ name: 'Other fixture', category: 'test' })
+    const other = getProjectWorkflowHost(store, foreign.id, { ...ctx.deps })
+    expect(() => other.assembleAcceptedArticle(selection)).toThrow(/RUN_UNAVAILABLE/)
+
+    const asset = ctx.assembleAcceptedArticle(selection)
+    expect(ctx.assembleAcceptedArticle(selection).id).toBe(asset.id)
+    expect(asset.taskId).not.toBe(raw.taskId)
+    expect(store.getTask(asset.taskId!)?.status).toBe('review')
+    expect(store.getTask(raw.taskId!)?.targetArtifactId).toBe(raw.id)
+    const exact = JSON.parse(readFileSync(raw.filePath, 'utf8'))
+    const article = readContentPackage(asset)
+    expect(article).toMatchObject({ title: exact.title, summary: exact.summary, bodyMarkdown: exact.bodyMarkdown,
+      categoryKey: '7', sources: [expect.objectContaining({ evidenceHash: ctx.sourceEvidence[0]!.evidenceHash })] })
+    const publish = store.createTask({
+      projectId, taskType: 'publish', agentRole: 'channel_discourse', title: 'Fixture publication',
+      parentTaskId: asset.taskId, accountTrackId: ctx.account.id
+    })
+    store.updateTask({ taskId: publish.id, targetArtifactId: asset.id })
+    expect(() => store.requestPublishApproval(publish.id)).toThrow()
+    ctx.review(asset)
+    const approval = store.requestPublishApproval(publish.id)
+    const http = new FakeDiscourse()
+    http.publicAccess = outcome !== 'private'
+    if (outcome === 'unknown') {
+      http.mode = 'timeout-after-write'
+      http.searchUnavailable = true
+    }
+    const deps = { dataDir, http, readCredential: () => 'fixture-key' }
+    const request = { taskId: publish.id }
+    await expect(executeControlledPublish(store, deps, request)).rejects.toThrow(/审批/)
+    expect(http.posts).toBe(0)
+    store.resolveApproval(approval.id, 'approved')
+    await expect(executeControlledPublish(store, deps, { ...request, actor: 'agent' })).rejects.toThrow(/Agent/)
+    // Re-open the immutable source evidence on the actual approval/dispatch path.
+    const evidenceBytes = readFileSync(ctx.evidence.filePath)
+    writeFileSync(ctx.evidence.filePath, '[]')
+    await expect(executeControlledPublish(store, deps, request)).rejects.toThrow(/artifact bytes changed/)
+    expect(http.posts).toBe(0)
+    writeFileSync(ctx.evidence.filePath, evidenceBytes)
+
+    const first = await executeControlledPublish(store, deps, request)
+    expect(http.posts).toBe(1)
+    expect([...http.topics.values()][0]).toMatchObject({ title: exact.title, category: '7' })
+    expect([...http.topics.values()][0]!.raw).toContain(exact.bodyMarkdown)
+    if (outcome !== 'public') {
+      expect(() => store.registerPublish({
+        ...request, accountTrackId: ctx.account.id, artifactId: asset.id, platformContentId: '10',
+        publishedAt: new Date().toISOString(), publishedUrl: 'http://127.0.0.1:18080/t/10', evidenceRef: 'fixture'
+      })).toThrow(/CONTROLLED_RECEIPT_REQUIRED/)
+      await expect(executeControlledPublish(store, deps, request)).rejects.toThrow(/对账/)
+      const duplicate = store.createTask({
+        projectId, taskType: 'publish', agentRole: 'channel_discourse', title: 'Duplicate fixture publication',
+        parentTaskId: asset.taskId, accountTrackId: ctx.account.id, targetArtifactId: asset.id
+      })
+      store.resolveApproval(store.requestPublishApproval(duplicate.id).id, 'approved')
+      await expect(executeControlledPublish(store, deps, { taskId: duplicate.id })).rejects.toThrow(/对账/)
+    }
+    if (outcome === 'unknown') {
+      expect(first).toMatchObject({ operation: { status: 'unknown' } })
+      expect(first.record).toBeNull()
+      const unknown = await reconcilePublishOperation(store, deps, { operationKey: first.operation.operationKey })
+      expect(unknown.operation.status).toBe('unknown')
+      expect(unknown.record).toBeNull()
+      http.searchUnavailable = false
+      const recovered = await reconcilePublishOperation(store, deps, { operationKey: first.operation.operationKey })
+      expect(recovered.record).toMatchObject({ source: 'platform_api', platformContentId: '10' })
+    } else if (outcome === 'private') {
+      expect(first.operation).toMatchObject({ status: 'submitted' })
+      expect(JSON.parse(first.operation.receiptJson!)).toMatchObject({
+        externalId: '10', categoryId: '7', visible: false, authenticatedVerified: true
+      })
+      expect(first.record).toBeNull()
+      expect(store.getTask(publish.id)?.status).toBe('needs_you')
+    } else {
+      expect(first.record).toMatchObject({ source: 'platform_api', platformContentId: '10' })
+      expect(JSON.parse(first.operation.receiptJson!)).toMatchObject({
+        authorUsername: 'fixture_editor', externalId: '10', categoryId: '7', visible: true, visibility: 'public'
+      })
+      const replay = await executeControlledPublish(store, deps, request)
+      expect(replay.operation.operationKey).toBe(first.operation.operationKey)
+      expect(replay.record?.id).toBe(first.record?.id)
+    }
+    expect(http.posts).toBe(1)
+  })
+
+  it('refuses a failed independent reviewer', async () => {
+    const ctx = await stageArticle({ badReview: true })
+    expect(ctx.parked).toMatchObject({ state: 'needs_review', outputs: { reviewPassed: false } })
+    expect(() => ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/successful article Pack/)
+  })
+
+  it('refuses a returned workflow output', async () => {
+    const ctx = await stageArticle()
+    const raw = await ctx.approveWorkflow()
+    ctx.review(raw, 'reject')
+    expect(() => ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/PACK_ARTICLE/)
+  })
+
+  it('refuses dispatch after the destination category changes', async () => {
+    const ctx = await stageArticle()
+    ctx.review(await ctx.approveWorkflow())
+    const asset = ctx.assembleAcceptedArticle(ctx.selection)
+    ctx.review(asset)
+    const publish = ctx.store.createTask({
+      projectId: ctx.projectId, taskType: 'publish', agentRole: 'channel_discourse', title: 'Fixture publish',
+      parentTaskId: asset.taskId, accountTrackId: ctx.account.id
+    })
+    ctx.store.updateTask({ taskId: publish.id, targetArtifactId: asset.id })
+    const approval = ctx.store.requestPublishApproval(publish.id)
+    ctx.store.resolveApproval(approval.id, 'approved')
+    ctx.configure('8')
+    const http = new FakeDiscourse()
+    await expect(executeControlledPublish(ctx.store, { dataDir: ctx.dataDir, http, readCredential: () => 'fixture' },
+      { taskId: publish.id })).rejects.toThrow(/destination/)
+    expect(http.posts).toBe(0)
+  })
+})

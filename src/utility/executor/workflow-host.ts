@@ -16,6 +16,10 @@
  * 探测到库已关闭就抛出明确错误并丢弃指向已关闭库的记忆化条目，不留一个还会被取用的死实例。
  * 协调器的状态词汇（batchStatus、source、ItemRunState）在这里原样透出，宿主侧不另造一套。
  */
+import { packArticleSelection, type PackArticleSelection } from '../acceptance/pack-article-evidence'
+import { getWorkflowRun } from '../db/workflow-runs'
+import { assemblePackArticle } from '../acceptance/assemble-pack-article'
+import type { Asset } from '../../shared/contracts'
 import type { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
 import {
   AuthorityGrant,
@@ -56,6 +60,8 @@ export type {
 export interface WorkflowHostDeps {
   readonly restrictedText?: RestrictedTextSessions
   readonly packAuthorityFor?: (projectId: string) => AuthorityGrantEntries
+  /** Explicit staging assembly gate. The desktop and R3.3 intake do not set it. */
+  readonly enableStagingArticleAssembly?: boolean
   readonly packExecutionFor?: (projectId: string) => PackExecutionDeps | undefined
   /** 执行器注册表：宿主装配点注入；测试注入夹具注册表。 */
   readonly registry: WorkflowExecutorRegistry
@@ -74,6 +80,7 @@ export interface WorkflowHostDeps {
 
 export interface ProjectWorkflowHost {
   readonly projectId: string
+  assembleAcceptedArticle(selection: PackArticleSelection): Asset
   /** Resolve and compile only the confirmed catalog selection, without opening a provider. */
   previewPack(pack: PackRef, identity: PackIdentity, taskId?: string): {
     kit: ReturnType<typeof loadPackKit>
@@ -194,6 +201,16 @@ export function getProjectWorkflowHost(
   })
   const host: ProjectWorkflowHost = {
     projectId,
+    assembleAcceptedArticle(selection) {
+      if (!deps.enableStagingArticleAssembly || !packExecution) {
+        throw new Error('PACK_ARTICLE_STAGING_ASSEMBLY_DISABLED')
+      }
+      const input = packArticleSelection.parse(selection)
+      const run = getWorkflowRun(store, input.runId)
+      if (run?.projectId !== projectId || !run.confirmed.pack) throw new Error('PACK_ARTICLE_RUN_UNAVAILABLE')
+      loadPackKit(packExecution, run.confirmed.pack, { id: 'article-production', version: '3.0.0' })
+      return assemblePackArticle(store, deps.dataDir, projectId, receiptStore, input)
+    },
     previewPack(pack, identity, taskId) {
       if (!packExecution || packExecution.projectId !== projectId) throw new PackExecutionError('PACK_PROJECT_UNAVAILABLE')
       const kit = loadPackKit(packExecution, pack, identity)
