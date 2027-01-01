@@ -108,7 +108,7 @@ describe('数据库迁移 v54 项目聊天天受众', () => {
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 54').get()).toEqual({
           name: 'project_chat_audience_v54'
         })

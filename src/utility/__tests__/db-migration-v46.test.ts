@@ -48,7 +48,7 @@ describe('数据库迁移 v46 task_quality_report_evidence_v46', () => {
     }
     const reopened = new AdeStore(dbPath)
     try {
-      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 70 })
+      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 71 })
     } finally {
       reopened.close()
     }

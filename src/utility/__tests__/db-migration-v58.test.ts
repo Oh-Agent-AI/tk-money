@@ -45,7 +45,7 @@ describe('数据库迁移 v58 成员暂停动作幂等', () => {
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 58').get()).toEqual({
           name: 'member_execution_pause_action_v58'
         })

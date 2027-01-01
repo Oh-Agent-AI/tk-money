@@ -126,7 +126,7 @@ describe('D5 A01：v43 任务依赖迁移与 Store 读写', () => {
     let expectedReasons: Array<Record<string, unknown>>
     try {
       expect(upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get())
-        .toMatchObject({ version: 70 })
+        .toMatchObject({ version: 71 })
       expect(upgraded.prepare("SELECT name FROM schema_migrations WHERE version = 43").get())
         .toMatchObject({ name: 'task_dependencies_v43' })
       expect(

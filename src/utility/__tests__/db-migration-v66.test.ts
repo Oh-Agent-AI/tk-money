@@ -52,7 +52,7 @@ describe('数据库迁移 v66 controlled_publish_v66', () => {
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 66').get()).toEqual({
           version: 66,
           name: 'controlled_publish_v66'

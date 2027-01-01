@@ -70,14 +70,18 @@ describe('dual DSH engine identities',()=>{
     ALTER TABLE old_prefs RENAME TO team_member_runtime_prefs;
     CREATE INDEX idx_team_member_runtime_prefs_project ON team_member_runtime_prefs(project_id,runtime_id);
     UPDATE agent_sessions SET dsh_native_source=NULL;
-    DELETE FROM schema_migrations WHERE version=70;
+    DROP TABLE knowledge_sync_outbox_v1;
+    DELETE FROM schema_migrations WHERE version>=70;
   `)
+  expect(old.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toEqual({version:69})
   expect(()=>old.prepare('UPDATE team_member_runtime_prefs SET runtime_id=? WHERE member_id=?').run('cli_dsh_external',member.id)).toThrow()
   old.close()
   for(let pass=0;pass<2;pass++){
    const reopened=new AdeStore(dbPath)
    try{
     expect(reopened.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    expect(reopened.db.prepare('SELECT version, name FROM schema_migrations WHERE version>=70 ORDER BY version').all()).toEqual([{version:70,name:'dual_dsh_engine_v70'},{version:71,name:'knowledge_sync_outbox_v71'}])
+    expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM knowledge_sync_outbox_v1').get()).toEqual({n:0})
     const oldSession=reopened.getAgentSession(historical.id)!
     expect(oldSession.nativeSessionId).toBe('old-ambiguous-id')
     expect(()=>assertDshNativeSource(reopened,oldSession)).toThrow(/来源未知/)

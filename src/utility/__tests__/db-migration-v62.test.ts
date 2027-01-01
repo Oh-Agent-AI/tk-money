@@ -36,7 +36,7 @@ describe('数据库迁移 v62 agent_interaction_receipts（sidecar durable 事�
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 62').get()).toEqual({
           version: 62,
           name: 'agent_interaction_receipts_v62'

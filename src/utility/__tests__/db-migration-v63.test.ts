@@ -90,7 +90,7 @@ describe('数据库迁移 v63 project_execution_unification_v63（PEU V0.2）', 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 63').get()).toEqual({
           version: 63,
           name: 'project_execution_unification_v63'

@@ -308,7 +308,7 @@ describe('数据库迁移 v52 team_member_authority_v52（真实 SQLite v51→v5
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new Store(f.dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 70 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 52').get())
           .toEqual({ name: 'team_member_authority_v52' })
         expect(Number((store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE version = 52').get() as { n: number }).n)).toBe(1)
