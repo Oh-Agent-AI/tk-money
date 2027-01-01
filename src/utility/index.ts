@@ -623,11 +623,11 @@ export function createUtilityRuntime(options?: {
   // 启动约 30 秒后先跑一次。执行循环占用中的项目会被跳过；出错只记录不抛出。
   const OKR_CHECK_INTERVAL_MS = 10 * 60 * 1000
   const OKR_CHECK_STARTUP_DELAY_MS = 30_000
-  let okrCheckInFlight = false
+  let okrChecksStopped = false
+  let okrCheckInFlight: Promise<void> | null = null
   function runOkrDueChecksSafely(): void {
-    if (okrCheckInFlight) return
-    okrCheckInFlight = true
-    void Promise.resolve()
+    if (okrChecksStopped || okrCheckInFlight) return
+    okrCheckInFlight = Promise.resolve()
       .then(async () => {
         bot.runDueChecksForAllProjects()
         try {
@@ -646,13 +646,22 @@ export function createUtilityRuntime(options?: {
         console.error(`[okr] 定时周期检查失败: ${msg}`)
       })
       .finally(() => {
-        okrCheckInFlight = false
+        okrCheckInFlight = null
       })
   }
   const okrStartupTimer = setTimeout(runOkrDueChecksSafely, OKR_CHECK_STARTUP_DELAY_MS)
   okrStartupTimer.unref?.()
   const okrIntervalTimer = setInterval(runOkrDueChecksSafely, OKR_CHECK_INTERVAL_MS)
   okrIntervalTimer.unref?.()
+
+  // Embedded hosts/tests own their store lifetime. Stop periodic work and wait
+  // for a running check before closing the store; an unref timer alone is not cleanup.
+  async function stopPeriodicChecks(): Promise<void> {
+    okrChecksStopped = true
+    clearTimeout(okrStartupTimer)
+    clearInterval(okrIntervalTimer)
+    await okrCheckInFlight
+  }
 
   // OKR 面板的 RPC 入口：复盘卡片等消息走同一条 Bot 对话流
   const okr = createOkrRuntime({
@@ -2674,7 +2683,7 @@ export function createUtilityRuntime(options?: {
 
   return {
     workflowHostFor: (projectId: string) => getProjectWorkflowHost(store, projectId, workflowHostDeps),
-    store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest,
+    store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest, stopPeriodicChecks,
     sendFeishuTeamInput: (send: import('../shared/team-contracts').TeamSend) => sendTeamInput(send, true)
   }
 }

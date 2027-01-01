@@ -4,6 +4,9 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
 export function readAuthoritySnapshot(
   path: string, uid: number, gid: number, maxBytes: number, afterOpen?: (fd: number) => void, afterRead?: (fd: number) => void
 ): Buffer {
+  // Windows does not supply the POSIX owner/mode/nlink/O_NOFOLLOW contract.
+  // Do not allow an apparent ACL/mode match to acknowledge authority there.
+  if (process.platform === 'win32') throw Error('POSIX_AUTHORITY_REQUIRED')
   function readOnce(allowReplacement: boolean) {
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {

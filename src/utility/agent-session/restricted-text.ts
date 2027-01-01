@@ -152,7 +152,7 @@ export class RestrictedTextSessions {
         !route.model.trim() || route.model.length > 256) throw Error('PACK_TEXT_ROUTE_INVALID')
     const url = routeUrl(route)
     if (route.fixtureSocket !== undefined &&
-        (url.href !== 'http://127.0.0.1/v1/chat/completions' || route.credential ||
+        (process.platform === 'win32' || url.href !== 'http://127.0.0.1/v1/chat/completions' || route.credential ||
          !route.fixtureSocket.startsWith('/') || !route.model.startsWith('fixture-'))) {
       throw Error('PACK_TEXT_ROUTE_INVALID')
     }

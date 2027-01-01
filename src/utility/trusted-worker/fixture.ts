@@ -76,6 +76,9 @@ function bootstrap(store: AdeStore, dir: string, distribution: string) {
 }
 
 export function createFixture(dir: string, distribution: string, sandbox: ProvenPackSandbox, audience: string, epoch: number) {
+  // This staging fixture requires HTTP over a private Unix-domain socket.
+  // The desktop's authenticated TCP restricted-text route is separate.
+  if (process.platform === 'win32') throw Error('UNIX_FIXTURE_REQUIRED')
   const store = new AdeStore(join(dir, 'fixture.sqlite'), dir)
   const marker = join(dir, 'fixture.json')
   if (!existsSync(marker)) {

@@ -23,13 +23,29 @@ const kitId = { id: 'article-production', version: '3.0.0' }
 const distribution = join(__dirname, '../../../packs/article-production@3.0.0')
 const program = readFileSync(join(distribution, 'tools/check.py'))
 const token = 'synthetic-r31-credential'
-const cleanup: Array<() => void> = []
+const cleanup: Array<() => void | Promise<void>> = []
 
-afterEach(() => {
-  for (const dispose of cleanup.splice(0).reverse()) dispose()
-  vi.restoreAllMocks()
-  vi.unstubAllEnvs()
-})
+async function bounded<T>(promise: Promise<T>, label: string, timeoutMs = 15_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([promise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error(label)), timeoutMs)
+    })])
+  } finally { clearTimeout(timer) }
+}
+
+afterEach(async () => {
+  const errors: unknown[] = []
+  try {
+    for (const dispose of cleanup.splice(0).reverse()) {
+      try { await dispose() } catch (error) { errors.push(error) }
+    }
+  } finally {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+  }
+  if (errors.length) throw new AggregateError(errors, 'R3.1 fixture cleanup failed')
+}, 30_000)
 
 function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 5000, optedIn = true, realSandbox?: ProvenPackSandbox) {
   vi.stubEnv('ADE_SEED_DEMO', '0')
@@ -60,7 +76,20 @@ function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 
       sandboxFor: () => sandbox
     } } : {})
   })
-  cleanup.push(() => { runtime.store.close(); rmSync(dataDir, { recursive: true, force: true }) })
+  const runs = new Set<string>()
+  let workflowHost: ReturnType<typeof runtime.workflowHostFor> | undefined
+  cleanup.push(async () => {
+    await bounded(runtime.stopPeriodicChecks(), 'R3.1 periodic checks did not stop')
+    // Cancel and join any interrupted case before closing the real store. Do
+    // not dispose underneath an in-flight host or treat an unjoined run as success.
+    for (const runId of runs) {
+      const coordinator = workflowHost!.coordinator
+      if (coordinator.status(runId).items.some(item => item.state === 'running')) coordinator.cancelRun(runId)
+      await bounded(coordinator.waitUntilQuiescent(runId), 'R3.1 workflow did not quiesce during cleanup')
+    }
+    runtime.store.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
   const { store } = runtime
   const project = store.createProject({ name: 'Synthetic R3.1 project', category: 'article fixture' })
   const projectId = project.id
@@ -99,7 +128,7 @@ function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 
   }
   for (const role of roles) store.setRuntimeBinding({ projectId, agentRole: role, runtimeId: 'local_builtin', modelOverride: `fixture-${role}` })
   confirmCostAuthorization(store, { projectId, billingMode: 'free', allowedRuntimeIds: ['local_builtin'], extraSpendCapUsd: 0 })
-  const host = runtime.workflowHostFor(projectId)
+  const host = workflowHost = runtime.workflowHostFor(projectId)
   const preview = () => host.previewPack(pack, kitId, task.id)
   const items = [{ itemId: 'article', input: {
     sourceMaterial: JSON.stringify(sourceArtifacts[0]), sourceEvidence: JSON.stringify(sourceArtifacts[1])
@@ -108,18 +137,47 @@ function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 
     const { kit, plan } = preview()
     return { kit, pack, projectId, taskId: task.id, items, requestId: 'synthetic-r31', confirmed: confirmPlan(planRun({ plan, items, pack })) }
   }
-  const start = () => host.coordinator.startRun(prepare()).runId
+  const start = () => {
+    const runId = host.coordinator.startRun(prepare()).runId
+    runs.add(runId)
+    return runId
+  }
   const result = async (runId: string) => {
+    runs.add(runId)
     await host.coordinator.waitUntilQuiescent(runId)
     return host.coordinator.status(runId).items[0]!
   }
   return { store, projectId, dataDir, task, host, pack, preview, prepare, start, result, unrestricted, credential, runTool,
+    stopPeriodicChecks: runtime.stopPeriodicChecks, bot: runtime.bot,
     replacePolicy: (change: (current: RestrictedPackProjectApproval) => RestrictedPackProjectApproval) => {
       policy = change(policy!)
     } }
 }
 
 describe('R3.1 trusted utility host preview', () => {
+  it('stops embedded periodic checks before closing the store (idempotently)', async () => {
+    vi.useFakeTimers()
+    try {
+      const ctx = fixture()
+      const check = vi.spyOn(ctx.bot, 'runDueChecksForAllProjects')
+      await ctx.stopPeriodicChecks()
+      await ctx.stopPeriodicChecks()
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+      expect(check).not.toHaveBeenCalled()
+      expect(ctx.store.getProject(ctx.projectId)).toBeTruthy()
+    } finally { vi.useRealTimers() }
+  })
+
+  it.skipIf(process.platform !== 'win32')('denies even a syntactically valid POSIX fixtureSocket on Windows before dispatch', () => {
+    const ctx = fixture()
+    ctx.replacePolicy(policy => ({ ...policy, routes: policy.routes.map(({ credential: _credential, ...entry }) =>
+      ({ ...entry, url: 'http://127.0.0.1/v1/chat/completions', fixtureSocket: '/tmp/r33-fixture.sock' })) }))
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_ROUTE_INVALID')
+    expect(ctx.credential).not.toHaveBeenCalled()
+    expect(ctx.runTool).not.toHaveBeenCalled()
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
   it('leaves the default utility host blocked even with files on disk', () => {
     const ctx = fixture(undefined, undefined, false)
     expect(() => ctx.preview()).toThrow('PACK_PROJECT_UNAVAILABLE')
@@ -229,7 +287,10 @@ describe('R3.1 trusted utility host preview', () => {
 
 async function loopback(handler: (request: IncomingMessage, response: ServerResponse) => void) {
   const server = createServer(handler)
-  cleanup.push(() => { server.closeAllConnections(); server.close() })
+  cleanup.push(() => bounded(new Promise<void>((resolve, reject) => {
+    server.closeAllConnections()
+    server.close(error => error && (error as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve())
+  }), 'R3.1 loopback server did not close'))
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -258,7 +319,34 @@ async function body(req: IncomingMessage) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
+async function waitForLoopbackRequest(requestReceived: Promise<void>,
+  completed: Promise<{ error?: string; state: string }>): Promise<void> {
+  // A pre-dispatch checker/provider failure must fail with its actual outcome,
+  // not hang awaiting a nonexistent HTTP request.
+  await bounded(Promise.race([requestReceived, completed.then(result => {
+    throw Error('R3.1 terminated before loopback request: ' + (result.error ?? result.state))
+  })]), 'R3.1 loopback request was never received')
+}
+
 describe('R3.1 loopback transport through the utility host', () => {
+  it('reports the real pre-dispatch terminal failure instead of waiting for HTTP', async () => {
+    let calls = 0
+    let received!: () => void
+    const requestReceived = new Promise<void>(resolve => { received = resolve })
+    const url = await loopback((_req, res) => { calls++; received(); res.writeHead(500).end() })
+    const ctx = fixture(url)
+    ctx.runTool.mockRejectedValueOnce(Error('SYNTHETIC_INDEX_FAILURE'))
+    const completed = ctx.result(ctx.start())
+    const result = await completed
+    expect(result.state).toBe('failed')
+    expect(result.error).toBeTruthy()
+    await expect(waitForLoopbackRequest(requestReceived, completed))
+      .rejects.toThrow('R3.1 terminated before loopback request: ' + result.error)
+    expect(calls).toBe(0)
+    expect(ctx.credential).not.toHaveBeenCalled()
+    expect(ctx.unrestricted).not.toHaveBeenCalled()
+  })
+
   it('sends only text and binds observed model and distinct role sessions to receipts', async () => {
     const requests: Array<{ url?: string; authorization?: string; payload: Awaited<ReturnType<typeof body>> }> = []
     const author = segmentFixture()
@@ -408,14 +496,16 @@ describe('R3.1 loopback transport through the utility host', () => {
       })
       const ctx = fixture(url, scenario === 'timeout' ? 500 : 5000)
       const runId = ctx.start()
-      await requestReceived
+      const completed = ctx.result(runId)
+      // All transport negatives still require a real request first.
+      await waitForLoopbackRequest(requestReceived, completed)
       if (scenario === 'cancel') ctx.host.coordinator.cancelRun(runId)
       if (scenario === 'revoked_install') ctx.replacePolicy((p) => ({ ...p, installs: p.installs.map((i) => ({ ...i, enabled: false })) }))
       if (scenario === 'revoked_route') ctx.replacePolicy((p) => ({ ...p, routes: p.routes.map((r) => ({ ...r, enabled: false })) }))
       if (scenario === 'revoked_capability') ctx.replacePolicy((p) => ({ ...p, authority: { ...p.authority, capabilities: [] } }))
       if (scenario !== 'cancel' && scenario !== 'timeout') respond()
-      const result = await ctx.result(runId)
-      await socketClosed
+      const result = await bounded(completed, 'R3.1 loopback workflow did not quiesce')
+      await bounded(socketClosed, 'R3.1 loopback request did not close')
       const diagnostics: Partial<Record<typeof scenario, string>> = {
         wrong_model: 'PACK_TEXT_MODEL_MISMATCH', malformed_json: 'PACK_TEXT_REPLY_JSON_INVALID',
         truncated: 'PACK_TEXT_REPLY_TRUNCATED', content_null: 'PACK_TEXT_REPLY_CONTENT_MISSING',

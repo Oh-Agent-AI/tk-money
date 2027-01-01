@@ -115,7 +115,24 @@ describe('R3.3 grant', () => {
   })
 })
 
-describe('R3.3 authority snapshot on POSIX', () => {
+it.skipIf(process.platform !== 'win32')('R3.3 Windows denies local POSIX authority and Unix fixture before file access or bootstrap', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'r33-windows-deny-'))
+  try {
+    const path = join(dir, 'grant')
+    writeFileSync(path, canonicalJson(seal('grant', body, authority.privateKey)))
+    const { uid, gid } = lstatSync(dir)
+    const observed = vi.fn()
+    expect(() => readAuthoritySnapshot(path, uid, gid, 32768, observed)).toThrow('POSIX_AUTHORITY_REQUIRED')
+    expect(observed).not.toHaveBeenCalled()
+    const resolveSandbox = vi.fn()
+    expect(() => createFixture(dir, join(process.cwd(), 'packs/article-production@3.0.0'),
+      { resolve: resolveSandbox, open: vi.fn() }, 'fixture', 1)).toThrow('UNIX_FIXTURE_REQUIRED')
+    expect(existsSync(join(dir, 'fixture.sqlite'))).toBe(false)
+    expect(resolveSandbox).not.toHaveBeenCalled()
+  } finally { rmSync(dir, { force: true, recursive: true }) }
+})
+
+describe.skipIf(process.platform === 'win32')('R3.3 authority snapshot on POSIX', () => {
   const signed = seal('grant', { ...body, expiresAt: now + 5000, deadline: now + 5000 }, authority.privateKey)
   const replacement = seal('grant', { ...signed.body, nonce: randomUUID() }, authority.privateKey)
   function leaseFor(grant: typeof signed, issuedAt = now) {
@@ -440,7 +457,8 @@ function connectInProcess(fixture: ReturnType<typeof createFixture>, falseOutput
   }
 }
 
-it.each(['review', 'revoked-at-output', 'false-output'])('runs the R3.1 graph through the restricted provider (%s)', async (mode) => {
+const unixIt = process.platform === 'win32' ? it.skip : it
+unixIt.each(['review', 'revoked-at-output', 'false-output'])('runs the R3.1 graph through the restricted provider (%s)', async (mode) => {
   let revoked = false
   const { dir, fixture, dispose } = localFixture((count) => { if (mode === 'revoked-at-output' && count === 2) revoked = true })
   connectInProcess(fixture, mode === 'false-output')
@@ -482,7 +500,7 @@ it.each(['review', 'revoked-at-output', 'false-output'])('runs the R3.1 graph th
   }
 }, 20000)
 
-it('captures a Pack failure before fixture cancellation and writes a linked unknown receipt', async () => {
+it.skipIf(process.platform === 'win32')('captures a Pack failure before fixture cancellation and writes a linked unknown receipt', async () => {
   const { dir, fixture, dispose } = localFixture(() => { throw new PackExecutionError('PACK_RESOURCE_LIMIT') })
   const failure = new FirstFailure()
   const journal = new WorkerJournal(join(dir, 'failure-journal'), worker.privateKey)
@@ -504,7 +522,7 @@ it('captures a Pack failure before fixture cancellation and writes a linked unkn
   }
 })
 
-it('retains the watchdog revocation when workflow cancellation and fixture catch follow', async () => {
+it.skipIf(process.platform === 'win32')('retains the watchdog revocation when workflow cancellation and fixture catch follow', async () => {
   let revoked = false
   const failure = new FirstFailure()
   const { fixture, dispose } = localFixture((_count, signal) => {
@@ -519,7 +537,7 @@ it('retains the watchdog revocation when workflow cancellation and fixture catch
   }
 }, 20000)
 
-it.skipIf(process.env.OAW_R33_TEST_UNIX !== '1')('runs R3.1 with an actual Unix provider socket and local checker test double', async () => {
+it.skipIf(process.platform === 'win32' || process.env.OAW_R33_TEST_UNIX !== '1')('runs R3.1 with an actual Unix provider socket and local checker test double', async () => {
   const { fixture, dispose } = localFixture()
   try {
     await new Promise<void>((resolve, reject) => {
