@@ -1,5 +1,6 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
-import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, fstatSync, linkSync, lstatSync, mkdtempSync, realpathSync, renameSync,
+  rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
@@ -8,7 +9,10 @@ import { Readable } from 'node:stream'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { canonicalJson, digestOf } from '../workflow/canonical'
+import { readAuthoritySnapshot } from '../trusted-worker/authority-snapshot'
 import { WorkerJournal } from '../trusted-worker/journal'
+import { FirstFailure } from '../trusted-worker/diagnostics'
+import { PackExecutionError } from '../workflow/pack-execution'
 import { createFixture } from '../trusted-worker/fixture'
 import { checkLiveGrant, decode, keyId, proposal, seal, validateGrant, verifyReceipt, type Grant, type Proposal } from '../trusted-worker/protocol'
 
@@ -100,7 +104,7 @@ describe('R3.3 grant', () => {
     let revoked = false
     let lease: unknown = live
     const check = (time: number) => checkLiveGrant((name) => name === 'grant' ? signed : lease, () => revoked,
-      authority.publicKey, binding, 'authority', 'owner', time)
+      authority.publicKey, binding, 'authority', 'owner', () => time)
     expect(check(now)).toEqual(signed)
     expect(() => check(now + 2500)).toThrow('STALE_AUTHORITY')
     lease = { ...live, body: { ...live.body, issuedAt: now + 2500 } }
@@ -108,6 +112,234 @@ describe('R3.3 grant', () => {
     lease = live
     revoked = true
     expect(() => check(now + 1)).toThrow('REVOKED')
+  })
+})
+
+describe('R3.3 authority snapshot on POSIX', () => {
+  const signed = seal('grant', { ...body, expiresAt: now + 5000, deadline: now + 5000 }, authority.privateKey)
+  const replacement = seal('grant', { ...signed.body, nonce: randomUUID() }, authority.privateKey)
+  function leaseFor(grant: typeof signed, issuedAt = now) {
+    return seal('lease', { keyId: keyId(authority.publicKey), issuedAt, grantDigest: digestOf(grant) }, authority.privateKey)
+  }
+
+  function withExchange(test: (exchange: ReturnType<typeof createExchange>) => void) {
+    const dir = mkdtempSync(join(tmpdir(), 'r33-snapshot-'))
+    try { test(createExchange(dir)) } finally { rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  function createExchange(dir: string) {
+    const { uid, gid } = lstatSync(dir)
+    const path = (name: string) => join(dir, name)
+    const write = (name: string, value: unknown) => {
+      writeFileSync(path(name), canonicalJson(value))
+      chmodSync(path(name), 0o640)
+    }
+    const replace = (name: string, value: unknown) => {
+      write('next', value)
+      renameSync(path('next'), path(name))
+    }
+    write('grant', signed)
+    write('lease', leaseFor(signed))
+    const read = (name: string, afterOpen?: (fd: number) => void) =>
+      decode(readAuthoritySnapshot(path(name), uid, gid, 32768, afterOpen))
+    const live = (readSnapshot = read, time = () => now) => checkLiveGrant(
+      readSnapshot, () => existsSync(path('revoked')), authority.publicKey, binding, 'authority', 'owner', time)
+    return { path, uid, gid, write, replace, read, live }
+  }
+
+  it('observes the strict nlink check fail on the old fd and validates only the same-path replacement', () => {
+    withExchange(({ path, replace, read, live }) => {
+      const opened: number[] = []
+      const fresh = live((name) => read(name, (fd) => {
+        if (name !== 'grant') return
+        const before = fstatSync(fd)
+        expect(before.ino).toBe(lstatSync(path(name)).ino)
+        if (!opened.length) {
+          replace(name, replacement)
+          replace('lease', leaseFor(replacement))
+        }
+        opened.push(fstatSync(fd).nlink)
+      }))
+      expect(opened).toEqual([0, 1]) // The original strict reader requires nlink === 1.
+      expect(fresh).toEqual(replacement)
+
+      const journal = new WorkerJournal(path('journal'), worker.privateKey)
+      try {
+        expect(journal.claim(binding, signed.body.nonce, digestOf(signed))).toBeDefined()
+        expect(() => journal.claim(binding, fresh.body.nonce, digestOf(fresh))).toThrow('CONFLICT')
+        expect(journal.claim(binding, signed.body.nonce, digestOf(signed))).toBeUndefined()
+      } finally { journal.close() }
+    })
+  })
+
+  it('discards all bytes on an atomic replacement after read, then verifies the refreshed lease', () => {
+    withExchange(({ path, uid, gid, replace, live }) => {
+      let opens = 0
+      let reads = 0
+      const current = live((name) => decode(readAuthoritySnapshot(path(name), uid, gid, 32768,
+        () => { if (name === 'lease') opens++ },
+        (fd) => {
+          if (name === 'lease' && ++reads === 1) {
+            replace(name, leaseFor(signed, now + 1))
+            expect(fstatSync(fd).nlink).toBe(0)
+          }
+        })), () => now + 1)
+      expect(current).toEqual(signed)
+      expect(opens).toBe(2)
+      expect(reads).toBe(2)
+    })
+  })
+
+  it('fails closed on a second replacement after read without returning either old snapshot', () => {
+    withExchange(({ path, uid, gid, replace }) => {
+      let opens = 0
+      expect(() => readAuthoritySnapshot(path('lease'), uid, gid, 32768,
+        () => { opens++ }, (fd) => {
+          replace('lease', leaseFor(signed))
+          expect(fstatSync(fd).nlink).toBe(0)
+        })).toThrow('FILE_PERMISSIONS')
+      expect(opens).toBe(2)
+    })
+  })
+
+  it.each(['grant', 'lease'] as const)('denies a second %s replacement without opening a third time', (file) => {
+    withExchange(({ replace, read, live }) => {
+      let opens = 0
+      expect(() => live((name) => read(name, (fd) => {
+        if (name !== file) return
+        opens++
+        replace(name, name === 'grant' ? signed : leaseFor(signed))
+        expect(fstatSync(fd).nlink).toBe(0)
+      }))).toThrow('FILE_PERMISSIONS')
+      expect(opens).toBe(2)
+    })
+  })
+
+  it('accepts a refreshed lease using the clock after the reopen', () => {
+    withExchange(({ replace, read, live }) => {
+      let observedTime = now + 2499
+      let opens = 0
+      expect(live((name) => read(name, (fd) => {
+        if (name !== 'lease' || ++opens !== 1) return
+        observedTime++
+        replace(name, leaseFor(signed, observedTime))
+        expect(fstatSync(fd).nlink).toBe(0)
+      }), () => observedTime)).toEqual(signed)
+      expect(opens).toBe(2)
+    })
+  })
+
+  it.each(['missing', 'symlink', 'hardlink', 'mode'] as const)('denies a %s at the reopened pathname', (kind) => {
+    withExchange(({ path, write, read, live }) => {
+      write('next', signed)
+      if (kind === 'mode') chmodSync(path('next'), 0o600)
+      if (kind === 'hardlink') linkSync(path('next'), path('extra-link'))
+      if (kind === 'symlink') symlinkSync(path('next'), path('alias'))
+      let opens = 0
+      expect(() => live((name) => read(name, () => {
+        if (name !== 'grant' || ++opens !== 1) return
+        if (kind === 'missing') unlinkSync(path(name))
+        else renameSync(path(kind === 'symlink' ? 'alias' : 'next'), path(name))
+      }))).toThrow(kind === 'missing' ? 'ENOENT' : kind === 'symlink' ? 'ELOOP' : 'FILE_PERMISSIONS')
+      expect(opens).toBe(kind === 'missing' || kind === 'symlink' ? 1 : 2)
+    })
+  })
+
+  it('rejects unexpected owner or group without reopening even if the fd is unlinked', () => {
+    withExchange(({ path, uid, gid, replace }) => {
+      for (const [owner, group] of [[uid + 1, gid], [uid, gid + 1]]) {
+        const opened = vi.fn(() => replace('grant', replacement))
+        expect(() => readAuthoritySnapshot(path('grant'), owner, group, 32768, opened)).toThrow('FILE_PERMISSIONS')
+        expect(opened).toHaveBeenCalledTimes(1)
+      }
+    })
+  })
+
+  it.each([
+    ['forged grant', 'SIGNATURE'], ['lease for old grant', 'STALE_AUTHORITY'],
+    ['expired grant', 'GRANT_SCOPE_OR_TIME'], ['stale lease', 'STALE_AUTHORITY'], ['revoked during read', 'REVOKED']
+  ])('denies %s even when the pathname reopen succeeds', (kind, error) => {
+    withExchange(({ write, replace, read, live }) => {
+      let observedTime = now
+      let replaced = false
+      expect(() => live((name) => read(name, () => {
+        if (name === 'grant' && !replaced) {
+          replaced = true
+          const next = kind === 'forged grant' ? seal('grant', replacement.body, fake.privateKey) : replacement
+          replace(name, next)
+          if (kind !== 'lease for old grant') replace('lease', leaseFor(next))
+        }
+        if (name === 'lease') {
+          if (kind === 'expired grant') observedTime = replacement.body.expiresAt
+          if (kind === 'stale lease') observedTime += 2500
+          if (kind === 'revoked during read') write('revoked', { epoch: binding.epoch })
+        }
+      }), () => observedTime)).toThrow(error)
+    })
+  })
+})
+
+describe('R3.3 private failure diagnostics', () => {
+  it.each([
+    ['REVOKED', 'revoked'], ['CLOCK_CHANGED', 'clock_changed'],
+    ['STALE_AUTHORITY', 'stale'], ['AUTHORITY_CHANGED', 'authority_mismatch'],
+    ['SIGNATURE', 'authority_mismatch']
+  ])('classifies %s and retains it through later cancellation and fixture failure', (code, reason) => {
+    const failure = new FirstFailure()
+    failure.policy(Error(code))
+    failure.workflow(Error('PACK_CANCELLED'), 'cancelled')
+    failure.fixture(Error('FIXTURE_OUTPUT'))
+    expect(failure.unknownLine()).toBe('R33_UNKNOWN policy.' + reason)
+  })
+
+  it('distinguishes authenticated expiry and lease mismatch from stale freshness', () => {
+    const signed = seal('grant', body, authority.privateKey)
+    for (const [checkPolicy, reason] of [
+      [() => check(signed, body.expiresAt), 'expired'],
+      [() => checkLiveGrant((name) => name === 'grant' ? signed :
+        seal('lease', { keyId: keyId(authority.publicKey), issuedAt: now, grantDigest: hash }, authority.privateKey),
+      () => false, authority.publicKey, binding, 'authority', 'owner', () => now), 'authority_mismatch']
+    ] as const) {
+      const failure = new FirstFailure()
+      expect(() => {
+        try { checkPolicy() } catch (error) { failure.policy(error); throw error }
+      }).toThrow()
+      expect(failure.unknownLine()).toBe('R33_UNKNOWN policy.' + reason)
+    }
+  })
+
+  it.each([
+    ['PACK_TIMEOUT', 'pack'], ['PACK_RESOURCE_LIMIT', 'pack'], ['PACK_STOP_UNCONFIRMED', 'pack'],
+    ['PACK_ARTIFACT_INVALID', 'source'], ['PACK_TEXT_TIMEOUT', 'model']
+  ])('classifies exact workflow code %s', (code, layer) => {
+    const failure = new FirstFailure()
+    failure.workflow(Error(code), 'failed')
+    failure.policy(Error('REVOKED'))
+    expect(failure.unknownLine()).toBe('R33_UNKNOWN ' + layer + '.' + code + '.failed')
+  })
+
+  it.each([
+    Error('PACK_TIMEOUT\n/path/to/private?token=secret'),
+    Error('PACK_TEXT_UNLISTED_SECRET'),
+    Error('prefix PACK_RESOURCE_LIMIT'),
+    Error('constructor'),
+    Object.assign(Error('/private'), { code: 'PACK_TIMEOUT', stack: 'secret stack' }),
+    Object.defineProperty(Error(), 'message', { get() { throw Error('secret') } })
+  ])('emits only a fixed fallback for unrecognized or adversarial errors', (error) => {
+    const failure = new FirstFailure()
+    failure.workflow(error, 'secret-state')
+    expect(failure.unknownLine()).toBe('R33_UNKNOWN workflow.other_state')
+  })
+
+  it('preserves separate deadline and revision codes', () => {
+    const deadline = new FirstFailure()
+    deadline.deadline()
+    deadline.revision()
+    expect(deadline.unknownLine()).toBe('R33_UNKNOWN fixture.deadline')
+    const revision = new FirstFailure()
+    revision.revision()
+    revision.fixture(Error('FIXTURE_DEADLINE_OR_REVISION'))
+    expect(revision.unknownLine()).toBe('R33_UNKNOWN fixture.revision')
   })
 })
 
@@ -148,18 +380,18 @@ describe('R3.3 journal', () => {
   })
 })
 
-function localFixture(onChecked?: (count: number) => void) {
+function localFixture(onChecked?: (count: number, signal: AbortSignal) => void | Promise<void>) {
   const dir = realpathSync.native(mkdtempSync('/tmp/r33-'))
   let checks = 0
   const fixture = createFixture(dir, join(process.cwd(), 'packs/article-production@3.0.0'), {
     resolve: () => hash,
     open: () => ({
-      async run(input) {
+      async run(input, signal) {
         const result = spawnSync('python3', ['-I', '-B', '-c', Buffer.from(input.program).toString(), ...input.argv], {
           input: input.stdin, timeout: input.limits.wallMs, maxBuffer: input.limits.outputBytes
         })
         if (result.error || result.status === null) throw Error('TEST_CHECKER')
-        onChecked?.(++checks)
+        await onChecked?.(++checks, signal)
         return { status: 'exited', stdout: result.stdout, exitCode: result.status, stderrBytes: result.stderr.length }
       }, stop: async () => true
     })
@@ -246,6 +478,43 @@ it.each(['review', 'revoked-at-output', 'false-output'])('runs the R3.1 graph th
     }
   } finally {
     wire.request = undefined
+    dispose()
+  }
+}, 20000)
+
+it('captures a Pack failure before fixture cancellation and writes a linked unknown receipt', async () => {
+  const { dir, fixture, dispose } = localFixture(() => { throw new PackExecutionError('PACK_RESOURCE_LIMIT') })
+  const failure = new FirstFailure()
+  const journal = new WorkerJournal(join(dir, 'failure-journal'), worker.privateKey)
+  try {
+    const { operationKey } = fixture.binding
+    const fence = journal.claim(fixture.binding, body.nonce, hash)!
+    let started: string | undefined
+    await expect(fixture.execute(() => undefined, (runId) => {
+      started = runId
+      journal.linkRun(operationKey, fence, runId)
+    }, failure)).rejects.toThrow('FIXTURE_OUTPUT')
+    journal.finish(operationKey, fence)
+    expect(started).toBeTruthy()
+    expect(journal.status(fixture.binding).at(-1)?.body).toMatchObject({ outcome: 'unknown', runId: started })
+    expect(failure.unknownLine()).toBe('R33_UNKNOWN pack.PACK_RESOURCE_LIMIT.failed')
+  } finally {
+    journal.close()
+    dispose()
+  }
+})
+
+it('retains the watchdog revocation when workflow cancellation and fixture catch follow', async () => {
+  let revoked = false
+  const failure = new FirstFailure()
+  const { fixture, dispose } = localFixture((_count, signal) => {
+    revoked = true
+    return new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  })
+  try {
+    await expect(fixture.execute(() => { if (revoked) throw Error('REVOKED') }, undefined, failure)).rejects.toThrow('REVOKED')
+    expect(failure.unknownLine()).toBe('R33_UNKNOWN policy.revoked')
+  } finally {
     dispose()
   }
 }, 20000)

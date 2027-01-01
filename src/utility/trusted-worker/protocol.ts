@@ -81,26 +81,42 @@ export function decode(bytes: Buffer): unknown {
 export const keyId = (publicKey: KeyObject) =>
   createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex')
 
+export class GrantCheckError extends Error {
+  constructor(readonly reason: 'expired' | 'scope_or_time' | 'lease_mismatch') {
+    super(reason === 'lease_mismatch' ? 'STALE_AUTHORITY' : 'GRANT_SCOPE_OR_TIME')
+  }
+}
+
 export function validateGrant(
   input: unknown, key: KeyObject, binding: Proposal, issuer: string, owner: string, now: number
 ) {
   const envelope = open('grant', grant, input, key)
   const g = envelope.body
-  if (g.keyId !== keyId(key) || g.issuer !== issuer || g.owner !== owner || digestOf(g.proposal) !== digestOf(binding) ||
-      !Number.isSafeInteger(now) || g.issuedAt > g.notBefore || now < g.notBefore || now >= g.expiresAt ||
-      g.expiresAt > g.deadline || g.deadline - g.issuedAt > 300000) throw Error('GRANT_SCOPE_OR_TIME')
+  if (g.keyId !== keyId(key) || g.issuer !== issuer || g.owner !== owner || digestOf(g.proposal) !== digestOf(binding)) {
+    throw new GrantCheckError('scope_or_time')
+  }
+  if (!Number.isSafeInteger(now) || g.issuedAt > g.notBefore || now < g.notBefore || now >= g.expiresAt ||
+      g.expiresAt > g.deadline || g.deadline - g.issuedAt > 300000) {
+    throw new GrantCheckError(Number.isSafeInteger(now) && now >= g.expiresAt ? 'expired' : 'scope_or_time')
+  }
   return envelope
 }
 
 export function checkLiveGrant(
   read: (name: 'grant' | 'lease') => unknown, revoked: () => boolean,
-  key: KeyObject, binding: Proposal, issuer: string, owner: string, now: number
+  key: KeyObject, binding: Proposal, issuer: string, owner: string, checkedTime: () => number
 ) {
   if (revoked()) throw Error('REVOKED')
-  const signed = validateGrant(read('grant'), key, binding, issuer, owner, now)
-  const current = open('lease', lease, read('lease'), key).body
-  if (current.keyId !== keyId(key) || current.grantDigest !== digestOf(signed) ||
-      current.issuedAt < signed.body.issuedAt || current.issuedAt > now ||
+  const grantSnapshot = read('grant')
+  const leaseSnapshot = read('lease')
+  if (revoked()) throw Error('REVOKED')
+  const now = checkedTime()
+  const signed = validateGrant(grantSnapshot, key, binding, issuer, owner, now)
+  const current = open('lease', lease, leaseSnapshot, key).body
+  if (current.keyId !== keyId(key) || current.grantDigest !== digestOf(signed)) {
+    throw new GrantCheckError('lease_mismatch')
+  }
+  if (current.issuedAt < signed.body.issuedAt || current.issuedAt > now ||
       now - current.issuedAt >= 2500) throw Error('STALE_AUTHORITY')
   return signed
 }

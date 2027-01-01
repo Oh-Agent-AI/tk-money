@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { canonicalJson, digestOf } from '../workflow/canonical'
 import { createLocalPackDockerSandbox } from '../workflow/pack-docker-sandbox'
+import { readAuthoritySnapshot } from './authority-snapshot'
+import { FirstFailure } from './diagnostics'
 import { createFixture } from './fixture'
 import { WorkerJournal } from './journal'
 import { checkLiveGrant, decode, grant, hash, id, keyId, open, positive, proposal, seal, validateGrant,
@@ -156,15 +158,20 @@ function request(socket: string, value: unknown) {
 
 function leaseFor(c: Config, binding: Proposal) {
   const pub = authorityPublic()
-  const read = (name: string) => decode(readBounded(join(exchange, name), c.authorityUid, 0o640, c.exchangeGid))
+  const read = (name: 'grant' | 'lease') =>
+    decode(readAuthoritySnapshot(join(exchange, name), c.authorityUid, c.exchangeGid, maxBytes))
   let previous = Date.now()
   const started = performance.now()
   const startTime = previous
-  return () => {
+  const checkedTime = () => {
     const now = Date.now()
     if (now < previous || Math.abs(now - startTime - (performance.now() - started)) > 1000) throw Error('CLOCK_CHANGED')
     previous = now
-    return checkLiveGrant(read, () => existsSync(join(exchange, 'revoked')), pub, binding, c.issuer, c.owner, now)
+    return now
+  }
+  return () => {
+    checkedTime()
+    return checkLiveGrant(read, () => existsSync(join(exchange, 'revoked')), pub, binding, c.issuer, c.owner, checkedTime)
   }
 }
 
@@ -280,19 +287,36 @@ async function runWorker(c: Config) {
     const fence = journal.claim(binding, signed.body.nonce, grantDigest)
     if (fence === undefined) return
     busy = true
+    const failure = new FirstFailure()
     const live = () => {
-      if (stopping || digestOf(getGrant()) !== grantDigest) throw Error('AUTHORITY_CHANGED')
+      try {
+        if (stopping || digestOf(getGrant()) !== grantDigest) throw Error('AUTHORITY_CHANGED')
+      } catch (error) {
+        failure.policy(error)
+        throw error
+      }
     }
     try {
-      const result = await request(authSocket, { op: 'consume', grantDigest })
-      if (canonicalJson(result) !== '{"status":"consumed"}') throw Error('CONSUMPTION_UNCONFIRMED')
+      try {
+        const result = await request(authSocket, { op: 'consume', grantDigest })
+        if (canonicalJson(result) !== '{"status":"consumed"}') throw Error('CONSUMPTION_UNCONFIRMED')
+      } catch (error) {
+        failure.consumption()
+        throw error
+      }
       live()
       beforeDocker = () => fixture.check()
-      const output = await fixture.execute(live, (runId) => journal.linkRun(binding.operationKey, fence, runId))
+      const output = await fixture.execute(live, (runId) => {
+        try { journal.linkRun(binding.operationKey, fence, runId) } catch (error) {
+          failure.runLink()
+          throw error
+        }
+      }, failure)
       live()
       journal.finish(binding.operationKey, fence, output)
     } catch {
       journal.finish(binding.operationKey, fence)
+      console.error(failure.unknownLine())
     } finally {
       beforeDocker = () => { throw Error('GRANT_REQUIRED') }
       busy = false

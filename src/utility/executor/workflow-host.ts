@@ -54,6 +54,7 @@ export type {
 }
 
 export interface WorkflowHostDeps {
+  readonly observeItemFailure?: (error: unknown, state: 'failed' | 'cancelled') => void
   readonly restrictedText?: RestrictedTextSessions
   readonly packAuthorityFor?: (projectId: string) => AuthorityGrantEntries
   readonly packExecutionFor?: (projectId: string) => PackExecutionDeps | undefined
@@ -185,6 +186,7 @@ export function getProjectWorkflowHost(
     registry: deps.registry,
     packExecution,
     deliveryDataDir: deps.dataDir,
+    observeItemFailure: deps.observeItemFailure,
     grant,
     ...(packAuthorityFor ? { packGrant: new LiveAuthorityGrant(projectId, () => packAuthorityFor(projectId)) } : {}),
     port,
