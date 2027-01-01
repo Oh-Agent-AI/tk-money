@@ -754,7 +754,7 @@ describe('05D D2 · 工作流任务的真实启动', () => {
     }
   })
 
-  it('状态回写 · 停在审批：任务转「需要你处理」，卡片说明停着的时候不占调度槽', () => {
+  it('状态回写 · 仅库中待审投影：任务转「需要你处理」，不把历史状态当作当前可审批停靠', () => {
     const fx = setup()
     try {
       const task = runningTaskWithRun(fx)
@@ -762,7 +762,18 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
       const after = fx.store.getTask(task.task.id)!
       expect(after.status).toBe('needs_you')
-      expect(needsYouCards(fx, task.task.id)[0]?.text).toContain('不占调度槽')
+      // runningTaskWithRun/craftStart registers a DB row only; no coordinator has
+      // driven this run or produced a real pending decision.
+      const message=needsYouCards(fx,task.task.id)[0]?.text
+      expect(message).toContain('需要恢复或对账')
+      expect(message).toContain('当前实例不能审批或继续')
+      expect(message).toContain('不会自动重跑或重发')
+      expect(message).not.toContain('请在「需要你处理」的确认卡或任务详情里批准或驳回')
+      expect(fx.store.listApprovals(fx.projectId).filter(card=>card.kind==='workflow_decision')).toHaveLength(0)
+      expect(allPrompts(fx)).toHaveLength(0)
+      // The same persisted-only state must not create another recovery notice.
+      syncWorkflowRuns({store:fx.store,projectId:fx.projectId,workflowHostDeps:fx.deps})
+      expect(needsYouCards(fx,task.task.id)).toHaveLength(1)
     } finally {
       fx.dispose()
     }

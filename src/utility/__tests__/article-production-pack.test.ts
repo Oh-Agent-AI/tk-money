@@ -1,5 +1,5 @@
 import { parseProposedExecution } from '../../shared/execution'
-import {readWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
+import {readWaitingReviewSnapshot} from '../db/workflow-review-archive'
 import { readContentPackage } from '../acceptance/content-package'
 import { rebuildCompactArticleProjection } from '../acceptance/pack-article-compact-proof'
 import { createBotToolHandlers } from '../bot/tool-handlers'

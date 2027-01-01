@@ -98,3 +98,14 @@ export function readWaitingReviewSnapshot(store:AdeStore,projectId:string,runId:
     return {status:'preserved',sha256:String(row.sha256),packet,canContinue:false}
   }catch{return invalid()}
 }
+
+/** Generic graph boundary: storage details and the existing read-only public
+ * status field stay owned by the DB projection, not the execution engine. */
+export interface StoredReviewProjection {
+  readonly storedReviewSnapshot?: StoredReviewSnapshot
+}
+export function readStoredReviewProjection(store:AdeStore,projectId:string,runId:string,itemId:string):StoredReviewProjection {
+  return {storedReviewSnapshot:readWaitingReviewSnapshot(store,projectId,runId,itemId)}
+}
+export const persistReviewArchive=persistWaitingReviewSnapshot
+export const readReviewArchive=readWaitingReviewSnapshot

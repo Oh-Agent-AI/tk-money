@@ -150,7 +150,8 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
         [69, 'publish_after_approval_v69'],
 
         [70, 'dual_dsh_engine_v70'],
-        [71, 'knowledge_sync_outbox_v71']
+        [71, 'knowledge_sync_outbox_v71'],
+        [72, 'workflow_review_snapshot_v72']
       ])
 
       const sessionColumns = (

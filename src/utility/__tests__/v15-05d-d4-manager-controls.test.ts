@@ -45,7 +45,7 @@ import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observati
 import { listWorkflowItemOutputs, workflowCancelRequested, workflowRunBatchStatus } from '../db/workflow-runs'
 import { createSprint, closeSprint } from '../db/sprints'
 import { AdeStore } from '../db/store'
-import {readWaitingReviewSnapshot,persistWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
+import {readWaitingReviewSnapshot,persistWaitingReviewSnapshot} from '../db/workflow-review-archive'
 import {digestOf} from '../workflow/canonical'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import type { AdeBotToolHandlers } from '../mcp/bot-tools'
@@ -1184,7 +1184,7 @@ describe('05D D4 · 复审修正 D4-01：状态回写维护确认卡（经启动
       expect(
         fx.store
           .listBotMessages(fx.projectId)
-          .some((message) => message.kind === 'needs_you' && message.text.includes('管家只能转达你的决定'))
+          .some((message) => message.kind === 'needs_you' && message.text.includes('管家只能转达你的决定') && message.text.includes('不占调度槽') && !message.text.includes('当前实例不能审批'))
       ).toBe(true)
 
       // 再扫一遍：同一次停靠不重复补卡

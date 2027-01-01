@@ -30,7 +30,7 @@ import {
 } from './workflow-host'
 import { createWorkflowDecisionConfirmationLookup } from '../bot/workflow-decision-approval'
 import type { AdeStore } from '../db/store'
-import {readWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
+import {readWaitingReviewSnapshot} from '../db/workflow-review-archive'
 
 /** 本进程推进时才看得到的实时细节；库里-only 的运行全部按未知（null）处理。 */
 interface LiveItemDetail {

@@ -26,7 +26,7 @@ import {
 } from './manager-decisions'
 import type { PendingReview } from '../workflow/run'
 import { peekLocalWorkflowRunStatus } from '../executor/workflow-host'
-import {readWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
+import {readWaitingReviewSnapshot} from '../db/workflow-review-archive'
 
 export const WORKFLOW_DECISION_APPROVAL_KIND = 'workflow_decision' as const
 
