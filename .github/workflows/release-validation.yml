@@ -1,4 +1,7 @@
-name: OAW release validation
+# Full release regression requires the private, locked AIE artifacts.
+# It runs separately in the private AIE repository, without a personal token.
+# This public workflow deliberately reports source checks, not release acceptance.
+name: OAW public source checks
 
 on:
   push:
@@ -14,18 +17,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-validation-${{ github.workflow }}-${{ github.ref }}
+  group: public-source-checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  regression:
-    name: Regression and build (${{ matrix.os }})
+  source:
+    name: Typecheck and build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 30
     env:
       TZ: Asia/Shanghai
       CI: 'true'
@@ -43,51 +46,15 @@ jobs:
           pnpm --version
           git rev-parse HEAD
           pnpm install --frozen-lockfile
-      - name: Stage and verify locked AIE release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          pnpm run fetch:agent-interaction
-          pnpm run verify:agent-interaction
-      - name: Ensure media tools (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
-          fi
-          ffmpeg -version
-          ffprobe -version
-      - name: Ensure media tools (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          ffmpeg -version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ffprobe -version
-      - name: Ensure media tools (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            brew install ffmpeg
-          fi
-          ffmpeg -version
-          ffprobe -version
-      - name: Install Playwright browser and system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: pnpm exec playwright-core install --with-deps chromium
-      - name: Install Playwright browser (Windows and macOS)
-        if: runner.os != 'Linux'
-        run: pnpm exec playwright-core install chromium
+      - name: Check legacy boundary
+        run: pnpm run check:legacy-boundary
+      - name: Check parallel and serial test lists
+        run: pnpm run check:parallel-test-split
+      - name: Check store subscriptions
+        run: pnpm run check:ade-store-subscriptions
+      - name: Check test timeouts
+        run: pnpm run check:test-timeouts
       - name: Check both TypeScript targets
         run: pnpm run typecheck
       - name: Build Electron app
         run: pnpm run build
-      - name: All regression suites (main plus serial media)
-        run: pnpm test
