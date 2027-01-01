@@ -211,6 +211,7 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
       expect(fx.drivers).toHaveLength(1)
       expect(fx.drivers[0]!.promptCalls[0]!.options.timeoutMs).toBe(45_678)
       expect(fx.drivers[0]!.promptCalls[0]!.text).toContain('读输入并返回只读摘要')
+      expect(fx.drivers[0]!.promptCalls[0]!.text).not.toContain('Host-verified output JSON Schema')
       const link = fx.store.getAgentSessionRunLink(result.executionRef)
       expect(link?.sessionId).toBeTruthy()
       expect(fx.store.getAgentSession(link!.sessionId!)?.purpose).toBe('task_run')

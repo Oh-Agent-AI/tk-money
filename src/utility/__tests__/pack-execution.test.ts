@@ -336,10 +336,35 @@ describe('Pack tool through the existing project workflow host', () => {
     const codec = bindPackModelFormat(ctx.packExecution, ctx.pack, outputSchema, 'json@1')
     expect(codec.decode('{"status":"unknown"}')).toMatchObject({ ok: true, value: { status: 'unknown' } })
     expect(codec.decode('{"status":true}')).toMatchObject({ ok: false })
+    const original=codec.promptContract()
+    expect(original.schemaSha256).toBe(codec.sha256)
+    expect(original.exampleJson).toBeUndefined()
     ctx.approvals.push({ ...ctx.approve(), enabled: false })
+    expect(() => codec.promptContract()).toThrow('PACK_APPROVAL_INVALID')
     expect(() => codec.decode('{"status":"pass"}')).toThrow('PACK_APPROVAL_INVALID')
   })
 
+  it('refuses a repacked schema with valid new lock until its exact content receives new approval', () => {
+    const ctx=setup()
+    const codec=bindPackModelFormat(ctx.packExecution,ctx.pack,outputSchema,'json@1')
+    const first=codec.promptContract()
+    const path='schemas/output.schema.json'
+    const bytes=Buffer.from(JSON.stringify(recordSchema({ differentField:{type:'string'} })))
+    writeFileSync(join(ctx.packDir,path),bytes)
+    const lockPath=join(ctx.packDir,'lock.json')
+    const lock=JSON.parse(readFileSync(lockPath,'utf8'))
+    lock.files.find((entry:{path:string})=>entry.path===path).sha256=packBytesHash(bytes)
+    writeFileSync(lockPath,JSON.stringify(lock))
+    const changed=inspectProjectPack(ctx.projectRoot,selection).snapshot.ref
+    expect(changed.contentHash).not.toBe(ctx.pack.contentHash)
+    expect(()=>codec.promptContract()).toThrow()
+    expect(()=>bindPackModelFormat(ctx.packExecution,changed,outputSchema,'json@1')).toThrow('PACK_APPROVAL_INVALID')
+    ctx.approvals.splice(0,ctx.approvals.length,{...ctx.approve(),pack:changed})
+    const next=bindPackModelFormat(ctx.packExecution,changed,outputSchema,'json@1').promptContract()
+    expect(next.schemaSha256).not.toBe(first.schemaSha256)
+    expect(next.exampleJson).toContain('differentField')
+    expect(()=>codec.promptContract()).toThrow()
+  })
   it('resolves exact approved Skill data and rejects an unknown version', () => {
     const ctx = setup()
     expect(loadPackSkill(ctx.packExecution, ctx.pack, ref)).toEqual({

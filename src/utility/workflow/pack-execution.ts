@@ -10,7 +10,7 @@ import { contentFingerprint } from './pack-content-fingerprint'
 import { compileKit, type CompiledStep } from './compile'
 import { runOutputChecks } from './output-checks'
 import { inspectProjectPack, packBytesHash, parsePackJson } from './pack-manifest'
-import { compilePackSchema } from './pack-schema'
+import { compilePackSchema, packSchemaPrompt } from './pack-schema'
 import { decodeModelFormat, type ModelFormatCodec } from './format-codec'
 import { buildProjectPackCatalog } from './project-pack-catalog'
 
@@ -148,14 +148,21 @@ export function bindPackModelFormat(deps: PackExecutionDeps, selection: PackRef,
   const schema = pack.snapshot.manifest.schemas?.find(({ id }) => id === schemaId)
   if (!schema) reject('PACK_SCHEMA_UNKNOWN')
   const bytes = pack.readAsset(schema.path)
-  try { compilePackSchema(bytes) } catch { reject('PACK_SCHEMA_INVALID') }
-  return {
+  const prompt = (() => {
+    try { return packSchemaPrompt(bytes) } catch { reject('PACK_SCHEMA_INVALID') }
+  })()
+  return Object.freeze({
     pack: ref, schemaId, sha256: packBytesHash(bytes), codec,
+    promptContract() {
+      const current = loadApproved(deps, ref)
+      if (packBytesHash(current.readAsset(schema.path)) !== prompt.schemaSha256) reject('PACK_SCHEMA_CHANGED')
+      return prompt
+    },
     decode(raw: string) {
       loadApproved(deps, ref)
       return decodeModelFormat(codec, raw, bytes)
     }
-  }
+  })
 }
 
 function exactKeys(actual: object, expected: object): boolean {
@@ -272,6 +279,15 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
   const compiled = compileKit(kit, registry)
   if (!compiled.ok) reject('PACK_KIT_INVALID')
   const hostApprovalHash = deps.confirmationFor?.(ref, kit, taskId)
+  // Include the deterministic host prompt-template version and exact per-step
+  // schema contract in plan confirmation. Old approved plans cannot silently
+  // acquire the new prompt; do not change existing operation/idempotency keys.
+  const agentPrompts = kit.steps.filter(step => step.type === 'agent').map(step => {
+    const definition = agents.get(step.id)!
+    return { stepId: step.id, schemaId: definition.outputSchema,
+      prompt: bindPackModelFormat(deps, ref, definition.outputSchema, 'fenced-json@1').promptContract() }
+  })
+  const planApprovalHash = agentPrompts.length ? digestOf({ authority: hostApprovalHash ?? null, agentPrompts }) : hostApprovalHash
   const assertApproved = () => {
     loadApproved(deps, ref)
     if (deps.confirmationFor?.(ref, kit, taskId) !== hostApprovalHash) reject('PACK_HOST_APPROVAL_CHANGED')
@@ -367,7 +383,7 @@ export function bindPackTools(deps: PackExecutionDeps, selection: PackRef, kit: 
   return {
     plan: {
       ...compiled.plan,
-      ...(hostApprovalHash ? { packHostApprovalHash: hostApprovalHash } : {}),
+      ...(planApprovalHash ? { packHostApprovalHash: planApprovalHash } : {}),
       packRuntimeHashes: Object.fromEntries(runtimeHashes),
       ...(reviewerBinding ? { packReviewerHash: digestOf(reviewerBinding) } : {}),
       requiredCapabilities: [...new Set([...compiled.plan.requiredCapabilities, ...(tools.size ? ['tool.run.isolated'] : [])])].sort()

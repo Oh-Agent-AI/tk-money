@@ -13,6 +13,7 @@ import { createLocalPackDockerSandbox, PACK_DOCKER_RUNTIME } from '../workflow/p
 import type { LocalDockerPin } from '../workflow/pack-docker-transport'
 import type { IsolatedInvocation, ProvenPackSandbox } from '../workflow/pack-execution'
 import { inspectProjectPack, packBytesHash } from '../workflow/pack-manifest'
+import { canonicalJson, sha256Hex } from '../workflow/canonical'
 import type { RestrictedPackProjectApproval } from '../workflow/restricted-pack-composition'
 import { segmentFixture } from './fixtures/article-review-segments'
 import { GOVUK_EVIDENCE, GOVUK_MATERIAL } from './fixtures/article-review-v2'
@@ -162,6 +163,32 @@ describe('R3.1 trusted utility host preview', () => {
     expect(ctx.unrestricted).not.toHaveBeenCalled()
   })
 
+  it('binds each schema prompt in confirmation and rejects old Pack plans after a schema relock', () => {
+    const ctx=fixture()
+    const stale=ctx.prepare()
+    const initial=ctx.preview()
+    const projectDir=ctx.store.getProject(ctx.projectId)!.projectDir
+    const dir=join(projectDir,'.oaw','packs','article-production@3.0.0')
+    const path='schemas/extract.schema.json'
+    const contents=JSON.parse(readFileSync(join(dir,path),'utf8'))
+    contents.properties.contextNote={type:'string'}
+    const bytes=Buffer.from(JSON.stringify(contents))
+    writeFileSync(join(dir,path),bytes)
+    const lockPath=join(dir,'lock.json')
+    const lock=JSON.parse(readFileSync(lockPath,'utf8'))
+    lock.files.find((member:{path:string})=>member.path===path).sha256=packBytesHash(bytes)
+    writeFileSync(lockPath,JSON.stringify(lock))
+    const changed=inspectProjectPack(projectDir,kitId).snapshot.ref
+    expect(changed.contentHash).not.toBe(ctx.pack.contentHash)
+    expect(()=>ctx.preview()).toThrow()
+    expect(()=>ctx.host.previewPack(changed,kitId,ctx.task.id)).toThrow('PACK_APPROVAL_INVALID')
+    ctx.replacePolicy(policy=>({...policy,installs:policy.installs.map(install=>({...install,pack:changed,revision:install.revision+1}))}))
+    const fresh=ctx.host.previewPack(changed,kitId,ctx.task.id)
+    expect(fresh.plan.packHostApprovalHash).not.toBe(initial.plan.packHostApprovalHash)
+    expect(()=>ctx.host.coordinator.startRun(stale)).toThrow()
+    expect(()=>ctx.host.coordinator.startRun({...stale,pack:changed})).toThrow()
+    expect(ctx.credential).not.toHaveBeenCalled()
+  })
   it('reports live capability, runtime binding, route and installation denials', () => {
     const ctx = fixture()
     const initial = ctx.preview()
@@ -258,6 +285,19 @@ describe('R3.1 loopback transport through the utility host', () => {
       expect(JSON.stringify(payload)).not.toContain(ctx.dataDir)
       expect(JSON.stringify(payload)).not.toContain(token)
     }
+    for (const [index, schemaFile] of ['extract','draft','review'].entries()) {
+      const bytes=readFileSync(join(distribution,'schemas',schemaFile+'.schema.json'))
+      const modelPrompt=requests[index]!.payload.messages[0].content as string
+      expect(modelPrompt).toContain('Host-verified output JSON Schema (pack-schema-prompt@1, SHA-256 '+packBytesHash(bytes)+')')
+      expect(modelPrompt).toContain(canonicalJson(JSON.parse(bytes.toString())))
+      expect(modelPrompt).toContain('Type-only example')
+      expect(modelPrompt).not.toContain(token)
+    }
+    const extract=ctx.host.receiptStore.lookup(result.receiptRefs!.extract!)
+    expect(extract).toMatchObject({status:'recorded',receipt:{evidence:{
+      schemaHash:packBytesHash(readFileSync(join(distribution,'schemas','extract.schema.json'))),
+      promptSha256:sha256Hex(requests[0]!.payload.messages[0].content)
+    }}})
     const draft = ctx.host.receiptStore.lookup(result.receiptRefs!.draft!)
     const review = ctx.host.receiptStore.lookup(result.receiptRefs!.review!)
     expect(draft).toMatchObject({ status: 'recorded', receipt: { evidence: { session: { role: 'creative', modelUsed: 'fixture-creative' } } } })
@@ -275,6 +315,24 @@ describe('R3.1 loopback transport through the utility host', () => {
     expect(ctx.unrestricted).not.toHaveBeenCalled()
   })
 
+  it.each(['{"facts":null}','{"facts":["x"]}','["x"]','{"facts":"x","extra":"y"}','{}'])(
+    'rejects complete transport but wrong Pack output shape %s without repair or second dispatch', async invalid => {
+      let calls=0
+      const url=await loopback(async (req,res)=>{
+        calls++
+        const payload=await body(req)
+        expect(payload.messages[0].content).toContain('Host-verified output JSON Schema')
+        res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(response(payload.model,invalid)))
+      })
+      const ctx=fixture(url)
+      const result=await ctx.result(ctx.start())
+      expect(result).toMatchObject({state:'failed',error:expect.stringContaining('PACK_MODEL_OUTPUT_INVALID')})
+      expect(result.receiptRefs?.draft).toBeUndefined()
+      expect(result.pendingReview).toBeUndefined()
+      expect(calls).toBe(1)
+      expect(ctx.unrestricted).not.toHaveBeenCalled()
+    }
+  )
   it('binds an explicitly authorized output budget and denies a changed or over-budget route', async () => {
     const requests: number[] = []
     const author = segmentFixture()
