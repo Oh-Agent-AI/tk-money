@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "report": {
+      "type": "string"
+    },
+    "candidate": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "report",
+    "candidate"
+  ],
+  "additionalProperties": false
+}

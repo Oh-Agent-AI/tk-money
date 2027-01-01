@@ -5,3 +5,5 @@ scripts/ade-db-maintenance.mjs text eol=lf
 # GOV.UK captured source fixture: preserve original snapshot bytes for SHA-256.
 src/utility/__tests__/fixtures/article-review-v2/govuk-source-material.txt -text
 scripts/wanlilin-remote-source-collector.py text eol=lf
+
+packs/knowledge-production@1.0.0/** text eol=lf

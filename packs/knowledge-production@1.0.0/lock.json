@@ -1,0 +1,42 @@
+{
+  "files": [
+    {
+      "path": "kits/knowledge-production.json",
+      "sha256": "db35d58ced4aa32691e049dbe5326fbbe4e00c018c3e143b308e7bc831a4ccf3"
+    },
+    {
+      "path": "schemas/extract.schema.json",
+      "sha256": "ed652f595b9544cc632316eb325aa53fb816cd082f6d8ffb8d06ddf085c9c4b2"
+    },
+    {
+      "path": "schemas/gate.schema.json",
+      "sha256": "ead6c1fcd78626d3bf40a5d06e8b64fb8a6e342bc67258289388f9756e0f9622"
+    },
+    {
+      "path": "schemas/index.schema.json",
+      "sha256": "3afa6971ffd38ac64b032a0155a6ea4c30078638d0b2838ed068db83f89af02f"
+    },
+    {
+      "path": "schemas/material.schema.json",
+      "sha256": "e5391e3c69869e756db311e68b47c07a249050abed9f1c660f1fa4504da0d2df"
+    },
+    {
+      "path": "schemas/review.schema.json",
+      "sha256": "a31262781fd5c5bc1d59abd5fddf5685d6761d275810753657e3b1b2876f6621"
+    },
+    {
+      "path": "skills/extract/SKILL.md",
+      "sha256": "89e18764ddb267821d54a998ad83539dddf45633a9c81480f25ee6ad0deb7712"
+    },
+    {
+      "path": "skills/review/SKILL.md",
+      "sha256": "a0dd1cc791ae0b48f97c681b8b4a19f96814daa5a878dbb8f04eb303f7ebfe42"
+    },
+    {
+      "path": "tools/check.py",
+      "sha256": "103c7518673cb117bada2e1abb82376bcbf9c61d7db79d96437e9c69a06b13dd"
+    }
+  ],
+  "hostApi": "1",
+  "lockVersion": 1
+}

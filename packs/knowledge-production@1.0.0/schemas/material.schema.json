@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "sourceVersionId": {
+      "type": "string"
+    },
+    "canonicalUrl": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "publisher": {
+      "type": "string"
+    },
+    "publishedAt": {
+      "type": "string"
+    },
+    "checkedAt": {
+      "type": "string"
+    },
+    "reviewDueAt": {
+      "type": "string"
+    },
+    "effectiveUntil": {
+      "type": "string"
+    },
+    "region": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "attribution": {
+      "type": "string"
+    },
+    "authorizationId": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "sourceVersionId",
+    "canonicalUrl",
+    "title",
+    "publisher",
+    "publishedAt",
+    "checkedAt",
+    "reviewDueAt",
+    "effectiveUntil",
+    "region",
+    "license",
+    "attribution",
+    "authorizationId",
+    "text"
+  ],
+  "additionalProperties": false
+}

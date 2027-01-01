@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { readKnowledgeWorkflow, type KnowledgeCandidateProposal } from './knowledge-workflow-evidence'
+import type { ReceiptStore } from '../workflow/receipts'
 import type { AdeStore } from '../db/store'
 import { type SqlRow, withTransaction } from '../db/store-shared'
 import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
@@ -20,11 +22,12 @@ export interface KnowledgeArticleProposal {
 export interface KnowledgeRevokeProposal {
   projectId: string; documentId: number; reason: string; approvedBy: string; reviewedAt: string;
 }
-interface ArtifactBinding {
+interface ArticleArtifactBinding {
   artifactId: string; producerTaskId: string; artifactVersion: number; fileHash: string; contentHash: string;
   reviewId: string; sourceId: string; sourceUrl: string; sourceEvidenceHash: string;
   sourcePermission: string;
 }
+type ArtifactBinding = ArticleArtifactBinding | ReturnType<typeof readKnowledgeWorkflow>['binding']
 type Status = 'pending' | 'approved' | 'sending' | 'unknown' | 'blocked' | 'invalidated' | 'applied'
 export interface LocalKnowledgeRow {
   id:number; revision:number; approvalHash:string;
@@ -50,6 +53,7 @@ interface HostDeps {
   now?: () => Date;
   // test-only; rejects any non-loopback destination.
   localTestEndpoint?: string;
+  knowledgeReceipts?: (projectId:string) => ReceiptStore | undefined;
 }
 const LEASE_MS = 90_000
 const REQUEST_TIMEOUT_MS = 20_000
@@ -84,7 +88,7 @@ function acceptedArticle(store: AdeStore, projectId: string, artifactId: string,
   if (!source || source.permission==='unknown' || !publicKnowledgeSource(source.canonicalUrl)) {
     throw Error('Knowledge sync: selected public source and permission required')
   }
-  const binding: ArtifactBinding = {
+  const binding: ArticleArtifactBinding = {
     artifactId,producerTaskId:task.id,artifactVersion:asset.versionNo,fileHash:asset.sha256,contentHash:manifest.contentHash,
     reviewId:String(review.id),sourceId,sourceUrl:source.canonicalUrl,sourceEvidenceHash:source.evidenceHash,sourcePermission:source.permission
   }
@@ -198,7 +202,7 @@ export class KnowledgeSyncOutbox {
         throw Error('Knowledge sync: editorial review date must be explicit and current')
       }
       const history=this.history(input.documentId);this.noOutstanding(history)
-      if(history.some(h=>h.projectId!==input.projectId||h.binding.sourceId!==binding.sourceId||h.binding.sourceUrl!==binding.sourceUrl)){
+      if(history.some(h=>h.projectId!==input.projectId||h.binding.sourceId!==binding.sourceId||h.binding.sourceUrl!==binding.sourceUrl||'kind' in h.binding)){
         throw Error('Knowledge sync: document id is already bound to another project/source')
       }
       const record={
@@ -211,6 +215,27 @@ export class KnowledgeSyncOutbox {
         event:{schema:'aiwojia-kb-v1',operation:'approve',record:{...record,hash:evidenceHash(record)}}})
     })
   }
+  stageKnowledgeCandidate(input:KnowledgeCandidateProposal,actor:string):KnowledgeApprovalSnapshot{
+    actorAllowed(actor)
+    if(!this.deps.localTestEndpoint)throw Error('Knowledge workflow: staging endpoint required')
+    assertPositiveInt(input.documentId,'document id')
+    const receipts=this.deps.knowledgeReceipts?.(input.projectId)
+    if(!receipts)throw Error('Knowledge workflow: live host receipt store required')
+    return withTransaction(this.store,()=>{
+      const today=this.now().toISOString().slice(0,10)
+      const {binding,source,body}=readKnowledgeWorkflow(this.store,input,today,receipts)
+      const history=this.history(input.documentId);this.noOutstanding(history)
+      if(history.some(h=>h.projectId!==input.projectId||h.binding.sourceId!==binding.sourceId||h.binding.sourceUrl!==binding.sourceUrl||!('kind' in h.binding)))throw Error('Knowledge sync: document source mismatch')
+      if(history.some(h=>'kind' in h.binding&&h.binding.runId===input.runId&&h.binding.itemId===input.itemId))throw Error('Knowledge sync: candidate already staged')
+      const record={id:input.documentId,revision:(history[0]?.event.record.revision??0)+1,
+        visibility:'public' as const,status:'approved' as const,title:source.title,body,
+        sourceUrl:source.canonicalUrl,publishedAt:source.publishedAt,reviewedAt:today,region:source.region,
+        license:source.license,approvedBy:input.approvedBy}
+      return this.insert({id:randomUUID(),scope,projectId:input.projectId,binding,revokedOperationId:null,
+        event:{schema:'aiwojia-kb-v1',operation:'approve',record:{...record,hash:evidenceHash(record)}}})
+    })
+  }
+
   stageRevoke(input:KnowledgeRevokeProposal,actor:string):KnowledgeApprovalSnapshot{
     actorAllowed(actor);assertPositiveInt(input.documentId,'document id');assertDate(input.reviewedAt,'review date')
     if(input.reviewedAt>this.now().toISOString().slice(0,10))throw Error('Knowledge sync: future review date')
@@ -226,7 +251,7 @@ export class KnowledgeSyncOutbox {
   }
   private assertCurrent(s:KnowledgeApprovalSnapshot) {
     if(s.event.operation==='approve'){
-      const {binding}=acceptedArticle(this.store,s.projectId,s.binding.artifactId,s.binding.sourceId)
+      const {binding}='kind' in s.binding ? readKnowledgeWorkflow(this.store,{projectId:s.projectId,runId:s.binding.runId,itemId:s.binding.itemId},this.now().toISOString().slice(0,10)) : acceptedArticle(this.store,s.projectId,s.binding.artifactId,s.binding.sourceId)
       if(JSON.stringify(binding)!==JSON.stringify(s.binding))throw Error('Knowledge sync: accepted artifact changed')
     }else{
       const target=this.history(s.event.record.id).find(h=>h.status==='applied')
@@ -263,6 +288,7 @@ export class KnowledgeSyncOutbox {
     const token=randomUUID()
     const claimed=withTransaction(this.store,()=>{
       const s=this.require(id)
+      if('kind' in s.binding&&!this.deps.localTestEndpoint)throw Error('Knowledge workflow: staging endpoint required')
       if(s.approvalHash!==approvalHash||!s.approvedAt)throw Error('Knowledge sync: valid bound approval required')
       if(s.status==='applied')return {s,skip:true as const}
       this.assertCurrent(s)

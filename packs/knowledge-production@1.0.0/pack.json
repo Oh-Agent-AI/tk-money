@@ -1,0 +1,95 @@
+{
+  "manifestVersion": 1,
+  "id": "knowledge-production",
+  "version": "1.0.0",
+  "hostApi": "1",
+  "license": "project-owned",
+  "kits": [
+    "kits/knowledge-production.json"
+  ],
+  "skills": [
+    {
+      "id": "knowledge.extract",
+      "version": "1.0.0",
+      "path": "skills/extract/SKILL.md"
+    },
+    {
+      "id": "knowledge.review",
+      "version": "1.0.0",
+      "path": "skills/review/SKILL.md"
+    }
+  ],
+  "schemas": [
+    {
+      "id": "knowledge.material@1",
+      "path": "schemas/material.schema.json"
+    },
+    {
+      "id": "knowledge.index@1",
+      "path": "schemas/index.schema.json"
+    },
+    {
+      "id": "knowledge.extract@1",
+      "path": "schemas/extract.schema.json"
+    },
+    {
+      "id": "knowledge.review@1",
+      "path": "schemas/review.schema.json"
+    },
+    {
+      "id": "knowledge.gate@1",
+      "path": "schemas/gate.schema.json"
+    }
+  ],
+  "agents": [
+    {
+      "step": "extract",
+      "outputSchema": "knowledge.extract@1"
+    },
+    {
+      "step": "review",
+      "outputSchema": "knowledge.review@1",
+      "authorInput": "candidate"
+    }
+  ],
+  "tools": [
+    {
+      "id": "knowledge-index",
+      "version": "1.0.0",
+      "kind": "tool",
+      "path": "tools/check.py",
+      "runtime": "oaw-python-docker-v1",
+      "argv": [
+        "index"
+      ],
+      "artifacts": {
+        "material": "knowledge.material@1"
+      },
+      "outputSchema": "knowledge.index@1",
+      "clock": true,
+      "timeoutMs": 12000
+    },
+    {
+      "id": "knowledge-gate",
+      "version": "1.0.0",
+      "kind": "validator",
+      "path": "tools/check.py",
+      "runtime": "oaw-python-docker-v1",
+      "argv": [
+        "validate"
+      ],
+      "artifacts": {
+        "material": "knowledge.material@1"
+      },
+      "outputSchema": "knowledge.gate@1",
+      "clock": true,
+      "timeoutMs": 12000,
+      "receipt": "receipt",
+      "valueSubject": {
+        "input": "candidate",
+        "output": "candidate"
+      }
+    }
+  ],
+  "lock": "lock.json"
+}

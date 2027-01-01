@@ -1,0 +1,120 @@
+{
+  "id": "knowledge-production",
+  "version": "1.0.0",
+  "description": "Single-source extractive knowledge with independent source review and exact host gate.",
+  "inputs": {
+    "sourceMaterial": "string"
+  },
+  "steps": [
+    {
+      "id": "index",
+      "type": "tool",
+      "use": "knowledge-index@1.0.0",
+      "in": {
+        "material": "$input.sourceMaterial"
+      },
+      "out": {
+        "evidence": "string",
+        "segments": "string"
+      }
+    },
+    {
+      "id": "extract",
+      "type": "agent",
+      "goal": "Extract atomic knowledge facts and question-answer references from the frozen source.",
+      "skills": [
+        "knowledge.extract@1.0.0"
+      ],
+      "requires": [
+        "agent_session_execution"
+      ],
+      "timeoutMs": 300000,
+      "in": {
+        "evidence": "index.evidence",
+        "segments": "index.segments"
+      },
+      "out": {
+        "candidate": "string"
+      }
+    },
+    {
+      "id": "review",
+      "type": "agent",
+      "goal": "Independently review the exact candidate against frozen official source.",
+      "skills": [
+        "knowledge.review@1.0.0"
+      ],
+      "requires": [
+        "agent_session_execution"
+      ],
+      "timeoutMs": 300000,
+      "in": {
+        "evidence": "index.evidence",
+        "segments": "index.segments",
+        "candidate": "extract.candidate"
+      },
+      "out": {
+        "report": "string",
+        "candidate": "string"
+      },
+      "reviewerRole": "compliance"
+    },
+    {
+      "id": "gate",
+      "type": "tool",
+      "use": "knowledge-gate@1.0.0",
+      "in": {
+        "candidate": "review.candidate",
+        "report": "review.report",
+        "material": "$input.sourceMaterial"
+      },
+      "out": {
+        "status": "string",
+        "candidate": "string",
+        "report": "string",
+        "receipt": "string",
+        "pass": "boolean"
+      }
+    },
+    {
+      "id": "accept",
+      "type": "review",
+      "candidate": "gate.receipt",
+      "actions": [
+        "approve",
+        "revise",
+        "reject"
+      ],
+      "in": {
+        "receipt": "gate.receipt"
+      },
+      "out": {
+        "approved": "boolean"
+      },
+      "when": {
+        "eq": [
+          "gate.pass",
+          true
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "knowledgeCandidate": "gate.candidate",
+    "sourceReview": "gate.report",
+    "reviewPassed": "gate.pass",
+    "qualityReceipt": "gate.receipt"
+  },
+  "acceptance": {
+    "required": [
+      "knowledgeCandidate",
+      "sourceReview",
+      "reviewPassed",
+      "qualityReceipt"
+    ],
+    "mustPass": [
+      "gate.pass",
+      "accept.approved"
+    ]
+  }
+}
