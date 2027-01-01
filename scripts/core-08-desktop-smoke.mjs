@@ -87,13 +87,15 @@ try {
       occurredAt: new Date().toISOString(), source: 'manual', amount: 0, currency: 'USD', evidenceRef: 'DESKTOP-SMOKE'
     })
     return {
-      project: project.name, mediaType: manifest.type, reviewStatus: manualReview.status,
+      project: project.name, mediaType: manifest.type, reviewStatus: manualReview.task.status,
+      reviewReceiptStatus: manualReview.receipt.taskStatus, reviewDecision: manualReview.receipt.decision,
       persistedHash: manifest.contentHash,
       productionBudgetUsd: uncharged.budgetDailyUsd,
       receiptAmountUsd: receipt.amountUsd
     }
   })()`)
-  if (verified.reviewStatus !== 'done' || verified.mediaType !== 'text' || verified.productionBudgetUsd !== 0 ||
+  if (verified.reviewStatus !== 'done' || verified.reviewReceiptStatus !== 'done' || verified.reviewDecision !== 'approve' ||
+      verified.mediaType !== 'text' || verified.productionBudgetUsd !== 0 ||
       verified.receiptAmountUsd !== 0 || !/^[a-f0-9]{64}$/.test(verified.persistedHash)) {
     throw Error('IPC smoke assertions failed: ' + JSON.stringify(verified))
   }

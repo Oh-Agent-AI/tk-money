@@ -12,7 +12,7 @@
  * 检查点与回执的落库、崩溃后恢复（AT08）不在这一轮：推进中的实例崩溃后，
  * 运行停在库里的投影上，新实例里不能续跑（见 v15-04-receipts 的 AT33 用例）。
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { AdeExecutionPort, AgentDelegationRequest, AgentDelegationResult } from '../workflow/ade-execution-port'
@@ -122,7 +122,8 @@ function holdFirstDelegation(fixture: RunFixture, capability: string): {
 
 /**
  * 另一个执行者：真实的工作线程、自己打开的连接，握着同一数据库文件的写锁登记同一请求，
- * holdMs 之后才提交。测试线程与它只能靠数据库协调——这是「两个进程同时登记」的最小复现。
+ * 正向用例在 beginHold 后延迟提交；超时用例只在显式 release 后提交。两条实际连接靠数据库裁决冲突；
+ * IPC 仅用于同步夹具生命周期，避免测试线程被 CI 调度暂停时锁提前放开。
  */
 const LOCK_HOLDER_SOURCE = `
 const { DatabaseSync } = require('node:sqlite')
@@ -134,15 +135,29 @@ db.prepare(
   'INSERT INTO workflow_runs (id, project_id, request_id, request_digest, kit_id, kit_version, plan_hash, revision, lease_owner, kit_json, items_json, confirmed_json, created_at, updated_at)' +
     " VALUES (?, ?, ?, 'holder-digest', 'demo-kit', '0.1.0', 'holder-hash', 1, 'holder', '{}', '[]', '{}', ?, ?)"
 ).run(workerData.id, workerData.projectId, workerData.requestId, workerData.now, workerData.now)
-// The transaction is already holding the write lock. Only start the bounded
-// hold window after the contender explicitly signals it is ready to register.
+// A watchdog aborts/rolls back instead of committing on timeout. A stalled
+// contender cannot turn the fixture's watchdog into a successful registration.
+const watchdog = setTimeout(() => {
+  db.exec('ROLLBACK TO SAVEPOINT holder')
+  db.exec('RELEASE SAVEPOINT holder')
+  db.close()
+  throw new Error('lock holder watchdog: explicit release/commit did not arrive')
+}, 8_000)
+function commit() {
+  db.exec('RELEASE SAVEPOINT holder')
+  db.close()
+  clearTimeout(watchdog)
+  parentPort.postMessage('committed')
+  parentPort.close()
+}
 parentPort.once('message', (message) => {
-  if (message !== 'beginHold') throw new Error('unexpected lock holder message')
-  setTimeout(() => {
-    db.exec('RELEASE SAVEPOINT holder')
-    db.close()
-    parentPort.postMessage('committed')
-  }, workerData.holdMs)
+  if (workerData.holdMs === null) {
+    if (message !== 'release') throw new Error('unexpected lock holder message')
+    commit()
+  } else {
+    if (message !== 'beginHold') throw new Error('unexpected lock holder message')
+    setTimeout(commit, workerData.holdMs)
+  }
 })
 parentPort.postMessage('locked')
 `
@@ -150,24 +165,54 @@ parentPort.postMessage('locked')
 async function startLockHolder(
   dbPath: string,
   input: { projectId: string; requestId: string; now: string },
-  holdMs: number
-): Promise<{ worker: Worker; committed: Promise<void>; beginHold: () => void }> {
+  holdMs: number | null
+): Promise<{ worker: Worker; committed: Promise<void>; beginHold: () => void; release: () => void }> {
   const worker = new Worker(LOCK_HOLDER_SOURCE, {
     eval: true,
     workerData: { dbPath, holdMs, id: 'holder-run', ...input }
   })
-  await new Promise<void>((resolve, reject) => {
-    worker.on('message', (message) => {
-      if (message === 'locked') resolve()
-    })
-    worker.on('error', reject)
+  // Subscribe to both phases before waiting for the first message; worker
+  // failures must reject both phases, not leave committed pending forever.
+  let lockedResolve!: () => void
+  let lockedReject!: (error: Error) => void
+  let commitResolve!: () => void
+  let commitReject!: (error: Error) => void
+  const locked = new Promise<void>((resolve, reject) => {
+    lockedResolve = resolve
+    lockedReject = reject
   })
-  const committed = new Promise<void>((resolve) => {
-    worker.on('message', (message) => {
-      if (message === 'committed') resolve()
-    })
+  const committed = new Promise<void>((resolve, reject) => {
+    commitResolve = resolve
+    commitReject = reject
   })
-  return { worker, committed, beginHold: () => worker.postMessage('beginHold') }
+  // The synchronous contender may throw and leave before awaiting committed.
+  // Keep its rejection observable to explicit awaiters without an orphaned
+  // unhandled rejection during cleanup.
+  void committed.catch(() => {})
+  const fail = (error: Error): void => {
+    lockedReject(error)
+    commitReject(error)
+  }
+  worker.on('message', (message) => {
+    if (message === 'locked') lockedResolve()
+    if (message === 'committed') commitResolve()
+  })
+  worker.on('error', fail)
+  worker.on('exit', (code) => fail(new Error(`lock holder exited before completing (code ${code})`)))
+  const readyTimeout = setTimeout(() => fail(new Error('lock holder did not acquire the lock')), 5_000)
+  try {
+    await locked
+  } catch (error) {
+    await worker.terminate()
+    throw error
+  } finally {
+    clearTimeout(readyTimeout)
+  }
+  return {
+    worker, committed,
+    beginHold: () => worker.postMessage('beginHold'),
+    release: () => worker.postMessage('release')
+  }
 }
 
 const busyTimeoutOf = (store: AdeStore): number =>
@@ -233,16 +278,26 @@ describe('AT07（关联层）· 同一（项目、requestId）只产生一个运
     const late = new AdeStore(dbPath)
     let holder: Awaited<ReturnType<typeof startLockHolder>> | undefined
     try {
-      holder = await startLockHolder(dbPath, { projectId: fixture.projectId, requestId: 'at07-stuck', now }, 900)
-      const startedAt = Date.now()
-      holder.beginHold()
-      expect(() => registerWorkflowRun(late, lateRegistration(fixture.projectId, 'at07-stuck'))).toThrow(
-        /database is locked/
-      )
-      const waited = Date.now() - startedAt
-      expect(waited).toBeGreaterThanOrEqual(450)
-      expect(waited).toBeLessThan(900)
+      holder = await startLockHolder(dbPath, { projectId: fixture.projectId, requestId: 'at07-stuck', now }, null)
       expect(busyTimeoutOf(late)).toBe(0)
+      const exec = vi.spyOn(late.db, 'exec')
+      const startedAt = performance.now()
+      try {
+        expect(() => registerWorkflowRun(late, lateRegistration(fixture.projectId, 'at07-stuck'))).toThrow(
+          /database is locked/
+        )
+        expect(performance.now() - startedAt).toBeGreaterThanOrEqual(450)
+        expect(exec).toHaveBeenCalledWith('PRAGMA busy_timeout = 500')
+        expect(exec).toHaveBeenCalledWith('PRAGMA busy_timeout = 0')
+      } finally {
+        exec.mockRestore()
+      }
+      expect(busyTimeoutOf(late)).toBe(0)
+      // No wall-clock race against a timer that commits automatically:
+      // registration returned with the holder still uncommitted. If SQLite
+      // waited forever, the watchdog rolls back and committed rejects.
+      expect(fixture.store.listWorkflowRuns({ projectId: fixture.projectId })).toHaveLength(0)
+      holder.release()
       await holder.committed
       // 只有握锁方提交的那一行，后到的没有登记进去
       expect(fixture.store.listWorkflowRuns({ projectId: fixture.projectId }).map((run) => run.id)).toEqual(['holder-run'])
