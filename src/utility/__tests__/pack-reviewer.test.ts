@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import type { RuntimeBinding } from '../../shared/contracts'
 import { decodeModelFormat } from '../workflow/format-codec'
 import { packBytesHash } from '../workflow/pack-manifest'
-import { compilePackSchema } from '../workflow/pack-schema'
+import { compilePackSchema, packSchemaPrompt } from '../workflow/pack-schema'
+import { canonicalJson } from '../workflow/canonical'
 import { bindIndependentReviewer } from '../workflow/reviewer-policy'
 
 const scope = { projectId: 'project', runId: 'run', nodeId: 'review', candidateHash: 'e'.repeat(64) }
@@ -57,6 +58,40 @@ describe('Independent reviewer policy', () => {
   })
 })
 
+describe('Host-owned Pack schema prompt', () => {
+  it('generates only a schema-valid type placeholder from a generic flat string object', () => {
+    const modelSchema = { type: 'object', properties: {
+      arbitraryField: {type:'string'}, secondField: {type:'string'}
+    }, required:['arbitraryField','secondField'],additionalProperties:false }
+    const bytes=Buffer.from(JSON.stringify(modelSchema))
+    const contract=packSchemaPrompt(bytes)
+    expect(contract.schemaSha256).toBe(packBytesHash(bytes))
+    expect(contract.schemaJson).toBe(canonicalJson(modelSchema))
+    expect(contract.exampleJson).toBeDefined()
+    expect(Object.keys(JSON.parse(contract.exampleJson!)).sort()).toEqual(['arbitraryField','secondField'])
+    expect(compilePackSchema(bytes).safeParse(JSON.parse(contract.exampleJson!)).success).toBe(true)
+    expect(contract.exampleJson).not.toContain('facts')
+    expect(Object.isFrozen(contract)).toBe(true)
+  })
+
+  it('uses canonical schema only for enum, nested or non-string types; no decisions fabricated', () => {
+    expect(packSchemaPrompt(schema)).toMatchObject({schemaSha256:packBytesHash(schema),schemaJson:canonicalJson(JSON.parse(schema.toString()))})
+    expect(packSchemaPrompt(schema).exampleJson).toBeUndefined()
+    const nested=Buffer.from(JSON.stringify({type:'object',properties:{
+      review:{type:'object',properties:{pass:{type:'boolean'}},required:['pass'],additionalProperties:false},
+      count:{type:'integer'}, values:{type:'array',maxItems:2,items:{type:'number'}}
+    },required:['review','count','values'],additionalProperties:false}))
+    expect(packSchemaPrompt(nested).exampleJson).toBeUndefined()
+    expect(packSchemaPrompt(nested).schemaJson).toBe(canonicalJson(JSON.parse(nested.toString())))
+  })
+
+  it.each(['{"arbitraryField":null}', '{"arbitraryField":["x"]}', '["x"]',
+    '{"arbitraryField":"x","unknownField":"y"}','{}'])('keeps strict shape validation for %s', raw => {
+    const bytes=Buffer.from('{"type":"object","properties":{"arbitraryField":{"type":"string"}},"required":["arbitraryField"],"additionalProperties":false}')
+    expect(packSchemaPrompt(bytes).exampleJson).toBeDefined()
+    expect(decodeModelFormat('fenced-json@1',raw,bytes).ok).toBe(false)
+  })
+})
 describe('Model wire codec', () => {
   it('retains raw hash and scope of the only supported repair', () => {
     const payload = '{"result":"unknown","evidence":[]}'

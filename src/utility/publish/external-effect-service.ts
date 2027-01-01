@@ -6,6 +6,7 @@ import type {
   PublishRecord,
   ReconcilePublishOperationInput
 } from '../../shared/contracts'
+import { getPackArticleAssembly, PACK_ARTICLE_ASSEMBLED } from '../acceptance/pack-article-evidence'
 import { isArticlePackage, readContentPackage } from '../acceptance/content-package'
 import { evaluateDependency } from '../bot/dependency-gate'
 import { getPublishTarget } from './publish-targets'
@@ -183,6 +184,7 @@ function claimOperation(
     accountTrackId: string
     artifactId: string
     artifactVersion: number
+    packCandidateId?: string
     contentHash: string
     connectorId: string
     siteId: string
@@ -193,7 +195,15 @@ function claimOperation(
   }
 ): ExternalEffectOperation {
   return withTransaction(store, () => {
-    const outstanding = listExternalEffectOperations(store, input.taskId).some((op) =>
+    const existingPackOperations = input.packCandidateId ? store.db.prepare(
+      `SELECT op.* FROM external_effect_operations op
+        JOIN audit_logs a ON a.project_id = op.project_id AND a.action = ? AND a.actor = 'host'
+         AND json_extract(a.after_json, '$.assetId') = op.artifact_id
+       WHERE op.project_id = ? AND op.task_id <> ? AND op.connector_id = ? AND op.site_id = ?
+         AND op.category_id = ? AND json_extract(a.after_json, '$.selection.candidateAssetId') = ?`
+    ).all(PACK_ARTICLE_ASSEMBLED, input.projectId, input.taskId, input.connectorId, input.siteId,
+      input.categoryId, input.packCandidateId).map(rowToOperation) : []
+    const outstanding = [...listExternalEffectOperations(store, input.taskId), ...existingPackOperations].some((op) =>
       requiresReconciliation(op) || (op.status === 'claimed' && leaseIsLive(op, input.now)))
     if (outstanding) throw new Error('存在尚未结算或已完成的发布操作，请先对账')
     const existing = getOperation(store, input.operationKey)
@@ -512,6 +522,9 @@ export async function executeControlledPublish(
     siteId: ctx.target.siteId,
     categoryId: ctx.target.categoryId,
     requestHash: requestHash(ctx),
+    packCandidateId: ctx.asset.taskId
+      ? getPackArticleAssembly(store, ctx.task.projectId, ctx.asset.taskId)?.selection.candidateAssetId
+      : undefined,
     leaseOwner: deps.leaseOwner ?? `host-${randomUUID()}`,
     now: deps.now?.() ?? new Date()
   })

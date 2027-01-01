@@ -60,7 +60,7 @@ import type {
   AdeExecutionPort
 } from '../workflow/ade-execution-port'
 import { DelegationRefusedError } from '../workflow/ade-execution-port'
-import { digestOf } from '../workflow/canonical'
+import { digestOf, sha256Hex } from '../workflow/canonical'
 import { bindIndependentReviewer, matchesReviewerRoute } from '../workflow/reviewer-policy'
 import { builtinKitCatalog } from '../kits'
 import { articleV2Receipt } from './article-v2-review-receipt'
@@ -330,6 +330,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       }
     }
 
+    let packPromptSha256: string | undefined
     let sendResult: AgentSessionSendResult | null = null
     let sendError: unknown = null
     try {
@@ -339,6 +340,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         signal: abortController.signal
       }
       const prompt = this.composePrompt(request)
+      if (packAgent) packPromptSha256 = sha256Hex(prompt)
       sendResult = await (textSessions ? textSessions.send(session, prompt, sendOptions)
         : this.sessions.send(session.id, prompt, sendOptions))
     } catch (error) {
@@ -390,6 +392,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         const { raw: _raw, ...format } = decoded.evidence
         return { output: decoded.value, evidence: {
           pack: packAgent.format.pack, schema: packAgent.format.schemaId, schemaHash: packAgent.format.sha256, format,
+          promptSha256: packPromptSha256,
           skills: packAgent.skills.map(({ ref, sha256 }) => ({ ref, sha256 })),
           session: {
             sessionId: session.id, nativeSessionId: session.nativeSessionId, role: session.agentRole,
@@ -1169,6 +1172,21 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       lines.push('\n只返回一个 JSON 对象，不要附加其他文字。')
     }
     if(this.compactReviewVersion(request)) lines.push('传输格式：articleCandidate 与 sourceReview 优先返回真正 JSON 对象，reviewPassed 为布尔值；宿主会无损序列化为已声明的 string 端口，不改变任何事实或判定。')
+    if (request.packAgent) {
+      // The format was bound by the host to immutable approved Pack bytes. It
+      // revalidates approval before exposing the schema, rather than accepting
+      // schemas/example values from agent input, task text, or caller parameters.
+      const contract = request.packAgent.format.promptContract()
+      lines.push(
+        'Host-verified output JSON Schema (' + contract.version + ', SHA-256 ' + contract.schemaSha256 + '):',
+        contract.schemaJson,
+        'Return exactly the required JSON shape and types. Do not add undeclared fields or unsupported facts. No commentary outside the JSON.'
+      )
+      if (contract.exampleJson !== undefined) lines.push(
+        'Type-only example (placeholders are not facts; replace them with grounded values, never copy):',
+        contract.exampleJson
+      )
+    }
     return lines.join('\n')
   }
 

@@ -6,4 +6,7 @@ scripts/ade-db-maintenance.mjs text eol=lf
 src/utility/__tests__/fixtures/article-review-v2/govuk-source-material.txt -text
 scripts/wanlilin-remote-source-collector.py text eol=lf
 
-packs/knowledge-production@1.0.0/** text eol=lf
+# Pack hashes bind exact authored LF bytes for JSON, Markdown and Python (article and knowledge).
+packs/**/*.json text eol=lf
+packs/**/*.md text eol=lf
+packs/**/*.py text eol=lf

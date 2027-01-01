@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { parsePackJson } from './pack-manifest'
+import { packBytesHash, parsePackJson } from './pack-manifest'
+import { canonicalJson } from './canonical'
 
 const name = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/)
 const scalar = z.union([z.string(), z.boolean(), z.number().finite(), z.null()])
@@ -41,4 +42,30 @@ export function compilePackSchema(bytes: Buffer): z.ZodTypeAny {
     return allowed ? base.refine((item) => allowed.includes(item)) : base
   }
   return compile(parsePackJson(bytes))
+}
+
+export const PACK_SCHEMA_PROMPT_VERSION = 'pack-schema-prompt@1'
+
+/** Host-owned prompt contract from locked, compiled schema bytes. Illustrate only
+ * simple unconstrained string objects, without selecting enum/numeric/boolean
+ * values that may imply real decisions. Complex contracts get schema only. */
+export function packSchemaPrompt(bytes: Buffer) {
+  const validator = compilePackSchema(bytes)
+  const schema = parsePackJson(bytes) as {
+    type: string; properties?: Record<string, {type: string; enum?: unknown}>; required?: string[]
+  }
+  const schemaJson = canonicalJson(schema)
+  let exampleJson: string | undefined
+  if (schema.type === 'object' && schema.properties && schema.required &&
+      schema.required.length > 0 && Object.keys(schema.properties).length <= 16 &&
+      Object.values(schema.properties).every(field => field.type === 'string' && field.enum === undefined)) {
+    const example = Object.fromEntries(schema.required.map(key => [key, '<replace with the requested grounded string; example only>']))
+    if (validator.safeParse(example).success) exampleJson = canonicalJson(example)
+  }
+  return Object.freeze({
+    version: PACK_SCHEMA_PROMPT_VERSION,
+    schemaSha256: packBytesHash(bytes),
+    schemaJson,
+    ...(exampleJson === undefined ? {} : { exampleJson })
+  })
 }

@@ -15,6 +15,8 @@ export const RESTRICTED_TEXT_RUNTIME = 'local_builtin' as const
 const PROTOCOL = 'openai-chat-text/v1'
 const MAX_BYTES = 256 * 1024
 const MAX_TIMEOUT_MS = 120_000
+const DEFAULT_OUTPUT_TOKENS = 8192
+const MAX_APPROVED_OUTPUT_TOKENS = 16_384
 
 export interface ApprovedTextRoute {
   readonly id: string
@@ -26,6 +28,8 @@ export interface ApprovedTextRoute {
   readonly provider: 'openai-chat-text/v1'
   readonly model: string
   readonly timeoutMs?: number
+  /** Optional operator-owned route capability and authorized ceiling, not agent-supplied. */
+  readonly outputBudget?: { readonly maxOutputTokens: number; readonly modelMaxOutputTokens: number; readonly authorizedMaxOutputTokens: number }
   /** Exact URL with a literal IP. For TLS, the certificate must cover that IP. */
   readonly url: string
   readonly allowPlainHttp?: boolean
@@ -36,6 +40,11 @@ export interface ApprovedTextRoute {
 }
 
 const count = z.number().int().nonnegative().safe()
+const outputBudgetSchema = z.object({
+  maxOutputTokens: z.number().int().positive().max(MAX_APPROVED_OUTPUT_TOKENS),
+  modelMaxOutputTokens: z.number().int().positive().safe(),
+  authorizedMaxOutputTokens: z.number().int().positive().safe()
+}).strict().refine(budget => budget.maxOutputTokens <= Math.min(budget.modelMaxOutputTokens, budget.authorizedMaxOutputTokens))
 const metric = z.number().finite().nonnegative()
 // Strata's documented llama.cpp-compatible timing envelope is transport metadata only.
 // Do not pass any of these values (or reasoning text) into the output or receipt.
@@ -79,6 +88,29 @@ const reply = z.object({
     completion_tokens_details: z.object({ reasoning_tokens: count.optional() }).strict().nullable().optional()
   }).strict().nullable().optional()
 }).strict()
+
+/** Only fixed categories from untrusted envelopes. No property names, provider values,
+ * raw text, Zod messages or credentials are retained in a failure receipt. The strict
+ * reply schema remains the only successful decoding path. */
+function decodeReply(bytes: Buffer) {
+  let value: unknown
+  try { value = parsePackJson(bytes) } catch { throw Error('PACK_TEXT_REPLY_JSON_INVALID') }
+  const parsed = reply.safeParse(value)
+  if (parsed.success) return parsed.data
+  if (parsed.error.issues.some(issue => issue.code === 'unrecognized_keys')) throw Error('PACK_TEXT_REPLY_UNKNOWN_FIELDS')
+  const choice = value && typeof value === 'object' && 'choices' in value && Array.isArray(value.choices) &&
+    value.choices.length === 1 ? value.choices[0] : undefined
+  if (choice && typeof choice === 'object') {
+    if (choice.finish_reason === 'length') throw Error('PACK_TEXT_REPLY_TRUNCATED')
+    if (choice.finish_reason !== 'stop') throw Error('PACK_TEXT_REPLY_FINISH_INVALID')
+    const message = choice.message
+    if (message && typeof message === 'object' &&
+        (message.content === null || message.content === undefined || message.content === '')) {
+      throw Error('PACK_TEXT_REPLY_CONTENT_MISSING')
+    }
+  }
+  throw Error('PACK_TEXT_REPLY_SCHEMA_INVALID')
+}
 
 interface Turn {
   session: AgentSession
@@ -126,6 +158,10 @@ export class RestrictedTextSessions {
     }
     const timeoutMs = route.timeoutMs ?? MAX_TIMEOUT_MS
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) throw Error('PACK_TEXT_ROUTE_INVALID')
+    const budget = route.outputBudget === undefined ? undefined : outputBudgetSchema.safeParse(route.outputBudget)
+    if (budget && !budget.success) throw Error('PACK_TEXT_OUTPUT_BUDGET_INVALID')
+    const configuredBudget = budget?.data
+    const maxOutputTokens = configuredBudget?.maxOutputTokens ?? DEFAULT_OUTPUT_TOKENS
     const binding = this.store.getRuntimeBinding(role, projectId)
     if (binding.scope !== 'project' || binding.agentRole !== role || binding.runtimeId !== RESTRICTED_TEXT_RUNTIME ||
         binding.modelOverride !== route.model || binding.endpointId || binding.effort) {
@@ -134,9 +170,10 @@ export class RestrictedTextSessions {
     const hash = digestOf({
       protocol: PROTOCOL, url: url.href, binding, id: route.id, revision: route.revision,
       approvedBy: route.approvedBy, timeoutMs, authenticated: Boolean(route.credential),
-      fixtureSocket: route.fixtureSocket
+      fixtureSocket: route.fixtureSocket,
+      ...(configuredBudget === undefined ? {} : { outputBudget: configuredBudget })
     })
-    return { url, hash, timeoutMs, credential: route.credential, model: route.model, fixtureSocket: route.fixtureSocket }
+    return { url, hash, timeoutMs, maxOutputTokens, credential: route.credential, model: route.model, fixtureSocket: route.fixtureSocket }
   }
 
   openRestrictedForRun(runId: string, expectedHash: string): AgentSession {
@@ -177,7 +214,7 @@ export class RestrictedTextSessions {
 
   private async complete(turn: Turn, route: ReturnType<RestrictedTextSessions['resolve']>, prompt: string, options: AgentSendOptions) {
     const body = Buffer.from(JSON.stringify({
-      model: route.model, messages: [{ role: 'user', content: prompt }], stream: false, max_tokens: 8192
+      model: route.model, messages: [{ role: 'user', content: prompt }], stream: false, max_tokens: route.maxOutputTokens
     }))
     if (body.length > MAX_BYTES) throw Error('PACK_TEXT_REQUEST_LIMIT')
     const deadline = new AbortController()
@@ -194,11 +231,9 @@ export class RestrictedTextSessions {
         if (route.credential && (!key || !/^[a-zA-Z0-9._~+/=-]{1,8192}$/.test(key))) throw Error()
       } catch { throw Error('PACK_TEXT_CREDENTIAL_UNAVAILABLE') }
       const bytes = await postText(route.url, body, key, signal, turn, route.fixtureSocket)
-      const parsed = reply.safeParse(parsePackJson(bytes))
-      if (!parsed.success) throw Error('PACK_TEXT_REPLY_INVALID')
-      const { model, choices, usage } = parsed.data
+      const { model, choices, usage } = decodeReply(bytes)
       if (key && (choices[0].message.content.includes(key) || choices[0].message.reasoning_content?.includes(key))) {
-        throw Error('PACK_TEXT_REPLY_INVALID')
+        throw Error('PACK_TEXT_REPLY_CREDENTIAL_ECHO')
       }
       if (model !== route.model) throw Error('PACK_TEXT_MODEL_MISMATCH')
       return {
