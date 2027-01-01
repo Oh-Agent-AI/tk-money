@@ -1,3 +1,4 @@
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
 import {spawnSync} from 'node:child_process'
 import {cpSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -56,7 +57,7 @@ describe('R56 actual Pack host and knowledge staging only',()=>{
     artifacts,readArtifact:(ref:{artifactId:string})=>inputs.get(ref.artifactId)!,
     sandbox:{resolve:(id:string)=>id===PACK_DOCKER_RUNTIME?'a'.repeat(64):undefined,open:()=>({run:async(inv: IsolatedInvocation)=>{
      expect(Buffer.from(inv.program)).toEqual(program)
-     const r=spawnSync(process.env.R56_PYTHON??'python',['-I','-B','-c',program.toString(),...inv.argv],{input:inv.stdin,env:{PATH:process.env.PATH,PYTHONUTF8:'1'},maxBuffer:inv.limits.outputBytes,timeout:inv.limits.wallMs})
+     const r=spawnSync(process.env.R56_PYTHON??'python',[...PACK_FIXTURE_PYTHON_ARGS,program.toString(),...inv.argv],{input:inv.stdin,env:packFixturePythonEnv(),maxBuffer:inv.limits.outputBytes,timeout:inv.limits.wallMs})
      if(r.error||r.status===null)throw r.error??Error('Python did not exit')
      return {status:'exited' as const,exitCode:r.status,stdout:r.stdout,stderrBytes:r.stderr.length}
     },stop:async()=>true})}}

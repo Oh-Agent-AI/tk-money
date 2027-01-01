@@ -1,3 +1,4 @@
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
 import { spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -39,8 +40,8 @@ function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 
   let policy: RestrictedPackProjectApproval | undefined
   const runTool = vi.fn(async (invocation: IsolatedInvocation) => {
     expect(Buffer.from(invocation.program)).toEqual(program)
-    const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
-      input: invocation.stdin, env: { PATH: process.env.PATH }, maxBuffer: invocation.limits.outputBytes,
+    const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [...PACK_FIXTURE_PYTHON_ARGS, program.toString(), ...invocation.argv], {
+      input: invocation.stdin, env: packFixturePythonEnv(), maxBuffer: invocation.limits.outputBytes,
       timeout: invocation.limits.wallMs
     })
     if (result.error || result.status === null) throw result.error ?? Error('Fixture checker failed')

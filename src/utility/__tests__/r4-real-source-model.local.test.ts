@@ -1,3 +1,4 @@
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
 /** Opt-in BEAR4090 real fixed-source + restricted text test. The checker runs locally as
  * a test double, not an isolation claim. Never executes publication or real owner approval. */
 import { spawnSync } from 'node:child_process'
@@ -65,8 +66,8 @@ describe('R4 local-source and actual Strata opt-in QA', () => {
         run: async (invocation: IsolatedInvocation) => {
           expect(Buffer.from(invocation.program)).toEqual(program)
           expect(invocation.env).toEqual({})
-          const result = spawnSync(python, ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
-            input: invocation.stdin, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+          const result = spawnSync(python, [...PACK_FIXTURE_PYTHON_ARGS, program.toString(), ...invocation.argv], {
+            input: invocation.stdin, env: packFixturePythonEnv(),
             maxBuffer: invocation.limits.outputBytes, timeout: invocation.limits.wallMs, windowsHide: true
           })
           if (result.error || result.status === null) throw Error('reviewed checker failed')

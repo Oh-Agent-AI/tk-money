@@ -1,3 +1,4 @@
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
 import { parseProposedExecution } from '../../shared/execution'
 import {readWaitingReviewSnapshot} from '../db/workflow-review-archive'
 import { readContentPackage } from '../acceptance/content-package'
@@ -96,8 +97,8 @@ function setup(options: {
   const runPython = vi.fn(async (invocation: IsolatedInvocation) => {
     expect(Buffer.from(invocation.program)).toEqual(program)
     expect(invocation.env).toEqual({})
-    const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
-      input: invocation.stdin, env: { PATH: process.env.PATH }, maxBuffer: invocation.limits.outputBytes,
+    const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [...PACK_FIXTURE_PYTHON_ARGS, program.toString(), ...invocation.argv], {
+      input: invocation.stdin, env: packFixturePythonEnv(), maxBuffer: invocation.limits.outputBytes,
       timeout: invocation.limits.wallMs, stdio: ['pipe', 'pipe', 'pipe']
     })
     if (result.error || result.status === null) throw result.error ?? Error('Python fixture did not exit normally')

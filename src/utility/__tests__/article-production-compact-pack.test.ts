@@ -1,3 +1,4 @@
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
 import { spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -28,12 +29,12 @@ const python=process.platform==='win32'?'python':'python3'
 const originalInputs={material:{base64:material.toString('base64')},evidence:{base64:evidence.toString('base64')}}
 function tool(mode:string,inputs:Record<string,unknown>,old=false,scoped=false){
   const bytes=scoped?readFileSync(join(__dirname,'../../../packs/article-production@3.2.0/tools/check.py')):old?readFileSync(join(oldDistribution,'tools/check.py')):program
-  const result=spawnSync(python,['-I','-B','-c',bytes.toString(),mode],{
-    input:JSON.stringify({inputs,nowMs:now}),env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot},
+  const result=spawnSync(python,[...PACK_FIXTURE_PYTHON_ARGS,bytes.toString(),mode],{
+    input:JSON.stringify({inputs,nowMs:now}),env:packFixturePythonEnv(),
     timeout:12000,maxBuffer:256*1024,windowsHide:true
   })
   if(result.error) throw result.error
-  return {status:result.status,output:result.status===0?JSON.parse(result.stdout.toString()):undefined}
+  return {status:result.status,output:result.status===0?JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(result.stdout)):undefined}
 }
 function fixture(){
   const view=tool('index',originalInputs).output
@@ -60,6 +61,38 @@ function fixture(){
 }
 
 describe('Compact external article Pack 3.1.0, historical public source only',()=>{
+  it('reproduces ANSI piped stdout corruption and pins isolated CPython UTF-8 without editing Pack bytes',()=>{
+    // Force the pipe codecs just for this negative fixture. This models a
+    // Windows ANSI locale even when the developer machine is CP65001.
+    const ansi=spawnSync(python,['-I','-B','-c',
+      "import sys\nsys.stdin.reconfigure(encoding='cp1252')\nsys.stdout.reconfigure(encoding='cp1252')\n"+program.toString(),'index'],{
+      input:JSON.stringify({inputs:originalInputs,nowMs:now}),env:packFixturePythonEnv(),timeout:12000,maxBuffer:256*1024,windowsHide:true
+    })
+    expect(ansi.error).toBeUndefined()
+    expect(ansi.status,ansi.stderr.toString()).toBe(0)
+    expect(ansi.stdout.includes(0x92)).toBe(true)
+    expect(()=>new TextDecoder('utf-8',{fatal:true}).decode(ansi.stdout)).toThrow()
+    const damaged=JSON.parse(ansi.stdout.toString('utf8'))
+    expect(JSON.parse(damaged.segments).find((s:{text:string})=>s.text.includes('If you’re applying from another country'))).toBeUndefined()
+    // -I discards env overrides; -X utf8 selects the wire encoding.
+    const hostileEnv={...packFixturePythonEnv(),PYTHONUTF8:'0',PYTHONIOENCODING:'cp1252'}
+    const probe=spawnSync(python,[...PACK_FIXTURE_PYTHON_ARGS,
+      "import sys,json;print(json.dumps([sys.flags.utf8_mode,sys.stdin.encoding,sys.stdout.encoding]))"],{
+      env:hostileEnv,timeout:12000,maxBuffer:4096,windowsHide:true
+    })
+    expect(probe.status,probe.stderr.toString()).toBe(0)
+    expect(JSON.parse(probe.stdout.toString('utf8'))).toEqual([1,'utf-8','utf-8'])
+    const fixed=spawnSync(python,[...PACK_FIXTURE_PYTHON_ARGS,program.toString(),'index'],{
+      input:JSON.stringify({inputs:originalInputs,nowMs:now}),env:hostileEnv,timeout:12000,maxBuffer:256*1024,windowsHide:true
+    })
+    expect(fixed.status,fixed.stderr.toString()).toBe(0)
+    const output=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(fixed.stdout))
+    expect(JSON.parse(output.segments)).toHaveLength(77)
+    expect(JSON.parse(output.segments).find((s:{text:string})=>s.text.includes('If you’re applying from another country'))).toBeDefined()
+    expect(output).toEqual(fixture().view)
+    console.info('PACK_UTF8_PROTOCOL_PROOF',JSON.stringify({ansiExit:ansi.status,ansiHasCp1252Apostrophe:true,ansiStrictUtf8:false,utf8Mode:1,segments:77,programSha256:packBytesHash(program)}))
+  })
+
   it('retains all 77 source segments, exact raw references, and significantly reduces only technical prompt bytes',()=>{
     const old=tool('index',originalInputs,true).output
     const f=fixture()
@@ -212,8 +245,8 @@ describe('Compact external article Pack 3.1.0, historical public source only',()
       open:()=>({run:async(inv: IsolatedInvocation)=>{
         expect(Buffer.from(inv.program)).toEqual(program)
         expect(inv.env).toEqual({})
-        const result=spawnSync(python,['-I','-B','-c',program.toString(),...inv.argv],{
-          input:inv.stdin,env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot},maxBuffer:inv.limits.outputBytes,timeout:inv.limits.wallMs,windowsHide:true})
+        const result=spawnSync(python,[...PACK_FIXTURE_PYTHON_ARGS,program.toString(),...inv.argv],{
+          input:inv.stdin,env:packFixturePythonEnv(),maxBuffer:inv.limits.outputBytes,timeout:inv.limits.wallMs,windowsHide:true})
         if(result.error||result.status===null)throw Error('checker failed')
         return {status:'exited',exitCode:result.status,stdout:result.stdout,stderrBytes:result.stderr.length}
       },stop:async()=>true})
