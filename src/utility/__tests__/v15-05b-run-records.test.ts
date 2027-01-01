@@ -134,19 +134,24 @@ db.prepare(
   'INSERT INTO workflow_runs (id, project_id, request_id, request_digest, kit_id, kit_version, plan_hash, revision, lease_owner, kit_json, items_json, confirmed_json, created_at, updated_at)' +
     " VALUES (?, ?, ?, 'holder-digest', 'demo-kit', '0.1.0', 'holder-hash', 1, 'holder', '{}', '[]', '{}', ?, ?)"
 ).run(workerData.id, workerData.projectId, workerData.requestId, workerData.now, workerData.now)
+// The transaction is already holding the write lock. Only start the bounded
+// hold window after the contender explicitly signals it is ready to register.
+parentPort.once('message', (message) => {
+  if (message !== 'beginHold') throw new Error('unexpected lock holder message')
+  setTimeout(() => {
+    db.exec('RELEASE SAVEPOINT holder')
+    db.close()
+    parentPort.postMessage('committed')
+  }, workerData.holdMs)
+})
 parentPort.postMessage('locked')
-setTimeout(() => {
-  db.exec('RELEASE SAVEPOINT holder')
-  db.close()
-  parentPort.postMessage('committed')
-}, workerData.holdMs)
 `
 
 async function startLockHolder(
   dbPath: string,
   input: { projectId: string; requestId: string; now: string },
   holdMs: number
-): Promise<{ worker: Worker; committed: Promise<void> }> {
+): Promise<{ worker: Worker; committed: Promise<void>; beginHold: () => void }> {
   const worker = new Worker(LOCK_HOLDER_SOURCE, {
     eval: true,
     workerData: { dbPath, holdMs, id: 'holder-run', ...input }
@@ -162,7 +167,7 @@ async function startLockHolder(
       if (message === 'committed') resolve()
     })
   })
-  return { worker, committed }
+  return { worker, committed, beginHold: () => worker.postMessage('beginHold') }
 }
 
 const busyTimeoutOf = (store: AdeStore): number =>
@@ -195,12 +200,14 @@ describe('AT07（关联层）· 同一（项目、requestId）只产生一个运
     const fixture = makeFixture()
     const dbPath = join(fixture.dataDir, 'store.sqlite')
     const now = new Date().toISOString()
-    const holder = await startLockHolder(dbPath, { projectId: fixture.projectId, requestId: 'at07-contended', now }, 150)
     const late = new AdeStore(dbPath)
+    let holder: Awaited<ReturnType<typeof startLockHolder>> | undefined
     try {
+      holder = await startLockHolder(dbPath, { projectId: fixture.projectId, requestId: 'at07-contended', now }, 150)
       // 连接默认不等锁；正是这一点让两个真实进程竞争时后到者只拿到「database is locked」
       expect(busyTimeoutOf(late)).toBe(0)
       const startedAt = Date.now()
+      holder.beginHold()
       const result = registerWorkflowRun(late, lateRegistration(fixture.projectId, 'at07-contended'))
       // 真的等了握锁的那一方提交，而不是撞锁即失败
       expect(Date.now() - startedAt).toBeGreaterThanOrEqual(100)
@@ -214,7 +221,7 @@ describe('AT07（关联层）· 同一（项目、requestId）只产生一个运
       await holder.committed
       expect(fixture.store.listWorkflowRuns({ projectId: fixture.projectId })).toHaveLength(1)
     } finally {
-      await holder.worker.terminate()
+      await holder?.worker.terminate()
       late.close()
     }
   }, 10_000)
@@ -223,10 +230,12 @@ describe('AT07（关联层）· 同一（项目、requestId）只产生一个运
     const fixture = makeFixture()
     const dbPath = join(fixture.dataDir, 'store.sqlite')
     const now = new Date().toISOString()
-    const holder = await startLockHolder(dbPath, { projectId: fixture.projectId, requestId: 'at07-stuck', now }, 900)
     const late = new AdeStore(dbPath)
+    let holder: Awaited<ReturnType<typeof startLockHolder>> | undefined
     try {
+      holder = await startLockHolder(dbPath, { projectId: fixture.projectId, requestId: 'at07-stuck', now }, 900)
       const startedAt = Date.now()
+      holder.beginHold()
       expect(() => registerWorkflowRun(late, lateRegistration(fixture.projectId, 'at07-stuck'))).toThrow(
         /database is locked/
       )
@@ -238,7 +247,7 @@ describe('AT07（关联层）· 同一（项目、requestId）只产生一个运
       // 只有握锁方提交的那一行，后到的没有登记进去
       expect(fixture.store.listWorkflowRuns({ projectId: fixture.projectId }).map((run) => run.id)).toEqual(['holder-run'])
     } finally {
-      await holder.worker.terminate()
+      await holder?.worker.terminate()
       late.close()
     }
   }, 10_000)
