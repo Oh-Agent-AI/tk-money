@@ -5,7 +5,7 @@
  * 预写文件只有内容与本轮模型声明完全一致才登记；符号链接/非常规文件/内容不一致一律拒绝；
  * 宿主绝不覆盖已有文件（新文件仍以 wx 独占创建）。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -66,17 +66,34 @@ describe('交付文件落盘：预写内容一致才登记，宿主绝不覆盖'
     expect(readFileSync(filePath, 'utf8')).toBe('陈旧的其它内容')
   })
 
-  it('预写路径是符号链接 → 拒绝', () => {
+  it('预写路径是非普通文件（目录）→ 拒绝', () => {
+    const runDir = newRunDir()
+    const filePath = join(runDir, 'project_intro.txt')
+    mkdirSync(filePath)
+    expect(() => writeOrVerifyDeliveryFile(textFile(filePath, '任意'), runDir)).toThrowError(/不是普通文件/)
+    expect(lstatSync(filePath).isDirectory()).toBe(true)
+  })
+
+  it('预写路径是符号链接或 Windows junction → 拒绝', ({ skip }) => {
     const runDir = newRunDir()
     const filePath = join(runDir, 'project_intro.txt')
     try {
       symlinkSync(join(runDir, 'elsewhere.txt'), filePath)
     } catch (err) {
-      // Windows 没有符号链接特权时创建会 EPERM，此时该用例的前提不成立
-      if (process.platform === 'win32' && (err as NodeJS.ErrnoException).code === 'EPERM') return
-      throw err
+      if (process.platform !== 'win32' || (err as NodeJS.ErrnoException).code !== 'EPERM') throw err
+      // 无文件符号链接权限时用真实 junction；若执行环境连 junction 也禁止，显式标记跳过。
+      const junctionTarget = join(runDir, 'elsewhere-dir')
+      mkdirSync(junctionTarget)
+      try {
+        symlinkSync(junctionTarget, filePath, 'junction')
+      } catch (junctionErr) {
+        if ((junctionErr as NodeJS.ErrnoException).code === 'EPERM') skip('Windows environment forbids symlinks and junctions')
+        throw junctionErr
+      }
     }
+    expect(lstatSync(filePath).isSymbolicLink()).toBe(true)
     expect(() => writeOrVerifyDeliveryFile(textFile(filePath, '任意'), runDir)).toThrowError(/符号链接/)
+    expect(lstatSync(filePath).isSymbolicLink()).toBe(true)
   })
 
   it('text 为 null（如视频取帧）→ 助手不落盘', () => {
