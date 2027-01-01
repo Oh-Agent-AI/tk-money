@@ -11,6 +11,8 @@ import { configurePublishTarget } from '../publish/publish-targets'
 import { getToolSpec } from '../tools/tool-registry'
 import { FakeDiscourse } from './helpers/fake-discourse'
 import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { cpSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -87,7 +89,7 @@ function setup(options: {
   const runPython = vi.fn(async (invocation: IsolatedInvocation) => {
     expect(Buffer.from(invocation.program)).toEqual(program)
     expect(invocation.env).toEqual({})
-    const result = spawnSync('python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
+    const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
       input: invocation.stdin, env: { PATH: process.env.PATH }, maxBuffer: invocation.limits.outputBytes,
       timeout: invocation.limits.wallMs, stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -518,7 +520,7 @@ it.skipIf(process.env.OAW_R3_REAL_DOCKER !== '1')('runs the same exact installed
   console.info(JSON.stringify(result))
 }, 60000)
 
-async function stageArticle(options: { badReview?: boolean } = {}) {
+async function stageArticle(options: { badReview?: boolean; siteUrl?: string } = {}) {
   const ctx = setup({ stagingAssembly: true })
   const { store, projectId, dataDir } = ctx
   const execution = (executorId: string, outputs: string[], workflow?: unknown) => {
@@ -603,7 +605,7 @@ async function stageArticle(options: { badReview?: boolean } = {}) {
   })
   const configure = (categoryId: string) => configurePublishTarget(store, {
     accountTrackId: account.id, connectorId: 'discourse', siteId: 'fixture',
-    siteUrl: 'http://127.0.0.1:18080', categoryId, apiUsername: 'fixture_editor'
+    siteUrl: options.siteUrl ?? 'http://127.0.0.1:18080', categoryId, apiUsername: 'fixture_editor'
   })
   const target = configure('7')
   const selection = {
@@ -635,6 +637,79 @@ async function stageArticle(options: { badReview?: boolean } = {}) {
 }
 
 describe('R4 content closure through the opt-in Pack host and existing publisher', () => {
+  it('uses actual loopback HTTP transport with a private protocol fixture; never marks it public', async () => {
+    const fixture = new FakeDiscourse()
+    fixture.publicAccess = false
+    const seen: string[] = []
+    const server = createServer(async (req, res) => {
+      const method = req.method ?? ''
+      const headers: Record<string, string> = {}
+      for (const key of ['api-key', 'api-username']) {
+        const value = req.headers[key]
+        if (typeof value === 'string') headers[key === 'api-key' ? 'Api-Key' : 'Api-Username'] = value
+      }
+      const chunks: Buffer[] = []
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > 1024 * 1024) { res.writeHead(413).end(); return }
+        chunks.push(chunk)
+      }
+      if ((method === 'POST' || headers['Api-Key']) &&
+          (headers['Api-Key'] !== 'loopback-fixture-key' || headers['Api-Username'] !== 'fixture_editor')) {
+        res.writeHead(403).end(); return
+      }
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      seen.push(method + ' ' + url.pathname)
+      try {
+        const result = await fixture.request({ method, url: url.href, headers,
+          body: Buffer.concat(chunks).toString(), timeoutMs: 1000 })
+        res.writeHead(result.status, { 'Content-Type': 'application/json' }).end(result.body)
+      } catch { res.writeHead(500).end() }
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    try {
+      const siteUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+      const ctx = await stageArticle({ siteUrl })
+      const raw = await ctx.approveWorkflow()
+      ctx.review(raw)
+      const asset = ctx.assembleAcceptedArticle(ctx.selection)
+      ctx.review(asset)
+      const publish = ctx.store.createTask({
+        projectId: ctx.projectId, taskType: 'publish', agentRole: 'channel_discourse', title: 'R4 QA protocol only',
+        parentTaskId: asset.taskId, accountTrackId: ctx.account.id, targetArtifactId: asset.id
+      })
+      const approval = ctx.store.requestPublishApproval(publish.id)
+      const deps = { dataDir: ctx.dataDir, readCredential: () => 'loopback-fixture-key' }
+      await expect(executeControlledPublish(ctx.store, deps, { taskId: publish.id })).rejects.toThrow(/审批/)
+      expect(seen).toEqual([])
+      ctx.store.resolveApproval(approval.id, 'approved')
+      const response = await executeControlledPublish(ctx.store, deps, { taskId: publish.id })
+      expect(response.record).toBeNull()
+      expect(response.operation.status).toBe('submitted')
+      const receipt = JSON.parse(response.operation.receiptJson!)
+      expect(receipt).toMatchObject({ externalId: '10', categoryId: '7', visible: false, authenticatedVerified: true })
+      expect(fixture.topics.get('10')).toMatchObject({ username: 'fixture_editor', category: '7' })
+      expect(fixture.posts).toBe(1)
+      expect(seen).toEqual(expect.arrayContaining(['POST /posts.json','GET /t/10.json']))
+      expect(ctx.store.listPublishRecords(ctx.projectId)).toHaveLength(0)
+      await expect(executeControlledPublish(ctx.store, deps, { taskId: publish.id })).rejects.toThrow(/对账/)
+      expect(fixture.posts).toBe(1)
+      // This is a protocol fixture receipt, never real Discourse or public content.
+      console.info('R4_PROTOCOL_FIXTURE_ONLY', JSON.stringify({
+        requestTrace: seen, status: response.operation.status,
+        syntheticTopicId: receipt.externalId, syntheticCategory: receipt.categoryId, authenticatedVerified: receipt.authenticatedVerified,
+        publishedRecords: ctx.store.listPublishRecords(ctx.projectId).length,
+        postCount: fixture.posts
+      }))
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
   it.each(['public', 'private', 'unknown'] as const)('preserves the exact article and handles %s receipt', async outcome => {
     const ctx = await stageArticle()
     const { store, projectId, dataDir, selection } = ctx
