@@ -1184,6 +1184,51 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     }
   }, 30_000)
 
+  it.each(['none', 'unconfirmed', 'confirmed'] as const)(
+    'process_exited receipt requires independent descendant isolation: %s',
+    async (fallback) => {
+      let calls = 0
+      const primary: AgentStopResult = {
+        outcome: 'stopped',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'process_tree',
+        descendants: 'not_verified',
+        processExited: true
+      }
+      const fx = setup({
+        closeSession: async () => primary,
+        ...(fallback === 'none'
+          ? {}
+          : {
+              stopOwnedProcess: async (_options, driver) => {
+                calls++
+                if (fallback === 'confirmed') driver.close()
+                return {
+                  outcome: fallback === 'confirmed' ? 'stopped' : 'unknown',
+                  scope: 'process',
+                  confirmed: fallback === 'confirmed',
+                  mechanism: 'process_tree',
+                  descendants: fallback === 'confirmed' ? 'isolated' : 'unknown',
+                  processExited: true
+                }
+              }
+            })
+      })
+      const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+      const result = await fx.service.closeSession(session.id, { timeoutMs: 500 })
+      expect(calls).toBe(fallback === 'none' ? 0 : 1)
+      expect(result.confirmed).toBe(fallback === 'confirmed')
+      if (fallback !== 'confirmed') {
+        expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
+        await expect(fx.service.send(session.id, 'not-safe-to-dispatch')).rejects.toThrow(/停止未确认/)
+      } else {
+        expect(result.descendants).toBe('isolated')
+        expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+      }
+    }
+  )
+
   it('Close Session uses the native close result, releases descendants only when confirmed, and keeps history', async () => {
     const fx = setup({
       nativeSessionId: 'native-close-session',
@@ -1461,7 +1506,7 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
             const timeoutMs = stopOptions.timeoutMs ?? 3_000
             stopRequested = true
             if (child.pid && child.exitCode === null && child.signalCode === null) {
-              treeSnapshot = await captureProcessTreeAsync(child.pid, { timeoutMs: 2_000 })
+              treeSnapshot = await captureProcessTreeAsync(child.pid, { timeoutMs: 10_000 })
               killProcessTree(child.pid)
             }
             closed = true
@@ -1505,7 +1550,9 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     expect(() => process.kill(pids.grandchildPid, 0)).not.toThrow()
     expect(fx.service.cancelTurn(session.id)).toBe(false)
 
-    const stop = await fx.service.stopRun(runId, { timeoutMs: 5_000, settleTimeoutMs: 3_000 })
+    // 预算给足：Windows 上拍进程树快照 + taskkill 强杀在机器繁忙时会超过 5s，
+    // 预算太小会把「已确认停止」判成 timeout/unknown（本用例断言的是停止语义，不是时限）。
+    const stop = await fx.service.stopRun(runId, { timeoutMs: 30_000, settleTimeoutMs: 15_000 })
     expect(stop).toMatchObject({
       runId,
       outcome: 'stopped',
@@ -1525,5 +1572,5 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
     expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
     expect(handles).toHaveLength(1)
-  }, 20_000)
+  }, 60_000)
 })

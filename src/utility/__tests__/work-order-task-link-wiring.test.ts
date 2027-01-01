@@ -30,7 +30,7 @@ afterEach(() => {
   for (const store of fileStores.splice(0)) store.close()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
   }
 })
 

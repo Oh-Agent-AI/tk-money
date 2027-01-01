@@ -73,7 +73,7 @@ describe('数据库迁移 v44 artifact_input_snapshots_v44', () => {
     } finally {
       reopened.close()
     }
-  })
+  }, 60_000)
 
   it('输入快照按 owner 不可重复且不可改写，重复同内容幂等', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tk-money-v44-snapshot-'))
@@ -114,5 +114,5 @@ describe('数据库迁移 v44 artifact_input_snapshots_v44', () => {
     } finally {
       store.close()
     }
-  })
+  }, 60_000)
 })

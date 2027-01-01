@@ -15,11 +15,12 @@ import { createBotRuntime } from '../bot/runtime'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
 import { bindTaskReviewCandidates, reviewCandidateReference, taskQualityAcceptanceBlockers } from '../db/task-quality'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 
 const dirs: string[] = []
 beforeEach(() => { dirs.push(mkdtempSync(join(tmpdir(), 'ade-d5-c3-'))) })
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 }) })
 
 function project(store: AdeStore) {
   const created = store.createProject({
@@ -205,6 +206,10 @@ describe('D5-C12/C14 · 返工额度与暂停恢复', () => {
   it('C14：候选就绪的质检卡在暂停期间零派工，恢复后只执行一次', async () => {
     const store = new AdeStore(':memory:')
     const projectId = project(store)
+    // Manager 默认启用，循环收尾会唤醒后台 Manager 事件回合；本用例只测暂停/恢复的派工门禁，
+    // 必须显式关掉，否则回合会走真实 CLI（以 dataDir/runs/<callId> 为工作目录拉起进程），
+    // 既让临时目录删不掉，也让回归真的去调模型。
+    updateManagerSettings(store, projectId, { enabled: false })
     const { target, reviewer } = createConfirmed(store, projectId)
     candidate(store, target, dirs[0]!)
     let calls = 0

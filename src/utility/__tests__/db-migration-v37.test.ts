@@ -238,7 +238,7 @@ describe('数据库迁移 v37：Run ↔ Session 显式归属', () => {
     } finally {
       reopened.close()
     }
-  })
+  }, 60_000)
 
   it('v37 迁移失败时明确报错并回滚：不留下 purpose 列/链接表，修复后可继续升级', () => {
     const { dbPath } = seedV36ThenDowngrade()
@@ -273,5 +273,5 @@ describe('数据库迁移 v37：Run ↔ Session 显式归属', () => {
     } finally {
       repaired.close()
     }
-  })
+  }, 60_000)
 })

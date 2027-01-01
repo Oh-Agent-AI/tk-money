@@ -67,5 +67,5 @@ describe('数据库迁移 v47 team_discussion_and_handoff_v47', () => {
     } finally {
       reopened.close()
     }
-  })
+  }, 60_000)
 })

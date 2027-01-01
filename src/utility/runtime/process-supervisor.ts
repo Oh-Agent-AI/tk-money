@@ -25,6 +25,23 @@ import type { AgentStopResult } from '../agent-session/stop-result'
 
 export type ProcessSupervisorOutcome = 'cancelled' | 'timeout' | 'unknown'
 
+/**
+ * 停止确认里的进程表枚举预算（毫秒）。
+ * Windows 上枚举靠 powershell + CIM：本机空闲实测约 1.3s，机器繁忙时 2.6~3.4s 起；
+ * 预算给不够就会把「其实已清空」判成 unknown（treeCleared=null），宿主只能阻断释放与重派。
+ * 单次最多 5s，但必须同时受绝对停止/确认截止时间约束。
+ */
+const TREE_CAPTURE_TIMEOUT_MS = 5_000
+const DEFAULT_CONFIRM_TIMEOUT_MS = process.platform === 'win32' ? TREE_CAPTURE_TIMEOUT_MS : 2_000
+
+function remainingMs(deadline: number): number {
+  return Math.max(0, Math.floor(deadline - performance.now()))
+}
+
+function boundedDuration(ms: number): number {
+  return Number.isFinite(ms) ? Math.max(0, ms) : 0
+}
+
 export interface ProcessSupervisorVerdict {
   rootExited: boolean
   /** true = 已核实进程树清空；false = 确认仍有成员存活；null = 无法可靠核对（绝不谎报 true） */
@@ -39,9 +56,9 @@ export interface ProcessSupervisorOptions {
   label?: string
   /** SIGTERM 宽限期（毫秒），默认 2000 */
   gracefulMs?: number
-  /** SIGKILL 后等待根进程退出的默认上限（毫秒），默认 2000 */
+  /** SIGKILL 后等待/确认的默认上限（毫秒），默认 Windows 5000 / POSIX 2000 */
   sigkillWaitMs?: number
-  /** SIGKILL 后整棵进程树与根进程退出确认上限（毫秒）；提供时覆盖 sigkillWaitMs */
+  /** SIGKILL 后整棵进程树与根进程退出确认上限（含枚举，毫秒）；提供时覆盖 sigkillWaitMs */
   exitWaitMs?: number
   /** 自定义硬杀（SIGKILL 阶段）进程树函数；不传时用默认进程组/进程树强杀 */
   killTree?: (pid: number) => void | Promise<void>
@@ -51,10 +68,17 @@ export interface ProcessSupervisorOptions {
   endStdin?: boolean | (() => void)
 }
 
+export interface ProcessSupervisorStopOptions {
+  /** 整个停止过程绝对期限（含快照/宽限/确认）。省略时为快照预算 + gracefulMs + exitWaitMs。 */
+  timeoutMs?: number
+  /** 若调用方已经尝试关闭，传递此前快照；显式 null 表明无可信的前置快照。 */
+  priorSnapshot?: ProcessTreeSnapshot | null
+}
+
 export interface SessionProcessSupervisor {
   readonly pid: number | undefined
-  /** 幂等：多次调用返回同一个 Promise 引用 */
-  stop(reason?: string): Promise<ProcessSupervisorVerdict>
+  /** 幂等：多次调用返回同一个 Promise 引用；首次调用确定预算。 */
+  stop(reason?: string, options?: ProcessSupervisorStopOptions): Promise<ProcessSupervisorVerdict>
   /** 宿主 stdin EOF / 失去宿主输入兜底：结束子进程输入并执行有界停止 */
   handleOwnerStdinEnd(): Promise<ProcessSupervisorVerdict>
   /**
@@ -137,10 +161,9 @@ class DefaultProcessSupervisor implements SessionProcessSupervisor {
     this.options = options
     this.pid = child.pid
     this.label = options.label ?? 'session-process'
-    this.gracefulMs = Math.max(0, options.gracefulMs ?? 2_000)
-    this.exitWaitMs = Math.max(
-      0,
-      options.exitWaitMs ?? options.sigkillWaitMs ?? 2_000
+    this.gracefulMs = boundedDuration(options.gracefulMs ?? 2_000)
+    this.exitWaitMs = boundedDuration(
+      options.exitWaitMs ?? options.sigkillWaitMs ?? DEFAULT_CONFIRM_TIMEOUT_MS
     )
     this.rootExited = child.exitCode !== null || child.signalCode !== null
     this.exitCode = child.exitCode
@@ -240,8 +263,25 @@ class DefaultProcessSupervisor implements SessionProcessSupervisor {
       }
       return
     }
-    const roster = killProcessTree(this.pid)
-    for (const memberPid of roster) this.extraPids.add(memberPid)
+    if (process.platform === 'win32') {
+      const roster = killProcessTree(this.pid)
+      for (const memberPid of roster) this.extraPids.add(memberPid)
+      return
+    }
+    // 前置快照已经有界枚举过；不要再通过同步 killProcessTree 枚举一次，突破停止期限。
+    try {
+      process.kill(-this.pid, 'SIGTERM')
+    } catch {
+      // 根不是独立组长时，逐个回收已知成员。
+    }
+    for (const memberPid of new Set([this.pid, ...(this.preSnapshot?.pids ?? [])])) {
+      this.extraPids.add(memberPid)
+      try {
+        process.kill(memberPid, 'SIGTERM')
+      } catch {
+        // 已退出
+      }
+    }
   }
 
   private async signalKillStage(): Promise<void> {
@@ -298,36 +338,73 @@ class DefaultProcessSupervisor implements SessionProcessSupervisor {
     return false
   }
 
-  private async verifyTreeCleared(timeoutMs: number): Promise<boolean | null> {
+  /** 期限到即丢弃迟到证据，并中止枚举；异步测试/特殊驱动即使挂起也不能拖长停止。 */
+  private async awaitWithin<T>(
+    deadline: number,
+    work: (signal: AbortSignal) => Promise<T>
+  ): Promise<T | null> {
+    const budget = remainingMs(deadline)
+    if (budget === 0) return null
+    const abort = new AbortController()
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          abort.abort()
+          resolve(null)
+        }, budget)
+      })
+      // work 可能返回迟到的成功；即便事件循环拥塞令 timer 还未被执行，也不接受超期结果。
+      const result = await Promise.race([work(abort.signal), timedOut])
+      if (remainingMs(deadline) === 0) {
+        abort.abort()
+        return null
+      }
+      return result
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  private async captureWithin(deadline: number): Promise<ProcessTreeSnapshot | null> {
+    if (!this.pid) return null
+    const captureDeadline = Math.min(deadline, performance.now() + TREE_CAPTURE_TIMEOUT_MS)
+    const timeoutMs = remainingMs(captureDeadline)
+    if (timeoutMs === 0) return null
+    try {
+      return await this.awaitWithin(captureDeadline, (signal) =>
+        captureProcessTreeAsync(this.pid!, { timeoutMs, signal })
+      )
+    } catch {
+      return null
+    }
+  }
+
+  private async verifyTreeCleared(deadline: number, requirePreSnapshot: boolean): Promise<boolean | null> {
     const pid = this.pid
     if (!pid) return null
-    const fresh = await captureProcessTreeAsync(pid, {
-      timeoutMs: Math.min(3_000, Math.max(1_000, timeoutMs))
-    })
+    // 枚举和后续轮询共享同一个绝对截止点，不能在枚举之后重新开始剩余等待。
+    const fresh = await this.captureWithin(deadline)
+    if (!fresh || !fresh.complete) return this.anyKnownTreeMemberAlive() ? false : null
     for (const p of this.extraPids) {
       if (!fresh.pids.includes(p)) fresh.pids.push(p)
     }
     const merged = mergeProcessTreeSnapshots(this.preSnapshot, fresh) ?? fresh
-    const treeLooksClear = (): boolean =>
-      isProcessTreeExited(merged) && isPosixGroupAlive(pid) !== true
+    const anyAlive = (): boolean =>
+      isPosixGroupAlive(pid) === true || merged.pids.some((p) => isProcessAlive(p))
 
-    const deadline = Date.now() + Math.max(0, timeoutMs)
-    while (Date.now() < deadline && !treeLooksClear()) {
-      await this.sleep(25)
+    while (remainingMs(deadline) > 0 && anyAlive()) {
+      await this.sleep(Math.min(25, remainingMs(deadline)))
     }
-    if (treeLooksClear()) {
-      // 快照不完整时可能有换组（setpgid）逃逸成员未入快照，保持 null 不虚报 true
-      return merged.complete ? true : null
-    }
-    if (isPosixGroupAlive(pid) === true || merged.pids.some((p) => isProcessAlive(p))) {
-      return false
-    }
-    return null
+    if (anyAlive()) return false
+    // 前置快照缺失时可能漏掉已换组的后代；后置快照不能弥补该证据缺口。
+    if (remainingMs(deadline) === 0 || (requirePreSnapshot && !this.preSnapshot?.complete)) return null
+    return isProcessTreeExited(merged) ? true : null
   }
 
-  stop(reason = 'unspecified'): Promise<ProcessSupervisorVerdict> {
+  stop(reason = 'unspecified', options: ProcessSupervisorStopOptions = {}): Promise<ProcessSupervisorVerdict> {
     if (this.stopPromise) return this.stopPromise
-    this.stopPromise = this.runStop(reason).then(
+    this.stopPromise = this.runStop(reason, options).then(
       (verdict) => {
         this.lastVerdict = verdict
         return verdict
@@ -355,43 +432,45 @@ class DefaultProcessSupervisor implements SessionProcessSupervisor {
     }
   }
 
-  private async runStop(reason: string): Promise<ProcessSupervisorVerdict> {
-    const startedAt = Date.now()
+  private async runStop(reason: string, options: ProcessSupervisorStopOptions): Promise<ProcessSupervisorVerdict> {
+    const startedAt = performance.now()
+    const totalMs = boundedDuration(options.timeoutMs ?? (TREE_CAPTURE_TIMEOUT_MS + this.gracefulMs + this.exitWaitMs))
+    const deadline = startedAt + totalMs
     const alreadyExited = this.refreshExitState()
+    const requirePreSnapshot = !alreadyExited || options.priorSnapshot !== undefined
+    this.preSnapshot = options.priorSnapshot && options.priorSnapshot.rootPid === this.pid ? options.priorSnapshot : null
 
     if (!alreadyExited) {
-      this.preSnapshot = this.pid
-        ? await captureProcessTreeAsync(this.pid, { timeoutMs: 2_000 }).catch(() => null)
-        : null
+      // 显式短预算时预留至少一半给发信号和确认，不允许前置枚举耗光全部预算。
+      const captured = await this.captureWithin(Math.min(deadline, startedAt + totalMs / 2))
+      this.preSnapshot = mergeProcessTreeSnapshots(this.preSnapshot, captured)
+      if (this.preSnapshot && !captured?.complete) this.preSnapshot.complete = false
       this.endChildStdin()
-      await this.signalTermStage()
+      await this.awaitWithin(deadline, () => this.signalTermStage())
     }
 
-    // 宽限期：根已退出但组内/已知后代仍存活时也继续升级 SIGKILL，避免遗留忽略 SIGTERM 的孙进程
-    const graceDeadline = startedAt + this.gracefulMs
-    while (Date.now() < graceDeadline) {
+    // SIGTERM 宽限从发完信号开始计，不被前置快照吞掉。但任何阶段不得突破总截止点。
+    const graceDeadline = Math.min(deadline, performance.now() + this.gracefulMs)
+    while (remainingMs(graceDeadline) > 0) {
       if (this.refreshExitState() && !this.anyKnownTreeMemberAlive()) break
-      await this.sleep(20)
+      await this.sleep(Math.min(20, remainingMs(graceDeadline)))
     }
 
     let escalated = false
     const needKill = !this.refreshExitState() || this.anyKnownTreeMemberAlive()
-    if (needKill) {
+    if (needKill && remainingMs(deadline) > 0) {
       escalated = true
-      await this.signalKillStage()
+      await this.awaitWithin(deadline, () => this.signalKillStage())
     }
 
-    // 有界等待 root exit + 进程树退出确认
-    const confirmDeadline = Date.now() + this.exitWaitMs
-    while (Date.now() < confirmDeadline) {
-      if (this.refreshExitState() && !this.anyKnownTreeMemberAlive()) break
-      await this.sleep(20)
-    }
+    // 先枚举，再轮询本次快照和已知成员；确认预算包含两者。
+    const confirmDeadline = Math.min(deadline, performance.now() + this.exitWaitMs)
+    let treeCleared = await this.verifyTreeCleared(confirmDeadline, requirePreSnapshot)
     const rootExited = this.refreshExitState()
-    const treeCleared = await this.verifyTreeCleared(Math.max(0, confirmDeadline - Date.now()))
+    if (treeCleared === true && remainingMs(confirmDeadline) === 0) treeCleared = null
     this.clearAllTimers()
 
-    const suffix = `reason=${reason}，耗时 ${Date.now() - startedAt}ms${escalated ? '，已升级 SIGKILL' : '，未需 SIGKILL'}`
+    const suffix = `reason=${reason}，耗时 ${Math.round(performance.now() - startedAt)}ms，总预算 ${totalMs}ms${escalated ? '，已升级 SIGKILL' : '，未需 SIGKILL'}`
     let outcome: ProcessSupervisorOutcome
     let detail: string
     if (!rootExited) {

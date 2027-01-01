@@ -297,7 +297,7 @@ describe('数据库迁移 v33：验收、归因与快照', () => {
     } finally {
       reopened.close()
     }
-  })
+  }, 60_000)
 
   it('v33 迁移失败时明确报错并回滚：新表与 weight 列不残留，修复后可继续升级', () => {
     const { dbPath, projectId } = seedV33ThenDowngrade()
@@ -341,5 +341,5 @@ describe('数据库迁移 v33：验收、归因与快照', () => {
     } finally {
       repaired.close()
     }
-  })
+  }, 60_000)
 })

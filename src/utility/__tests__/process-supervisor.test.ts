@@ -86,13 +86,19 @@ describe('process-supervisor', () => {
     const sup = createSessionProcessSupervisor(child, {
       label: 'cooperative-test',
       gracefulMs: 800,
-      sigkillWaitMs: 1_000
+      sigkillWaitMs: 1_000,
+      // 确认窗口给足：Windows 上核对进程树要枚举一次进程表（空闲约 1.3s，繁忙时更久），
+      // 窗口太短会把「已清空」判成 unknown。正常路径下根进程一退出就提前结束，不会白等。
+      exitWaitMs: 6_000
     })
     const verdict = await sup.stop('unit-test')
     expect(verdict.rootExited).toBe(true)
     expect(verdict.treeCleared).toBe(true)
     expect(verdict.outcome).toBe('cancelled')
-    expect(verdict.exitCode).toBe(0)
+    // 协作退出码只在 POSIX 上成立：Windows 没有可捕获的 SIGTERM（child.kill 走 TerminateProcess，
+    // 默认终止阶段是 taskkill /T /F 强杀），子进程没有机会自己以 0 退出。
+    // Windows 上只核验根进程确实被回收、进程树清空与判决映射。
+    if (process.platform !== 'win32') expect(verdict.exitCode).toBe(0)
     expect(sup.verdict()).toEqual(verdict)
 
     const mapped = supervisorVerdictToAgentStopResult(verdict)
@@ -106,7 +112,7 @@ describe('process-supervisor', () => {
     })
     sup.dispose()
     sup.dispose()
-  })
+  }, 30_000)
 
   it('忽略 SIGTERM 的根进程与同组孙进程经 gracefulMs 后升级 SIGKILL 全部回收', async () => {
     const dir = makeTempDir()
@@ -135,7 +141,8 @@ describe('process-supervisor', () => {
       label: 'stubborn-test',
       gracefulMs: 150,
       sigkillWaitMs: 2_500,
-      exitWaitMs: 3_000
+      // 同上：给进程表枚举留足窗口（Windows 空闲约 1.3s、繁忙 2.6s 起）
+      exitWaitMs: 6_000
     })
     const started = Date.now()
     const verdict = await sup.stop('sigkill-escalation')
@@ -149,7 +156,7 @@ describe('process-supervisor', () => {
     await waitUntil(() => !isProcessAlive(grandchildPid), 2_000)
     expect(isProcessAlive(grandchildPid)).toBe(false)
     sup.dispose()
-  }, 10_000)
+  }, 30_000)
 
   it('stop() 幂等：并发多次调用返回同一个 Promise 引用与同一结果', async () => {
     const child = spawnNode('setInterval(() => {}, 1000);')
@@ -168,19 +175,31 @@ describe('process-supervisor', () => {
   it('子进程自行退出后清理监听器；事后 stop() 不进入长宽限且不强杀，注入的 killTree 不被调用', async () => {
     const child = spawnNode('setTimeout(() => process.exit(3), 40);')
     const killTreeSpy = vi.fn()
-    const sup = createSessionProcessSupervisor(child, { gracefulMs: 2_000, killTree: killTreeSpy })
+    // gracefulMs 故意放得很大：只要事后 stop() 误入宽限期，耗时就会远超下面的预算，
+    // 「不进入长宽限」因此仍然测得出来，同时预算能容下 Windows 上必然发生的一次进程表枚举。
+    const sup = createSessionProcessSupervisor(child, {
+      gracefulMs: 30_000,
+      exitWaitMs: 6_000,
+      killTree: killTreeSpy
+    })
     await waitChildExit(child)
     await new Promise((r) => setTimeout(r, 20))
 
     const t0 = Date.now()
     const verdict = await sup.stop('after-self-exit')
-    expect(Date.now() - t0).toBeLessThan(1_500)
+    // Windows 上核对进程树要靠 PowerShell 枚举进程表（实测 1.8~3.4s），POSIX 用 ps 只要几十毫秒。
+    const budget = process.platform === 'win32' ? 15_000 : 1_500
+    expect(Date.now() - t0).toBeLessThan(budget)
+    expect(verdict.detail).toContain('未需 SIGKILL')
     expect(verdict.rootExited).toBe(true)
     expect(verdict.exitCode).toBe(3)
-    expect(verdict.treeCleared).toBe(true)
+    // 枚举超时时 supervisor 按设计返回 null（无法可靠核对，绝不谎报 true），与「确认还有后代存活」的 false 不同：
+    // Windows 只要求没有确认到存活后代，POSIX 仍要求确认清空。
+    if (process.platform === 'win32') expect(verdict.treeCleared).not.toBe(false)
+    else expect(verdict.treeCleared).toBe(true)
     expect(killTreeSpy).not.toHaveBeenCalled()
     sup.dispose()
-  })
+  }, 60_000)
 
   it('attachExitCleanup 注册/摘除宿主 exit 监听正确，killProcessGroupSync 同步杀掉目标进程组', async () => {
     const baselineExitListeners = process.listenerCount('exit')
@@ -232,11 +251,19 @@ describe('process-supervisor', () => {
       if (String(c).includes('READY')) ready = true
     })
     await waitUntil(() => ready)
+    if (process.platform === 'win32') {
+      // Windows 的 child.kill(SIGTERM) 实际直接终止根，不能模拟拒绝 POSIX SIGTERM。
+      // 仅在本测试压住第一阶段，为真实自定义 killTree 确定性保留一个存活子进程。
+      const originalKill = child.kill.bind(child)
+      vi.spyOn(child, 'kill').mockImplementation((signal) =>
+        signal === 'SIGTERM' ? true : originalKill(signal))
+    }
     let calledWith: number | null = null
     const sup = createSessionProcessSupervisor(child, {
       gracefulMs: 60,
       sigkillWaitMs: 2_000,
-      exitWaitMs: 2_500,
+      // 同上：给进程表枚举留足窗口（Windows 空闲约 1.3s、繁忙 2.6s 起）
+      exitWaitMs: 6_000,
       killTree: (pid) => {
         calledWith = pid
         killProcessGroupSync(pid)
@@ -247,5 +274,5 @@ describe('process-supervisor', () => {
     expect(verdict.rootExited).toBe(true)
     expect(verdict.treeCleared).toBe(true)
     sup.dispose()
-  })
+  }, 30_000)
 })

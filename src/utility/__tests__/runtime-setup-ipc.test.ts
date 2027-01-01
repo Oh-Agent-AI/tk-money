@@ -11,7 +11,7 @@ const oldSeed = process.env.ADE_SEED_DEMO
 afterEach(() => {
   if (oldSeed === undefined) delete process.env.ADE_SEED_DEMO
   else process.env.ADE_SEED_DEMO = oldSeed
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 50 })
 })
 
 describe('Runtime setup IPC', () => {
@@ -102,5 +102,6 @@ describe('Runtime setup IPC', () => {
     } finally {
       util.store.close()
     }
-  }, 30_000)
+    // 走真实探测：本机全局装了多个 CLI 时单次就接近 30s，并行回归里更久
+  }, 120_000)
 })

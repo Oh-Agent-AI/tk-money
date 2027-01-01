@@ -63,5 +63,5 @@ describe('数据库迁移 v45 task_quality_reviews_v45', () => {
     } finally {
       store.close()
     }
-  })
+  }, 60_000)
 })

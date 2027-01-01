@@ -792,8 +792,10 @@ describe('DshAcpSession hostMcpStatus 真实握手核验（G13）', () => {
       ...extraOptions
     })
     try {
+      const startedAt = Date.now()
       const started = await session.start()
-      return { session, statusAtReturn: session.hostMcpStatus, started }
+      const startMs = Date.now() - startedAt
+      return { session, statusAtReturn: session.hostMcpStatus, started, startMs }
     } finally {
       session.close()
       await session.waitForExit(3_000)
@@ -817,8 +819,7 @@ rl.on('line', (line) => {
   })
 
   it('只有 initialize 没有 tools/list → 有界超时后仍 pending，start 正常返回', async () => {
-    const startedAt = Date.now()
-    const { statusAtReturn } = await runWithScript(plainNewScript, {
+    const { statusAtReturn, startMs } = await runWithScript(plainNewScript, {
       readHostMcpHandshake: () => ({
         initializeSeen: true,
         toolsListSeen: false,
@@ -826,8 +827,11 @@ rl.on('line', (line) => {
       })
     })
     expect(statusAtReturn).toBe('pending')
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(120)
-    expect(Date.now() - startedAt).toBeLessThan(3_000)
+    // 只量 start()：原先的窗口把 finally 里的 close() + waitForExit(3_000) 收尾也算进去了，
+    // 机器一忙就超 3s（全量并行下实测 5110ms），量到的不是「握手等待是否有界」。
+    expect(startMs).toBeGreaterThanOrEqual(120)
+    // 上界只为排除「无限等待」：start() 里还有拉起子进程与 ACP 往返，繁忙时给足余量。
+    expect(startMs).toBeLessThan(15_000)
   })
 
   it('延迟到达的 initialize + tools/list 证据在有界宽限内被捕获 → ready', async () => {

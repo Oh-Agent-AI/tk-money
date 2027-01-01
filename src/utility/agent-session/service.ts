@@ -2861,17 +2861,8 @@ export class AgentSessionService {
       const primary = await handle.closeSession({ timeoutMs })
       if (isConfirmedStop(primary)) return primary
       const primaryDetail = `${primary.outcome}${primary.detail ? `：${primary.detail}` : ''}`
-      if (primary.processExited === true) {
-        return {
-          outcome: 'stopped',
-          scope: 'process',
-          confirmed: true,
-          mechanism: 'process_tree',
-          descendants: 'isolated',
-          processExited: true,
-          detail: `原生关闭未确认（${primaryDetail}），但宿主自有进程已退出并隔离`
-        }
-      }
+      // AIE process_exited only proves the root exited, not descendants.
+      // Keep unconfirmed results fail-closed unless a separate stop call confirms isolation.
       if (typeof handle.stopOwnedProcess === 'function') {
         const isolated = await handle.stopOwnedProcess({ timeoutMs })
         if (isConfirmedStop(isolated)) {

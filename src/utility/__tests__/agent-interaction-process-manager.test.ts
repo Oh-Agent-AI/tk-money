@@ -156,7 +156,7 @@ describe('AgentInteractionProcessManager + staging', () => {
     await pm.stop()
   })
 
-  it('enforces staged artifact size and SHA-256 and refuses symlinks before spawning', async () => {
+  it('enforces staged artifact size and SHA-256 before spawning', async () => {
     const dir = tempDir()
     const content = Buffer.from(fakeSidecarSource())
     const lock = makeTestLock('agent-interaction-ts-0.2.0.cjs', content)
@@ -180,11 +180,45 @@ describe('AgentInteractionProcessManager + staging', () => {
     expect(flipped.byteLength).toBe(content.byteLength)
     await expect(pm.start()).rejects.toMatchObject({ code: 'SIDECAR_ARTIFACT_HASH_MISMATCH' })
 
-    // Symlink artifact -> refused
-    rmSync(stagedFile)
+    expect(pm.pid).toBeNull()
+  })
+
+  it('refuses a non-regular staged artifact before spawning', async () => {
+    const dir = tempDir()
+    const content = Buffer.from(fakeSidecarSource())
+    const lock = makeTestLock('agent-interaction-ts-0.2.0.cjs', content)
+    const stagedRoot = join(dir, 'resources')
+    const stagedFile = join(stagedRoot, 'agent-interaction', lock.entryFile)
+    mkdirSync(stagedFile, { recursive: true })
+    const pm = new AgentInteractionProcessManager({ resourcesRoot: stagedRoot, lock, allowEnvOverride: false })
+    await expect(pm.start()).rejects.toMatchObject({ code: 'SIDECAR_ARTIFACT_NOT_REGULAR_FILE' })
+    expect(pm.pid).toBeNull()
+  })
+
+  it('refuses a symlink or Windows junction staged artifact before spawning', async ({ skip }) => {
+    const dir = tempDir()
+    const content = Buffer.from(fakeSidecarSource())
+    const lock = makeTestLock('agent-interaction-ts-0.2.0.cjs', content)
+    const stagedRoot = join(dir, 'resources')
+    const stagedDir = join(stagedRoot, 'agent-interaction')
+    mkdirSync(stagedDir, { recursive: true })
+    const stagedFile = join(stagedDir, lock.entryFile)
+    const pm = new AgentInteractionProcessManager({ resourcesRoot: stagedRoot, lock, allowEnvOverride: false })
     const realTarget = join(dir, 'target.cjs')
     writeFileSync(realTarget, content)
-    symlinkSync(realTarget, stagedFile)
+    try {
+      symlinkSync(realTarget, stagedFile)
+    } catch (err) {
+      if (process.platform !== 'win32' || (err as NodeJS.ErrnoException).code !== 'EPERM') throw err
+      const junctionTarget = `${realTarget}.dir`
+      mkdirSync(junctionTarget)
+      try {
+        symlinkSync(junctionTarget, stagedFile, 'junction')
+      } catch (junctionErr) {
+        if ((junctionErr as NodeJS.ErrnoException).code === 'EPERM') skip('Windows environment forbids symlinks and junctions')
+        throw junctionErr
+      }
+    }
     await expect(pm.start()).rejects.toMatchObject({ code: 'SIDECAR_ARTIFACT_NOT_REGULAR_FILE' })
     expect(pm.pid).toBeNull()
   })

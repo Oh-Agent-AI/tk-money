@@ -51,7 +51,7 @@ describe('P5 resident driver stop verdict integration', () => {
         internal.supervisor = { stop }
 
         const result = await session.stopOwnedProcess()
-        expect(stop).toHaveBeenCalledWith('stopOwnedProcess')
+        expect(stop).toHaveBeenCalledWith('stopOwnedProcess', { timeoutMs: 5_000, priorSnapshot: null })
         expect(result).toMatchObject({
           outcome: treeCleared === false ? 'timeout' : 'unknown',
           confirmed: false,

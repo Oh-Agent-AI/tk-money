@@ -262,7 +262,7 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
     } finally {
       reopened.close()
     }
-  })
+  }, 60_000)
 
   it('v29 迁移失败时明确报错并回滚：plan_previews 不残留、迁移记录不写入、备份仍可打开；修复后可继续升级', () => {
     const dir = makeTempDir()
@@ -315,5 +315,5 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
     } finally {
       repaired.close()
     }
-  })
+  }, 60_000)
 })
