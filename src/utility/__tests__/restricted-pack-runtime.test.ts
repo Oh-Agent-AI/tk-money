@@ -38,7 +38,7 @@ function fixture(url = 'http://127.0.0.1:4090/v1/chat/completions', timeoutMs = 
   let policy: RestrictedPackProjectApproval | undefined
   const runTool = vi.fn(async (invocation: IsolatedInvocation) => {
     expect(Buffer.from(invocation.program)).toEqual(program)
-    const result = spawnSync('python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
+    const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-I', '-B', '-c', program.toString(), ...invocation.argv], {
       input: invocation.stdin, env: { PATH: process.env.PATH }, maxBuffer: invocation.limits.outputBytes,
       timeout: invocation.limits.wallMs
     })
@@ -275,10 +275,43 @@ describe('R3.1 loopback transport through the utility host', () => {
     expect(ctx.unrestricted).not.toHaveBeenCalled()
   })
 
+  it('binds an explicitly authorized output budget and denies a changed or over-budget route', async () => {
+    const requests: number[] = []
+    const author = segmentFixture()
+    const url = await loopback(async (req,res) => {
+      const payload = await body(req)
+      requests.push(payload.max_tokens)
+      const prompt = payload.messages[0].content
+      const output = prompt.startsWith('Extract') ? { facts: 'Synthetic source facts' }
+        : prompt.startsWith('Draft') ? { draft: author.outputs.articleCandidate }
+        : { candidate: author.outputs.articleCandidate, report: JSON.stringify(author.review) }
+      res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(response(payload.model, JSON.stringify(output))))
+    })
+    const ctx = fixture(url)
+    const configure = (requested: number, modelLimit: number, authorizedLimit: number) =>
+      ctx.replacePolicy(policy => ({ ...policy, routes: policy.routes.map(route => ({ ...route,
+        outputBudget: { maxOutputTokens: requested, modelMaxOutputTokens: modelLimit, authorizedMaxOutputTokens: authorizedLimit }
+      })) }))
+    configure(5000, 4096, 6000)
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_OUTPUT_BUDGET_INVALID')
+    configure(5000, 8192, 4000)
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_OUTPUT_BUDGET_INVALID')
+    configure(16_385, 32_768, 32_768)
+    expect(() => ctx.preview()).toThrow('PACK_TEXT_OUTPUT_BUDGET_INVALID')
+    expect(ctx.credential).not.toHaveBeenCalled()
+    configure(4096, 8192, 4096)
+    const stale = ctx.prepare()
+    configure(3072, 8192, 4096)
+    expect(() => ctx.host.coordinator.startRun(stale)).toThrow()
+    expect(requests).toEqual([])
+    const parked = await ctx.result(ctx.start())
+    expect(parked, parked.error).toMatchObject({state: 'waiting_review'})
+    expect(requests).toEqual([3072,3072,3072])
+  })
   it.each(['redirect', 'tool_calls', 'function_call', 'unknown_shape', 'wrong_role', 'wrong_model', 'malformed_json',
     'overflow', 'timeout', 'cancel', 'revoked_install', 'revoked_route', 'revoked_capability',
     'reasoning_non_string', 'reasoning_credential_echo', 'timing_unknown', 'timing_negative',
-    'strata_mcp', 'strata_rejected_tool_calls', 'strata_unread_tool_markup', 'truncated'] as const)(
+    'strata_mcp', 'strata_rejected_tool_calls', 'strata_unread_tool_markup', 'truncated', 'content_null', 'content_missing', 'finish_other', 'schema_missing'] as const)(
     'rejects %s without fallback', async (scenario) => {
       let calls = 0
       let received!: () => void
@@ -303,6 +336,10 @@ describe('R3.1 loopback transport through the utility host', () => {
         if (scenario === 'strata_mcp') Object.assign(message, { strata_mcp: [] })
         if (scenario === 'strata_rejected_tool_calls' || scenario === 'strata_unread_tool_markup') Object.assign(value, { [scenario]: [] })
         if (scenario === 'truncated') value.choices[0]!.finish_reason = 'length'
+        if (scenario === 'content_null') Object.assign(message, { content: null })
+        if (scenario === 'content_missing') Reflect.deleteProperty(message, 'content')
+        if (scenario === 'finish_other') value.choices[0]!.finish_reason = 'tool_calls'
+        if (scenario === 'schema_missing') Reflect.deleteProperty(value, 'created')
         respond = () => {
           if (scenario === 'redirect') res.writeHead(307, { Location: '/must-not-follow' }).end()
           else res.writeHead(200, { 'Content-Type': 'application/json' }).end(scenario === 'overflow' ? 'x'.repeat(300_000)
@@ -320,6 +357,19 @@ describe('R3.1 loopback transport through the utility host', () => {
       if (scenario !== 'cancel' && scenario !== 'timeout') respond()
       const result = await ctx.result(runId)
       await socketClosed
+      const diagnostics: Partial<Record<typeof scenario, string>> = {
+        wrong_model: 'PACK_TEXT_MODEL_MISMATCH', malformed_json: 'PACK_TEXT_REPLY_JSON_INVALID',
+        truncated: 'PACK_TEXT_REPLY_TRUNCATED', content_null: 'PACK_TEXT_REPLY_CONTENT_MISSING',
+        content_missing: 'PACK_TEXT_REPLY_CONTENT_MISSING', finish_other: 'PACK_TEXT_REPLY_FINISH_INVALID',
+        schema_missing: 'PACK_TEXT_REPLY_SCHEMA_INVALID', wrong_role: 'PACK_TEXT_REPLY_SCHEMA_INVALID',
+        reasoning_non_string: 'PACK_TEXT_REPLY_SCHEMA_INVALID', timing_negative: 'PACK_TEXT_REPLY_SCHEMA_INVALID',
+        reasoning_credential_echo: 'PACK_TEXT_REPLY_CREDENTIAL_ECHO', tool_calls: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS',
+        function_call: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS', unknown_shape: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS',
+        timing_unknown: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS', strata_mcp: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS',
+        strata_rejected_tool_calls: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS', strata_unread_tool_markup: 'PACK_TEXT_REPLY_UNKNOWN_FIELDS'
+      }
+      if (diagnostics[scenario]) expect(result.error).toBe(diagnostics[scenario])
+      expect(JSON.stringify(result)).not.toContain(token)
       expect(result.receiptRefs?.draft).toBeUndefined()
       expect(result.receiptRefs?.review).toBeUndefined()
       expect(result.pendingReview).toBeUndefined()
