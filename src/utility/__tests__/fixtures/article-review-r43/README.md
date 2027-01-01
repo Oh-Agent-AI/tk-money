@@ -1,0 +1,1 @@
+Frozen previously owner-authorized public GOV.UK school admissions source, retrieved 2026-12-31T03:46:58.555Z. OGL v3 except third-party; only public material/evidence, no raw HTML or private data. This is a historical offline test fixture, not a current capture. Exact evidence files preserve hashes. Synthetic test candidates and reviewer claims only.
