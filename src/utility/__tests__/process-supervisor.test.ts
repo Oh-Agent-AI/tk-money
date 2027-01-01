@@ -251,6 +251,13 @@ describe('process-supervisor', () => {
       if (String(c).includes('READY')) ready = true
     })
     await waitUntil(() => ready)
+    if (process.platform === 'win32') {
+      // Windows 的 child.kill(SIGTERM) 实际直接终止根，不能模拟拒绝 POSIX SIGTERM。
+      // 仅在本测试压住第一阶段，为真实自定义 killTree 确定性保留一个存活子进程。
+      const originalKill = child.kill.bind(child)
+      vi.spyOn(child, 'kill').mockImplementation((signal) =>
+        signal === 'SIGTERM' ? true : originalKill(signal))
+    }
     let calledWith: number | null = null
     const sup = createSessionProcessSupervisor(child, {
       gracefulMs: 60,

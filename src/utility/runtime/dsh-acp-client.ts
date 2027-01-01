@@ -695,6 +695,7 @@ export class DshAcpSession {
   private readonly runtimeId: DshAcpRuntimeId
   private child: ChildProcessWithoutNullStreams | null = null
   private supervisor: SessionProcessSupervisor | null = null
+  private supervisedStopRequested = false
   private stopTreeSnapshot: ProcessTreeSnapshot | null = null
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<
@@ -1045,7 +1046,11 @@ export class DshAcpSession {
         // 用户在主进程安全配置里保存的 DSH 凭据（白名单）在两种来源上同等显式覆盖。
         env: spawnEnv
       })
-      this.supervisor = createSessionProcessSupervisor(this.child, { label: this.runtimeId, gracefulMs: 1500 })
+      this.supervisor = createSessionProcessSupervisor(this.child, {
+        label: this.runtimeId,
+        gracefulMs: 1500,
+        endStdin: () => this.close({ captureTree: false, stopProcess: false })
+      })
       this.log(
         `[${new Date().toISOString()}] [start-phase] spawned pid=${this.child.pid ?? 'unknown'} elapsedMs=${Date.now() - startedAt}\n`
       )
@@ -1694,6 +1699,11 @@ export class DshAcpSession {
 
   /** 等待本句柄子进程退出并确认结果；超时返回 false，不把未退出当成已退出 */
   async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
+    // 根退出不能把 supervisor 的 unknown/timeout 变成已确认整树退出。
+    if (this.supervisedStopRequested && this.supervisor) {
+      const verdict = this.supervisor.verdict()
+      return verdict.outcome === 'cancelled' && verdict.rootExited && verdict.treeCleared === true
+    }
     const child = this.child
     if (!child) return true
     const startedAt = Date.now()
@@ -1869,40 +1879,21 @@ export class DshAcpSession {
         detail: 'no host-owned ACP process to stop'
       }
     }
-    if (!this.closed) {
-      // 回收本句柄拥有的传输与进程树（close 只结束自己 spawn 的子进程）；快照先在后台拍好
-      await this.prepareStopTreeSnapshot()
-      this.close()
-    } else if (child.exitCode === null && child.signalCode === null && child.pid) {
-      killProcessTree(child.pid)
-    }
-    if (this.supervisor) {
-      const result = supervisorVerdictToAgentStopResult(await this.supervisor.stop('stopOwnedProcess'))
-      this.lastStopDiagnostic = result
-      return result
-    }
-    const processExited = await this.waitForExitConfirmed(timeoutMs)
-    if (processExited) {
-      const result: AgentStopResult = {
-        outcome: 'stopped',
-        scope: 'process',
-        confirmed: true,
-        mechanism: 'process_tree',
-        descendants: 'isolated',
-        processExited: true
-      }
-      this.lastStopDiagnostic = result
-      return result
-    }
-    return {
-      outcome: 'timeout',
-      scope: 'process',
-      confirmed: false,
-      mechanism: 'process_tree',
-      descendants: 'unknown',
-      processExited: false,
-      detail: `host-owned ACP process did not exit within ${timeoutMs}ms`
-    }
+    // supervisor 自己在回收前拍摄有界快照；不先走默认 20s 的 prepareStopTreeSnapshot，
+    // 也不先 kill 根进程而丢掉后代。整个停止使用调用者的 timeoutMs。
+    const prior = this.closed ? { priorSnapshot: this.stopTreeSnapshot } : {}
+    this.supervisor ??= createSessionProcessSupervisor(child, {
+      label: this.runtimeId,
+      gracefulMs: 1500,
+      endStdin: () => this.close({ captureTree: false, stopProcess: false })
+    })
+    this.supervisedStopRequested = true
+    const result = supervisorVerdictToAgentStopResult(
+      await this.supervisor.stop('stopOwnedProcess', { timeoutMs, ...prior })
+    )
+    if (!this.closed) this.close({ captureTree: false, stopProcess: false })
+    this.lastStopDiagnostic = result
+    return result
   }
 
   /**
@@ -1967,7 +1958,7 @@ export class DshAcpSession {
     })
   }
 
-  close(options: { captureTree?: boolean } = {}): void {
+  close(options: { captureTree?: boolean; stopProcess?: boolean } = {}): void {
     if (this.closed) return
     try {
       this.write({ method: 'session/cancel', params: { sessionId: this.sessionIdValue } })
@@ -1996,13 +1987,15 @@ export class DshAcpSession {
     if (options.captureTree !== false && this.child?.pid && !this.stopTreeSnapshot) {
       this.stopTreeSnapshot = captureProcessTree(this.child.pid)
     }
-    try {
-      // 先直接结束直属子进程，taskkill 作为兜底；Windows 上能让 cwd 更快释放
-      this.child?.kill()
-    } catch {
-      // ignore
+    if (options.stopProcess !== false) {
+      try {
+        // 先直接结束直属子进程，taskkill 作为兜底；Windows 上能让 cwd 更快释放
+        this.child?.kill()
+      } catch {
+        // ignore
+      }
+      this.killChild(options.captureTree !== false)
     }
-    this.killChild(options.captureTree !== false)
     for (const entry of this.pending.values()) {
       entry.reject(new Error('DSH ACP session closed'))
     }
