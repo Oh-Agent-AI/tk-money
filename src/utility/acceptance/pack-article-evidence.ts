@@ -16,9 +16,23 @@ import { packBytesHash, readBoundedRegularFile } from '../workflow/pack-manifest
 import type { ReceiptStore } from '../workflow/receipts'
 import { acceptedArtifactRejectionReason } from './accepted-artifact'
 import { buildArticlePackage } from './content-package'
+import { verifyCompactArticleReview } from './pack-article-compact-proof'
 
 export const PACK_ARTICLE_ASSEMBLED = 'article.pack_assembled'
 const MAX_OUTPUT = 256 * 1024
+// Audited, immutable Pack editions only. Installation and exact plan approval
+// still occur in the host; this bridge grants neither execution nor publication.
+const supportedPacks = {
+  '3.0.0': {
+    manifestHash: 'afe9fedaafededa27021449acd11113e7f58c7a193b5cb9ad7513d471e70df42',
+    contentHash: '9feef95bac429b1ba1aa296e140c812f1b4554a93d4d9a83724149a50281468c'
+  },
+  '3.1.0': {
+    manifestHash: 'c57632b8c3027b1850588902ed90fb85772c22d977944ebeec122d1af08313a7',
+    contentHash: '17f874a14dbdf59b7642cbdba1e1af6c4f2d4ff105b10509b192259ca9f1b6f9'
+  }
+} as const
+const compactProgramHash = '1a105d9c2db47946669a966d303642a31e4ef319fd9f602129ea2c44993ba7ae'
 const hash = z.string().regex(/^[a-f0-9]{64}$/)
 const ref = z.object({
   projectId: z.string(), artifactId: z.string(), version: z.number().int().positive(),
@@ -120,7 +134,7 @@ function readCapture(store: AdeStore, projectId: string, input: z.infer<typeof i
     source.locator.includes(`permission evidence ${policy.evidenceRef}`) && isApprovedPublicAddress(meta.peerAddress) &&
     run.inputVersion === captureInputHash && assets.every(({ asset }) => asset.inputHash === captureInputHash) &&
     Buffer.from(deriveGovukSourceMaterial(raw)).equals(materialBytes), 'capture bytes or source permission mismatch')
-  return { source, jurisdiction, proof: { reviewId, runId: run.id, policy, input, meta } }
+  return { source, jurisdiction, material: materialBytes.toString("utf8"), evidenceJson: evidenceBytes.toString("utf8"), proof: { reviewId, runId: run.id, policy, input, meta } }
 }
 
 const qualityReceipt = z.object({
@@ -128,8 +142,8 @@ const qualityReceipt = z.object({
   operationKey: z.string(),
   ports: z.object({ candidate: hash, report: hash, pass: hash }),
   evidence: z.object({
-    tool: z.literal('article-gate@3.0.0'), verdict: z.literal('pass'), pack: z.unknown(),
-    inputs, valueHash: hash
+    tool: z.enum(['article-gate@3.0.0','article-gate@3.1.0']), verdict: z.literal('pass'), pack: z.unknown(),
+    inputs, valueHash: hash, programHash: hash.optional()
   }),
   upstream: z.object({
     review: z.object({ key: z.string(), evidence: z.object({
@@ -147,14 +161,16 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
   const task = store.getTask(selection.taskId)
   const run = getWorkflowRun(store, selection.runId)
   const pack = run?.confirmed.pack
+  const version = run?.kitVersion
+  const edition = version === '3.0.0' || version === '3.1.0' ? supportedPacks[version] : undefined
+  const compact = version === '3.1.0'
   requireEvidence(task?.projectId === projectId && task.execution?.executorId === 'workflow_kit' &&
     !getTaskUnresolvedStopBlockReason(store, task) && task.targetArtifactId === selection.candidateAssetId &&
     run?.projectId === projectId && run.taskId === task.id &&
     store.listWorkflowRuns({ taskId: task.id }).at(-1)?.id === run.id && !run.cancelRequestedAt &&
-    run.kitId === 'article-production' && run.kitVersion === '3.0.0' &&
-    pack?.id === run.kitId && pack.version === run.kitVersion &&
-    pack.manifestHash === 'afe9fedaafededa27021449acd11113e7f58c7a193b5cb9ad7513d471e70df42' &&
-    pack.contentHash === '9feef95bac429b1ba1aa296e140c812f1b4554a93d4d9a83724149a50281468c' &&
+    run.kitId === 'article-production' && edition &&
+    pack?.id === run.kitId && pack.version === version &&
+    pack.manifestHash === edition.manifestHash && pack.contentHash === edition.contentHash &&
     run.items.length === 1 &&
     !workflowAcceptanceRejectionReason(store, task), 'current successful article Pack task and run required')
   requireEvidence(task.status === 'done', 'current owner artifact review required')
@@ -189,7 +205,8 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
     'selected candidate version mismatch')
   const receipt = qualityReceipt.parse(JSON.parse(sealed.value))
   requireEvidence(receipt.projectId === projectId && receipt.runId === run.id && receipt.itemId === item.itemId &&
-    receipt.revision === run.revision && digestOf(receipt.evidence.pack) === digestOf(pack) &&
+    receipt.revision === run.revision && receipt.evidence.tool === 'article-gate@' + version &&
+    digestOf(receipt.evidence.pack) === digestOf(pack) &&
     receipt.evidence.valueHash === candidate.row.sha256 && receipt.ports.candidate === candidate.row.sha256 &&
     receipt.ports.report === report.row.sha256 && receipt.ports.pass === digestOf(true) &&
     receipt.upstream.review.evidence.authorReceipt === receipt.upstream.draft.key &&
@@ -204,12 +221,13 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
     const sameItem = (intent: { projectId: string; runId: string; itemId: string }) =>
       intent.projectId === projectId && intent.runId === run.id && intent.itemId === item.itemId
     requireEvidence(gate.status === 'recorded' && sameItem(gate.intent) && gate.intent.stepId === 'gate' &&
-      gate.intent.executorKey === 'article-gate@3.0.0' &&
+      gate.intent.executorKey === 'article-gate@' + version &&
       (gate.receipt.output as { receipt?: unknown }).receipt === sealed.value &&
       reviewer.status === 'recorded' && sameItem(reviewer.intent) && reviewer.intent.stepId === 'review' &&
       (reviewer.receipt.output as { candidate?: unknown }).candidate === candidate.value &&
       (reviewer.receipt.output as { report?: unknown }).report === JSON.parse(report.value).modelOriginalReview &&
-      author.status === 'recorded' && sameItem(author.intent) && author.intent.stepId === 'draft',
+      author.status === 'recorded' && sameItem(author.intent) && author.intent.stepId === 'draft' &&
+      (!compact || digestOf(JSON.parse((author.receipt.output as { draft: string }).draft)) === digestOf(JSON.parse(candidate.value))),
     'live host checker and reviewer receipts required')
   }
 
@@ -230,6 +248,55 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
   ).get(projectId, task.id, approval.id)
   requireEvidence(ownerDecision, 'workflow approval has no owner audit')
   const capture = readCapture(store, projectId, receipt.evidence.inputs)
+  let compactProjectionHash: string | undefined
+  if (compact) {
+    const reconstructed=verifyCompactArticleReview(capture.material,capture.evidenceJson,candidate.value,report.value)
+    compactProjectionHash=reconstructed.projectionHash
+    // Persisted quality receipt binds the exact original source/index. The
+    // at-assembly live receipt checks below also prove the independent author,
+    // reviewer and compact-index execution, never a caller-supplied proof.
+    const rawUpstream=JSON.parse(sealed.value).upstream as Record<string, {key:string;evidence?:Record<string,unknown>}>
+    const steps=['index','extract','facts-check','draft','review']
+    requireEvidence(rawUpstream && Object.keys(rawUpstream).length===steps.length &&
+      steps.every(step=>typeof rawUpstream[step]?.key==='string') &&
+      new Set(steps.map(step=>rawUpstream[step]!.key)).size===steps.length &&
+      receipt.evidence.programHash===compactProgramHash,'compact gate exact execution set mismatch')
+    for(const [step,tool] of [['index','article-index@3.1.0'],['facts-check','article-facts-check@3.1.0']] as const){
+      const evidence=rawUpstream[step]!.evidence
+      requireEvidence(evidence?.tool===tool && evidence.programHash===compactProgramHash &&
+        digestOf(evidence.pack)===digestOf(pack) && digestOf(evidence.inputs)===digestOf(receipt.evidence.inputs),
+      'compact source/tool proof mismatch')
+    }
+    const indexEvidence=rawUpstream.index!.evidence!
+    requireEvidence(typeof indexEvidence.outputHash==='string' &&
+      reconstructed.outputHashes.includes(indexEvidence.outputHash),'compact projection output hash mismatch')
+    const authorSession=rawUpstream.draft!.evidence?.session as {role?:unknown;sessionId?:unknown;nativeSessionId?:unknown}|undefined
+    const reviewerSession=rawUpstream.review!.evidence?.session as typeof authorSession
+    requireEvidence(authorSession?.role==='creative' && reviewerSession?.role==='compliance' &&
+      typeof authorSession.sessionId==='string' && typeof reviewerSession.sessionId==='string' &&
+      authorSession.sessionId!==reviewerSession.sessionId &&
+      typeof authorSession.nativeSessionId==='string' && typeof reviewerSession.nativeSessionId==='string' &&
+      authorSession.nativeSessionId!==reviewerSession.nativeSessionId &&
+      digestOf(rawUpstream.draft!.evidence?.pack)===digestOf(pack) &&
+      digestOf(rawUpstream.review!.evidence?.pack)===digestOf(pack),'compact independent review session mismatch')
+    if(receipts){
+      const expectedKeys = new Set([receipt.operationKey, ...steps.map(step => rawUpstream[step]!.key)])
+      const actualIntents = receipts.listIntents().filter(intent => intent.projectId===projectId &&
+        intent.runId===run.id && intent.itemId===item.itemId)
+      requireEvidence(actualIntents.length===expectedKeys.size &&
+        actualIntents.every(intent=>expectedKeys.has(intent.operationKey)), 'compact unexpected execution intent')
+      for(const step of steps){
+        const expected=rawUpstream[step]!
+        const live=receipts.lookup(expected.key)
+        requireEvidence(live.status==='recorded' && live.intent.projectId===projectId && live.intent.runId===run.id &&
+          live.intent.itemId===item.itemId && live.intent.stepId===step &&
+          digestOf(live.receipt.evidence)===digestOf(expected.evidence),'compact live upstream receipt mismatch')
+        if(step==='index')requireEvidence(live.intent.executorKey==='article-index@3.1.0' &&
+          digestOf(live.receipt.output)===digestOf(reconstructed.view),'compact live projection bytes mismatch')
+        if(step==='facts-check')requireEvidence(live.intent.executorKey==='article-facts-check@3.1.0','compact live facts check mismatch')
+      }
+    }
+  }
   const account = store.getAccountTrack(selection.accountTrackId)
   const target = getPublishTarget(store, selection.accountTrackId)
   requireEvidence(account?.projectId === projectId && account.platform === 'discourse' && account.capabilities.canPublish &&
@@ -241,7 +308,7 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
   const manifest = buildArticlePackage({
     title, summary, bodyMarkdown, locale, categoryKey: target.categoryId, tags: [],
     jurisdictions: [capture.jurisdiction], sources: [capture.source], checkedAt: sealed.row.createdAt,
-    attribution: { authorId: 'article-production@3.0.0', editorialDisclosure: 'AI-assisted article with independent compliance check and owner review.' }
+    attribution: { authorId: 'article-production@' + version, editorialDisclosure: 'AI-assisted article with independent compliance check and owner review.' }
   })
   requireEvidence(manifest.title === title && manifest.summary === summary && manifest.bodyMarkdown === bodyMarkdown,
     'package would change the checked article')
@@ -249,7 +316,8 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
     selection, reviewId, approvalId: approval.id, decisionAuditId: ownerDecision.id, candidate: candidate.row.sha256,
     report: report.row.sha256, receipt: sealed.row.sha256,
     assets: assets.map(({ id, versionNo, sha256 }) => ({ id, versionNo, sha256 })),
-    capture: capture.proof, target, contentHash: manifest.contentHash
+    capture: capture.proof, target, contentHash: manifest.contentHash,
+    ...(compactProjectionHash === undefined ? {} : { compactProjectionHash })
   })
   return { manifest, proof }
 }

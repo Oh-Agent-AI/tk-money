@@ -1,5 +1,6 @@
 import { parseProposedExecution } from '../../shared/execution'
 import { readContentPackage } from '../acceptance/content-package'
+import { rebuildCompactArticleProjection } from '../acceptance/pack-article-compact-proof'
 import { createBotToolHandlers } from '../bot/tool-handlers'
 import { ensureWorkflowDecisionApproval, resolveApprovalRequest } from '../bot/workflow-decision-approval'
 import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
@@ -68,12 +69,16 @@ function setup(options: {
   evidence?: typeof GOVUK_EVIDENCE
   noRestricted?: boolean
   stagingAssembly?: boolean
+  version?: '3.0.0' | '3.1.0'
 } = {}) {
+  const selection={id:'article-production',version:options.version??'3.0.0'}
+  const distribution=join(__dirname,'../../../packs/article-production@'+selection.version)
+  const program=readFileSync(join(distribution,'tools/check.py'))
   if (!options.stagingAssembly) vi.spyOn(Date, 'now').mockReturnValue(NOW)
   const fixture = createRunFixture()
   fixtures.push(fixture)
   const { store, projectId, dataDir: projectRoot, artifacts } = fixture
-  const packDir = join(projectRoot, '.oaw', 'packs', 'article-production@3.0.0')
+  const packDir = join(projectRoot, '.oaw', 'packs', 'article-production@'+selection.version)
   mkdirSync(packDir, { recursive: true })
   cpSync(distribution, packDir, { recursive: true })
   const inspected = inspectProjectPack(projectRoot, selection)
@@ -145,7 +150,8 @@ function setup(options: {
       stopRun: vi.fn(),
       sessionAdapterFingerprint: (runtime) => runtime === 'cli_codex' ? fingerprint : null
     },
-    authorityFor: () => ({ executors: ['article-index@3.0.0', 'article-gate@3.0.0'],
+    authorityFor: () => ({ executors: ['article-index@'+selection.version, 'article-gate@'+selection.version,
+      ...(selection.version==='3.1.0'?['article-facts-check@3.1.0']:[])],
       capabilities: ['tool.run.isolated', 'agent_session_execution'] }),
     artifactsFor: () => artifacts
   }
@@ -520,8 +526,9 @@ it.skipIf(process.env.OAW_R3_REAL_DOCKER !== '1')('runs the same exact installed
   console.info(JSON.stringify(result))
 }, 60000)
 
-async function stageArticle(options: { badReview?: boolean; siteUrl?: string } = {}) {
-  const ctx = setup({ stagingAssembly: true })
+async function stageArticle(options: { badReview?: boolean; siteUrl?: string; version?: '3.0.0'|'3.1.0' } = {}) {
+  const version=options.version??'3.0.0'
+  const ctx = setup({ stagingAssembly: true,version })
   const { store, projectId, dataDir } = ctx
   const execution = (executorId: string, outputs: string[], workflow?: unknown) => {
     const parsed = parseProposedExecution({
@@ -577,10 +584,20 @@ async function stageArticle(options: { badReview?: boolean; siteUrl?: string } =
     const { text: _text, ...ref } = match
     return { ...claim, ...sourceEvidence[0], segmentRefs: [ref] }
   })
+  const projection=version==='3.1.0'?rebuildCompactArticleProjection(sourceMaterial,JSON.stringify(sourceEvidence)):undefined
+  const compactClaims=projection?claims.map(claim=>({
+    claimText:claim.claimText,segmentAliases:claim.segmentRefs.map(ref=>projection.refs.find(p=>p.segmentId===ref.segmentId)!.alias),
+    status:claim.status,reason:claim.reason
+  })):undefined
+  const compactFacts=projection?JSON.stringify({projectionHash:projection.projectionHash,
+    facts:compactClaims!.map(claim=>({statement:claim.claimText,segmentAliases:claim.segmentAliases})),missingEvidence:[]}):undefined
+  const compactReview=projection?{schemaVersion:4,projectionHash:projection.projectionHash,verdict:draft.review.verdict,
+    jurisdiction:draft.review.jurisdiction,rubric:draft.review.rubric,reasons:draft.review.reasons,claims:compactClaims}:undefined
   const defaultSend = ctx.send.getMockImplementation()!
   ctx.send.mockImplementation(async (id, prompt) => {
+    if (projection && prompt.startsWith('Extract')) return {text:JSON.stringify({facts:compactFacts}),stopReason:'end_turn',modelUsed:'synthetic-author'} as AgentSessionSendResult
     if (!prompt.startsWith('Independently review')) return defaultSend(id, prompt)
-    const opts = { ...draft.review, claims }
+    const opts = compactReview ?? { ...draft.review, claims }
     return {
       text: JSON.stringify({ candidate: draft.outputs.articleCandidate, report: JSON.stringify(opts) }),
       stopReason: 'end_turn', modelUsed: model
@@ -589,7 +606,7 @@ async function stageArticle(options: { badReview?: boolean; siteUrl?: string } =
   const task = store.createTask({
     projectId, taskType: 'content', agentRole: 'creative', title: 'Staging Pack article',
     execution: execution('workflow_kit', ['articleCandidate', 'sourceReview', 'qualityReceipt'], {
-      method: { source: 'kit', kitId: 'article-production', version: '3.0.0' },
+      method: { source: 'kit', kitId: 'article-production', version },
       bindings: {
         sourceMaterial: { from: 'literal', value: JSON.stringify(source) },
         sourceEvidence: { from: 'literal', value: JSON.stringify(metadata) }
@@ -637,7 +654,7 @@ async function stageArticle(options: { badReview?: boolean; siteUrl?: string } =
 }
 
 describe('R4 content closure through the opt-in Pack host and existing publisher', () => {
-  it('uses actual loopback HTTP transport with a private protocol fixture; never marks it public', async () => {
+  it.each(['3.0.0','3.1.0'] as const)('uses actual loopback HTTP transport with a private %s protocol fixture; never marks it public', async version => {
     const fixture = new FakeDiscourse()
     fixture.publicAccess = false
     const seen: string[] = []
@@ -673,7 +690,7 @@ describe('R4 content closure through the opt-in Pack host and existing publisher
     })
     try {
       const siteUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
-      const ctx = await stageArticle({ siteUrl })
+      const ctx = await stageArticle({ siteUrl,version })
       const raw = await ctx.approveWorkflow()
       ctx.review(raw)
       const asset = ctx.assembleAcceptedArticle(ctx.selection)
@@ -698,6 +715,11 @@ describe('R4 content closure through the opt-in Pack host and existing publisher
       expect(ctx.store.listPublishRecords(ctx.projectId)).toHaveLength(0)
       await expect(executeControlledPublish(ctx.store, deps, { taskId: publish.id })).rejects.toThrow(/对账/)
       expect(fixture.posts).toBe(1)
+      const duplicate=ctx.store.createTask({projectId:ctx.projectId,taskType:'publish',agentRole:'channel_discourse',
+        title:'Duplicate of exact reviewed article',parentTaskId:asset.taskId,accountTrackId:ctx.account.id,targetArtifactId:asset.id})
+      ctx.store.resolveApproval(ctx.store.requestPublishApproval(duplicate.id).id,'approved')
+      await expect(executeControlledPublish(ctx.store,deps,{taskId:duplicate.id})).rejects.toThrow(/对账/)
+      expect(fixture.posts).toBe(1)
       // This is a protocol fixture receipt, never real Discourse or public content.
       console.info('R4_PROTOCOL_FIXTURE_ONLY', JSON.stringify({
         requestTrace: seen, status: response.operation.status,
@@ -709,6 +731,41 @@ describe('R4 content closure through the opt-in Pack host and existing publisher
       server.closeAllConnections()
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
+  })
+  it('refuses compact forged edition and altered live projection proof before assembly',async()=>{
+    const ctx=await stageArticle({version:'3.1.0'})
+    const raw=await ctx.approveWorkflow()
+    ctx.review(raw)
+    const run=getWorkflowRun(ctx.store,ctx.selection.runId)!
+    const original=JSON.stringify(run.confirmed)
+    const forged={...run.confirmed,pack:{...run.confirmed.pack,contentHash:'f'.repeat(64)}}
+    ctx.store.db.prepare("UPDATE workflow_runs SET confirmed_json=? WHERE id=?").run(JSON.stringify(forged),run.id)
+    expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/PACK_APPROVAL_INVALID|PACK_ARTICLE_EDITION_UNAVAILABLE|current successful article Pack/)
+    const cross={...run.confirmed,pack:{...run.confirmed.pack,version:'3.0.0'}}
+    ctx.store.db.prepare("UPDATE workflow_runs SET confirmed_json=? WHERE id=?").run(JSON.stringify(cross),run.id)
+    expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/PACK_APPROVAL_INVALID|PACK_ARTICLE_EDITION_UNAVAILABLE|current successful article Pack/)
+    ctx.store.db.prepare("UPDATE workflow_runs SET confirmed_json=? WHERE id=?").run(original,run.id)
+    const sealed=listWorkflowItemOutputs(ctx.store,run.id).find(row=>row.outputKey==='qualityReceipt')!
+    const proof=JSON.parse(JSON.parse(sealed.valueJson))
+    const indexKey=proof.upstream.index.key as string
+    const originalLookup=ctx.receiptStore.lookup.bind(ctx.receiptStore)
+    const mock=vi.spyOn(ctx.receiptStore,'lookup').mockImplementation(key=>{
+      const value=originalLookup(key)
+      if(key!==indexKey||value.status!=='recorded')return value
+      return {...value,receipt:{...value.receipt,output:{...(value.receipt.output as object),projectionProof:'forged'}}}
+    })
+    expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/compact live projection/)
+    mock.mockRestore()
+    const intentList=ctx.receiptStore.listIntents.bind(ctx.receiptStore)
+    const fake=vi.spyOn(ctx.receiptStore,'listIntents').mockImplementation(()=>{
+      const intents=intentList()
+      const real=intents.find(i=>i.runId===run.id)!
+      return [...intents,{...real,operationKey:'synthetic-extra-effect',stepId:'unexpected-effect'}]
+    })
+    expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/compact unexpected execution intent/)
+    fake.mockRestore()
+    const asset=ctx.assembleAcceptedArticle(ctx.selection)
+    expect(ctx.assembleAcceptedArticle(ctx.selection).id).toBe(asset.id)
   })
   it.each(['public', 'private', 'unknown'] as const)('preserves the exact article and handles %s receipt', async outcome => {
     const ctx = await stageArticle()

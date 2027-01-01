@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { AgentSessionService } from '../agent-session/service'
+import { verifyCompactArticleReview } from '../acceptance/pack-article-compact-proof'
 import { createUtilityRuntime } from '../index'
 import { confirmCostAuthorization } from '../db/cost-authorization'
 import { disposeProjectWorkflowHost } from '../executor/workflow-host'
@@ -127,6 +128,27 @@ describe('Compact external article Pack 3.1.0, historical public source only',()
     }
   })
 
+  it.each(['expanded-source','expanded-offset','resolved-text','raw-alias','raw-projection','expanded-projection'] as const)(
+    'bridge reconstructs compact evidence and rejects %s even from a syntactically valid report',scenario=>{
+      const f=fixture()
+      const checked=tool('validate',f.inputs).output
+      const projection=verifyCompactArticleReview(material.toString(),evidence.toString(),f.inputs.candidate,checked.report)
+      expect(projection.view).toEqual(f.view)
+      const report=JSON.parse(checked.report)
+      const raw=JSON.parse(report.modelOriginalReview)
+      switch(scenario){
+        case 'expanded-source': report.claims[0].canonicalUrl='https://example.invalid/foreign';break
+        case 'expanded-offset': report.claims[0].segmentRefs[0].startOffset++;break
+        case 'resolved-text': report.hostResolvedEvidence[0][0].text='forged';break
+        case 'raw-alias': raw.claims[0].segmentAliases=['s9999'];break
+        case 'raw-projection': raw.projectionHash='a'.repeat(64);break
+        case 'expanded-projection': report.compactProjectionHash='a'.repeat(64);break
+      }
+      report.modelOriginalReview=JSON.stringify(raw)
+      expect(()=>verifyCompactArticleReview(material.toString(),evidence.toString(),
+        f.inputs.candidate,JSON.stringify(report))).toThrow(/PACK_ARTICLE_COMPACT/)
+    }
+  )
   it('rejects a genuine different source snapshot even when its ordinal aliases have the same values',()=>{
     const f=fixture()
     const another=JSON.parse(evidence.toString())
