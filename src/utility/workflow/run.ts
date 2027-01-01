@@ -399,6 +399,8 @@ export interface CoordinatorOptions {
   readonly packGrant?: AuthorityGrant
   readonly artifacts?: ProjectArtifactStore
   readonly candidateDigest?: (value: unknown) => string
+  /** Host-only observer for an item error before projection or checkpoint reads. */
+  readonly observeItemFailure?: (error: unknown, state: 'failed' | 'cancelled') => void
 }
 
 /** 深拷贝启动快照：启动之后调用方再改动原始对象，不影响已启动的运行。 */
@@ -1167,6 +1169,7 @@ export class WorkflowRunCoordinator {
       }
       item.state = run.cancelled ? 'cancelled' : 'failed'
       item.pendingReview = undefined
+      try { this.options.observeItemFailure?.(error, item.state) } catch { /* diagnostics only */ }
       item.error = error instanceof Error ? error.message : String(error)
       // 失败本身的投影再写不进去（库里出问题时会这样）：内存状态已经是失败，不往外抛——
       // 这是后台线程，漏出去就是没人接的拒绝；投影失败的详情并进条目的错误里，不被吞掉

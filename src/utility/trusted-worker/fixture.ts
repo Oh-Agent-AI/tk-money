@@ -14,6 +14,7 @@ import type { ProvenPackSandbox } from '../workflow/pack-execution'
 import { inspectProjectPack, packBytesHash } from '../workflow/pack-manifest'
 import { composeRestrictedPacks, type RestrictedPackProjectApproval } from '../workflow/restricted-pack-composition'
 import { proposal } from './protocol'
+import { FirstFailure } from './diagnostics'
 
 const kitId = { id: 'article-production', version: '3.0.0' }
 const expectedPack = {
@@ -95,6 +96,7 @@ export function createFixture(dir: string, distribution: string, sandbox: Proven
   }
 
   // Synchronous host construction and preview compute digests without dispatch.
+  let diagnostics: FirstFailure | undefined
   let live: () => void = () => undefined
   const composed = composeRestrictedPacks(store, dir, {
     projectApproval(id) {
@@ -106,6 +108,7 @@ export function createFixture(dir: string, distribution: string, sandbox: Proven
   })
   const denied = async () => { throw Error('UNRESTRICTED_SESSION_UNAVAILABLE') }
   const host = getProjectWorkflowHost(store, projectId, {
+    observeItemFailure: (error, state) => diagnostics?.workflow(error, state),
     ...composed, dataDir: dir, registry: new ExecutorRegistry(),
     authorityFor: () => ({ executors: [], capabilities: [] }),
     sessions: { openForRun: denied, send: denied, stopRun: denied,
@@ -173,7 +176,8 @@ export function createFixture(dir: string, distribution: string, sandbox: Proven
         id: 'r33-synthetic-' + calls, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: reply.model,
         choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(reply.output) } }]
       }))
-    } catch {
+    } catch (error) {
+      diagnostics?.modelRequest(error)
       response.writeHead(403).end()
     }
   })
@@ -182,12 +186,23 @@ export function createFixture(dir: string, distribution: string, sandbox: Proven
     binding, responder, socket,
     check() { live() },
     cancel() { if (runId) host.coordinator.cancelRun(runId) },
-    async execute(check: () => void, onStarted?: (runId: string) => void) {
+    async execute(check: () => void, onStarted?: (runId: string) => void, failure = new FirstFailure()) {
+      diagnostics = failure
       const end = performance.now() + budget.wallMs
       live = () => {
-        check()
-        if (performance.now() >= end || taskRevision(store.getTask(taskId)) !== binding.taskRevision) {
+        try { check() } catch (error) {
+          failure.policy(error)
+          throw error
+        }
+        if (performance.now() >= end) {
+          failure.deadline()
           throw Error('FIXTURE_DEADLINE_OR_REVISION')
+        }
+        try {
+          if (taskRevision(store.getTask(taskId)) !== binding.taskRevision) throw Error('FIXTURE_DEADLINE_OR_REVISION')
+        } catch (error) {
+          failure.revision()
+          throw error
         }
       }
       const watchdog = setInterval(() => {
@@ -204,6 +219,7 @@ export function createFixture(dir: string, distribution: string, sandbox: Proven
         await host.coordinator.waitUntilQuiescent(runId)
         live()
         const item = host.coordinator.status(runId).items[0]
+        if (item?.state !== 'waiting_review') failure.workflow(undefined, item?.state)
         if (calls !== budget.calls || item?.itemId !== binding.itemId || item.state !== 'waiting_review' ||
             item.pendingReview?.stepId !== 'accept' || item.outputs?.articleCandidate !== candidate ||
             item.outputs.reviewPassed !== true || item.artifactRefs?.length ||
@@ -219,10 +235,12 @@ export function createFixture(dir: string, distribution: string, sandbox: Proven
         })
         return { runId, workflowRecords, outputs: item.outputs }
       } catch (error) {
+        failure.fixture(error)
         if (runId) host.coordinator.cancelRun(runId)
         throw error
       } finally {
         clearInterval(watchdog)
+        diagnostics = undefined
         live = () => { throw Error('GRANT_REQUIRED') }
       }
     },
