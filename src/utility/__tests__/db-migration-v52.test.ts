@@ -299,7 +299,7 @@ function inviteDirectMemberRow(db: DatabaseSync, projectId: string, displayName:
 
 describe('数据库迁移 v52 team_member_authority_v52（真实 SQLite v51→v52 双次启动与 U10）', () => {
   it('v51 含 JSON/重名/停用/损坏JSON/受限工单/私聊升级两次：授权集合100%不变、快照回填、备份完整、零投递零模型', () => {
-    expect(SCHEMA_VERSION).toBe(70)
+    expect(SCHEMA_VERSION).toBe(71)
     const f = buildRealV51Database()
     const backupPath = `${f.dbPath}.before-team-member-authority-v52.sqlite`
     expect(existsSync(backupPath)).toBe(false)

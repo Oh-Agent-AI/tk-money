@@ -288,7 +288,7 @@ export class AdeStore {
   readonly dbPath: string
   readonly dataDir: string | null
 
-  constructor(dbPath: string, dataDir?: string) {
+  constructor(dbPath: string, dataDir?: string, options?: { recoverInterruptedRuns?: boolean }) {
     this.dbPath = dbPath
     this.dataDir = dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : null)
 
@@ -296,7 +296,7 @@ export class AdeStore {
       mkdirSync(dirname(dbPath), { recursive: true })
     }
     this.db = openDatabase(dbPath)
-    this.recoverInterruptedAgentRuns()
+    if (options?.recoverInterruptedRuns !== false) this.recoverInterruptedAgentRuns()
   }
 
   /**

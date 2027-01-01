@@ -46,7 +46,7 @@ describe('数据库迁移 v66 controlled_publish_v66', () => {
     expect(raw.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 65 })
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(70)
+    expect(SCHEMA_VERSION).toBe(71)
     const backupPath = `${dbPath}.before-controlled-publish-v66.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
