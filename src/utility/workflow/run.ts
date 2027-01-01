@@ -58,6 +58,7 @@ import {
   type WorkflowRunRow
 } from '../db/workflow-runs'
 import { newId, withTransaction } from '../db/store-shared'
+import { persistWaitingReviewSnapshot, readWaitingReviewSnapshot, type StoredReviewSnapshot } from '../db/workflow-review-snapshots'
 import type { CompiledPlan, CompiledStep, ExecutorCatalog } from './compile'
 import { compileKit } from './compile'
 import { canonicalJson, digestOf } from './canonical'
@@ -276,6 +277,8 @@ export interface RunItemStatus {
   readonly threadId: string
   readonly state: ItemRunState
   readonly pendingReview?: PendingReview
+  /** Historical read-only packet; never a live decision or accepted output. */
+  readonly storedReviewSnapshot?: StoredReviewSnapshot
   readonly outputs?: Readonly<Record<string, unknown>>
   /** 缺口单列：缺失的必需输出与失败原因，不做无声丢弃。 */
   readonly gaps?: readonly string[]
@@ -657,6 +660,10 @@ export class WorkflowRunCoordinator {
         message: `条目 ${itemId} 当前没有等待中的审批停靠点`
       }
     }
+    const snapshot=readWaitingReviewSnapshot(this.options.store,run.projectId,runId,itemId)
+    if(snapshot.status!=='preserved'||digestOf(snapshot.packet.pending)!==digestOf(pending))return {
+      status:'rejected',applied:false,reason:'stale_candidate',message:'待审快照无法核验，不接受决定'
+    }
     if (submission.digest !== pending.candidateDigest) {
       return {
         status: 'rejected',
@@ -867,6 +874,7 @@ export class WorkflowRunCoordinator {
         itemId: item.itemId,
         threadId: item.threadId,
         state: item.state,
+        ...(item.state==='waiting_review'?{storedReviewSnapshot:readWaitingReviewSnapshot(this.options.store,row.projectId,row.id,item.itemId)}:{}),
         unresolvedCalls: null,
         drives: null
       })),
@@ -1144,6 +1152,14 @@ export class WorkflowRunCoordinator {
           if (Object.prototype.hasOwnProperty.call(result.ports, ref)) visible[name] = result.ports[ref]
         }
         item.outputs = visible
+        const reviewStep=run.plan.steps.find(step=>step.id===ask.stepId)
+        if(!reviewStep||reviewStep.type!=='review')throw Error('WORKFLOW_REVIEW_SNAPSHOT_STEP')
+        const candidate=result.ports[reviewStep.candidate as string]
+        persistWaitingReviewSnapshot(this.options.store,{
+          runId:run.runId,itemId:item.itemId,projectId:run.projectId,owner:this.instanceId,revision:run.revision,
+          pending:item.pendingReview,candidate,outputs:visible,receiptRefs:item.receiptRefs??{},receiptStore:this.receiptStore
+        })
+        return
       } else {
         this.settle(run, item, result)
         // 结算的条目把输出与状态一起落库（05D D3）；失败或取消的条目照旧只写状态投影

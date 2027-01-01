@@ -25,6 +25,8 @@ import {
   respondManagerDecision
 } from './manager-decisions'
 import type { PendingReview } from '../workflow/run'
+import { peekLocalWorkflowRunStatus } from '../executor/workflow-host'
+import {readWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
 
 export const WORKFLOW_DECISION_APPROVAL_KIND = 'workflow_decision' as const
 
@@ -417,7 +419,10 @@ export async function resolveApprovalRequest(deps: ApprovalResolveDeps, input: A
     throw new Error('只有管家决策卡可以使用 resolved 裁决')
   }
   const payload = parseWorkflowDecisionApproval(existing)
-  if (!payload) return resolveApproval(store, input.approvalId, input.status, input.note)
+  if (!payload) {
+    if(existing.kind===WORKFLOW_DECISION_APPROVAL_KIND)throw Error('工作流审批卡绑定无效，不记录裁决。')
+    return resolveApproval(store, input.approvalId, input.status, input.note)
+  }
   if (input.status === 'invalidated') {
     throw new Error('工作流审批卡不能撤销：请直接批准或驳回；要停止运行请取消运行。')
   }
@@ -454,6 +459,18 @@ export async function resolveApprovalRequest(deps: ApprovalResolveDeps, input: A
   if (chosen && input.status !== status) {
     throw new Error(`动作 ${chosen} 与裁决 ${input.status} 不一致：approve 是批准，其余动作是驳回。`)
   }
+  // A persisted snapshot is explicitly not a live approval dock. Refuse to
+  // record a new human decision in a process that cannot apply it (including
+  // a concurrent reader of another still-running instance).
+  const live=peekLocalWorkflowRunStatus(store,existing.projectId,payload.runId)
+  const dock=live?.items.find(item=>item.itemId===payload.itemId)?.pendingReview
+  if(!dock||live?.cancelled||dock.stepId!==payload.stepId||dock.revision!==payload.revision||
+    dock.interruptId!==payload.interruptId||dock.candidateDigest!==payload.candidateDigest)
+    throw Error('当前实例不能继续此待审运行：历史快照只供查看，不记录批准或重跑。')
+  const preserved=readWaitingReviewSnapshot(store,existing.projectId,payload.runId,payload.itemId)
+  if(preserved.status!=='preserved'||preserved.packet.pending.interruptId!==dock.interruptId||
+    preserved.packet.pending.candidateDigest!==dock.candidateDigest||preserved.packet.pending.revision!==dock.revision)
+    throw Error('待审快照无法核验，不记录审批。')
   const resolved = resolveApproval(store, existing.id, status, input.note)
   mergeApprovalPayload(store, resolved.id, { decidedAction: action })
   return apply()

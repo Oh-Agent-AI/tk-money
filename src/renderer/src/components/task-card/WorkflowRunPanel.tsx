@@ -175,6 +175,17 @@ export function WorkflowRunPanel({
         ))}
       </div>
 
+      {view.items.filter(item=>item.storedReview).map(item=>(
+        <details key={item.itemId} className="rounded border border-border p-2 text-[11px]">
+          <summary>条目 {item.itemId}：仅查看历史待审快照（当前实例不能继续或审批）</summary>
+          {item.storedReview?.status==='preserved' ? <>
+            <p>快照摘要 {item.storedReview.sha256} · 候选 {item.storedReview.candidateDigest} · 修订 {item.storedReview.revision} · 步骤 {item.storedReview.stepId}</p>
+            <p>非发布资产；请回到原运行实例处理，或核实结果后另行确认新计划。</p>
+            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({pendingCandidate:item.storedReview.candidate,outputs:item.storedReview.outputs},null,2)}</pre>
+          </> : <p>{item.storedReview?.status==='invalid'?'快照完整性核验未通过，已拒绝读取。':'历史运行未保存可恢复的待审内容。'} 不会自动重跑或重发。</p>}
+        </details>
+      ))}
+
       <div className="space-y-0.5">
         <div className="text-[10px] font-medium text-fg-muted">回执</div>
         {panel.receiptLines.map((line) => (

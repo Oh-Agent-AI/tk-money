@@ -56,6 +56,17 @@ export interface WorkflowTaskItemView {
     /** 确认卡的状态：pending = 等人裁决；approved / rejected = 人已裁决；invalidated = 已失效；null = 没有卡。 */
     readonly approvalStatus: 'pending' | 'approved' | 'rejected' | 'invalidated' | 'resolved' | null
   } | null
+  /** Read-only preserved waiting packet. Never supplies a decision/asset ID. */
+  readonly storedReview?: {
+    readonly status:'preserved'|'unavailable'|'invalid'
+    readonly canContinue:false
+    readonly sha256?:string
+    readonly candidateDigest?:string
+    readonly revision?:number
+    readonly stepId?:string
+    readonly outputs?:Readonly<Record<string,unknown>>
+    readonly candidate?:unknown
+  }
   /** 失败条目的原因；只有本进程推进的运行能看到，库里的投影为 null（原因没留在库里）。 */
   readonly error: string | null
 }

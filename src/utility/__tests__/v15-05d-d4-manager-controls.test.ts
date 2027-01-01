@@ -11,6 +11,7 @@
  *   05D D4 复审修正 D4-01 之后决定只转达确认卡上人的裁决（见文件后半的 D4-01 用例）。
  * 副作用逐项断言：审计条数、取消意图时间戳、委派调用数（drivers / promptCalls）。
  */
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,9 +42,11 @@ import type {
 } from '../agent-session/session-handle'
 import { confirmCostAuthorization } from '../db/cost-authorization'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
-import { workflowCancelRequested, workflowRunBatchStatus } from '../db/workflow-runs'
+import { listWorkflowItemOutputs, workflowCancelRequested, workflowRunBatchStatus } from '../db/workflow-runs'
 import { createSprint, closeSprint } from '../db/sprints'
 import { AdeStore } from '../db/store'
+import {readWaitingReviewSnapshot,persistWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
+import {digestOf} from '../workflow/canonical'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import type { AdeBotToolHandlers } from '../mcp/bot-tools'
 import { getProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
@@ -227,6 +230,7 @@ interface McpCallResult {
 
 interface ControlsFixture {
   readonly store: AdeStore
+  readonly dbPath:string
   readonly projectId: string
   readonly otherProjectId: string
   readonly host: ReturnType<typeof getProjectWorkflowHost>
@@ -249,10 +253,11 @@ interface ControlsFixture {
   readonly dispose: () => void
 }
 
-async function setupControls(): Promise<ControlsFixture> {
+async function setupControls(persistent=false): Promise<ControlsFixture> {
   const dir = mkdtempSync(join(tmpdir(), 'tk-05d-d4-mw14-'))
   tempDirs.push(dir)
-  const store = new AdeStore(':memory:')
+  const dbPath=persistent?join(dir,'snapshot.sqlite'):':memory:'
+  const store = new AdeStore(dbPath)
   store.updateAppSettings({ agentAutoName: false })
   const drivers: FakeDriver[] = []
   const service = new AgentSessionService(store, {
@@ -415,6 +420,7 @@ async function setupControls(): Promise<ControlsFixture> {
 
   return {
     store,
+    dbPath,
     projectId: project.id,
     otherProjectId: otherProject.id,
     taskId: task.id,
@@ -1229,6 +1235,27 @@ describe('05D D4 · 复审修正 D4-01：状态回写维护确认卡（经启动
     }
   })
 
+  it('nonlocal waiting recovery notice is explicit, does not invalidate original owner card and is emitted once',async()=>{
+    const fx=await setupControls(true)
+    let foreign:AdeStore|undefined
+    try{
+      const {task,assoc}=await parkedTrackedRun(fx,'snapshot-recovery-notice')
+      sync(fx)
+      const card=fx.store.listApprovals(fx.projectId)[0]!
+      foreign=new AdeStore(fx.dbPath)
+      const context={store:foreign,projectId:fx.projectId,workflowHostDeps:fx.deps}
+      syncWorkflowRuns(context);syncWorkflowRuns(context)
+      const recovery=foreign.listBotMessages(fx.projectId).filter(message=>message.text.includes('待审快照若已保存'))
+      expect(recovery).toHaveLength(1)
+      expect(recovery[0]!.text).toContain('当前实例不能审批或继续')
+      expect(foreign.getApproval(card.id)?.status).toBe('pending')
+      const view=buildWorkflowTaskStatusView(foreign,task.id,fx.deps)!
+      expect(view.items[0]?.storedReview).toMatchObject({status:'preserved',canContinue:false})
+      expect(view.availableActions.every(action=>action.kind==='cancel')).toBe(true)
+      expect(fx.host.coordinator.status(assoc.runId).items[0]?.pendingReview).toBeDefined()
+    }finally{foreign?.close();fx.dispose()}
+  })
+
   it('停靠点换了：新停靠有自己的卡，绑定旧停靠的待确认卡作废；人已经裁决过的卡是记录，不改写', async () => {
     const fx = await setupControls()
     try {
@@ -1271,4 +1298,136 @@ describe('05D D4 · 复审修正 D4-01：状态回写维护确认卡（经启动
       fx.dispose()
     }
   })
+})
+
+describe('P0 durable non-actionable waiting review snapshot',()=>{
+  it('opens the same disk DB in another process/coordinator, preserves exact candidate, refuses approvals and tamper, original host still works',async()=>{
+    const fx=await setupControls(true)
+    let another:AdeStore|undefined
+    try{
+      const parsed=parseProposedExecution({mode:'builtin',executorId:'workflow_kit',inputArtifactIds:[],
+        expectedOutputs:[{key:'report',kind:'text',required:true,acceptanceCriteria:[]}],
+        workflow:{method:{source:'kit',kitId:'research-report',version:'1.0.0'},bindings:{source:{from:'literal',value:'synthetic fixture'}},selectionReason:'QA'}},{skillIds:[]})
+      if('error' in parsed)throw Error(parsed.error)
+      const task=fx.store.createTask({projectId:fx.projectId,title:'Snapshot QA',taskType:'research',agentRole:'research',execution:parsed.execution})
+      const assoc=await fx.startPausedRun('snapshot-p0',pausingKit(),task.id)
+      const run=fx.store.getWorkflowRun(assoc.runId)!
+      const live=fx.host.coordinator.status(assoc.runId).items[0]!
+      expect(live.state,live.error).toBe('waiting_review')
+      const snap=readWaitingReviewSnapshot(fx.store,fx.projectId,assoc.runId,'only')
+      expect(snap.status).toBe('preserved')
+      if(snap.status!=='preserved')throw Error('snapshot missing')
+      expect(snap.packet.pending).toEqual(live.pendingReview)
+      expect(snap.packet.candidateHash).toBe(digestOf(snap.packet.candidate))
+      expect(snap.packet.receipts).not.toHaveLength(0)
+      expect(listWorkflowItemOutputs(fx.store,assoc.runId)).toHaveLength(0)
+      // Independent OS process, same SQLite file, only reads synthetic QA row.
+      const observed=spawnSync(process.execPath,['-e',
+        "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});console.log(JSON.stringify(db.prepare('SELECT sha256 FROM workflow_review_snapshots WHERE run_id=?').get(process.argv[2])));db.close()",
+        fx.dbPath,assoc.runId],{encoding:'utf8',timeout:10000,windowsHide:true})
+      expect(observed.status,observed.stderr).toBe(0)
+      expect(JSON.parse(observed.stdout)).toEqual({sha256:snap.sha256})
+      const card=ensureWorkflowDecisionApproval(fx.store,{projectId:fx.projectId,task,run,itemId:'only',pending:live.pendingReview!})
+      another=new AdeStore(fx.dbPath)
+      const fresh=getProjectWorkflowHost(another,fx.projectId,fx.deps)
+      const status=fresh.coordinator.status(assoc.runId)
+      expect(status.source).toBe('stored')
+      expect(status.items[0]).toMatchObject({state:'waiting_review',storedReviewSnapshot:snap,unresolvedCalls:null})
+      expect(status.items[0]!.pendingReview).toBeUndefined()
+      expect(status.items[0]!.outputs).toBeUndefined()
+      const view=buildWorkflowTaskStatusView(another,task.id,fx.deps)!
+      expect(view.source).toBe('stored')
+      expect(view.items[0]?.pendingDecision).toBeNull()
+      expect(view.items[0]?.storedReview).toMatchObject({status:'preserved',canContinue:false,sha256:snap.sha256,candidateDigest:live.pendingReview!.candidateDigest})
+      expect(view.availableActions.every(action=>action.kind==='cancel')).toBe(true)
+      expect(()=>fresh.coordinator.submitDecision(assoc.runId,'only',{action:'approve',digest:live.pendingReview!.candidateDigest})).toThrow(/不在本实例内存/)
+      expect(()=>fresh.coordinator.retryItem(assoc.runId,'only')).toThrow()
+      expect(()=>fresh.coordinator.deriveRun(assoc.runId,'snapshot-new')).toThrow()
+      await expect(resolveApprovalRequest({store:another,workflowHandlers:null},{approvalId:card.id,status:'approved',action:'approve'})).rejects.toThrow(/历史快照只供查看/)
+      expect(another.getApproval(card.id)?.status).toBe('pending')
+      const damaged=craftedCard(fx,{malformed:true})
+      await expect(resolveApprovalRequest({store:another,workflowHandlers:null},{approvalId:damaged.id,status:'approved'})).rejects.toThrow(/绑定无效/)
+      expect(another.getApproval(damaged.id)?.status).toBe('pending')
+      expect(readWaitingReviewSnapshot(another,fx.otherProjectId,assoc.runId,'only').status).toBe('invalid')
+      const persisted=another.db.prepare('SELECT * FROM workflow_review_snapshots WHERE run_id=?').get(assoc.runId)!
+      another.db.prepare("UPDATE workflow_review_snapshots SET sha256=? WHERE run_id=?").run('f'.repeat(64),assoc.runId)
+      expect(readWaitingReviewSnapshot(another,fx.projectId,assoc.runId,'only').status).toBe('invalid')
+      expect(fx.host.coordinator.submitDecision(assoc.runId,'only',{action:'approve',digest:live.pendingReview!.candidateDigest})).toMatchObject({status:'rejected',reason:'stale_candidate'})
+      await expect(resolveApprovalRequest({store:fx.store,workflowHandlers:fx.handlers},{approvalId:card.id,status:'approved'})).rejects.toThrow(/待审快照无法核验/)
+      expect(fx.store.getApproval(card.id)?.status).toBe('pending')
+      another.db.prepare("UPDATE workflow_review_snapshots SET sha256=? WHERE run_id=?").run(snap.sha256,assoc.runId)
+      // Idempotent duplicate with exact live receipt, conflicting bytes rejected.
+      const snapshotInput={runId:run.id,projectId:run.projectId,itemId:'only',owner:run.leaseOwner!,revision:run.revision,
+        pending:live.pendingReview!,candidate:snap.packet.candidate,outputs:snap.packet.outputs,
+        receiptRefs:live.receiptRefs!,receiptStore:fx.host.receiptStore}
+      persistWaitingReviewSnapshot(fx.store,snapshotInput)
+      expect(()=>persistWaitingReviewSnapshot(fx.store,{...snapshotInput,outputs:{forged:'different'}})).toThrow(/CONFLICT/)
+      expect(another.db.prepare('SELECT count(*) AS n FROM workflow_review_snapshots WHERE run_id=?').get(assoc.runId)).toEqual({n:1})
+      // Legacy DB had waiting row without packet. No pretend recovery/approval.
+      another.db.prepare('DELETE FROM workflow_review_snapshots WHERE run_id=?').run(assoc.runId)
+      expect(readWaitingReviewSnapshot(another,fx.projectId,assoc.runId,'only')).toEqual({status:'unavailable',canContinue:false})
+      persistWaitingReviewSnapshot(fx.store,snapshotInput)
+      expect(listWorkflowItemOutputs(another,assoc.runId)).toHaveLength(0)
+      expect(fx.drivers).toHaveLength(1)
+      another.close();another=undefined
+      const accepted=await resolveApprovalRequest({store:fx.store,workflowHandlers:fx.handlers},{approvalId:card.id,status:'approved',action:'approve'})
+      expect(accepted.status).toBe('approved')
+      expect(JSON.parse(accepted.payloadJson)).toMatchObject({relay:{status:'accepted'}})
+      await fx.host.coordinator.waitUntilQuiescent(assoc.runId)
+      expect(fx.host.coordinator.status(assoc.runId).batchStatus).toBe('succeeded')
+      expect(fx.drivers).toHaveLength(2)
+      expect(readWaitingReviewSnapshot(fx.store,fx.projectId,assoc.runId,'only').status).toBe('invalid')
+      expect(()=>persistWaitingReviewSnapshot(fx.store,snapshotInput)).toThrow(/BINDING/)
+      expect(persisted.sha256).toBe(snap.sha256)
+      expect(Object.keys(snap.packet.receipts[0]!).sort()).toEqual(['executorKey','operationKey','receiptHash','requestDigest','stepId'].sort())
+      fx.store.db.prepare('DELETE FROM workflow_runs WHERE id=?').run(assoc.runId)
+      expect(fx.store.db.prepare('SELECT count(*) AS n FROM workflow_review_snapshots WHERE run_id=?').get(assoc.runId)).toEqual({n:0})
+    }finally{another?.close();fx.dispose()}
+  })
+})
+
+it('additive v71 to v72 migration retains historical waiting row but never invents a review packet',async()=>{
+  const fx=await setupControls(true)
+  const assoc=await fx.startPausedRun('legacy71')
+  // Reconstruct only this isolated synthetic legacy schema; historical task/run remain untouched.
+  fx.store.db.exec('DROP TABLE workflow_review_snapshots; DELETE FROM schema_migrations WHERE version=72')
+  fx.dispose()
+  const reopened=new AdeStore(fx.dbPath)
+  try{
+    expect(reopened.db.prepare('SELECT name FROM schema_migrations WHERE version=72').get()).toEqual({name:'workflow_review_snapshot_v72'})
+    expect(reopened.db.prepare('SELECT state FROM workflow_items WHERE run_id=?').get(assoc.runId)).toEqual({state:'waiting_review'})
+    expect(readWaitingReviewSnapshot(reopened,fx.projectId,assoc.runId,'only')).toEqual({status:'unavailable',canContinue:false})
+    expect(listWorkflowItemOutputs(reopened,assoc.runId)).toHaveLength(0)
+    expect(reopened.db.prepare('SELECT count(*) AS n FROM workflow_review_snapshots').get()).toEqual({n:0})
+  }finally{reopened.close()}
+})
+
+it('after the original coordinator is closed, reopen the same disk DB and keep only the historical candidate',async()=>{
+  const fx=await setupControls(true)
+  const assoc=await fx.startPausedRun('snapshot-after-close')
+  const original=readWaitingReviewSnapshot(fx.store,fx.projectId,assoc.runId,'only')
+  expect(original.status).toBe('preserved')
+  const pending=fx.host.coordinator.status(assoc.runId).items[0]!.pendingReview!
+  const card=ensureWorkflowDecisionApproval(fx.store,{projectId:fx.projectId,
+    task:fx.store.getTask(fx.taskId)!,run:fx.store.getWorkflowRun(assoc.runId)!,itemId:'only',pending})
+  fx.dispose()
+  const child=spawnSync(process.execPath,['-e',
+    "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});console.log(JSON.stringify(db.prepare('SELECT sha256 FROM workflow_review_snapshots WHERE run_id=?').get(process.argv[2])));db.close()",
+    fx.dbPath,assoc.runId],{encoding:'utf8',timeout:10000,windowsHide:true})
+  expect(child.status,child.stderr).toBe(0)
+  if(original.status!=='preserved')throw Error('snapshot unavailable')
+  expect(JSON.parse(child.stdout)).toEqual({sha256:original.sha256})
+  const reopened=new AdeStore(fx.dbPath)
+  try{
+    const host=getProjectWorkflowHost(reopened,fx.projectId,fx.deps)
+    const view=host.coordinator.status(assoc.runId)
+    expect(view.source).toBe('stored')
+    expect(view.items[0]?.storedReviewSnapshot).toEqual(original)
+    expect(view.items[0]?.pendingReview).toBeUndefined()
+    await expect(resolveApprovalRequest({store:reopened,workflowHandlers:null},{approvalId:card.id,status:'approved'})).rejects.toThrow(/当前实例不能继续/)
+    expect(reopened.getApproval(card.id)?.status).toBe('pending')
+    expect(listWorkflowItemOutputs(reopened,assoc.runId)).toHaveLength(0)
+    expect(fx.drivers).toHaveLength(1)
+    console.info('P0_REOPENED_READ_ONLY_REVIEW',{sameSha256:original.sha256,canContinue:false,storedState:view.items[0]?.state,processRead:true,formalOutputs:0,newCalls:0})
+  }finally{reopened.close()}
 })

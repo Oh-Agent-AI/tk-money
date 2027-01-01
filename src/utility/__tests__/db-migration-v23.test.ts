@@ -180,7 +180,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 69, name: 'publish_after_approval_v69' },
 
         { version: 70, name: 'dual_dsh_engine_v70' },
-        { version: 71, name: 'knowledge_sync_outbox_v71' }
+        { version: 71, name: 'knowledge_sync_outbox_v71' },
+        { version: 72, name: 'workflow_review_snapshot_v72' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

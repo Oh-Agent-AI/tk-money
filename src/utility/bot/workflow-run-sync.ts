@@ -381,7 +381,8 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
       local,
       deps: ctx.workflowHostDeps
     })
-    const mapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local), delivery)
+    const baseMapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local), delivery)
+    const mapping = !local&&batch==='paused'?{...baseMapping,card:null,reason:'待审运行不在当前实例，快照仅供查看；需原实例处理或确认新计划'}:baseMapping
     const key = settledKeyOf(run, batch, items, deliveryPhase)
     // 这个业务状态处理过没有：启动记录上的键等于它，或者等于它加上「恢复提示已发」的记号
     const first = record.settledKey !== key && record.settledKey !== `${key}${RECOVERY_MARK}`
@@ -429,7 +430,7 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
     // 这是恢复提示，不是业务状态变化：单独去重——同一个未结束的状态只提示一次，之后再扫到不重复
     if (postRecovery) {
       appendNeedsYou(store, projectId, {
-        text: `任务「${task.title}」的工作流需要恢复或对账：这个运行不是当前进程在推进（应用重启后不会自动重放付费调用）。恢复接入之前任务保持进行中，不会重复发出调用。`,
+        text: `任务「${task.title}」的工作流需要恢复或对账：这个运行不是当前进程在推进（应用重启后不会自动重放付费调用）。待审快照若已保存，可在任务详情只读查看；历史旧版本可能没有可恢复的内容。当前实例不能审批或继续，也不会自动重跑或重发；如原实例仍在运行，请回到原实例处理。`,
         actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
         taskId: task.id,
         runId: run.id

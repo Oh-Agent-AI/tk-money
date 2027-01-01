@@ -414,8 +414,8 @@ export async function applyBotAction(
     case 'approve_publish':
     case 'reject_publish': {
       const approval = action.approvalId ? store.getApproval(action.approvalId) : null
-      if (!approval) {
-        throw new Error('审批单不存在或已被删除，无法处理')
+      if (!approval || approval.projectId!==projectId || approval.kind!=='publish_confirm') {
+        throw new Error('审批单不存在或不是当前项目的发布审批，无法处理')
       }
       const approved = action.type === 'approve_publish'
       store.resolveApproval(approval.id, approved ? 'approved' : 'rejected', note)

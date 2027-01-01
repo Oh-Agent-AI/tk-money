@@ -46,13 +46,13 @@ describe('数据库迁移 v66 controlled_publish_v66', () => {
     expect(raw.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 65 })
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(71)
+    expect(SCHEMA_VERSION).toBe(72)
     const backupPath = `${dbPath}.before-controlled-publish-v66.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 71 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 72 })
         expect(store.db.prepare('SELECT version, name FROM schema_migrations WHERE version = 66').get()).toEqual({
           version: 66,
           name: 'controlled_publish_v66'

@@ -80,7 +80,7 @@ describe('dual DSH engine identities',()=>{
    const reopened=new AdeStore(dbPath)
    try{
     expect(reopened.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
-    expect(reopened.db.prepare('SELECT version, name FROM schema_migrations WHERE version>=70 ORDER BY version').all()).toEqual([{version:70,name:'dual_dsh_engine_v70'},{version:71,name:'knowledge_sync_outbox_v71'}])
+    expect(reopened.db.prepare('SELECT version, name FROM schema_migrations WHERE version>=70 ORDER BY version').all()).toEqual([{version:70,name:'dual_dsh_engine_v70'},{version:71,name:'knowledge_sync_outbox_v71'},{version:72,name:'workflow_review_snapshot_v72'}])
     expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM knowledge_sync_outbox_v1').get()).toEqual({n:0})
     const oldSession=reopened.getAgentSession(historical.id)!
     expect(oldSession.nativeSessionId).toBe('old-ambiguous-id')

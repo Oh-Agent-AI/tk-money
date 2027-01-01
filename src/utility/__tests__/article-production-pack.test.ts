@@ -1,4 +1,5 @@
 import { parseProposedExecution } from '../../shared/execution'
+import {readWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
 import { readContentPackage } from '../acceptance/content-package'
 import { rebuildCompactArticleProjection } from '../acceptance/pack-article-compact-proof'
 import { createBotToolHandlers } from '../bot/tool-handlers'
@@ -707,6 +708,14 @@ describe('R4 content closure through the opt-in Pack host and existing publisher
     try {
       const siteUrl = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
       const ctx = await stageArticle({ siteUrl,version })
+      const snapshot=readWaitingReviewSnapshot(ctx.store,ctx.projectId,ctx.selection.runId,'article')
+      expect(snapshot.status).toBe('preserved')
+      if(snapshot.status!=='preserved')throw Error('snapshot missing')
+      expect(snapshot.packet.pending.candidateDigest).toBe(ctx.parked.pendingReview!.candidateDigest)
+      expect(snapshot.packet.outputs.articleCandidate).toBeDefined()
+      expect(snapshot.packet.outputs.sourceReview).toBeDefined()
+      expect(listWorkflowItemOutputs(ctx.store,ctx.selection.runId)).toHaveLength(0)
+      expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow()
       const raw = await ctx.approveWorkflow()
       ctx.review(raw)
       const asset = ctx.assembleAcceptedArticle(ctx.selection)

@@ -30,6 +30,7 @@ import {
 } from './workflow-host'
 import { createWorkflowDecisionConfirmationLookup } from '../bot/workflow-decision-approval'
 import type { AdeStore } from '../db/store'
+import {readWaitingReviewSnapshot} from '../db/workflow-review-snapshots'
 
 /** 本进程推进时才看得到的实时细节；库里-only 的运行全部按未知（null）处理。 */
 interface LiveItemDetail {
@@ -181,9 +182,16 @@ export function buildWorkflowTaskStatusView(
       }
     }
     const live = local ? liveItemDetailOf(run.id, row.itemId, liveByItemId, lookupConfirmation) : storedItemDetail
+    const snapshot=!local&&row.state==='waiting_review'?readWaitingReviewSnapshot(store,run.projectId,run.id,row.itemId):undefined
+    const storedReview=snapshot?.status==='preserved'?{
+      status:'preserved' as const,canContinue:false as const,sha256:snapshot.sha256,
+      candidateDigest:snapshot.packet.pending.candidateDigest,revision:snapshot.packet.revision,
+      stepId:snapshot.packet.pending.stepId,outputs:snapshot.packet.outputs,candidate:snapshot.packet.candidate
+    }:snapshot
     return {
       itemId: row.itemId,
       state: row.state,
+      ...(storedReview?{storedReview}:{}),
       unresolvedCalls: live.unresolvedCalls,
       drives: live.drives,
       pendingDecision: live.pendingDecision,

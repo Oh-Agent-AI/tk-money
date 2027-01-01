@@ -446,58 +446,29 @@ describe('05D D4 复审修正 D4-01 · 审批裁决入口：工作流确认卡',
     })
   }
 
-  it('裁决后宿主记录人选的动作并立刻应用（应用不了也如实写在卡上）；人的裁决留审计；同一裁决幂等', async () => {
-    const fx = setup()
-    try {
-      const project = fx.store.createProject({ name: 'IPC 裁决', category: 'SaaS' })
-      const task = fx.workflowTask(project.id, '裁决：承载运行')
-      const runId = fx.registerRun(project.id, task, 'ipc-resolve')
-      const itemId = fx.store.listWorkflowItems(runId)[0]!.itemId
-      // 运行只存在于库里（本实例没有在推进它）
-      const card = decisionCard(fx, project.id, task.id, {
-        v: 1,
-        runId,
-        itemId,
-        stepId: 'gate',
-        interruptId: 'int-ipc-resolve',
-        revision: 1,
-        candidateDigest: 'digest-ipc-resolve',
-        actions: ['approve', 'reject']
-      })
-
-      // 按状态推（批准 = approve）：裁决落库、人选的动作写进卡、人的裁决留审计
-      const approved = await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE, {
-        approvalId: card.id,
-        status: 'approved',
-        note: 'CEO 批准'
-      })
-      expect(approved.ok).toBe(true)
-      const resolved = fx.store.getApproval(card.id)!
-      expect(resolved).toMatchObject({ status: 'approved', decisionNote: 'CEO 批准' })
-      const payload = JSON.parse(resolved.payloadJson) as { decidedAction?: string; relay?: { status: string; reason: string | null } }
-      expect(payload.decidedAction).toBe('approve')
-      // 应用不了（这个实例没有在推进它）：如实写在卡上，不把「没应用」说成「已放行」
-      expect(payload.relay?.status).toBe('error')
-      expect(payload.relay?.reason).toContain('不在本实例内存里')
-      const human = fx.store
-        .listAuditLogs(project.id, 100)
-        .find((log) => log.eventType === 'approval_approved')
-      expect(human).toMatchObject({ actor: 'user', taskId: task.id })
-      expect(human!.metadataJson).toContain(card.id)
-      // 转达留审计：blocked，带确认卡标识
-      const relay = fx.store
-        .listAuditLogs(project.id, 100)
-        .find((log) => log.eventType === 'workflow_decision')
-      expect(relay).toMatchObject({ decision: 'blocked' })
-      expect(relay!.metadataJson).toContain(card.id)
-
-      // 同一裁决重复提交：幂等（裁决时间不变）
-      const again = await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE, { approvalId: card.id, status: 'approved' })
-      expect(again.ok).toBe(true)
-      expect(fx.store.getApproval(card.id)!.resolvedAt).toBe(resolved.resolvedAt)
-    } finally {
-      fx.dispose()
-    }
+  it('nonlocal legacy waiting approval cannot record decisions through object or tuple IPC',async()=>{
+    const fx=setup()
+    try{
+      const project=fx.store.createProject({name:'Snapshot IPC',category:'test'})
+      const task=fx.workflowTask(project.id,'Snapshot legacy')
+      const runId=fx.registerRun(project.id,task,'snapshot-ipc')
+      const itemId=fx.store.listWorkflowItems(runId)[0]!.itemId
+      updateWorkflowItemState(fx.store,runId,itemId,'waiting_review')
+      const card=decisionCard(fx,project.id,task.id,{v:1,runId,itemId,stepId:'gate',interruptId:'legacy',revision:1,candidateDigest:'legacy-digest',actions:['approve','reject']})
+      for(const params of [{approvalId:card.id,status:'approved'},[card.id,'approved','operator'],{approvalId:card.id,status:'rejected'}]){
+        const result=await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE,params)
+        expect(result.ok).toBe(false)
+        expect(String(result.error)).toContain('当前实例不能继续')
+        expect(fx.store.getApproval(card.id)?.status).toBe('pending')
+      }
+      const view=await fx.call(IPC_CHANNELS.TASKS_WORKFLOW_STATUS,{taskId:task.id})
+      expect(view.result).toMatchObject({source:'stored',items:[{storedReview:{status:'unavailable',canContinue:false},pendingDecision:null}]})
+      expect(fx.store.listAuditLogs(project.id,100).some(log=>log.eventType==='approval_approved')).toBe(false)
+      const malformed=decisionCard(fx,project.id,task.id,{invalid:true})
+      const rejected=await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE,[malformed.id,'approved'])
+      expect(rejected.ok).toBe(false)
+      expect(fx.store.getApproval(malformed.id)?.status).toBe('pending')
+    }finally{fx.dispose()}
   })
 
   it('人选的动作必须是停靠点给出的：卡上没有的动作、状态与动作不一致、撤销、改判都被拒，裁决不变；其它种类的审批卡走原路径', async () => {
@@ -541,22 +512,22 @@ describe('05D D4 复审修正 D4-01 · 审批裁决入口：工作流确认卡',
       })
       expect(cannotDerive.ok).toBe(false)
       expect(String(cannotDerive.error)).toContain('可选动作是 accept / revise')
-      // 给对动作就可以裁决
+      // 给对动作仍需要真实本地待审停靠
       const chosen = await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE, {
         approvalId: exotic.id,
         status: 'rejected',
         action: 'revise'
       })
-      expect(chosen.ok).toBe(true)
-      expect(fx.store.getApproval(exotic.id)!.status).toBe('rejected')
+      expect(chosen.ok).toBe(false)
+      expect(fx.store.getApproval(exotic.id)!.status).toBe('pending')
 
       // 裁决不变的那张卡：批准之后改判被拒
       const approved = await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE, { approvalId: card.id, status: 'rejected' })
-      expect(approved.ok).toBe(true)
+      expect(approved.ok).toBe(false)
       const flipped = await fx.call(IPC_CHANNELS.APPROVALS_RESOLVE, { approvalId: card.id, status: 'approved' })
       expect(flipped.ok).toBe(false)
-      expect(String(flipped.error)).toContain('不能改判')
-      expect(fx.store.getApproval(card.id)!.status).toBe('rejected')
+      expect(String(flipped.error)).toContain('当前实例不能继续')
+      expect(fx.store.getApproval(card.id)!.status).toBe('pending')
 
       // 其它种类的审批卡走原路径：发布确认卡照常批准，不带动作、不应用
       const publish = fx.store.createApproval({

@@ -2358,6 +2358,11 @@ export function createUtilityRuntime(options?: {
           if (target?.kind === 'manager_decision') {
             throw new Error('管家决策必须指定选项（action），不能直接改审批状态')
           }
+          if(target?.kind==='workflow_decision'){
+            return await resolveApprovalRequest({store,workflowHandlers:workflowHostDeps?bot.toolHandlers:null},{
+              approvalId:String(params[0]),status:resolveStatus,note:params[2] as string|undefined
+            })
+          }
           const resolved = store.resolveApproval(
             String(params[0]),
             resolveStatus,

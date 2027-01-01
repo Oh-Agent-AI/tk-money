@@ -14,7 +14,7 @@ import { migrateFeishuChannel } from '../feishu/schema'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 71
+export const SCHEMA_VERSION = 72
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3325,6 +3325,17 @@ const MIGRATIONS: MigrationSpec[] = [
       approved_at TEXT, attempt INTEGER NOT NULL DEFAULT 0, lease_token TEXT, lease_until INTEGER, receipt_json TEXT,
       last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(document_id,revision)
     )`)
+  },
+  {
+    version: 72,
+    name: 'workflow_review_snapshot_v72',
+    up: (db) => db.exec(`CREATE TABLE IF NOT EXISTS workflow_review_snapshots (
+      run_id TEXT NOT NULL, item_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      step_id TEXT NOT NULL, interrupt_id TEXT NOT NULL, snapshot_json TEXT NOT NULL,
+      sha256 TEXT NOT NULL, byte_length INTEGER NOT NULL, created_at TEXT NOT NULL,
+      PRIMARY KEY(run_id,item_id,revision,step_id),
+      FOREIGN KEY(run_id,item_id) REFERENCES workflow_items(run_id,item_id) ON DELETE CASCADE
+    )`)
   }
 ]
 
@@ -4311,7 +4322,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 68, suffix: 'feishu-channel-v68' },
       { exists: hasSchema, version: 69, suffix: 'publish-after-approval-v69' },
       { exists: hasSchema, version: 70, suffix: 'dual-dsh-engine-v70' },
-      { exists: hasSchema, version: 71, suffix: 'knowledge-sync-outbox-v71' }
+      { exists: hasSchema, version: 71, suffix: 'knowledge-sync-outbox-v71' },
+      { exists: hasSchema, version: 72, suffix: 'workflow-review-snapshot-v72' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

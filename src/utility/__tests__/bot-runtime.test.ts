@@ -1540,6 +1540,19 @@ describe('bot runtime send / act / status / pause', () => {
     ).rejects.toThrow('审批单不存在')
   })
 
+  it('publish actions cannot approve a workflow decision or another project approval',async()=>{
+    const {projectId}=setupProject(store)
+    const workflow=store.createApproval({projectId,kind:'workflow_decision',title:'Historical review',payloadJson:'{}'})
+    const other=store.createProject({name:'Different project',category:'test'})
+    const foreign=store.createApproval({projectId:other.id,kind:'publish_confirm',title:'Other approval'})
+    for(const approval of [workflow,foreign]){
+      const message=store.createBotMessage({projectId,role:'bot',kind:'needs_you',text:'Invalid approval action',
+        actions:[buildAction({type:'approve_publish',label:'批准发布',approvalId:approval.id})]})
+      await expect(bot.act(projectId,message.id,message.actions[0].id)).rejects.toThrow(/当前项目的发布审批/)
+      expect(store.getApproval(approval.id)?.status).toBe('pending')
+    }
+  })
+
   it('resumes after pause and posts a resume reply', async () => {
     const { projectId } = setupProject(store)
     store.setBotPaused(projectId, true)
