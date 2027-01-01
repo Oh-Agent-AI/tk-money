@@ -1,11 +1,11 @@
-import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv, yieldPackFixtureIO } from './helpers/pack-fixture-python'
 import { spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentSessionService } from '../agent-session/service'
 import { verifyCompactArticleReview } from '../acceptance/pack-article-compact-proof'
 import { createUtilityRuntime } from '../index'
@@ -26,6 +26,9 @@ const material=readFileSync(join(historical,'sourceMaterial.txt'))
 const evidence=readFileSync(join(historical,'sourceEvidence.json'))
 const now=Date.parse('2027-01-01T02:40:08Z')
 const python=process.platform==='win32'?'python':'python3'
+// Several direct checker assertions are intentionally synchronous. Let the
+// worker receive task-update acknowledgments between these cases.
+afterEach(yieldPackFixtureIO)
 const originalInputs={material:{base64:material.toString('base64')},evidence:{base64:evidence.toString('base64')}}
 function tool(mode:string,inputs:Record<string,unknown>,old=false,scoped=false){
   const bytes=scoped?readFileSync(join(__dirname,'../../../packs/article-production@3.2.0/tools/check.py')):old?readFileSync(join(oldDistribution,'tools/check.py')):program
@@ -61,6 +64,16 @@ function fixture(){
 }
 
 describe('Compact external article Pack 3.1.0, historical public source only',()=>{
+  it('advances a queued I/O turn rather than just the microtask queue', async () => {
+    let delivered = false
+    const queued = new Promise<void>(resolve => setImmediate(() => { delivered = true; resolve() }))
+    await Promise.resolve()
+    expect(delivered).toBe(false)
+    await yieldPackFixtureIO()
+    expect(delivered).toBe(true)
+    await queued
+  })
+
   it('reproduces ANSI piped stdout corruption and pins isolated CPython UTF-8 without editing Pack bytes',()=>{
     // Force the pipe codecs just for this negative fixture. This models a
     // Windows ANSI locale even when the developer machine is CP65001.
@@ -248,6 +261,7 @@ describe('Compact external article Pack 3.1.0, historical public source only',()
         const result=spawnSync(python,[...PACK_FIXTURE_PYTHON_ARGS,program.toString(),...inv.argv],{
           input:inv.stdin,env:packFixturePythonEnv(),maxBuffer:inv.limits.outputBytes,timeout:inv.limits.wallMs,windowsHide:true})
         if(result.error||result.status===null)throw Error('checker failed')
+        await yieldPackFixtureIO()
         return {status:'exited',exitCode:result.status,stdout:result.stdout,stderrBytes:result.stderr.length}
       },stop:async()=>true})
     }

@@ -1,4 +1,4 @@
-import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv, yieldPackFixtureIO } from './helpers/pack-fixture-python'
 import { parseProposedExecution } from '../../shared/execution'
 import {readWaitingReviewSnapshot} from '../db/workflow-review-archive'
 import { readContentPackage } from '../acceptance/content-package'
@@ -54,12 +54,13 @@ const fixtureHash = 'a'.repeat(64)
 const fixtures: RunFixture[] = []
 const model = 'synthetic-compliance'
 const NOW = Date.parse('2026-12-31T00:00:00Z')
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks()
   for (const fixture of fixtures.splice(0)) {
     disposeProjectWorkflowHost(fixture.store)
     disposeRunFixture(fixture)
   }
+  await yieldPackFixtureIO()
 })
 
 function setup(options: {
@@ -102,6 +103,9 @@ function setup(options: {
       timeout: invocation.limits.wallMs, stdio: ['pipe', 'pipe', 'pipe']
     })
     if (result.error || result.status === null) throw result.error ?? Error('Python fixture did not exit normally')
+    // The synchronous child has already exited; yield for runner IPC before
+    // returning its receipt, keeping the test double's stop contract intact.
+    await yieldPackFixtureIO()
     return { status: 'exited' as const, exitCode: result.status, stdout: result.stdout, stderrBytes: result.stderr.length }
   })
   const sandbox = options.sandbox ?? {

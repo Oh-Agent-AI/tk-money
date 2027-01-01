@@ -1,9 +1,9 @@
-import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv } from './helpers/pack-fixture-python'
+import { PACK_FIXTURE_PYTHON_ARGS, packFixturePythonEnv, yieldPackFixtureIO } from './helpers/pack-fixture-python'
 import {spawnSync} from 'node:child_process'
 import {cpSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {createRequire} from 'node:module'
-import {describe,it,expect,vi} from 'vitest'
+import {afterEach,describe,it,expect,vi} from 'vitest'
 import type {AgentSession,AgentSessionSendResult} from '../../shared/contracts'
 import {parseProposedExecution} from '../../shared/execution'
 import {HOST_SESSION_ADAPTER_VERIFICATION_SOURCE} from '../../shared/runtime-adapter-capability'
@@ -22,6 +22,7 @@ import {createRunFixture,disposeRunFixture} from './helpers/workflow-run-fixture
 import {indexKnowledgeSource,sha256Text,verifyKnowledgeCandidate} from '../knowledge/knowledge-candidate'
 import {KnowledgeSyncOutbox} from '../knowledge/knowledge-sync-outbox'
 import {searchLocalSnapshot} from '../knowledge/knowledge-local-mirror'
+afterEach(yieldPackFixtureIO)
 const selection={id:'knowledge-production',version:'1.0.0'}
 const dist=join(__dirname,'../../../packs/knowledge-production@1.0.0'),program=readFileSync(join(dist,'tools/check.py'))
 const today=new Date().toISOString().slice(0,10), tomorrow=new Date(Date.now()+86400000).toISOString().slice(0,10)
@@ -59,6 +60,7 @@ describe('R56 actual Pack host and knowledge staging only',()=>{
      expect(Buffer.from(inv.program)).toEqual(program)
      const r=spawnSync(process.env.R56_PYTHON??'python',[...PACK_FIXTURE_PYTHON_ARGS,program.toString(),...inv.argv],{input:inv.stdin,env:packFixturePythonEnv(),maxBuffer:inv.limits.outputBytes,timeout:inv.limits.wallMs})
      if(r.error||r.status===null)throw r.error??Error('Python did not exit')
+     await yieldPackFixtureIO()
      return {status:'exited' as const,exitCode:r.status,stdout:r.stdout,stderrBytes:r.stderr.length}
     },stop:async()=>true})}}
    const roles=new Map<string,string>()
