@@ -25,13 +25,14 @@ export function packDockerRuntimeHash(pin: LocalDockerPin): string {
   ])).digest('hex')
 }
 
-export function createLocalPackDockerSandbox(pin: LocalDockerPin): ProvenPackSandbox | undefined {
+export function createLocalPackDockerSandbox(pin: LocalDockerPin, beforeDispatch?: () => void): ProvenPackSandbox | undefined {
   const transport = localDockerTransport(pin)
-  return transport && createPackDockerSandbox(pin, transport)
+  return transport && createPackDockerSandbox(pin, transport, beforeDispatch)
 }
 
 /** Injected transport is a trusted host port. Pack data never configures it. */
-export function createPackDockerSandbox(pin: LocalDockerPin, transport: DockerTransport): ProvenPackSandbox {
+export function createPackDockerSandbox(pin: LocalDockerPin, transport: DockerTransport,
+  beforeDispatch?: () => void): ProvenPackSandbox {
   pin = Object.freeze({ ...pin })
   const valid = imageId.test(pin.image) && digest.test(pin.cliSha256) &&
     /^[\w.+-]{7,128}$/.test(pin.runcCommit) && /^[\w.+-]{7,128}$/.test(pin.containerdCommit) &&
@@ -124,6 +125,7 @@ export function createPackDockerSandbox(pin: LocalDockerPin, transport: DockerTr
             const header = Buffer.alloc(4)
             header.writeUInt32BE(body.length)
             const frame = Buffer.concat([header, body])
+            beforeDispatch?.()
             inspecting = true
             creating = true
             const reply = await transport(['container', 'create', ...flags,
@@ -145,6 +147,7 @@ export function createPackDockerSandbox(pin: LocalDockerPin, transport: DockerTr
               throw new Error('Docker container rejected')
             }
 
+            beforeDispatch?.()
             const attached = await transport(['container', 'start', '--attach', '--interactive', created],
               { signal, input: frame, maxOutput: outputBytes })
             if (attached.status === 'overflow') return { status: 'output_limit' }

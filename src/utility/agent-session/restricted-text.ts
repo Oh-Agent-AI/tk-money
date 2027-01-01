@@ -29,6 +29,8 @@ export interface ApprovedTextRoute {
   /** Exact URL with a literal IP. For TLS, the certificate must cover that IP. */
   readonly url: string
   readonly allowPlainHttp?: boolean
+  /** Trusted synthetic responder on a private Unix socket. No TCP fallback. */
+  readonly fixtureSocket?: string
   /** Host-only resolver, called at dispatch. Rotate the route revision when its configuration changes. */
   readonly credential?: () => string
 }
@@ -117,6 +119,11 @@ export class RestrictedTextSessions {
         !Number.isSafeInteger(route.revision) || route.revision < 1 || !route.approvedBy.trim() ||
         !route.model.trim() || route.model.length > 256) throw Error('PACK_TEXT_ROUTE_INVALID')
     const url = routeUrl(route)
+    if (route.fixtureSocket !== undefined &&
+        (url.href !== 'http://127.0.0.1/v1/chat/completions' || route.credential ||
+         !route.fixtureSocket.startsWith('/') || !route.model.startsWith('fixture-'))) {
+      throw Error('PACK_TEXT_ROUTE_INVALID')
+    }
     const timeoutMs = route.timeoutMs ?? MAX_TIMEOUT_MS
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) throw Error('PACK_TEXT_ROUTE_INVALID')
     const binding = this.store.getRuntimeBinding(role, projectId)
@@ -126,9 +133,10 @@ export class RestrictedTextSessions {
     }
     const hash = digestOf({
       protocol: PROTOCOL, url: url.href, binding, id: route.id, revision: route.revision,
-      approvedBy: route.approvedBy, timeoutMs, authenticated: Boolean(route.credential)
+      approvedBy: route.approvedBy, timeoutMs, authenticated: Boolean(route.credential),
+      fixtureSocket: route.fixtureSocket
     })
-    return { url, hash, timeoutMs, credential: route.credential, model: route.model }
+    return { url, hash, timeoutMs, credential: route.credential, model: route.model, fixtureSocket: route.fixtureSocket }
   }
 
   openRestrictedForRun(runId: string, expectedHash: string): AgentSession {
@@ -185,7 +193,7 @@ export class RestrictedTextSessions {
         key = route.credential?.()
         if (route.credential && (!key || !/^[a-zA-Z0-9._~+/=-]{1,8192}$/.test(key))) throw Error()
       } catch { throw Error('PACK_TEXT_CREDENTIAL_UNAVAILABLE') }
-      const bytes = await postText(route.url, body, key, signal, turn)
+      const bytes = await postText(route.url, body, key, signal, turn, route.fixtureSocket)
       const parsed = reply.safeParse(parsePackJson(bytes))
       if (!parsed.success) throw Error('PACK_TEXT_REPLY_INVALID')
       const { model, choices, usage } = parsed.data
@@ -231,7 +239,8 @@ export class RestrictedTextSessions {
   }
 }
 
-function postText(url: URL, body: Buffer, key: string | undefined, signal: AbortSignal, turn: Turn): Promise<Buffer> {
+function postText(url: URL, body: Buffer, key: string | undefined, signal: AbortSignal, turn: Turn,
+  fixtureSocket?: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const request = url.protocol === 'https:' ? httpsRequest : httpRequest
     let bytes: Buffer | undefined
@@ -239,6 +248,7 @@ function postText(url: URL, body: Buffer, key: string | undefined, signal: Abort
     let failure = 'PACK_TEXT_TRANSPORT_FAILED'
     const req = request(url, {
       method: 'POST', agent: false, signal, rejectUnauthorized: true,
+      socketPath: fixtureSocket,
       maxHeaderSize: 8192,
       headers: {
         'content-type': 'application/json', 'content-length': body.length, accept: 'application/json',
