@@ -1,0 +1,161 @@
+{
+  "manifestVersion": 1,
+  "id": "article-production",
+  "version": "3.2.0",
+  "hostApi": "1",
+  "license": "project-owned",
+  "kits": [
+    "kits/article-production.json"
+  ],
+  "skills": [
+    {
+      "id": "article.extract",
+      "version": "3.2.0",
+      "path": "skills/extract/SKILL.md"
+    },
+    {
+      "id": "article.draft",
+      "version": "3.2.0",
+      "path": "skills/draft/SKILL.md"
+    },
+    {
+      "id": "article.review",
+      "version": "3.2.0",
+      "path": "skills/review/SKILL.md"
+    }
+  ],
+  "schemas": [
+    {
+      "id": "article.material@1",
+      "path": "schemas/material.schema.json"
+    },
+    {
+      "id": "article.evidence@1",
+      "path": "schemas/evidence.schema.json"
+    },
+    {
+      "id": "article.index@1",
+      "path": "schemas/index.schema.json"
+    },
+    {
+      "id": "article.extract@1",
+      "path": "schemas/extract.schema.json"
+    },
+    {
+      "id": "article.draft@1",
+      "path": "schemas/draft.schema.json"
+    },
+    {
+      "id": "article.review@1",
+      "path": "schemas/review.schema.json"
+    },
+    {
+      "id": "article.gate@1",
+      "path": "schemas/gate.schema.json"
+    },
+    {
+      "id": "article.facts-checked@1",
+      "path": "schemas/facts-checked.schema.json"
+    }
+  ],
+  "agents": [
+    {
+      "step": "extract",
+      "outputSchema": "article.extract@1"
+    },
+    {
+      "step": "draft",
+      "outputSchema": "article.draft@1"
+    },
+    {
+      "step": "review",
+      "outputSchema": "article.review@1",
+      "authorInput": "draft"
+    }
+  ],
+  "tools": [
+    {
+      "id": "article-index",
+      "version": "3.2.0",
+      "kind": "tool",
+      "path": "tools/check.py",
+      "runtime": "oaw-python-docker-v1",
+      "argv": [
+        "index"
+      ],
+      "artifacts": {
+        "material": "article.material@1",
+        "evidence": "article.evidence@1"
+      },
+      "outputSchema": "article.index@1",
+      "clock": true,
+      "timeoutMs": 12000,
+      "textArtifacts": [
+        "material"
+      ]
+    },
+    {
+      "id": "article-facts-check",
+      "version": "3.2.0",
+      "kind": "tool",
+      "path": "tools/check.py",
+      "runtime": "oaw-python-docker-v1",
+      "argv": [
+        "facts"
+      ],
+      "artifacts": {
+        "material": "article.material@1",
+        "evidence": "article.evidence@1"
+      },
+      "outputSchema": "article.facts-checked@1",
+      "clock": true,
+      "timeoutMs": 12000,
+      "textArtifacts": [
+        "material"
+      ]
+    },
+    {
+      "id": "article-gate",
+      "version": "3.2.0",
+      "kind": "validator",
+      "path": "tools/check.py",
+      "runtime": "oaw-python-docker-v1",
+      "argv": [
+        "validate"
+      ],
+      "artifacts": {
+        "material": "article.material@1",
+        "evidence": "article.evidence@1"
+      },
+      "outputSchema": "article.gate@1",
+      "clock": true,
+      "timeoutMs": 12000,
+      "receipt": "receipt",
+      "valueSubject": {
+        "input": "candidate",
+        "output": "candidate"
+      },
+      "contentFingerprints": [
+        {
+          "sourceOutput": "articleCandidate",
+          "field": "title",
+          "digestPort": "titleKey",
+          "algorithm": "strip-punctuation-js-whitespace-lowercase-sha256"
+        },
+        {
+          "sourceOutput": "articleCandidate",
+          "field": "bodyMarkdown",
+          "digestPort": "bodyKey",
+          "algorithm": "strip-punctuation-js-whitespace-lowercase-sha256"
+        }
+      ],
+      "textArtifacts": [
+        "material"
+      ]
+    }
+  ],
+  "data": [
+    "data/public-source-profiles.json"
+  ],
+  "lock": "lock.json"
+}

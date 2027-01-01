@@ -33,7 +33,7 @@ import { articleDuplicateKeys, checkArticleReviewV2 } from '../workflow/article-
 import { adaptSegmentReviewForV2, buildReviewSegments, resolveArticleSegmentReview } from '../workflow/article-review-segments'
 import { canonicalJson, digestOf, sha256Hex } from '../workflow/canonical'
 import { compileKit } from '../workflow/compile'
-import { confirmPlan, planRun } from '../workflow/confirmation'
+import { confirmPlan, planRun, verifyPlanHash } from '../workflow/confirmation'
 import type { IsolatedInvocation, ProvenPackSandbox } from '../workflow/pack-execution'
 import { createLocalPackDockerSandbox, PACK_DOCKER_RUNTIME } from '../workflow/pack-docker-sandbox'
 import type { LocalDockerPin } from '../workflow/pack-docker-transport'
@@ -44,6 +44,7 @@ import { segmentFixture } from './fixtures/article-review-segments'
 import { GOVUK_EVIDENCE, GOVUK_INPUTS, GOVUK_MATERIAL } from './fixtures/article-review-v2'
 import { createRunFixture, disposeRunFixture, type RunFixture } from './helpers/workflow-run-fixture'
 
+const approvedEditorial = JSON.stringify({topic:'School application route',questions:[{id:'q1',question:'Where to submit the school application?'}],excludedTopics:['Admission guarantees']})
 const selection = { id: 'article-production', version: '3.0.0' }
 const distribution = join(__dirname, '../../../packs/article-production@3.0.0')
 const program = readFileSync(join(distribution, 'tools/check.py'))
@@ -69,7 +70,7 @@ function setup(options: {
   evidence?: typeof GOVUK_EVIDENCE
   noRestricted?: boolean
   stagingAssembly?: boolean
-  version?: '3.0.0' | '3.1.0'
+  version?: '3.0.0' | '3.1.0' | '3.2.0'
 } = {}) {
   const selection={id:'article-production',version:options.version??'3.0.0'}
   const distribution=join(__dirname,'../../../packs/article-production@'+selection.version)
@@ -151,7 +152,7 @@ function setup(options: {
       sessionAdapterFingerprint: (runtime) => runtime === 'cli_codex' ? fingerprint : null
     },
     authorityFor: () => ({ executors: ['article-index@'+selection.version, 'article-gate@'+selection.version,
-      ...(selection.version==='3.1.0'?['article-facts-check@3.1.0']:[])],
+      ...(selection.version!=='3.0.0'?['article-facts-check@'+selection.version]:[])],
       capabilities: ['tool.run.isolated', 'agent_session_execution'] }),
     artifactsFor: () => artifacts
   }
@@ -162,7 +163,8 @@ function setup(options: {
   }) => {
     const { kit, plan } = host.previewPack(pack, selection)
     const items = [{ itemId: 'article', input: {
-      sourceMaterial: JSON.stringify({ ...(approved?.source ?? source), ...patch }), sourceEvidence: JSON.stringify(approved?.metadata ?? metadata)
+      sourceMaterial: JSON.stringify({ ...(approved?.source ?? source), ...patch }), sourceEvidence: JSON.stringify(approved?.metadata ?? metadata),
+      ...(selection.version==='3.2.0'?{editorialScope:approvedEditorial}:{})
     } }]
     return host.coordinator.startRun({ kit, pack, projectId, taskId: approved?.taskId ?? task.id, items,
       requestId: `article-${++request}`, confirmed: confirmPlan(planRun({ plan, items, pack })) }).runId
@@ -526,7 +528,7 @@ it.skipIf(process.env.OAW_R3_REAL_DOCKER !== '1')('runs the same exact installed
   console.info(JSON.stringify(result))
 }, 60000)
 
-async function stageArticle(options: { badReview?: boolean; siteUrl?: string; version?: '3.0.0'|'3.1.0' } = {}) {
+async function stageArticle(options: { badReview?: boolean; siteUrl?: string; version?: '3.0.0'|'3.1.0'|'3.2.0' } = {}) {
   const version=options.version??'3.0.0'
   const ctx = setup({ stagingAssembly: true,version })
   const { store, projectId, dataDir } = ctx
@@ -584,14 +586,16 @@ async function stageArticle(options: { badReview?: boolean; siteUrl?: string; ve
     const { text: _text, ...ref } = match
     return { ...claim, ...sourceEvidence[0], segmentRefs: [ref] }
   })
-  const projection=version==='3.1.0'?rebuildCompactArticleProjection(sourceMaterial,JSON.stringify(sourceEvidence)):undefined
+  const scoped=version==='3.2.0'
+  const projection=version!=='3.0.0'?rebuildCompactArticleProjection(sourceMaterial,JSON.stringify(sourceEvidence),scoped?approvedEditorial:undefined):undefined
   const compactClaims=projection?claims.map(claim=>({
     claimText:claim.claimText,segmentAliases:claim.segmentRefs.map(ref=>projection.refs.find(p=>p.segmentId===ref.segmentId)!.alias),
-    status:claim.status,reason:claim.reason
+    status:claim.status,reason:claim.reason,...(scoped?{questionIds:['q1'],relevance:'in_scope'}:{})
   })):undefined
   const compactFacts=projection?JSON.stringify({projectionHash:projection.projectionHash,
-    facts:compactClaims!.map(claim=>({statement:claim.claimText,segmentAliases:claim.segmentAliases})),missingEvidence:[]}):undefined
-  const compactReview=projection?{schemaVersion:4,projectionHash:projection.projectionHash,verdict:draft.review.verdict,
+    ...(scoped?{scopeHash:projection.editorial!.scopeHash}:{}),
+    facts:compactClaims!.map(claim=>({statement:claim.claimText,segmentAliases:claim.segmentAliases,...(scoped?{questionIds:['q1']}: {})})),missingEvidence:[]}):undefined
+  const compactReview=projection?{schemaVersion:scoped?5:4,projectionHash:projection.projectionHash,...(scoped?{scopeHash:projection.editorial!.scopeHash}:{}),verdict:draft.review.verdict,
     jurisdiction:draft.review.jurisdiction,rubric:draft.review.rubric,reasons:draft.review.reasons,claims:compactClaims}:undefined
   const defaultSend = ctx.send.getMockImplementation()!
   ctx.send.mockImplementation(async (id, prompt) => {
@@ -609,7 +613,8 @@ async function stageArticle(options: { badReview?: boolean; siteUrl?: string; ve
       method: { source: 'kit', kitId: 'article-production', version },
       bindings: {
         sourceMaterial: { from: 'literal', value: JSON.stringify(source) },
-        sourceEvidence: { from: 'literal', value: JSON.stringify(metadata) }
+        sourceEvidence: { from: 'literal', value: JSON.stringify(metadata) },
+        ...(scoped?{editorialScope:{from:'literal',value:approvedEditorial}}:{})
       },
       selectionReason: 'Explicit staging Pack route'
     })
@@ -654,7 +659,18 @@ async function stageArticle(options: { badReview?: boolean; siteUrl?: string; ve
 }
 
 describe('R4 content closure through the opt-in Pack host and existing publisher', () => {
-  it.each(['3.0.0','3.1.0'] as const)('uses actual loopback HTTP transport with a private %s protocol fixture; never marks it public', async version => {
+  it('requires fresh confirmation when the editorial topic/questions/exclusions change',()=>{
+    const ctx=setup({version:'3.2.0'})
+    const {plan}=ctx.previewPack(ctx.pack,{id:'article-production',version:'3.2.0'})
+    const item={itemId:'article',input:{sourceMaterial:JSON.stringify(ctx.source),sourceEvidence:JSON.stringify(ctx.metadata),editorialScope:approvedEditorial}}
+    const confirmed=confirmPlan(planRun({plan,items:[item],pack:ctx.pack}))
+    const changed={...item,input:{...item.input,editorialScope:JSON.stringify({...JSON.parse(approvedEditorial),excludedTopics:['Changed exclusion']})}}
+    const trial=planRun({plan,items:[changed],pack:ctx.pack})
+    expect(verifyPlanHash(confirmed,trial)).toMatchObject({ok:false,section:'inputs'})
+    expect(verifyPlanHash(confirmPlan(trial),trial)).toMatchObject({ok:true})
+  })
+
+  it.each(['3.0.0','3.1.0','3.2.0'] as const)('uses actual loopback HTTP transport with a private %s protocol fixture; never marks it public', async version => {
     const fixture = new FakeDiscourse()
     fixture.publicAccess = false
     const seen: string[] = []
@@ -732,8 +748,8 @@ describe('R4 content closure through the opt-in Pack host and existing publisher
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
-  it('refuses compact forged edition and altered live projection proof before assembly',async()=>{
-    const ctx=await stageArticle({version:'3.1.0'})
+  it.each(['3.1.0','3.2.0'] as const)('refuses %s forged edition and altered live projection proof before assembly',async version=>{
+    const ctx=await stageArticle({version})
     const raw=await ctx.approveWorkflow()
     ctx.review(raw)
     const run=getWorkflowRun(ctx.store,ctx.selection.runId)!
@@ -745,6 +761,13 @@ describe('R4 content closure through the opt-in Pack host and existing publisher
     ctx.store.db.prepare("UPDATE workflow_runs SET confirmed_json=? WHERE id=?").run(JSON.stringify(cross),run.id)
     expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/PACK_APPROVAL_INVALID|PACK_ARTICLE_EDITION_UNAVAILABLE|current successful article Pack/)
     ctx.store.db.prepare("UPDATE workflow_runs SET confirmed_json=? WHERE id=?").run(original,run.id)
+    if(version==='3.2.0'){
+      const originalItems=JSON.stringify(run.items)
+      const changed=run.items.map(item=>({...item,input:{...item.input,editorialScope:JSON.stringify({topic:'Changed'})}}))
+      ctx.store.db.prepare("UPDATE workflow_runs SET items_json=? WHERE id=?").run(JSON.stringify(changed),run.id)
+      expect(()=>ctx.assembleAcceptedArticle(ctx.selection)).toThrow(/confirmed editorial input digest/)
+      ctx.store.db.prepare("UPDATE workflow_runs SET items_json=? WHERE id=?").run(originalItems,run.id)
+    }
     const sealed=listWorkflowItemOutputs(ctx.store,run.id).find(row=>row.outputKey==='qualityReceipt')!
     const proof=JSON.parse(JSON.parse(sealed.valueJson))
     const indexKey=proof.upstream.index.key as string

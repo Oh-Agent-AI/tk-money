@@ -30,9 +30,16 @@ const supportedPacks = {
   '3.1.0': {
     manifestHash: 'c57632b8c3027b1850588902ed90fb85772c22d977944ebeec122d1af08313a7',
     contentHash: '17f874a14dbdf59b7642cbdba1e1af6c4f2d4ff105b10509b192259ca9f1b6f9'
+  },
+  '3.2.0': {
+    manifestHash: '9ad4be0c155025562cc4f3a517df7e6a09f0726dc1732135d520146bb92b5644',
+    contentHash: 'd190cb7f5915861bced03c2c081f7541724c82705f36dc8c5b2c76c47f0d94d5'
   }
 } as const
-const compactProgramHash = '1a105d9c2db47946669a966d303642a31e4ef319fd9f602129ea2c44993ba7ae'
+const compactPrograms = {
+  '3.1.0':'1a105d9c2db47946669a966d303642a31e4ef319fd9f602129ea2c44993ba7ae',
+  '3.2.0':'c81a5cd90bba847b24baee9b0515e5d62100889fd92f29b4f174c6583fcc4eb0'
+} as const
 const hash = z.string().regex(/^[a-f0-9]{64}$/)
 const ref = z.object({
   projectId: z.string(), artifactId: z.string(), version: z.number().int().positive(),
@@ -142,7 +149,7 @@ const qualityReceipt = z.object({
   operationKey: z.string(),
   ports: z.object({ candidate: hash, report: hash, pass: hash }),
   evidence: z.object({
-    tool: z.enum(['article-gate@3.0.0','article-gate@3.1.0']), verdict: z.literal('pass'), pack: z.unknown(),
+    tool: z.enum(['article-gate@3.0.0','article-gate@3.1.0','article-gate@3.2.0']), verdict: z.literal('pass'), pack: z.unknown(),
     inputs, valueHash: hash, programHash: hash.optional()
   }),
   upstream: z.object({
@@ -162,8 +169,8 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
   const run = getWorkflowRun(store, selection.runId)
   const pack = run?.confirmed.pack
   const version = run?.kitVersion
-  const edition = version === '3.0.0' || version === '3.1.0' ? supportedPacks[version] : undefined
-  const compact = version === '3.1.0'
+  const edition = version === '3.0.0' || version === '3.1.0' || version === '3.2.0' ? supportedPacks[version] : undefined
+  const compact = version === '3.1.0' || version === '3.2.0'
   requireEvidence(task?.projectId === projectId && task.execution?.executorId === 'workflow_kit' &&
     !getTaskUnresolvedStopBlockReason(store, task) && task.targetArtifactId === selection.candidateAssetId &&
     run?.projectId === projectId && run.taskId === task.id &&
@@ -175,6 +182,8 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
     !workflowAcceptanceRejectionReason(store, task), 'current successful article Pack task and run required')
   requireEvidence(task.status === 'done', 'current owner artifact review required')
   const item = run.items[0]!
+  if(version==='3.2.0')requireEvidence(run.confirmed.sections.inputs===digestOf(run.items.map(({itemId,input})=>({itemId,input}))) &&
+    run.confirmed.planHash===digestOf(run.confirmed.sections),'confirmed editorial input digest mismatch')
   const rows = listWorkflowItemOutputs(store, run.id)
   const assets: Asset[] = []
   const output = (key: string) => {
@@ -250,7 +259,10 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
   const capture = readCapture(store, projectId, receipt.evidence.inputs)
   let compactProjectionHash: string | undefined
   if (compact) {
-    const reconstructed=verifyCompactArticleReview(capture.material,capture.evidenceJson,candidate.value,report.value)
+    const compactProgramHash=compactPrograms[version]
+    const editorialScope=version==='3.2.0'?item.input.editorialScope:undefined
+    requireEvidence(version!=='3.2.0'||typeof editorialScope==='string','confirmed editorial scope required')
+    const reconstructed=verifyCompactArticleReview(capture.material,capture.evidenceJson,candidate.value,report.value,editorialScope as string|undefined)
     compactProjectionHash=reconstructed.projectionHash
     // Persisted quality receipt binds the exact original source/index. The
     // at-assembly live receipt checks below also prove the independent author,
@@ -261,7 +273,7 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
       steps.every(step=>typeof rawUpstream[step]?.key==='string') &&
       new Set(steps.map(step=>rawUpstream[step]!.key)).size===steps.length &&
       receipt.evidence.programHash===compactProgramHash,'compact gate exact execution set mismatch')
-    for(const [step,tool] of [['index','article-index@3.1.0'],['facts-check','article-facts-check@3.1.0']] as const){
+    for(const [step,tool] of [['index','article-index@'+version],['facts-check','article-facts-check@'+version]] as const){
       const evidence=rawUpstream[step]!.evidence
       requireEvidence(evidence?.tool===tool && evidence.programHash===compactProgramHash &&
         digestOf(evidence.pack)===digestOf(pack) && digestOf(evidence.inputs)===digestOf(receipt.evidence.inputs),
@@ -291,9 +303,9 @@ export function readPackArticle(store: AdeStore, projectId: string, selection: P
         requireEvidence(live.status==='recorded' && live.intent.projectId===projectId && live.intent.runId===run.id &&
           live.intent.itemId===item.itemId && live.intent.stepId===step &&
           digestOf(live.receipt.evidence)===digestOf(expected.evidence),'compact live upstream receipt mismatch')
-        if(step==='index')requireEvidence(live.intent.executorKey==='article-index@3.1.0' &&
+        if(step==='index')requireEvidence(live.intent.executorKey==='article-index@'+version &&
           digestOf(live.receipt.output)===digestOf(reconstructed.view),'compact live projection bytes mismatch')
-        if(step==='facts-check')requireEvidence(live.intent.executorKey==='article-facts-check@3.1.0','compact live facts check mismatch')
+        if(step==='facts-check')requireEvidence(live.intent.executorKey==='article-facts-check@'+version,'compact live facts check mismatch')
       }
     }
   }

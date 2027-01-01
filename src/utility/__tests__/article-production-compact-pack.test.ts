@@ -26,8 +26,8 @@ const evidence=readFileSync(join(historical,'sourceEvidence.json'))
 const now=Date.parse('2027-01-01T02:40:08Z')
 const python=process.platform==='win32'?'python':'python3'
 const originalInputs={material:{base64:material.toString('base64')},evidence:{base64:evidence.toString('base64')}}
-function tool(mode:string,inputs:Record<string,unknown>,old=false){
-  const bytes=old?readFileSync(join(oldDistribution,'tools/check.py')):program
+function tool(mode:string,inputs:Record<string,unknown>,old=false,scoped=false){
+  const bytes=scoped?readFileSync(join(__dirname,'../../../packs/article-production@3.2.0/tools/check.py')):old?readFileSync(join(oldDistribution,'tools/check.py')):program
   const result=spawnSync(python,['-I','-B','-c',bytes.toString(),mode],{
     input:JSON.stringify({inputs,nowMs:now}),env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot},
     timeout:12000,maxBuffer:256*1024,windowsHide:true
@@ -270,5 +270,71 @@ describe('Compact external article Pack 3.1.0, historical public source only',()
       server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()))
       rmSync(dataDir,{recursive:true,force:true})
     }
+  })
+})
+describe('Scoped immutable article 3.2.0',()=>{
+  const editor={topic:'English school application route',questions:[
+    {id:'q1',question:'Where to apply when already in England?'},
+    {id:'q2',question:'Where to apply from abroad?'},
+    {id:'q3',question:'Where to obtain paper application form?'}
+  ],excludedTopics:['Admission eligibility','Appeals','Special school procedures']}
+  const raw=JSON.stringify(editor)
+  function scopedFixture(){
+    const base=fixture()
+    const view=tool('index',{...originalInputs,editorialScope:raw},false,true).output
+    const scope=JSON.parse(view.evidence)
+    const segments=JSON.parse(view.segments) as Array<{alias:string;text:string}>
+    const council=segments.find(s=>s.text.includes('You apply through your local council even if'))!
+    const abroad=segments.find(s=>s.text.includes('If you’re applying from another country'))!
+    const paper=segments.find(s=>s.text.includes('copy of the application form on paper'))!
+    expect(paper).toBeDefined()
+    const body=['Apply through your local council, including cross-council applications.',
+      'From another country, contact the council where you plan to live.',
+      'For a paper form, contact your local council.']
+    const candidate={...base.candidate,title:'Where to apply for English schools',summary:'Application routes for families in England and abroad.',bodyMarkdown:body.join('\n')}
+    const facts={projectionHash:scope.projectionHash,scopeHash:scope.scopeHash,missingEvidence:[],
+      facts:body.map((statement,i)=>({statement,segmentAliases:[[council,abroad,paper][i]!.alias],questionIds:['q'+(i+1)]}))}
+    const report={...base.report,schemaVersion:5,projectionHash:scope.projectionHash,scopeHash:scope.scopeHash,
+      claims:[candidate.title,candidate.summary,...body].map((claimText,i)=>({
+        claimText,segmentAliases:[[council,council,council,abroad,paper][i]!.alias],
+        questionIds:['q'+Math.max(1,i-1)],relevance:'in_scope',status:'supported',reason:'Synthetic independent scope testimony'
+      }))}
+    const inputs={...originalInputs,editorialScope:raw,compactEvidence:view.evidence,compactSegments:view.segments,
+      projectionProof:view.projectionProof,candidate:JSON.stringify(candidate),draft:JSON.stringify(candidate),
+      report:JSON.stringify(report),facts:JSON.stringify(facts)}
+    return {view,scope,segments,inputs,report,facts,candidate}
+  }
+  it('preserves all 77 sources, binds exact scope, and requires every body question',()=>{
+    const f=scopedFixture()
+    expect(f.segments).toEqual(fixture().segments)
+    expect(f.segments).toHaveLength(77)
+    expect(f.scope.editorialScope).toEqual(editor)
+    expect(tool('facts',f.inputs,false,true).status).toBe(0)
+    const result=tool('validate',f.inputs,false,true).output
+    expect(result.status).toBe('pass')
+    expect(verifyCompactArticleReview(material.toString(),evidence.toString(),f.inputs.candidate,result.report,raw).view).toEqual(f.view)
+    expect(()=>verifyCompactArticleReview(material.toString(),evidence.toString(),f.inputs.candidate,result.report,
+      JSON.stringify({...editor,topic:'Changed scope'}))).toThrow()
+  })
+  it.each(['changedScope','forgedScopeHash','missingQuestion','unknownQuestion','unresolved','outOfScope','uncertain','absentBodyCoverage','reviewHash','rewritten'] as const)('rejects %s',scenario=>{
+    const f=scopedFixture()
+    switch(scenario){
+      case 'changedScope': f.inputs.editorialScope=JSON.stringify({...editor,topic:'Other'});break
+      case 'forgedScopeHash': f.facts.scopeHash='a'.repeat(64);break
+      case 'missingQuestion': f.facts.facts.pop();break
+      case 'unknownQuestion': f.facts.facts[0]!.questionIds=['q99'];break
+      case 'unresolved': f.facts.missingEvidence.push('Unresolved question' as never);break
+      case 'outOfScope': f.report.claims[2]!.relevance='out_of_scope';break
+      case 'uncertain': f.report.claims[2]!.relevance='uncertain';break
+      case 'absentBodyCoverage': f.report.claims[4]!.questionIds=['q1'];break
+      case 'reviewHash': f.report.scopeHash='a'.repeat(64);break
+      case 'rewritten': f.inputs.candidate=JSON.stringify({...f.candidate,bodyMarkdown:'Unreviewed text'});break
+    }
+    f.inputs.facts=JSON.stringify(f.facts);f.inputs.report=JSON.stringify(f.report)
+    expect(tool('validate',f.inputs,false,true).output.status).toBe('fail')
+  })
+  it.each([{}, {...editor,topic:'???'}, {...editor,excludedTopics:['!!!']}, {...editor,questions:[{id:'q1',question:'...'}]}, {...editor,questions:[]},{...editor,excludedTopics:[]},{...editor,questions:[...editor.questions,editor.questions[0]]},
+    {...editor,excludedTopics:[editor.questions[0]!.question]}])('refuses malformed or contradictory approved scope',bad=>{
+    expect(tool('index',{...originalInputs,editorialScope:JSON.stringify(bad)},false,true).status).not.toBe(0)
   })
 })

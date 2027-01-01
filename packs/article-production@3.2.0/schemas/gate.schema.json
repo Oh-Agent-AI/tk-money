@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail",
+        "unknown"
+      ]
+    },
+    "candidate": {
+      "type": "string"
+    },
+    "report": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "status",
+    "candidate",
+    "report"
+  ],
+  "additionalProperties": false
+}

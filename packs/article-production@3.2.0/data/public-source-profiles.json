@@ -1,0 +1,37 @@
+{
+  "school": {
+    "url": "https://www.gov.uk/schools-admissions/how-to-apply",
+    "command": "capture-school",
+    "jurisdiction": "England",
+    "permission": "public_authorized",
+    "license": "OGL-v3"
+  },
+  "homeEducation": {
+    "url": "https://www.gov.uk/home-education",
+    "command": "capture-home-education",
+    "jurisdiction": "UK; verify devolved rules",
+    "permission": "public_authorized",
+    "license": "OGL-v3"
+  },
+  "childcare": {
+    "url": "https://www.gov.uk/tax-free-childcare",
+    "command": "capture-childcare",
+    "jurisdiction": "UK; verify eligibility",
+    "permission": "public_authorized",
+    "license": "OGL-v3"
+  },
+  "schoolMeals": {
+    "url": "https://www.gov.uk/apply-free-school-meals",
+    "command": "capture-school-meals",
+    "jurisdiction": "England; verify devolved rules",
+    "permission": "public_authorized",
+    "license": "OGL-v3"
+  },
+  "workingChildcare": {
+    "url": "https://www.gov.uk/free-childcare-if-working/check-youre-eligible",
+    "command": "capture-working-childcare",
+    "jurisdiction": "England",
+    "permission": "public_authorized",
+    "license": "OGL-v3"
+  }
+}
