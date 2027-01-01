@@ -1,0 +1,93 @@
+name: OAW release validation
+
+on:
+  push:
+    branches:
+      - integration/factory-release-ci-20270101
+      - dev
+      - main
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Regression and build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      TZ: Asia/Shanghai
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - name: Install pinned package manager and dependencies
+        run: |
+          npm install --global pnpm@11.25.0
+          node --version
+          pnpm --version
+          git rev-parse HEAD
+          pnpm install --frozen-lockfile
+      - name: Stage and verify locked AIE release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pnpm run fetch:agent-interaction
+          pnpm run verify:agent-interaction
+      - name: Ensure media tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Ensure media tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ffprobe -version
+      - name: Ensure media tools (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Install Playwright browser and system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright-core install --with-deps chromium
+      - name: Install Playwright browser (Windows and macOS)
+        if: runner.os != 'Linux'
+        run: pnpm exec playwright-core install chromium
+      - name: Check both TypeScript targets
+        run: pnpm run typecheck
+      - name: Build Electron app
+        run: pnpm run build
+      - name: All regression suites (main plus serial media)
+        run: pnpm test
