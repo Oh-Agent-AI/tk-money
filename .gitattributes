@@ -10,3 +10,7 @@ scripts/wanlilin-remote-source-collector.py text eol=lf
 packs/**/*.json text eol=lf
 packs/**/*.md text eol=lf
 packs/**/*.py text eol=lf
+
+# R4.3 previously authorized public historical source fixture: exact bytes.
+src/utility/__tests__/fixtures/article-review-r43/sourceMaterial.txt -text
+src/utility/__tests__/fixtures/article-review-r43/sourceEvidence.json -text

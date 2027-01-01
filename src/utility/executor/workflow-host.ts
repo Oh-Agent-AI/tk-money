@@ -210,7 +210,9 @@ export function getProjectWorkflowHost(
       const input = packArticleSelection.parse(selection)
       const run = getWorkflowRun(store, input.runId)
       if (run?.projectId !== projectId || !run.confirmed.pack) throw new Error('PACK_ARTICLE_RUN_UNAVAILABLE')
-      loadPackKit(packExecution, run.confirmed.pack, { id: 'article-production', version: '3.0.0' })
+      if (run.kitId !== 'article-production' || !['3.0.0','3.1.0'].includes(run.kitVersion) ||
+          run.confirmed.pack.version !== run.kitVersion) throw Error('PACK_ARTICLE_EDITION_UNAVAILABLE')
+      loadPackKit(packExecution, run.confirmed.pack, { id: 'article-production', version: run.kitVersion })
       return assemblePackArticle(store, deps.dataDir, projectId, receiptStore, input)
     },
     previewPack(pack, identity, taskId) {

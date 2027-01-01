@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "properties": {
+    "evidence": {
+      "type": "string"
+    },
+    "segments": {
+      "type": "string"
+    },
+    "projectionProof": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "evidence",
+    "segments",
+    "projectionProof"
+  ],
+  "additionalProperties": false
+}
