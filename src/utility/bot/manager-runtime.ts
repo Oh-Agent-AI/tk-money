@@ -311,6 +311,7 @@ const READ_TOOL_GUIDE = [
   '- get_member_progress: { memberId?: string, turnId?: string, taskId?: string }。只读成员被动进度；进度上报不会唤醒管家。',
   '- get_feature_map: { mapId?: string, checkIds?: string[], relativePath?: string, includeChecks?: boolean }。按需只读查询本项目目录 verification/features/ 下的版本化 Project Feature Map（JSON/MD 声明数据与稳定哈希），可选拿到 reviewTargetBinding 显式绑定到 reviewTarget.featureMap；未配置映射的旧项目返回 available=false。',
   '- get_project_configuration: {}。只读三域，先读后提交 propose_configuration_patch，targetRef=当前项目，expectedVersion=0，payload={domain,baseVersion,changes} 使用宿主返回该域版本（runtime_binding 使用对应角色版本）；night_shift 只列已批准固定任务；manager_policy 每张卡一个字段；runtime_binding 必须有真实验证。不得自行确认、不得要求 CEO 打开设置表单、不得声称提案已生效。',
+  '- get_pack_candidate_status: { id: string, version: string }。仅当用户明确指定本项目 Pack 候选的精确 ID 与版本时，读取安装校验状态；如果未指定精确版本，先询问。返回 needs_you 与阻塞原因，不能把校验状态当作批准或可执行凭据。Pack 执行须独立所有者授权及 Linux 工作节点；不得绕过该边界创建普通工作流任务代替执行。',
   '- get_learning_candidates: { states?: ("proposed"|"current"|"stale"|"superseded")[], targetTypes?: ("knowledge"|"skill_change"|"regression_check")[], includeDecided?: boolean, limit?: 1..50 }。只读查看项目级组织学习候选（来源引用、宿主事实与模型推断区分、问题、建议、适用范围与审批状态）；未经有权人批准的候选不是正式规则，不能自行批准。',
   '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
