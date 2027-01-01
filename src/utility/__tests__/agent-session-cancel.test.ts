@@ -1184,6 +1184,51 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     }
   }, 30_000)
 
+  it.each(['none', 'unconfirmed', 'confirmed'] as const)(
+    'process_exited receipt requires independent descendant isolation: %s',
+    async (fallback) => {
+      let calls = 0
+      const primary: AgentStopResult = {
+        outcome: 'stopped',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'process_tree',
+        descendants: 'not_verified',
+        processExited: true
+      }
+      const fx = setup({
+        closeSession: async () => primary,
+        ...(fallback === 'none'
+          ? {}
+          : {
+              stopOwnedProcess: async (_options, driver) => {
+                calls++
+                if (fallback === 'confirmed') driver.close()
+                return {
+                  outcome: fallback === 'confirmed' ? 'stopped' : 'unknown',
+                  scope: 'process',
+                  confirmed: fallback === 'confirmed',
+                  mechanism: 'process_tree',
+                  descendants: fallback === 'confirmed' ? 'isolated' : 'unknown',
+                  processExited: true
+                }
+              }
+            })
+      })
+      const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+      const result = await fx.service.closeSession(session.id, { timeoutMs: 500 })
+      expect(calls).toBe(fallback === 'none' ? 0 : 1)
+      expect(result.confirmed).toBe(fallback === 'confirmed')
+      if (fallback !== 'confirmed') {
+        expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
+        await expect(fx.service.send(session.id, 'not-safe-to-dispatch')).rejects.toThrow(/停止未确认/)
+      } else {
+        expect(result.descendants).toBe('isolated')
+        expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+      }
+    }
+  )
+
   it('Close Session uses the native close result, releases descendants only when confirmed, and keeps history', async () => {
     const fx = setup({
       nativeSessionId: 'native-close-session',
